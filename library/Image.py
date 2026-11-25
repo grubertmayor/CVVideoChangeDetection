@@ -186,7 +186,7 @@ class Image:
         return Image(cv2.line(self.data, tuple(start)[:2], tuple(stop)[:2], tuple(color)[:3], thickness))
 
     def contours(self, minArea=None):
-        _, contours, hier = cv2.findContours(self.asByte().data, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours, hier = cv2.findContours(self.asByte().data, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if minArea is not None: contours = [c for c in contours if cv2.contourArea(c) >= minArea]
         return contours
 
@@ -207,8 +207,12 @@ class Image:
         return Image(img)
 
     def extractBlobs(self, minDistance=0, minArea=None, contours=None):
-        if contours is None: contours = self.contours(minArea)
-        blobs = [ Blob([c]) for c in contours if minArea is None or cv2.contourArea(c) >= minArea ]
+        if contours is None: contours = self.contours()
+        blobs = []
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area > 0 and (minArea is None or area >= minArea):
+                blobs.append(Blob([contour]))
         if minDistance >= 0 and len(blobs) > 0:
             i = 0
             while i < len(blobs):

@@ -1,0 +1,30 @@
+[workspace]
+authors = ["Andrews Cordolino Sobral <andrewssobral@gmail.com>"]
+channels = ["conda-forge"]
+name = "cvvideochangedetection"
+platforms = ["linux-64", "linux-aarch64", "osx-arm64", "osx-64", "win-64"]
+version = "0.1.0"
+preview = ["pixi-build"]
+
+[tasks]
+# Main app - runs using bgslibrary's pixi env
+run = "pixi run -m ../bgslibrary python changedet.py"
+run_webcam = "pixi run -m ../bgslibrary python changedet.py -w 0"
+run_rtsp = "pixi run -m ../bgslibrary python changedet.py --rtsp rtsp://your-camera-url"
+
+# Development
+test = "pixi run -m ../bgslibrary python -m unittest discover tests -v"
+test_frame_processor = "pixi run -m ../bgslibrary python -m unittest tests.test_frame_processor -v"
+
+# Build (delegates to bgslibrary)
+build_bgs = "pixi run -m ../bgslibrary build"
+install_bgs = "pixi run -m ../bgslibrary install_python"
+
+[dependencies]
+# Use same Python version as bgslibrary for pybgs compatibility
+python = ">=3.12,<3.13"
+numpy = ">=1.21"
+opencv = ">=4.13,<4.14"
+pyside6 = ">=6.6,<6.7"
+pip = ">=26.1.1,<27"
+lap = ">=0.4.0"

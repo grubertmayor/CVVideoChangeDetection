@@ -1,8 +1,7 @@
 def drawBlobsInfo(frame, blobs):
     frame = frame.copy()
     for blob in blobs:
-        frame = blob.drawMapRect(frame)
-        frame = blob.drawInfo(frame, minBlobDistance)
+        frame = blob.drawRect(frame)
     return frame
 
 pipe = [

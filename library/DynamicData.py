@@ -12,6 +12,9 @@ class DynamicData:
         self.realFps = 0
         self.frame = None
         self.visualize = True
+        self.minBlobArea = 10
+        self.backgroundAdaptation = 1.0
+        self.backgroundInitFrames = 100
         self.hue = (0,)
         self.nblobs = 0
 

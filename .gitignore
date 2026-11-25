@@ -1,3 +1,5 @@
 test*
 .vscode
 __pycache__
+!tests/
+!tests/*.py

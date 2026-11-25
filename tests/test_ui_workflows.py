@@ -1,0 +1,874 @@
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+from PySide6.QtCore import QEvent, QEventLoop, QPointF, Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QMouseEvent, QValidator
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QLabel
+
+from app import DEFAULT_SETTINGS, CaptureWorker, LatestFrameReader, MainWindow
+
+
+class FakeCapture:
+    def __init__(self, opened=True, delay=0.001):
+        self.opened = opened
+        self.delay = delay
+        self.released = False
+        self.frame = np.full((48, 64, 3), 90, dtype=np.uint8)
+
+    def isOpened(self):
+        return self.opened
+
+    def read(self):
+        time.sleep(self.delay)
+        return self.opened, self.frame
+
+    def release(self):
+        self.released = True
+
+
+class BurstCapture:
+    def __init__(self, frame_count):
+        self.frame_count = frame_count
+        self.read_count = 0
+        self.released = False
+
+    def read(self):
+        time.sleep(0.001)
+        if self.read_count >= self.frame_count:
+            return False, None
+        frame = np.full(
+            (2, 2, 3),
+            self.read_count % 255,
+            dtype=np.uint8,
+        )
+        self.read_count += 1
+        return True, frame
+
+    def release(self):
+        self.released = True
+
+
+class UiWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.window = MainWindow(None, None)
+
+    def tearDown(self):
+        worker = self.window.worker
+        if isinstance(worker, CaptureWorker) and worker.isRunning():
+            worker.request('stop')
+            self.assertTrue(worker.wait(5000), 'capture worker did not stop')
+        self.window.worker = None
+        QApplication.processEvents()
+        self.window.refresh_timer.stop()
+        self.window.close()
+
+    def choose_source(self, source_type):
+        self.window.source_type_combo.setCurrentIndex(
+            self.window.source_type_combo.findData(source_type)
+        )
+        self.window.choose_setup_button.click()
+
+    def wait_for_worker(self, worker, stop_when=None):
+        loop = QEventLoop()
+        poll = QTimer()
+        poll.setInterval(5)
+        deadline = QTimer()
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
+        stop_requested = False
+
+        def check_worker():
+            nonlocal stop_requested
+            latest = worker.take_latest_frame()
+            if (
+                stop_when is not None
+                and latest is not None
+                and stop_when(latest)
+                and not stop_requested
+            ):
+                worker.request('stop')
+                stop_requested = True
+            if not worker.isRunning():
+                loop.quit()
+
+        poll.timeout.connect(check_worker)
+        worker.finished.connect(loop.quit)
+        poll.start()
+        deadline.start(5000)
+        if worker.isRunning():
+            loop.exec()
+        poll.stop()
+        deadline.stop()
+        if worker.isRunning():
+            worker.request('stop')
+            self.assertTrue(worker.wait(5000), 'capture worker did not stop')
+        QApplication.processEvents()
+        return worker.take_latest_frame()
+
+    def wait_for_frame(self, worker, predicate, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            latest = worker.take_latest_frame()
+            if latest is not None and predicate(latest):
+                return latest
+            time.sleep(0.001)
+        self.fail('expected frame state was not reached')
+
+    def test_webcam_connection_uses_selected_camera_index(self):
+        self.choose_source('camera')
+        self.window.camera_index.setValue(2)
+
+        with patch.object(self.window, '_start_worker') as start_worker:
+            self.window._start_camera(self.window.camera_index.value())
+
+        start_worker.assert_called_once_with('camera', 2, '', None)
+
+    def test_latest_frame_reader_discards_backlogged_frames(self):
+        capture = BurstCapture(50)
+        reader = LatestFrameReader(capture)
+        try:
+            deadline = time.monotonic() + 2
+            while capture.read_count < capture.frame_count:
+                if time.monotonic() >= deadline:
+                    self.fail('reader did not consume the available frames')
+                time.sleep(0.001)
+
+            ret, frame, sequence, _, _, _ = reader.read_latest(0, 0, 1)
+
+            self.assertTrue(ret)
+            self.assertEqual(sequence, capture.frame_count)
+            self.assertEqual(int(frame[0, 0, 0]), (capture.frame_count - 1) % 255)
+        finally:
+            self.assertTrue(reader.stop())
+
+    def test_fast_processing_preserves_output_size_and_minimum_area(self):
+        worker = CaptureWorker('camera', 0, '', {'min_area': 400})
+        source_frame = np.full((480, 640, 3), 90, dtype=np.uint8)
+
+        processing_frame = worker._prepare_processing_frame(source_frame)
+        processing_settings = worker._processing_settings(
+            {'min_area': 400},
+            source_frame,
+            processing_frame,
+        )
+        restored_frame = worker._restore_frame_size(
+            processing_frame,
+            source_frame,
+        )
+
+        self.assertEqual(processing_frame.shape, (240, 320, 3))
+        self.assertEqual(processing_settings['min_area'], 100)
+        self.assertEqual(restored_frame.shape, source_frame.shape)
+
+    def test_fast_processing_preserves_aspect_ratio_for_wide_sources(self):
+        source_frame = np.full((1080, 1920, 3), 90, dtype=np.uint8)
+
+        processing_frame = CaptureWorker._prepare_processing_frame(source_frame, 320)
+
+        self.assertEqual(processing_frame.shape, (180, 320, 3))
+
+    def test_full_detail_mode_keeps_source_resolution(self):
+        source_frame = np.full((1080, 1920, 3), 90, dtype=np.uint8)
+
+        processing_frame = CaptureWorker._prepare_processing_frame(source_frame, 0)
+
+        self.assertIs(processing_frame, source_frame)
+
+    def test_processing_detail_selection_updates_session_settings(self):
+        self.window.processing_mode_combo.setCurrentIndex(
+            self.window.processing_mode_combo.findData(640)
+        )
+
+        self.assertEqual(
+            self.window.settings_values['processing_max_dimension'],
+            640,
+        )
+
+    def test_all_form_labels_allow_mouse_selection(self):
+        labels = [
+            label
+            for label in self.window.findChildren(QLabel)
+            if label.text()
+        ]
+        selectable = Qt.TextInteractionFlag.TextSelectableByMouse
+
+        self.assertTrue(labels)
+        for label in labels:
+            with self.subTest(text=label.text()):
+                self.assertTrue(label.textInteractionFlags() & selectable)
+
+    def test_drag_across_field_labels_copies_rows_as_one_text(self):
+        self.choose_source('camera')
+        self.window.show()
+        QApplication.processEvents()
+
+        items = self.window._copy_selection_items
+        start = next(
+            index
+            for index, item in enumerate(items)
+            if item['label'].text() == 'Background frames'
+        )
+        end = next(
+            index
+            for index, item in enumerate(items)
+            if item['label'].text() == 'Signal frames'
+        )
+        start_item = items[start]
+        end_item = items[end]
+        start_position = start_item['label'].mapToGlobal(
+            start_item['label'].rect().center()
+        )
+        end_position = end_item['row'].mapToGlobal(end_item['row'].rect().center())
+
+        def mouse_event(event_type, position, button, buttons):
+            return QMouseEvent(
+                event_type,
+                QPointF(start_item['label'].mapFromGlobal(position)),
+                QPointF(position),
+                button,
+                buttons,
+                Qt.KeyboardModifier.NoModifier,
+            )
+
+        self.window.eventFilter(
+            start_item['label'],
+            mouse_event(
+                QEvent.Type.MouseButtonPress,
+                start_position,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+            ),
+        )
+        self.window.eventFilter(
+            start_item['label'],
+            mouse_event(
+                QEvent.Type.MouseMove,
+                end_position,
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+            ),
+        )
+        self.window.eventFilter(
+            start_item['label'],
+            mouse_event(
+                QEvent.Type.MouseButtonRelease,
+                end_position,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+            ),
+        )
+
+        expected = 'Background frames: {}\nSignal frames: {}'.format(
+            self.window.background_frames.value(),
+            self.window.signal_frames.value(),
+        )
+        self.assertEqual(QApplication.clipboard().text(), expected)
+        self.assertTrue(start_item['row'].property('copySelected'))
+        self.assertTrue(end_item['row'].property('copySelected'))
+
+    def test_webcam_can_calibrate_detect_and_stop(self):
+        self.choose_source('camera')
+        background_field = self.window.background_frames
+        original_value = background_field.value()
+        background_field.setValue(2)
+        capture = FakeCapture()
+
+        try:
+            with patch('app.cv2.VideoCapture', return_value=capture):
+                self.window._start_camera(0)
+                worker = self.window.worker
+                self.window._start_or_cancel_detection()
+                latest = self.wait_for_worker(
+                    worker,
+                    lambda frame: frame['info']['state'] == 'DETECTION ACTIVE',
+                )
+
+            self.assertIsNotNone(latest)
+            self.assertEqual(latest['info']['state'], 'DETECTION ACTIVE')
+            self.assertTrue(capture.released)
+            self.assertEqual(self.window.status_chip.text(), 'STOPPED')
+        finally:
+            background_field.setValue(original_value)
+
+    def test_mog2_runs_with_webcam_and_rtsp_sources(self):
+        self.window.algorithm_combo.setCurrentIndex(
+            self.window.algorithm_combo.findData('mog2')
+        )
+        for source_type in ('camera', 'rtsp'):
+            with self.subTest(source_type=source_type):
+                self.choose_source(source_type)
+                capture = FakeCapture(delay=0.005)
+                if source_type == 'camera':
+                    capture_patch = patch(
+                        'app.cv2.VideoCapture',
+                        return_value=capture,
+                    )
+                else:
+                    self.window.rtsp_url.setText(
+                        'rtsp://camera.example/live'
+                    )
+                    capture_patch = patch.object(
+                        CaptureWorker,
+                        '_open_rtsp_capture',
+                        return_value=capture,
+                    )
+
+                with capture_patch:
+                    if source_type == 'camera':
+                        self.window._start_camera(0)
+                    else:
+                        self.window._start_rtsp()
+                    worker = self.window.worker
+                    self.assertEqual(worker.algorithm, 'mog2')
+                    self.window._start_or_cancel_detection()
+                    latest = self.wait_for_worker(
+                        worker,
+                        lambda frame: (
+                            frame['info']['state'] == 'DETECTION ACTIVE'
+                        ),
+                    )
+
+                self.assertIsNotNone(latest)
+                self.assertEqual(latest['info']['state'], 'DETECTION ACTIVE')
+                self.assertTrue(capture.released)
+                self.assertEqual(self.window.status_chip.text(), 'STOPPED')
+
+    def test_gsoc_runs_with_webcam_and_rtsp_sources(self):
+        self.window.algorithm_combo.setCurrentIndex(
+            self.window.algorithm_combo.findData('gsoc')
+        )
+        for source_type in ('camera', 'rtsp'):
+            with self.subTest(source_type=source_type):
+                self.choose_source(source_type)
+                capture = FakeCapture(delay=0.005)
+                if source_type == 'camera':
+                    capture_patch = patch(
+                        'app.cv2.VideoCapture',
+                        return_value=capture,
+                    )
+                else:
+                    self.window.rtsp_url.setText(
+                        'rtsp://camera.example/live'
+                    )
+                    capture_patch = patch.object(
+                        CaptureWorker,
+                        '_open_rtsp_capture',
+                        return_value=capture,
+                    )
+
+                with capture_patch:
+                    if source_type == 'camera':
+                        self.window._start_camera(0)
+                    else:
+                        self.window._start_rtsp()
+                    worker = self.window.worker
+                    self.assertEqual(worker.algorithm, 'gsoc')
+                    self.window._start_or_cancel_detection()
+                    latest = self.wait_for_worker(
+                        worker,
+                        lambda frame: (
+                            frame['info']['state'] == 'DETECTION ACTIVE'
+                        ),
+                    )
+
+                self.assertIsNotNone(latest)
+                self.assertEqual(latest['info']['state'], 'DETECTION ACTIVE')
+                self.assertTrue(capture.released)
+                self.assertEqual(self.window.status_chip.text(), 'STOPPED')
+
+    def test_enter_applies_new_background_count_during_live_detection(self):
+        self.choose_source('camera')
+        background_field = self.window.background_frames
+        original_value = background_field.value()
+        background_field.setValue(2)
+        capture = FakeCapture(delay=0.01)
+        worker = None
+        try:
+            with patch('app.cv2.VideoCapture', return_value=capture):
+                self.window._start_camera(0)
+                worker = self.window.worker
+                self.window._start_or_cancel_detection()
+                self.wait_for_frame(
+                    worker,
+                    lambda frame: frame['info']['state'] == 'DETECTION ACTIVE',
+                )
+                frame_index_before_change = worker.take_latest_frame()['info']['frame_index']
+
+                background_field.lineEdit().selectAll()
+                QTest.keyClicks(background_field.lineEdit(), '3')
+                QTest.keyClick(background_field.lineEdit(), Qt.Key.Key_Return)
+
+                self.assertEqual(worker._settings_snapshot()['background_frames'], 3)
+                calibration = self.wait_for_frame(
+                    worker,
+                    lambda frame: frame['info']['state'].startswith('BUILDING BACKGROUND'),
+                )
+                self.assertTrue(calibration['info']['state'].endswith('/3'))
+                completed = self.wait_for_frame(
+                    worker,
+                    lambda frame: (
+                        frame['info']['state'] == 'DETECTION ACTIVE'
+                        and frame['info']['frame_index'] > frame_index_before_change
+                    ),
+                )
+                self.assertEqual(completed['info']['state'], 'DETECTION ACTIVE')
+                self.assertIs(self.window.worker, worker)
+
+                worker.request('stop')
+                self.wait_for_worker(worker)
+        finally:
+            if worker is not None and worker.isRunning():
+                worker.request('stop')
+                worker.wait(5000)
+            background_field.setValue(original_value)
+
+    def test_invalid_rtsp_url_is_rejected_and_valid_url_is_retained_after_start(self):
+        self.choose_source('rtsp')
+        with patch('app.QMessageBox.warning') as warning, patch.object(
+            self.window, '_start_worker'
+        ) as start_worker:
+            self.window.rtsp_url.setText('not-an-rtsp-url')
+            self.window._start_rtsp()
+            warning.assert_called_once()
+            start_worker.assert_not_called()
+
+            url = 'rtsp://viewer:secret@camera.example/live'
+            self.window.rtsp_url.setText(url)
+            self.window._start_rtsp()
+
+        start_worker.assert_called_once_with(
+            'rtsp',
+            url,
+            '',
+            None,
+            'tcp',
+        )
+        self.assertEqual(self.window.rtsp_url.text(), url)
+
+    def test_float_parameters_accept_dot_decimal_and_scientific_notation(self):
+        field = self.window.gsoc_noise_removal_background
+
+        self.assertEqual(field.locale().decimalPoint(), '.')
+        for text, expected in (
+            ('0.0000001', 1e-7),
+            ('1e-3', 1e-3),
+            ('1e-30', 1e-30),
+        ):
+            with self.subTest(text=text):
+                field.lineEdit().setText(text)
+                field.interpretText()
+                self.assertEqual(field.value(), expected)
+
+        self.assertEqual(
+            field.lineEdit().validator().validate('0,001', 5)[0],
+            QValidator.State.Invalid,
+        )
+
+    def test_reset_button_restores_parameter_defaults(self):
+        self.window.threshold.setValue(87)
+        self.window.gsoc_samples.setValue(31)
+        self.window.mog2_learning_rate.setValue(0.25)
+        self.window.mog2_detect_shadows.setChecked(False)
+        self.window.gsoc_motion_compensation.setCurrentIndex(
+            self.window.gsoc_motion_compensation.findData(1)
+        )
+        self.window.processing_mode_combo.setCurrentIndex(
+            self.window.processing_mode_combo.findData(640)
+        )
+
+        self.window.reset_parameters_button.click()
+
+        for key, default in DEFAULT_SETTINGS.items():
+            if key != 'processing_max_dimension':
+                with self.subTest(setting=key):
+                    self.assertEqual(self.window.settings_values[key], default)
+        for key, field in self.window._parameter_controls().items():
+            if isinstance(field, QComboBox):
+                value = field.currentData()
+            elif isinstance(field, QCheckBox):
+                value = field.isChecked()
+            else:
+                value = field.value()
+            with self.subTest(control=key):
+                self.assertEqual(value, DEFAULT_SETTINGS[key])
+        self.assertEqual(self.window.processing_mode_combo.currentData(), 640)
+
+    def test_rtsp_connection_failure_is_shown_without_exposing_credentials(self):
+        self.choose_source('rtsp')
+        url = 'rtsp://viewer:secret@camera.example/live'
+        capture = FakeCapture(opened=False)
+
+        with patch('app.cv2.VideoCapture', return_value=capture), patch(
+            'app.QMessageBox.critical'
+        ):
+            self.window.rtsp_url.setText(url)
+            self.window._start_rtsp()
+            worker = self.window.worker
+            self.wait_for_worker(worker)
+
+        self.assertEqual(self.window.status_chip.text(), 'ERROR')
+        self.assertNotIn('secret', self.window.event_label.text())
+        self.assertEqual(self.window.source_label.text(), 'IP camera (RTSP)')
+        self.assertTrue(capture.released)
+
+    def test_video_uses_default_sibling_output_and_rejects_overwriting_input(self):
+        self.choose_source('video')
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source = Path(temporary_directory) / 'recording.avi'
+            source.write_bytes(b'video placeholder')
+
+            with patch.object(self.window, '_start_worker') as start_worker:
+                self.window._start_video(str(source))
+
+            start_worker.assert_called_once_with(
+                'video',
+                str(source),
+                str(source.with_name('recording_detected.avi')),
+                None,
+            )
+
+            self.window.output_path.setText(str(source))
+            self.window.output_path_custom = True
+            with patch('app.QMessageBox.warning') as warning, patch.object(
+                self.window, '_start_worker'
+            ) as start_worker:
+                self.window._start_video(str(source))
+
+            warning.assert_called_once()
+            start_worker.assert_not_called()
+
+    def test_video_selection_processes_all_frames_and_writes_avi(self):
+        self.choose_source('video')
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source = Path(temporary_directory) / 'recording.avi'
+            writer = cv2.VideoWriter(
+                str(source),
+                cv2.VideoWriter_fourcc(*'MJPG'),
+                10,
+                (64, 48),
+            )
+            if not writer.isOpened():
+                writer.release()
+                self.skipTest('MJPG video encoding is unavailable.')
+            frames = [
+                np.full((48, 64, 3), index * 10, dtype=np.uint8)
+                for index in range(12)
+            ]
+            for frame in frames:
+                writer.write(frame)
+            writer.release()
+
+            old_background_frames = self.window.background_frames.value()
+            self.window.background_frames.setValue(4)
+            self.window._start_video(str(source))
+            worker = self.window.worker
+            loop = QEventLoop()
+            poll = QTimer()
+            poll.setInterval(10)
+            poll.timeout.connect(
+                lambda: loop.quit() if not worker.isRunning() else None
+            )
+            deadline = QTimer()
+            deadline.setSingleShot(True)
+            deadline.timeout.connect(loop.quit)
+            worker.finished.connect(loop.quit)
+            poll.start()
+            deadline.start(15000)
+            try:
+                with patch('app.QMessageBox.critical'):
+                    loop.exec()
+                QApplication.processEvents()
+            finally:
+                poll.stop()
+                deadline.stop()
+                if worker.isRunning():
+                    worker.request('stop')
+                    worker.wait(5000)
+                self.window.background_frames.setValue(old_background_frames)
+
+            output = Path(self.window.output_path.text())
+            self.assertFalse(worker.isRunning())
+            self.assertTrue(output.is_file())
+            self.assertEqual(self.window.status_chip.text(), 'COMPLETE')
+
+            capture = cv2.VideoCapture(str(output))
+            self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), len(frames))
+            capture.release()
+
+    def test_mog2_video_selection_processes_all_frames_and_writes_avi(self):
+        self.window.source_type_combo.setCurrentIndex(
+            self.window.source_type_combo.findData('video')
+        )
+        self.window.algorithm_combo.setCurrentIndex(
+            self.window.algorithm_combo.findData('mog2')
+        )
+        self.window._confirm_selection()
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source = Path(temporary_directory) / 'mog2_recording.avi'
+            writer = cv2.VideoWriter(
+                str(source),
+                cv2.VideoWriter_fourcc(*'MJPG'),
+                10,
+                (64, 48),
+            )
+            if not writer.isOpened():
+                writer.release()
+                self.skipTest('MJPG video encoding is unavailable.')
+            frames = [
+                np.full((48, 64, 3), index * 10, dtype=np.uint8)
+                for index in range(12)
+            ]
+            for frame in frames:
+                writer.write(frame)
+            writer.release()
+
+            self.window.background_frames.setValue(1)
+            input_capture = cv2.VideoCapture(str(source))
+            counted_capture = Mock(wraps=input_capture)
+            with patch(
+                'app.cv2.VideoCapture',
+                return_value=counted_capture,
+            ), patch('app.QMessageBox.critical'):
+                self.window._start_video(str(source))
+            worker = self.window.worker
+            latest = self.wait_for_worker(worker)
+            QTest.qWait(100)
+            self.assertEqual(counted_capture.read.call_count, len(frames) + 1)
+
+            output = Path(self.window.output_path.text())
+            self.assertIsNotNone(latest)
+            self.assertEqual(worker.algorithm, 'mog2')
+            self.assertTrue(output.is_file())
+            self.assertEqual(self.window.status_chip.text(), 'COMPLETE')
+
+            capture = cv2.VideoCapture(str(output))
+            self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), len(frames))
+            capture.release()
+
+    def test_gsoc_video_selection_processes_all_frames_and_writes_avi(self):
+        self.window.source_type_combo.setCurrentIndex(
+            self.window.source_type_combo.findData('video')
+        )
+        self.window.algorithm_combo.setCurrentIndex(
+            self.window.algorithm_combo.findData('gsoc')
+        )
+        self.window._confirm_selection()
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source = Path(temporary_directory) / 'gsoc_recording.avi'
+            writer = cv2.VideoWriter(
+                str(source),
+                cv2.VideoWriter_fourcc(*'MJPG'),
+                10,
+                (64, 48),
+            )
+            if not writer.isOpened():
+                writer.release()
+                self.skipTest('MJPG video encoding is unavailable.')
+            frames = [
+                np.full((48, 64, 3), index * 10, dtype=np.uint8)
+                for index in range(12)
+            ]
+            for frame in frames:
+                writer.write(frame)
+            writer.release()
+
+            input_capture = cv2.VideoCapture(str(source))
+            counted_capture = Mock(wraps=input_capture)
+            with patch(
+                'app.cv2.VideoCapture',
+                return_value=counted_capture,
+            ), patch('app.QMessageBox.critical'):
+                self.window._start_video(str(source))
+                worker = self.window.worker
+                latest = self.wait_for_worker(worker)
+            self.assertEqual(counted_capture.read.call_count, len(frames) + 1)
+
+            output = Path(self.window.output_path.text())
+            self.assertIsNotNone(latest)
+            self.assertEqual(worker.algorithm, 'gsoc')
+            self.assertTrue(output.is_file())
+            self.assertEqual(self.window.status_chip.text(), 'COMPLETE')
+
+            capture = cv2.VideoCapture(str(output))
+            self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), len(frames))
+            capture.release()
+
+    def test_cancelled_video_picker_does_not_start_processing(self):
+        self.choose_source('video')
+        with patch(
+            'app.QFileDialog.getOpenFileName',
+            return_value=('', ''),
+        ), patch.object(self.window, '_start_video') as start_video:
+            self.window._choose_video()
+
+        start_video.assert_not_called()
+
+    def test_video_output_picker_adds_avi_suffix(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            chosen_path = Path(temporary_directory) / 'annotated'
+            with patch(
+                'app.QFileDialog.getSaveFileName',
+                return_value=(str(chosen_path), 'AVI video (*.avi)'),
+            ):
+                self.window._choose_output()
+
+        self.assertEqual(
+            self.window.output_path.text(),
+            str(chosen_path.with_suffix('.avi')),
+        )
+        self.assertTrue(self.window.output_path_custom)
+
+    def test_detection_and_pause_buttons_send_only_valid_commands(self):
+        worker = Mock()
+        worker.isRunning.return_value = True
+        worker.take_latest_frame.return_value = None
+        self.window.worker = worker
+        self.window.worker_source_type = 'camera'
+
+        self.window._start_or_cancel_detection()
+        worker.request.assert_called_once_with('start_detection')
+        self.assertEqual(
+            self.window.start_detection_button.text(),
+            'Cancel calibration',
+        )
+        self.assertTrue(self.window.background_frames.isEnabled())
+        self.window._start_or_cancel_detection()
+        self.assertEqual(worker.request.call_args.args, ('cancel_calibration',))
+        self.assertEqual(
+            self.window.start_detection_button.text(),
+            'Enable detection',
+        )
+        self.assertTrue(self.window.background_frames.isEnabled())
+
+        self.window.worker_source_type = 'video'
+        self.window._toggle_pause()
+        self.assertEqual(worker.request.call_args.args, ('pause',))
+        self.assertEqual(
+            self.window.pause_button.text(),
+            'Resume video processing',
+        )
+        self.window._toggle_pause()
+        self.assertEqual(
+            self.window.pause_button.text(),
+            'Pause video processing',
+        )
+
+    def test_background_frame_count_is_editable_for_live_sources(self):
+        self.window.worker_source_type = 'camera'
+        self.window._set_running_controls(True)
+        self.assertTrue(self.window.background_frames.isEnabled())
+
+        self.window.worker_source_type = 'video'
+        self.window._set_running_controls(True)
+        self.assertFalse(self.window.background_frames.isEnabled())
+
+    def test_spinbox_wheel_is_ignored(self):
+        for spin in (self.window.camera_index, self.window.threshold):
+            with self.subTest(field=type(spin).__name__):
+                initial_value = spin.value()
+                event = Mock()
+
+                spin.wheelEvent(event)
+
+                event.ignore.assert_called_once()
+                self.assertEqual(spin.value(), initial_value)
+
+    def test_enter_commits_typed_value_to_running_worker(self):
+        self.choose_source('camera')
+        self.window.show()
+        QApplication.processEvents()
+        spin = self.window.threshold
+        original_value = spin.value()
+        new_value = (
+            original_value + 1
+            if original_value < spin.maximum()
+            else original_value - 1
+        )
+        worker = Mock()
+        worker.isRunning.return_value = True
+        worker.take_latest_frame.return_value = None
+        self.window.worker = worker
+        self.window.worker_source_type = 'camera'
+        spin.setFocus()
+        spin.lineEdit().selectAll()
+
+        QTest.keyClicks(spin.lineEdit(), str(new_value))
+        self.assertEqual(self.window.settings_values['threshold'], original_value)
+        worker.update_settings.assert_not_called()
+
+        QTest.keyClick(spin.lineEdit(), Qt.Key.Key_Return)
+
+        self.assertEqual(spin.value(), new_value)
+        self.assertEqual(self.window.settings_values['threshold'], new_value)
+        worker.update_settings.assert_called_once()
+        self.assertEqual(
+            worker.update_settings.call_args.args[0]['threshold'],
+            new_value,
+        )
+        spin.setValue(original_value)
+
+    def test_source_error_and_stop_states_survive_worker_completion(self):
+        worker = Mock()
+        worker.isRunning.return_value = False
+        self.window.worker = worker
+        self.window.worker_source_type = 'rtsp'
+        self.window._last_error = 'Could not open RTSP stream.'
+        self.window.event_label.setText(self.window._last_error)
+        self.window.start_detection_button.setText('Cancel calibration')
+
+        self.window._worker_finished(worker)
+
+        self.assertEqual(self.window.status_chip.text(), 'ERROR')
+        self.assertEqual(
+            self.window.start_detection_button.text(),
+            'Enable detection',
+        )
+
+        self.window._last_error = None
+        self.window.event_label.setText('Stopped')
+        self.window._worker_finished(worker)
+        self.assertEqual(self.window.status_chip.text(), 'STOPPED')
+
+    def test_stale_worker_finish_does_not_change_current_source_state(self):
+        current_worker = Mock()
+        current_worker.isRunning.return_value = True
+        self.window.worker = current_worker
+        self.window.worker_source_type = 'camera'
+        self.window.status_chip.setText('CONNECTING')
+
+        self.window._worker_finished(object())
+
+        self.assertEqual(self.window.worker_source_type, 'camera')
+        self.assertEqual(self.window.status_chip.text(), 'CONNECTING')
+
+    def test_close_requests_stop_and_keeps_window_open_until_worker_exits(self):
+        worker = Mock()
+        worker.isRunning.return_value = True
+        worker.wait.return_value = False
+        self.window.worker = worker
+        event = QCloseEvent()
+
+        with patch('app.QMessageBox.warning'):
+            self.window.closeEvent(event)
+
+        worker.request.assert_called_once_with('stop')
+        self.assertFalse(event.isAccepted())
+
+
+if __name__ == '__main__':
+    unittest.main()

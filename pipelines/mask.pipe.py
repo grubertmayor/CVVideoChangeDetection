@@ -1,5 +1,5 @@
 def applyBlobsMask(masked, blobs):
-    for blob in blobs: masked = blob.drawMapContour(masked)
+    for blob in blobs: masked = blob.drawRect(masked, (100,255,100))
     return masked
 
 pipe = [

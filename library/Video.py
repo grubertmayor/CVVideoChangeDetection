@@ -20,7 +20,7 @@ class Video:
     def __str__(self): return 'Video<{},{}>'.format(self.length, self.channels)
 
     def __getitem__(self, index):
-        if isinstance(index, int): return self.frames[i]
+        if isinstance(index, int): return self.frames[index]
         return Video([ f.copy() for f in self.frames[index]], self.fps)
     def __setitem__(self, index, value): self.frames[index] = value
 
@@ -92,7 +92,7 @@ class Video:
             i = 0
             while i < self.length:
                 frame = self.frames[i]
-                now = time.clock()
+                now = time.perf_counter()
                 key = cv2.waitKey(1)
                 if key == 27: dataLoop[0] = False
                 elif key != -1:
@@ -111,10 +111,10 @@ class Video:
                         lastException = exMessage
                         rentered = frame
                 cv2.imshow(name, rendered.asByte().data)
-                self.calculation = time.clock() - now
+                self.calculation = time.perf_counter() - now
                 sleepAmmount = (1.0 / self.fps - self.calculation) if self.fps > 0 else 0
                 if self.fps < 240 and sleepAmmount > 0: time.sleep(sleepAmmount)
-                self.playFps = 1.0 / (time.clock() - now + 0.0001)
+                self.playFps = 1.0 / (time.perf_counter() - now + 0.0001)
                 if 'index' in self.__callbacks: i = self.__call('index', i, __exit__)
                 else: i += 1
                 if i < 0: i = self.length + i
