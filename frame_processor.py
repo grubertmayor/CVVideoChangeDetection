@@ -271,7 +271,7 @@ class OCSortTracker:
 
     def _init_tracker(self):
         try:
-            from .ocsort import OCSort
+            from ocsort import OCSort
             self.tracker = OCSort(
                 det_thresh=self.settings.get('ocsort_det_thresh', 0.8),
                 max_age=self.settings.get('ocsort_max_age', 30),
@@ -307,8 +307,8 @@ class OCSortTracker:
             return []
         # Convert boxes to format expected by OC-SORT
         dets = np.array(boxes, dtype=np.float32)
-        # Add fixed score 0.8
-        scores = np.full((len(dets), 1), 0.8, dtype=np.float32)
+        # Add fixed score 0.9 (must be > det_thresh which defaults to 0.8)
+        scores = np.full((len(dets), 1), 0.9, dtype=np.float32)
         dets = np.concatenate([dets, scores], axis=1)
         
         try:
@@ -342,7 +342,11 @@ class FrameProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
-        self.tracker = SimpleTracker()
+        tracker_type = settings.get('tracker_type', 'simple')
+        if tracker_type == 'ocsort':
+            self.tracker = OCSortTracker(settings)
+        else:
+            self.tracker = SimpleTracker()
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
             str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
@@ -633,7 +637,11 @@ class MOG2FrameProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
-        self.tracker = SimpleTracker()
+        tracker_type = settings.get('tracker_type', 'simple')
+        if tracker_type == 'ocsort':
+            self.tracker = OCSortTracker(settings)
+        else:
+            self.tracker = SimpleTracker()
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
             str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
@@ -836,7 +844,11 @@ class GSOCFrameProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
-        self.tracker = SimpleTracker()
+        tracker_type = settings.get('tracker_type', 'simple')
+        if tracker_type == 'ocsort':
+            self.tracker = OCSortTracker(settings)
+        else:
+            self.tracker = SimpleTracker()
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
             str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
@@ -1039,7 +1051,11 @@ class SubsenseFrameProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
-        self.tracker = SimpleTracker()
+        tracker_type = settings.get('tracker_type', 'simple')
+        if tracker_type == 'ocsort':
+            self.tracker = OCSortTracker(settings)
+        else:
+            self.tracker = SimpleTracker()
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
             str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),

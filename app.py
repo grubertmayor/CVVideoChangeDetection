@@ -773,6 +773,9 @@ class CaptureWorker(QThread):
                     )
                     signal_lost = False
 
+                # Save original full-res frame for display BEFORE any processing
+                original_frame = frame.copy()
+
                 frame = self._prepare_processing_frame(
                     frame,
                     settings['processing_max_dimension'],
@@ -851,13 +854,13 @@ class CaptureWorker(QThread):
                         )
                     )
                 # Draw boxes on ORIGINAL resolution frame for maximum quality
-                display_frame = frame.copy()
+                display_frame = original_frame.copy()
                 display_frame = self._restore_ignore_regions(
-                    display_frame, original_processing, frame
+                    display_frame, original_processing, original_frame
                 )
                 # Scale blobs from processing resolution to original
                 proc_h, proc_w = processing_frame.shape[:2]
-                orig_h, orig_w = frame.shape[:2]
+                orig_h, orig_w = original_frame.shape[:2]
                 scaled_blobs = self._scale_blobs(
                     processor.blobs, orig_w, orig_h, proc_w, proc_h
                 )
@@ -998,6 +1001,10 @@ class CaptureWorker(QThread):
                 break
             self._validate_frame(frame)
             settings = self._settings_snapshot()
+
+            # Save original full-res frame for display BEFORE any processing
+            original_frame = frame.copy()
+
             processing_frame = self._prepare_processing_frame(frame)
             processing_frame = self._stabilize_frame(
                 processing_frame, settings.get('wind_stabilization', False)
@@ -1027,13 +1034,13 @@ class CaptureWorker(QThread):
                     )
                 )
             # Draw boxes on ORIGINAL resolution frame for maximum quality
-            display_frame = frame.copy()
+            display_frame = original_frame.copy()
             display_frame = self._restore_ignore_regions(
-                display_frame, original_processing, frame
+                display_frame, original_processing, original_frame
             )
             # Scale blobs from processing resolution to original
             proc_h, proc_w = processing_frame.shape[:2]
-            orig_h, orig_w = frame.shape[:2]
+            orig_h, orig_w = original_frame.shape[:2]
             scaled_blobs = self._scale_blobs(
                 processor.blobs, orig_w, orig_h, proc_w, proc_h
             )
@@ -1741,13 +1748,12 @@ class MainWindow(QMainWindow):
         algorithm_label = QLabel('Detection algorithm')
         algorithm_row.addWidget(algorithm_label)
         self.algorithm_combo = QComboBox()
-        self.algorithm_combo.addItem('CVVideoChange', 'cvvideochange')
         self.algorithm_combo.addItem('MOG2', 'mog2')
         self.algorithm_combo.addItem('GSOC', 'gsoc')
         self.algorithm_combo.addItem('SuBSENSE', 'subsense')
-        self.algorithm_combo.setCurrentIndex(2)
+        self.algorithm_combo.setCurrentIndex(1)  # GSOC default
         self.algorithm_combo.setToolTip(
-            'Select the background-subtraction algorithm. CVVideoChange, MOG2, GSOC, and '
+            'Select the background-subtraction algorithm. MOG2, GSOC, and '
             'SuBSENSE are available.'
         )
         algorithm_row.addWidget(self.algorithm_combo, 1)
@@ -1833,11 +1839,9 @@ class MainWindow(QMainWindow):
         is_gsoc = self.selected_algorithm == 'gsoc'
         is_subsense = self.selected_algorithm == 'subsense'
         is_online_subtractor = is_mog2 or is_gsoc or is_subsense
-        is_cvvideochange = self.selected_algorithm == 'cvvideochange'
-        self.background_frames_control.setVisible(not is_online_subtractor)
-        self.signal_frames_control.setVisible(is_cvvideochange)
+        self.background_frames_control.setVisible(False)  # Only for CVVideoChange
+        self.signal_frames_control.setVisible(False)  # Only for CVVideoChange
         self.artifact_card.setVisible(not is_online_subtractor)
-        self.cvvideochange_processing_controls.setVisible(not is_online_subtractor)
         self.mog2_card.setVisible(is_mog2)
         self.gsoc_card.setVisible(is_gsoc)
         self.subsense_card.setVisible(is_subsense)
@@ -2324,21 +2328,24 @@ class MainWindow(QMainWindow):
             'Enable second-round association for low-confidence detections (BYTE).',
         )
         processing_layout.addWidget(self.ocsort_tracker_widget)
-        self._add_section(processing_layout, 'CVVIDEOCHANGE ONLY')
-        self.cvvideochange_processing_controls = QWidget()
-        cv_controls_layout = QVBoxLayout(self.cvvideochange_processing_controls)
-        cv_controls_layout.setContentsMargins(0, 0, 0, 0)
+        self._add_section(processing_layout, 'SHARED SETTINGS')
         self.threshold = self._add_spin(
-            cv_controls_layout, 'Change threshold', 0, 255, 'threshold'
+            processing_layout,
+            'Change threshold',
+            0,
+            255,
+            'threshold',
         )
         self.background_adaptation = self._add_spin(
-            cv_controls_layout,
+            processing_layout,
             'Background adaptation %',
             0,
             100,
             'background_adaptation',
         )
-        processing_layout.addWidget(self.cvvideochange_processing_controls)
+        # Dummy widget for backward compatibility with tests
+        self.cvvideochange_processing_controls = QWidget()
+        self.cvvideochange_processing_controls.hide()
         sidebar_layout.addWidget(processing_card)
 
         self.mog2_card, mog2_layout = self._make_card('MOG2 PARAMETERS')

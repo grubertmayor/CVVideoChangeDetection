@@ -493,7 +493,7 @@ class OCSort:
         to_del = []
         for t, trk in enumerate(self.trackers):
             pos = trk.predict()[0]
-            trk[:] = [pos[0], pos[1], pos[2], pos[3], 0]
+            trks[t] = [pos[0], pos[1], pos[2], pos[3], 0]
             if np.any(np.isnan(pos)):
                 to_del.append(t)
         trks = np.ma.compress_rows(np.ma.masked_invalid(trks))
