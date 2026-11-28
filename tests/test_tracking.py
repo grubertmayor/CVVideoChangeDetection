@@ -202,6 +202,8 @@ class TrackingRegressionTests(unittest.TestCase):
         processor.mask_pipe = Mock(side_effect=lambda image: image)
         tracker = Mock()
         tracker.get_confirmed_count.return_value = 0
+        tracker.get_confirmed_tracks.return_value = {}
+        tracker.get_newly_confirmed_ids.return_value = []
         tracker.update.return_value = []
         processor.tracker = tracker
 

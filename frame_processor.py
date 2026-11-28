@@ -20,6 +20,18 @@ from ocsort import ASSO_FUNCS, OCSort
 _LOGGER = logging.getLogger(__name__)
 
 
+def _box_iou(first, second):
+    x1 = max(first[0], second[0])
+    y1 = max(first[1], second[1])
+    x2 = min(first[2], second[2])
+    y2 = min(first[3], second[3])
+    intersection = max(0, x2 - x1) * max(0, y2 - y1)
+    first_area = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
+    second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
+    union = first_area + second_area - intersection
+    return intersection / union if union > 0 else 0.0
+
+
 DEFAULT_MOG2_SETTINGS = {
     'mog2_history': 500,
     'mog2_mixtures': 5,
@@ -107,6 +119,8 @@ class SimpleTracker:
         self.confirm_m = 5
         self.displacement_pct = 10.0
         self._frame_idx = 0
+        self._confirmed_tracks = {}
+        self._newly_confirmed_ids = []
 
     def configure(self, iou_threshold, ioumin_threshold, confirm_n, confirm_m, displacement_pct):
         self.iou_threshold = iou_threshold
@@ -126,6 +140,8 @@ class SimpleTracker:
         self.tracks = []
         self.next_id = 1
         self._frame_idx = 0
+        self._confirmed_tracks = {}
+        self._newly_confirmed_ids = []
 
     @staticmethod
     def _center(box):
@@ -315,17 +331,34 @@ class SimpleTracker:
             if track['missed'] < self.confirm_m or track['history'][-1]
         ]
 
+        previous_ids = {
+            track['id'] for track in self.tracks if track['confirmed']
+        }
         for track in self.tracks:
             if self._is_confirmed(track):
                 track['confirmed'] = True
 
-        return [
-            track['id'] for track in self.tracks
+        visible = [
+            track for track in self.tracks
             if track['confirmed'] and track['history'][-1]
         ]
+        self._confirmed_tracks = {track['id']: tuple(track['box']) for track in visible}
+        self._newly_confirmed_ids = [
+            track['id'] for track in visible if track['id'] not in previous_ids
+        ]
+        return [track['id'] for track in visible]
 
     def get_confirmed_count(self):
         return sum(1 for t in self.tracks if t['confirmed'])
+
+    def get_confirmed_tracks(self):
+        return dict(self._confirmed_tracks)
+
+    def get_confirmed_boxes(self):
+        return list(self._confirmed_tracks.values())
+
+    def get_newly_confirmed_ids(self):
+        return list(self._newly_confirmed_ids)
 
     def update_settings(self, settings):
         self.configure(
@@ -357,6 +390,9 @@ class OCSortTracker:
         self.frame_idx = 0
         self._last_error_log = -float('inf')
         self.error_log_interval = 5.0
+        self._confirmed_tracks = {}
+        self._newly_confirmed_ids = []
+        self._previous_ids = set()
         self._init_tracker()
 
     def _log_error(self, operation, error):
@@ -416,6 +452,9 @@ class OCSortTracker:
     def reset(self):
         if self.tracker:
             self.tracker.reset()
+        self._confirmed_tracks = {}
+        self._newly_confirmed_ids = []
+        self._previous_ids = set()
 
     def update(self, boxes, frame_idx=None):
         if frame_idx is None:
@@ -436,16 +475,37 @@ class OCSortTracker:
 
         try:
             result = self.tracker.update(dets)
-            if len(result) > 0:
-                return result[:, 4].astype(int).tolist()
+            ids = [int(track_id) for track_id in result[:, 4]]
+            self._confirmed_tracks = {
+                track_id: tuple(float(value) for value in result[index, :4])
+                for index, track_id in enumerate(ids)
+            }
+            self._newly_confirmed_ids = [
+                track_id for track_id in ids
+                if track_id not in self._previous_ids
+            ]
+            self._previous_ids = set(ids)
+            return ids
         except Exception as error:
             self._log_error('update', error)
+        self._confirmed_tracks = {}
+        self._newly_confirmed_ids = []
+        self._previous_ids = set()
         return []
 
     def get_confirmed_count(self):
         if self.tracker:
             return self.tracker.get_confirmed_count()
         return 0
+
+    def get_confirmed_tracks(self):
+        return dict(self._confirmed_tracks)
+
+    def get_confirmed_boxes(self):
+        return list(self._confirmed_tracks.values())
+
+    def get_newly_confirmed_ids(self):
+        return list(self._newly_confirmed_ids)
 
 
 def create_tracker(settings):
@@ -485,6 +545,9 @@ class BaseProcessor:
         self.warmup_target = self._warmup_target_from_settings(settings)
         self.warmup_count = 0
         self.warmup_active = False
+        self.alert_cooldown_s = float(settings.get('alert_cooldown_s', 0.1))
+        self.alerted_ids = set()
+        self.recent_alert_boxes = []
         self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
@@ -502,6 +565,7 @@ class BaseProcessor:
     def update_settings(self, settings):
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
+        self.alert_cooldown_s = float(self.settings.get('alert_cooldown_s', 0.1))
         if not self.detection_enabled and not self.warmup_active:
             self.warmup_target = self._warmup_target_from_settings(settings)
         self.tracker = ensure_tracker(self.tracker, self.settings)
@@ -545,6 +609,8 @@ class BaseProcessor:
     def reset_alerts(self):
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
+        self.alerted_ids.clear()
+        self.recent_alert_boxes.clear()
         self.blobs.clear()
         self.data.nblobs = 0
 
@@ -592,17 +658,41 @@ class BaseProcessor:
         detected = bool(self.blobs)
         self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
         boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
-        confirmed_tracks = self.tracker.update(boxes, frame_idx)
-        currently_confirmed = self.tracker.get_confirmed_count()
-        new_alert = False
-        if confirmed_tracks and not self.alert_confirmed:
-            self.alert_confirmed = True
-            new_alert = True
-        elif not detected:
-            self.alert_confirmed = False
-            self.tracker.reset()
+        self.tracker.update(boxes, frame_idx)
+
+        confirmed_tracks = self.tracker.get_confirmed_tracks()
+        confirmed_boxes = [tuple(box) for box in confirmed_tracks.values()]
+        now = time.monotonic()
+        self.recent_alert_boxes = [
+            (alerted_at, box)
+            for alerted_at, box in self.recent_alert_boxes
+            if now - alerted_at <= self.alert_cooldown_s
+        ]
+
+        new_tracks = []
+        for track_id in self.tracker.get_newly_confirmed_ids():
+            if track_id in self.alerted_ids:
+                continue
+            box = confirmed_tracks.get(track_id)
+            if box is not None and any(
+                _box_iou(box, alerted_box) > 0.3
+                for _, alerted_box in self.recent_alert_boxes
+            ):
+                continue
+            new_tracks.append(track_id)
+            self.alerted_ids.add(track_id)
+            if box is not None:
+                self.recent_alert_boxes.append((now, box))
+
+        self.alert_confirmed = bool(confirmed_boxes)
         timer.lap('track')
-        return detected, new_alert, currently_confirmed
+        return (
+            detected,
+            bool(new_tracks),
+            self.tracker.get_confirmed_count(),
+            confirmed_boxes,
+            new_tracks,
+        )
 
     def _build_result(
         self,
@@ -614,6 +704,8 @@ class BaseProcessor:
         calibration_count,
         calibration_target,
         timings=None,
+        confirmed_boxes=None,
+        new_tracks=None,
     ):
         result = {
             'frame': output,
@@ -627,6 +719,8 @@ class BaseProcessor:
             'new_alert': new_alert,
             'artifact_suspicious': artifact_suspicious,
             'detected': detected,
+            'confirmed_boxes': list(confirmed_boxes or []),
+            'new_tracks': list(new_tracks or []),
         }
         if timings is not None:
             result['timings'] = timings
@@ -724,6 +818,8 @@ class FrameProcessor(BaseProcessor):
         output = bgr_frame
         new_alert = False
         detected = False
+        confirmed_boxes = []
+        new_tracks = []
         artifact_suspicious = False
 
         if self.calibration_active:
@@ -798,6 +894,8 @@ class FrameProcessor(BaseProcessor):
                         'nblobs': 0,
                         'alert_confirmed': False,
                         'new_alert': False,
+                        'confirmed_boxes': [],
+                        'new_tracks': [],
                         'artifact_suspicious': True,
                         'detected': False,
                         'timings': timer.timings,
@@ -822,7 +920,9 @@ class FrameProcessor(BaseProcessor):
 
             self._extract_blobs(mask_image, timer)
             self._filter_blobs(bgr_frame, timer)
-            detected, new_alert, _ = self._update_tracking(bgr_frame, frame_idx, timer)
+            detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
+                bgr_frame, frame_idx, timer
+            )
 
             # Call bg_pipe if available (for background update) - skip if artifact_suspicious
             if not artifact_suspicious and hasattr(self, 'bg_pipe') and self.bg_pipe:
@@ -852,6 +952,8 @@ class FrameProcessor(BaseProcessor):
             self.calibration_count,
             self.calibration_target,
             timings=timings,
+            confirmed_boxes=confirmed_boxes,
+            new_tracks=new_tracks,
         )
 
 
@@ -919,6 +1021,8 @@ class MOG2FrameProcessor(BaseProcessor):
         output = bgr_frame
         new_alert = False
         detected = False
+        confirmed_boxes = []
+        new_tracks = []
         artifact_suspicious = False
 
         if self.detection_enabled:
@@ -945,6 +1049,8 @@ class MOG2FrameProcessor(BaseProcessor):
                     'nblobs': 0,
                     'alert_confirmed': False,
                     'new_alert': False,
+                    'confirmed_boxes': [],
+                    'new_tracks': [],
                     'artifact_suspicious': True,
                     'detected': False,
                     'timings': {},
@@ -971,7 +1077,9 @@ class MOG2FrameProcessor(BaseProcessor):
             timer.lap('morph')
             self._extract_blobs(Image(foreground), timer)
             self._filter_blobs(bgr_frame, timer)
-            detected, new_alert, _ = self._update_tracking(bgr_frame, frame_idx, timer)
+            detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
+                bgr_frame, frame_idx, timer
+            )
             output = self.mask_pipe(Image(bgr_frame)).asByte().data
             timer.lap('mask')
         else:
@@ -992,6 +1100,8 @@ class MOG2FrameProcessor(BaseProcessor):
             0,
             0,
             timings=timings,
+            confirmed_boxes=confirmed_boxes,
+            new_tracks=new_tracks,
         )
 
 
@@ -1064,6 +1174,8 @@ class GSOCFrameProcessor(BaseProcessor):
         output = bgr_frame
         new_alert = False
         detected = False
+        confirmed_boxes = []
+        new_tracks = []
         artifact_suspicious = False
 
         if self.detection_enabled:
@@ -1090,6 +1202,8 @@ class GSOCFrameProcessor(BaseProcessor):
                     'nblobs': 0,
                     'alert_confirmed': False,
                     'new_alert': False,
+                    'confirmed_boxes': [],
+                    'new_tracks': [],
                     'artifact_suspicious': True,
                     'detected': False,
                     'timings': {},
@@ -1114,7 +1228,9 @@ class GSOCFrameProcessor(BaseProcessor):
             timer.lap('morph')
             self._extract_blobs(Image(foreground), timer)
             self._filter_blobs(bgr_frame, timer)
-            detected, new_alert, _ = self._update_tracking(bgr_frame, frame_idx, timer)
+            detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
+                bgr_frame, frame_idx, timer
+            )
             output = self.mask_pipe(Image(bgr_frame)).asByte().data
             timer.lap('mask')
         else:
@@ -1135,6 +1251,8 @@ class GSOCFrameProcessor(BaseProcessor):
             self.calibration_count,
             self.calibration_target,
             timings=timings,
+            confirmed_boxes=confirmed_boxes,
+            new_tracks=new_tracks,
         )
 
 
@@ -1195,6 +1313,8 @@ class SubsenseFrameProcessor(BaseProcessor):
         output = bgr_frame
         new_alert = False
         detected = False
+        confirmed_boxes = []
+        new_tracks = []
         artifact_suspicious = False
 
         if self.detection_enabled:
@@ -1215,6 +1335,8 @@ class SubsenseFrameProcessor(BaseProcessor):
                     'nblobs': 0,
                     'alert_confirmed': False,
                     'new_alert': False,
+                    'confirmed_boxes': [],
+                    'new_tracks': [],
                     'artifact_suspicious': True,
                     'detected': False,
                     'timings': {},
@@ -1247,7 +1369,9 @@ class SubsenseFrameProcessor(BaseProcessor):
             timer.lap('morph')
             self._extract_blobs(Image(foreground_mask), timer)
             self._filter_blobs(bgr_frame, timer)
-            detected, new_alert, _ = self._update_tracking(bgr_frame, frame_idx, timer)
+            detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
+                bgr_frame, frame_idx, timer
+            )
             output = self.mask_pipe(Image(bgr_frame)).asByte().data
             timer.lap('mask')
         else:
@@ -1265,4 +1389,6 @@ class SubsenseFrameProcessor(BaseProcessor):
             0,
             0,
             timings=timings,
+            confirmed_boxes=confirmed_boxes,
+            new_tracks=new_tracks,
         )

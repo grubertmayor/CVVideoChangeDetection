@@ -31,6 +31,8 @@ class WarmupTests(unittest.TestCase):
         tracker = Mock()
         tracker.update.return_value = []
         tracker.get_confirmed_count.return_value = 0
+        tracker.get_confirmed_tracks.return_value = {}
+        tracker.get_newly_confirmed_ids.return_value = []
         processor.tracker = tracker
         processor.mask_pipe = Mock(side_effect=lambda image: image)
         return processor, model, tracker

@@ -97,6 +97,7 @@ DEFAULT_SETTINGS = {
     'tracker_confirm_m': 5,
     'tracker_displacement_pct': 10.0,
     'tracker_type': 'simple',
+    'alert_cooldown_s': 0.1,
 }
 DEFAULT_SETTINGS.update(DEFAULT_MOG2_SETTINGS)
 DEFAULT_SETTINGS.update(DEFAULT_GSOC_SETTINGS)
@@ -376,7 +377,6 @@ class CaptureWorker(QThread):
         self.rtsp_transport = rtsp_transport
         self.ignore_regions = ignore_regions if ignore_regions is not None else []
         self._previous_gray = None
-        self._last_nconfirmed = 0
         self._screenshot_capture = (
             EventScreenshotCapture(screenshot_writer)
             if source_type in ('camera', 'rtsp') and screenshot_writer is not None
@@ -902,17 +902,10 @@ class CaptureWorker(QThread):
                         result['detected'],
                         result['alert_confirmed'],
                     )
-                if result['alert_confirmed']:
-                    nconfirmed = result.get('nconfirmed', 0)
-                    if nconfirmed > 0 and nconfirmed != self._last_nconfirmed:
-                        self.alertRaised.emit(
-                            'Scene change confirmed in {} region(s).'.format(
-                                nconfirmed
-                            )
-                        )
-                        self._last_nconfirmed = nconfirmed
-                else:
-                    self._last_nconfirmed = 0
+                for track_id in result.get('new_tracks', []):
+                    self.alertRaised.emit(
+                        'New moving object detected (#{})'.format(track_id)
+                    )
         finally:
             if not reader.stop():
                 raise RuntimeError('Could not stop the live video reader thread.')
@@ -1085,17 +1078,10 @@ class CaptureWorker(QThread):
                 display_frame,
                 self._frame_info(result, frame_index, total_frames, smoothed_fps),
             )
-            if result['alert_confirmed']:
-                nconfirmed = result.get('nconfirmed', 0)
-                if nconfirmed > 0 and nconfirmed != self._last_nconfirmed:
-                    self.alertRaised.emit(
-                        'Scene change confirmed in {} region(s).'.format(
-                            nconfirmed
-                        )
-                    )
-                    self._last_nconfirmed = nconfirmed
-            else:
-                self._last_nconfirmed = 0
+            for track_id in result.get('new_tracks', []):
+                self.alertRaised.emit(
+                    'New moving object detected (#{})'.format(track_id)
+                )
 
         if frame_index == 0 and not self._stop_event.is_set():
             raise RuntimeError('The selected video contains no readable frames.')
