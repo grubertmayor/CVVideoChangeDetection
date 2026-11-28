@@ -222,6 +222,7 @@ screenshots/
 *.test.py
 *_test.py
 test_*.py
+!tests/test_*.py
 
 # Build
 build/
