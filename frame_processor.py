@@ -454,8 +454,9 @@ class OCSortTracker:
         inertia: Weight for velocity direction consistency
         use_byte: Whether to use BYTE association for low-confidence detections
     """
-    def __init__(self, settings):
+    def __init__(self, settings, strict=False):
         self.settings = dict(settings)
+        self.strict = bool(strict or settings.get('strict', False))
         self.tracker = None
         self.frame_idx = 0
         self._last_error_log = -float('inf')
@@ -473,6 +474,8 @@ class OCSortTracker:
         return max(1, int(value))
 
     def _log_error(self, operation, error):
+        if self.strict:
+            raise error
         now = time.monotonic()
         if now - self._last_error_log < self.error_log_interval:
             return
@@ -589,11 +592,10 @@ class OCSortTracker:
             ]
         except Exception as error:
             self._log_error('update', error)
-        self._confirmed_tracks = {}
-        self._alive_confirmed_tracks = {}
-        self._newly_confirmed_ids = []
-        self._previous_ids = set()
-        return []
+            # Keep the last known confirmed state instead of making every box
+            # vanish for a frame when the native tracker raises.
+            self._newly_confirmed_ids = []
+            return sorted(self._confirmed_tracks)
 
     def get_confirmed_count(self):
         if self.tracker:

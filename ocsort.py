@@ -147,8 +147,12 @@ def ct_dist(bboxes1, bboxes2):
 
     ct_dist = np.sqrt(ct_dist2)
 
-    ct_dist = ct_dist / ct_dist.max()
-    return ct_dist.max() - ct_dist
+    if ct_dist.size == 0:
+        return ct_dist
+    maximum = ct_dist.max()
+    if maximum <= 0:
+        return np.zeros_like(ct_dist)
+    return maximum - ct_dist
 
 
 ASSO_FUNCS = {
@@ -537,7 +541,7 @@ class OCSort:
             u_trks = trks[unmatched_trks]
             iou_left = self.asso_func(dets_second, u_trks)          # iou between low score detections and unmatched tracks
             iou_left = np.array(iou_left)
-            if iou_left.max() > self.iou_threshold:
+            if iou_left.size > 0 and iou_left.max() > self.iou_threshold:
                 matched_indices = linear_assignment(-iou_left)
                 to_remove_trk_indices = []
                 for m in matched_indices:
@@ -548,12 +552,12 @@ class OCSort:
                     to_remove_trk_indices.append(trk_ind)
                 unmatched_trks = np.setdiff1d(unmatched_trks, np.array(to_remove_trk_indices))
 
-        if len(dets) > 0 and len(unmatched_trks) > 0:
+        if len(unmatched_dets) > 0 and len(unmatched_trks) > 0:
             left_dets = dets[unmatched_dets]
             left_trks = last_boxes[unmatched_trks]
             iou_left = self.asso_func(left_dets, left_trks)
             iou_left = np.array(iou_left)
-            if iou_left.max() > self.iou_threshold:
+            if iou_left.size > 0 and iou_left.max() > self.iou_threshold:
                 rematched_indices = linear_assignment(-iou_left)
                 to_remove_det_indices = []
                 to_remove_trk_indices = []

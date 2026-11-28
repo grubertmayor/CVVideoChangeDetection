@@ -1,12 +1,22 @@
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 
-from ocsort import KalmanBoxTracker, OCSort
+from app import DEFAULT_SETTINGS
+from frame_processor import OCSortTracker
+from ocsort import ASSO_FUNCS, KalmanBoxTracker, OCSort
 
 
 def detection():
     return np.array([[10.0, 10.0, 30.0, 30.0, 0.9]])
+
+
+def detections(*boxes):
+    return np.asarray(
+        [[x1, y1, x2, y2, 0.9] for x1, y1, x2, y2 in boxes],
+        dtype=np.float32,
+    ).reshape(-1, 5)
 
 
 class OCSortRegressionTests(unittest.TestCase):
@@ -103,6 +113,165 @@ class OCSortRegressionTests(unittest.TestCase):
 
         self.assertGreater(second_id, first_id)
         self.assertEqual(KalmanBoxTracker.count, start_count + 2)
+
+
+class OCSortAssociationRegressionTests(unittest.TestCase):
+    def test_one_detection_continues_while_second_track_is_lost(self):
+        tracker = OCSort(min_hits=1, max_age=3, iou_threshold=0.3)
+        both = detections((10, 10, 30, 30), (100, 10, 120, 30))
+        tracker.update(both)
+        initial = tracker.update(both)
+        initial_ids = [int(value) for value in initial[:, 4]]
+        survivor_id = next(
+            track_id
+            for track_id, box in zip(initial_ids, initial[:, :4])
+            if float(box[0]) < 50
+        )
+        lost_id = next(track_id for track_id in initial_ids if track_id != survivor_id)
+
+        partial = tracker.update(both[:1])
+
+        self.assertIn(survivor_id, [int(value) for value in partial[:, 4]])
+        alive = tracker.get_alive_confirmed_tracks()
+        self.assertIn(lost_id, alive)
+        self.assertTrue(alive[lost_id]['coasting'])
+
+        for _ in range(3):
+            latest = tracker.update(both[:1])
+        self.assertIn(survivor_id, [int(value) for value in latest[:, 4]])
+        self.assertNotIn(lost_id, tracker.get_alive_confirmed_tracks())
+
+    def test_all_detections_matched_with_unmatched_tracks_does_not_raise(self):
+        tracker = OCSort(min_hits=1, max_age=3, iou_threshold=0.3)
+        both = detections((10, 10, 30, 30), (100, 10, 120, 30))
+        tracker.update(both)
+        tracker.update(both)
+
+        output = tracker.update(both[:1])
+
+        self.assertEqual(output.shape[0], 2)
+        self.assertEqual(tracker.get_confirmed_count(), 2)
+
+    def test_detections_without_tracks_do_not_raise(self):
+        tracker = OCSort(min_hits=1, max_age=3)
+
+        output = tracker.update(detections((10, 10, 30, 30)))
+
+        self.assertEqual(output.shape, (1, 5))
+        self.assertEqual(tracker.get_confirmed_count(), 1)
+
+    def test_tracks_without_detections_do_not_raise(self):
+        tracker = OCSort(min_hits=1, max_age=3)
+        tracker.update(detections((10, 10, 30, 30)))
+        tracker.update(detections((10, 10, 30, 30)))
+
+        output = tracker.update(np.empty((0, 5), dtype=np.float32))
+
+        self.assertEqual(output.shape, (1, 5))
+        alive = tracker.get_alive_confirmed_tracks()
+        self.assertEqual(len(alive), 1)
+        self.assertTrue(next(iter(alive.values()))['coasting'])
+
+    def test_ct_dist_handles_zero_distance_association_matrix(self):
+        tracker = OCSort(
+            min_hits=1,
+            max_age=3,
+            iou_threshold=0.3,
+            asso_func='ct_dist',
+        )
+        same_center = detections(
+            (10, 10, 30, 30),
+            (100, 10, 120, 30),
+            (200, 10, 220, 30),
+        )
+        tracker.update(same_center)
+        tracker.update(same_center)
+
+        # The first two detections match their tracks; the third detection is
+        # unmatched and sits exactly on the third (unmatched) track center.
+        output = tracker.update(same_center[:2])
+
+        self.assertGreater(output.shape[0], 0)
+        self.assertEqual(tracker.get_confirmed_count(), 3)
+
+    def test_randomized_updates_never_raise_or_reuse_ids(self):
+        for asso_name in ASSO_FUNCS:
+            with self.subTest(asso_func=asso_name):
+                tracker = OCSort(
+                    min_hits=2,
+                    max_age=4,
+                    iou_threshold=0.3,
+                    asso_func=asso_name,
+                )
+                rng = np.random.default_rng(20261129)
+                positions = {
+                    0: (20.0, 20.0),
+                    1: (160.0, 20.0),
+                    2: (90.0, 110.0),
+                    3: (250.0, 120.0),
+                }
+                visible = {slot: True for slot in positions}
+                previous_ids = set()
+                retired_ids = set()
+
+                for _ in range(500):
+                    boxes = []
+                    for slot in sorted(positions):
+                        if rng.random() < 0.08:
+                            visible[slot] = not visible[slot]
+                        if not visible[slot]:
+                            continue
+                        x, y = positions[slot]
+                        x = max(0.0, x + float(rng.normal(0.0, 3.0)))
+                        y = max(0.0, y + float(rng.normal(0.0, 3.0)))
+                        positions[slot] = (x, y)
+                        boxes.append((x, y, x + 24.0, y + 24.0))
+
+                    output = tracker.update(detections(*boxes))
+                    ids = [int(value) for value in output[:, 4]] if output.size else []
+                    self.assertEqual(len(ids), len(set(ids)))
+                    self.assertFalse(retired_ids.intersection(ids))
+                    retired_ids.update(previous_ids - set(ids))
+                    previous_ids = set(ids)
+
+
+class OCSortWrapperFailureTests(unittest.TestCase):
+    def settings(self):
+        return dict(
+            DEFAULT_SETTINGS,
+            tracker_type='ocsort',
+            ocsort_min_hits=1,
+        )
+
+    def test_wrapper_carries_last_confirmed_tracks_after_failure(self):
+        wrapper = OCSortTracker(self.settings())
+        first_ids = wrapper.update((10, 10, 30, 30), 1)
+        self.assertEqual(len(first_ids), 1)
+        first_id = first_ids[0]
+        inner = Mock(wraps=wrapper.tracker)
+
+        inner.update.side_effect = RuntimeError('tracker exploded')
+        wrapper.tracker = inner
+
+        with self.assertLogs('frame_processor', level='ERROR'):
+            carried = wrapper.update((10, 10, 30, 30), 2)
+
+        self.assertEqual(carried, [first_id])
+        self.assertEqual(wrapper.get_alive_confirmed_tracks(), {
+            first_id: wrapper.get_alive_confirmed_tracks()[first_id],
+        })
+        self.assertEqual(wrapper.get_confirmed_tracks(), {
+            first_id: wrapper.get_confirmed_tracks()[first_id],
+        })
+
+    def test_wrapper_strict_mode_reraises_tracker_failure(self):
+        wrapper = OCSortTracker(self.settings(), strict=True)
+        inner = Mock()
+        inner.update.side_effect = RuntimeError('strict failure')
+        wrapper.tracker = inner
+
+        with self.assertRaisesRegex(RuntimeError, 'strict failure'):
+            wrapper.update((10, 10, 30, 30), 1)
 
 
 if __name__ == '__main__':
