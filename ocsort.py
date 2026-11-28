@@ -5,6 +5,7 @@ Adapted from https://github.com/noahcao/OC_SORT
 
 from __future__ import print_function
 
+import mkl_compat  # noqa: F401  (must precede numpy import)
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 

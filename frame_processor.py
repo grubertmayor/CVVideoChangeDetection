@@ -2,6 +2,7 @@
 Frame processing algorithms for change detection.
 """
 
+import mkl_compat  # noqa: F401  (must precede numpy import)
 import cv2
 import numpy as np
 from pathlib import Path

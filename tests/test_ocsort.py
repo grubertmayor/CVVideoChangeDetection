@@ -1,3 +1,4 @@
+import mkl_compat  # noqa: F401  (must precede numpy import)
 import unittest
 
 import numpy as np
