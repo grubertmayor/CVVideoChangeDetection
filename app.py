@@ -487,10 +487,20 @@ class CaptureWorker(QThread):
     def _open_rtsp_capture(self):
         transport = getattr(self, 'rtsp_transport', 'tcp') or 'tcp'
         os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = (
-            'rtsp_transport={};fflags=nobuffer+discardcorrupt+fastseek;flags=low_delay;max_delay=500000;probesize=32768;analyzeduration=0;buffer_size=65536;threads=0;stimeout=500000;rw_timeout=500000'.format(
-                transport
-            )
-        )
+            'rtsp_transport={};'
+            'fflags=nobuffer+discardcorrupt+fastseek+flush_packets+skip_initial_bytes;'
+            'flags=low_delay;'
+            'max_delay=200000;'
+            'probesize=32768;'
+            'analyzeduration=0;'
+            'buffer_size=65536;'
+            'threads=0;'
+            'stimeout=5000000;'
+            'rw_timeout=5000000;'
+            'rtsp_flags=prefer_tcp+filter_src;'
+            'rtp_reorder_queue_size=0;'
+            'skip_initial_bytes=1024'
+        ).format(transport)
         parameters = []
         if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
             parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 15000))
@@ -678,6 +688,7 @@ class CaptureWorker(QThread):
         last_generation = 0
         last_good_frame_time = time.perf_counter()
         frames_since_good = 0
+        last_settings_hash = None
         try:
             while not self._stop_event.is_set():
                 self._drain_commands(processor)
@@ -785,9 +796,13 @@ class CaptureWorker(QThread):
                 )
                 original_processing = frame.copy()
                 processing_frame = self._apply_ignore_mask(frame, frame)
-                processor.update_settings(
-                    self._processing_settings(settings, frame, processing_frame)
-                )
+
+                # Only update processor settings when they actually change
+                processing_settings = self._processing_settings(settings, frame, processing_frame)
+                settings_hash = hash(str(sorted(processing_settings.items())))
+                if settings_hash != last_settings_hash:
+                    processor.update_settings(processing_settings)
+                    last_settings_hash = settings_hash
 
                 # Corruption check on processing resolution (after resize)
                 laplacian_threshold = settings.get(
@@ -986,6 +1001,7 @@ class CaptureWorker(QThread):
         frame_index = 0
         last_frame_time = time.perf_counter()
         smoothed_fps = 0.0
+        last_settings_hash = None
         while not self._stop_event.is_set():
             self._drain_commands(processor)
             while self._paused and not self._stop_event.is_set():
@@ -1011,9 +1027,14 @@ class CaptureWorker(QThread):
             )
             original_processing = processing_frame.copy()
             processing_frame = self._apply_ignore_mask(processing_frame, frame)
-            processor.update_settings(
-                self._processing_settings(settings, frame, processing_frame)
-            )
+
+            # Only update processor settings when they actually change
+            processing_settings = self._processing_settings(settings, frame, processing_frame)
+            settings_hash = hash(str(sorted(processing_settings.items())))
+            if settings_hash != last_settings_hash:
+                processor.update_settings(processing_settings)
+                last_settings_hash = settings_hash
+
             _t0 = time.perf_counter()
             result = processor.process_frame(processing_frame)
             _t1 = time.perf_counter()
@@ -2259,14 +2280,26 @@ class MainWindow(QMainWindow):
         self._add_section(ocsort_tracker_layout, 'OC-SORT TRACKER (Kalman + velocity)')
         self.ocsort_det_thresh = self._add_double(
             ocsort_tracker_layout,
-            'Detection threshold',
+            'Detection threshold (det_thresh)',
             0.0,
             1.0,
             'ocsort_det_thresh',
             step=0.05,
             description=(
-                'Detection confidence threshold. Detections above this are used for '
-                'first-round association. We use fixed score 0.8 for all blobs.'
+                'Detection confidence threshold. Blobs with fixed_score > det_thresh '
+                'are passed to the tracker. Default 0.8.'
+            ),
+        )
+        self.ocsort_fixed_score = self._add_double(
+            ocsort_tracker_layout,
+            'Fixed score for blobs',
+            0.0,
+            1.0,
+            'ocsort_fixed_score',
+            step=0.05,
+            description=(
+                'Fixed confidence score assigned to each blob after filtering. '
+                'Blobs pass to tracker if fixed_score > det_thresh. Default 1.0.'
             ),
         )
         self.ocsort_max_age = self._add_spin(

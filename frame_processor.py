@@ -74,6 +74,7 @@ DEFAULT_SUBSense_SETTINGS = {
 
 DEFAULT_OCSORT_SETTINGS = {
     'ocsort_det_thresh': 0.8,
+    'ocsort_fixed_score': 1.0,
     'ocsort_max_age': 30,
     'ocsort_min_hits': 3,
     'ocsort_iou_threshold': 0.3,
@@ -249,6 +250,15 @@ class SimpleTracker:
     def get_confirmed_count(self):
         return sum(1 for t in self.tracks if t['confirmed'])
 
+    def update_settings(self, settings):
+        self.configure(
+            settings.get('tracker_iou_threshold', 0.3),
+            settings.get('tracker_ioumin_threshold', 0.2),
+            settings.get('tracker_confirm_n', 3),
+            settings.get('tracker_confirm_m', 5),
+            settings.get('tracker_displacement_pct', 10.0),
+        )
+
 
 class OCSortTracker:
     """
@@ -293,6 +303,29 @@ class OCSortTracker:
             self.tracker.min_hits = confirm_n
             self.tracker.max_age = confirm_m * 2  # approximate
 
+    def update_settings(self, settings):
+        """Update all OC-SORT specific settings."""
+        self.settings = dict(settings)
+        if not self.tracker:
+            return
+        # Update all OC-SORT specific parameters
+        if 'ocsort_det_thresh' in settings:
+            self.tracker.det_thresh = settings['ocsort_det_thresh']
+        if 'ocsort_max_age' in settings:
+            self.tracker.max_age = settings['ocsort_max_age']
+        if 'ocsort_min_hits' in settings:
+            self.tracker.min_hits = settings['ocsort_min_hits']
+        if 'ocsort_iou_threshold' in settings:
+            self.tracker.iou_threshold = settings['ocsort_iou_threshold']
+        if 'ocsort_delta_t' in settings:
+            self.tracker.delta_t = settings['ocsort_delta_t']
+        if 'ocsort_asso_func' in settings:
+            self.tracker.asso_func = ASSO_FUNCS[settings['ocsort_asso_func']]
+        if 'ocsort_inertia' in settings:
+            self.tracker.inertia = settings['ocsort_inertia']
+        if 'ocsort_use_byte' in settings:
+            self.tracker.use_byte = settings['ocsort_use_byte']
+
     def set_frame_size(self, width, height):
         pass
 
@@ -307,8 +340,9 @@ class OCSortTracker:
             return []
         # Convert boxes to format expected by OC-SORT
         dets = np.array(boxes, dtype=np.float32)
-        # Add fixed score 0.9 (must be > det_thresh which defaults to 0.8)
-        scores = np.full((len(dets), 1), 0.9, dtype=np.float32)
+        # Add fixed score from settings (must be > det_thresh which defaults to 0.8)
+        fixed_score = self.settings.get('ocsort_fixed_score', 1.0)
+        scores = np.full((len(dets), 1), fixed_score, dtype=np.float32)
         dets = np.concatenate([dets, scores], axis=1)
         
         try:
@@ -359,13 +393,7 @@ class FrameProcessor:
     def update_settings(self, settings):
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
-        self.tracker.configure(
-            self.settings.get('tracker_iou_threshold', 0.3),
-            self.settings.get('tracker_ioumin_threshold', 0.2),
-            self.settings.get('tracker_confirm_n', 3),
-            self.settings.get('tracker_confirm_m', 5),
-            self.settings.get('tracker_displacement_pct', 10.0),
-        )
+        self.tracker.update_settings(self.settings)
 
     def start_calibration(self, frames=None):
         if frames is not None:
@@ -673,13 +701,7 @@ class MOG2FrameProcessor:
         previous = self.settings
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
-        self.tracker.configure(
-            self.settings.get('tracker_iou_threshold', 0.3),
-            self.settings.get('tracker_ioumin_threshold', 0.2),
-            self.settings.get('tracker_confirm_n', 3),
-            self.settings.get('tracker_confirm_m', 5),
-            self.settings.get('tracker_displacement_pct', 10.0),
-        )
+        self.tracker.update_settings(self.settings)
         if self._model is not None:
             self._model.setVarThreshold(self.settings['mog2_var_threshold'])
             self._model.setBackgroundRatio(self.settings['mog2_background_ratio'])
@@ -877,13 +899,7 @@ class GSOCFrameProcessor:
         previous = self.settings
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
-        self.tracker.configure(
-            self.settings.get('tracker_iou_threshold', 0.3),
-            self.settings.get('tracker_ioumin_threshold', 0.2),
-            self.settings.get('tracker_confirm_n', 3),
-            self.settings.get('tracker_confirm_m', 5),
-            self.settings.get('tracker_displacement_pct', 10.0),
-        )
+        self.tracker.update_settings(self.settings)
         if self._model is not None:
             if previous.get('gsoc_motion_compensation') != self.settings['gsoc_motion_compensation']:
                 self._reset_model()
@@ -1079,13 +1095,7 @@ class SubsenseFrameProcessor:
         previous = self.settings
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
-        self.tracker.configure(
-            self.settings.get('tracker_iou_threshold', 0.3),
-            self.settings.get('tracker_ioumin_threshold', 0.2),
-            self.settings.get('tracker_confirm_n', 3),
-            self.settings.get('tracker_confirm_m', 5),
-            self.settings.get('tracker_displacement_pct', 10.0),
-        )
+        self.tracker.update_settings(self.settings)
         # Note: pybgs SuBSENSE doesn't expose parameters at runtime, so we can't update them live.
         # If any SuBSENSE-specific settings changed, we'd need to reset the model (not supported by pybgs).
         # For now, only post-processing params are live-updatable.
