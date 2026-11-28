@@ -406,11 +406,13 @@ class KalmanBoxTracker:
             self.observations[self.age] = bbox
             self.history_observations.append(bbox)
 
-        self.time_since_update = 0
-        self.history = []
-        self.hits += 1
-        self.hit_streak += 1
-        self.kf.update(convert_bbox_to_z(bbox))
+            self.time_since_update = 0
+            self.history = []
+            self.hits += 1
+            self.hit_streak += 1
+            self.kf.update(convert_bbox_to_z(bbox))
+        else:
+            self.kf.update(None)
 
     def predict(self):
         if (self.kf.x[6] + self.kf.x[2]) <= 0:
@@ -454,7 +456,6 @@ class OCSort:
         self.asso_func = ASSO_FUNCS[asso_func]
         self.inertia = inertia
         self.use_byte = use_byte
-        KalmanBoxTracker.count = 0
 
     def update(self, output_results):
         """
@@ -573,27 +574,26 @@ class OCSort:
                 d = trk.get_state()[0]
             else:
                 d = trk.last_observation[:4]
-            if (trk.time_since_update < 1) and (trk.hit_streak >= self.min_hits or self.frame_count <= self.min_hits):
+            if (trk.time_since_update < 1) and (trk.hit_streak >= self.min_hits):
                 # +1 as MOT benchmark requires positive
                 ret.append(np.concatenate((d, [trk.id + 1])).reshape(1, -1))
             i -= 1
             # remove dead tracklet
-            if trk.time_since_update > self.max_age:
+            if trk.time_since_update >= self.max_age:
                 self.trackers.pop(i)
         if len(ret) > 0:
             return np.concatenate(ret)
         return np.empty((0, 5))
 
     def reset(self):
-        """Reset tracker state"""
+        """Reset tracker state without reusing track IDs."""
         self.trackers = []
         self.frame_count = 0
-        KalmanBoxTracker.count = 0
 
     def get_confirmed_count(self):
         """Return number of currently confirmed tracks"""
         count = 0
         for trk in self.trackers:
-            if (trk.time_since_update < 1) and (trk.hit_streak >= self.min_hits or self.frame_count <= self.min_hits):
+            if (trk.time_since_update < 1) and (trk.hit_streak >= self.min_hits):
                 count += 1
         return count

@@ -1,0 +1,84 @@
+import unittest
+
+import numpy as np
+
+from ocsort import KalmanBoxTracker, OCSort
+
+
+def detection():
+    return np.array([[10.0, 10.0, 30.0, 30.0, 0.9]])
+
+
+class OCSortRegressionTests(unittest.TestCase):
+    def test_none_update_does_not_register_hit_or_reset_age(self):
+        tracker = KalmanBoxTracker(np.array([10.0, 10.0, 30.0, 30.0]))
+        tracker.predict()
+        history_length = len(tracker.history)
+
+        tracker.update(None)
+
+        self.assertEqual(tracker.hits, 0)
+        self.assertEqual(tracker.hit_streak, 0)
+        self.assertEqual(tracker.time_since_update, 1)
+        self.assertEqual(len(tracker.history), history_length)
+
+    def test_new_track_waits_for_min_hits_before_output(self):
+        tracker = OCSort(min_hits=3, max_age=10)
+        dets = detection()
+
+        # The track is created at the end of the first call with hit_streak == 0,
+        # so the third consecutive hit is seen on the fourth call.
+        for _ in range(3):
+            output = tracker.update(dets)
+            self.assertEqual(output.shape, (0, 5))
+            self.assertEqual(tracker.get_confirmed_count(), 0)
+
+        output = tracker.update(dets)
+        self.assertEqual(output.shape, (1, 5))
+        self.assertEqual(tracker.get_confirmed_count(), 1)
+
+    def test_empty_detections_age_and_retire_tracks(self):
+        tracker = OCSort(min_hits=1, max_age=2)
+        dets = detection()
+
+        tracker.update(dets)  # track created, hit_streak == 0
+        self.assertEqual(tracker.update(dets).shape, (1, 5))
+
+        empty = np.empty((0, 5))
+        for expected_tracks in (1, 0):
+            output = tracker.update(empty)
+            self.assertEqual(output.shape, (0, 5))
+            self.assertEqual(len(tracker.trackers), expected_tracks)
+
+    def test_track_dies_after_exactly_max_age_frames(self):
+        tracker = OCSort(min_hits=1, max_age=3)
+        dets = detection()
+
+        tracker.update(dets)  # track created, hit_streak == 0
+        tracker.update(dets)  # confirmed
+
+        empty = np.empty((0, 5))
+        for _ in range(2):
+            tracker.update(empty)
+            self.assertEqual(len(tracker.trackers), 1)
+
+        tracker.update(empty)
+        self.assertEqual(len(tracker.trackers), 0)
+
+    def test_reset_keeps_track_ids_unique(self):
+        start_count = KalmanBoxTracker.count
+        tracker = OCSort(min_hits=1)
+        dets = detection()
+
+        tracker.update(dets)
+        first_id = tracker.trackers[0].id
+        tracker.reset()
+        tracker.update(dets)
+        second_id = tracker.trackers[0].id
+
+        self.assertGreater(second_id, first_id)
+        self.assertEqual(KalmanBoxTracker.count, start_count + 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
