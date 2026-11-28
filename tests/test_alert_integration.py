@@ -44,6 +44,7 @@ class AlertIntegrationTests(unittest.TestCase):
             tracker_confirm_m=3,
             tracker_displacement_pct=0.5,
             ocsort_min_hits=2,
+            tracker_max_age=10,
             ocsort_max_age=10,
             alert_cooldown_s=2.0,
         )

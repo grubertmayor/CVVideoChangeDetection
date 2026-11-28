@@ -385,6 +385,9 @@ class KalmanBoxTracker:
         # confirmed on the N-th consecutive detection with min_hits=N.
         self.hits = 1
         self.hit_streak = 1
+        # Confirmation is sticky: a coasting track stays confirmed until the
+        # tracker retires it, even though hit_streak resets on missed frames.
+        self.confirmed = False
         self.age = 0
         self.last_observation = bbox
         self.observations = {0: bbox}
@@ -571,20 +574,24 @@ class OCSort:
         for i in unmatched_dets:
             trk = KalmanBoxTracker(dets[i, :], delta_t=self.delta_t)
             self.trackers.append(trk)
-        i = len(self.trackers)
         ret = []
-        for trk in reversed(self.trackers):
-            if trk.last_observation.sum() < 0:
-                d = trk.get_state()[0]
-            else:
-                d = trk.last_observation[:4]
-            if (trk.time_since_update < 1) and (trk.hit_streak >= self.min_hits):
-                # +1 as MOT benchmark requires positive
+        for trk in self.trackers:
+            if trk.hit_streak >= self.min_hits:
+                trk.confirmed = True
+        for index in range(len(self.trackers) - 1, -1, -1):
+            trk = self.trackers[index]
+            retiring = trk.time_since_update >= self.max_age
+            # Coasting tracks stay in the confirmed output. A track is removed
+            # from that output only on the frame the tracker retires it.
+            if trk.confirmed and not retiring:
+                if trk.last_observation.sum() < 0:
+                    d = trk.get_state()[0]
+                else:
+                    d = trk.last_observation[:4]
+                # +1 as MOT benchmark requires positive.
                 ret.append(np.concatenate((d, [trk.id + 1])).reshape(1, -1))
-            i -= 1
-            # remove dead tracklet
-            if trk.time_since_update >= self.max_age:
-                self.trackers.pop(i)
+            if retiring:
+                self.trackers.pop(index)
         if len(ret) > 0:
             return np.concatenate(ret)
         return np.empty((0, 5))
@@ -595,9 +602,21 @@ class OCSort:
         self.frame_count = 0
 
     def get_confirmed_count(self):
-        """Return number of currently confirmed tracks"""
-        count = 0
+        """Return number of confirmed tracks that have not been retired."""
+        return sum(1 for trk in self.trackers if trk.confirmed)
+
+    def get_alive_confirmed_tracks(self):
+        """Confirmed, non-retired tracks, including coasting tracks.
+
+        Returns:
+            dict: track id -> {'box': box, 'coasting': bool}
+        """
+        tracks = {}
         for trk in self.trackers:
-            if (trk.time_since_update < 1) and (trk.hit_streak >= self.min_hits):
-                count += 1
-        return count
+            if not trk.confirmed:
+                continue
+            tracks[trk.id + 1] = {
+                'box': tuple(float(value) for value in trk.last_observation[:4]),
+                'coasting': trk.time_since_update > 0,
+            }
+        return tracks

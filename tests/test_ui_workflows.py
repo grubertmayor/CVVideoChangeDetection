@@ -164,6 +164,51 @@ class UiWorkflowTests(unittest.TestCase):
         self.window.refresh_timer.stop()
         self.window.close()
 
+    def test_banner_follows_active_track_ids(self):
+        frame = np.full((48, 64, 3), 90, dtype=np.uint8)
+
+        def info(active_ids):
+            return {
+                'frame_index': 1,
+                'total_frames': None,
+                'fps': 30.0,
+                'nblobs': 0,
+                'state': 'DETECTION ACTIVE',
+                'alert_confirmed': bool(active_ids),
+                'artifact_suspicious': False,
+                'active_ids': active_ids,
+            }
+
+        worker = Mock()
+        worker.isRunning.return_value = True
+        worker.take_latest_frame.side_effect = [
+            {'sequence': 1, 'frame': frame, 'info': info([1, 3])},
+            {'sequence': 2, 'frame': frame, 'info': info([1])},
+            {'sequence': 3, 'frame': frame, 'info': info([])},
+        ]
+        self.window.worker = worker
+
+        self.window._refresh_frame()
+        self.assertEqual(
+            self.window.alert_banner.text(),
+            'New moving object detected · #1, #3',
+        )
+        self.assertTrue(self.window.alert_banner.property('alert'))
+
+        self.window._refresh_frame()
+        self.assertEqual(
+            self.window.alert_banner.text(),
+            'New moving object detected · #1',
+        )
+        self.assertTrue(self.window.alert_banner.property('alert'))
+
+        self.window._refresh_frame()
+        self.assertEqual(
+            self.window.alert_banner.text(),
+            'Monitoring · no confirmed change',
+        )
+        self.assertFalse(self.window.alert_banner.property('alert'))
+
     def choose_source(self, source_type):
         self.window.source_type_combo.setCurrentIndex(
             self.window.source_type_combo.findData(source_type)

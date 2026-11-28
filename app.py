@@ -96,6 +96,7 @@ DEFAULT_SETTINGS = {
     'tracker_confirm_n': 3,
     'tracker_confirm_m': 5,
     'tracker_displacement_pct': 10.0,
+    'tracker_max_age': 15,
     'tracker_type': 'simple',
     'alert_cooldown_s': 0.1,
 }
@@ -654,6 +655,18 @@ class CaptureWorker(QThread):
         return scaled
 
     @staticmethod
+    def _boxes_as_blobs(boxes):
+        """Represent confirmed boxes in the shape expected by _scale_blobs."""
+        class BoxBlob:
+            def __init__(self, box):
+                self.minX, self.minY, self.maxX, self.maxY = (int(value) for value in box)
+                self.width = self.maxX - self.minX
+                self.height = self.maxY - self.minY
+                self.id = 0
+
+        return [BoxBlob(box) for box in boxes]
+
+    @staticmethod
     def _draw_blobs_on_frame(frame, blobs, color=(100, 255, 100), thickness=2):
         """Draw blob rectangles on frame."""
         for blob in blobs:
@@ -727,11 +740,8 @@ class CaptureWorker(QThread):
                             else 'Camera signal lost · retrying'
                         )
                         signal_lost = True
-                    processor.restart_warmup()
-                    if processor.calibration_active:
-                        processor.calibration_count = 0
-                        processor.calibration_sum = None
-                        processor.calibration_samples.clear()
+                    # Keep the previous tracker state (and banner ids) while the
+                    # signal is down. State is cleared only on reconnect.
                     if read_error is not None and not is_rtsp:
                         raise RuntimeError(
                             'Could not read from webcam {}: {}'.format(
@@ -762,6 +772,7 @@ class CaptureWorker(QThread):
                         last_good_frame_time = time.perf_counter()
                         frames_since_good = 0
                         signal_lost = False
+                        processor.reset_alerts()
                     continue
 
                 frames_since_good = 0
@@ -776,7 +787,7 @@ class CaptureWorker(QThread):
                 ):
                     if self._screenshot_capture is not None:
                         self._screenshot_capture.finish()
-                    processor.restart_warmup()
+                    # Skip the invalid frame without aging or clearing tracks.
                     continue
 
                 if signal_lost:
@@ -831,8 +842,9 @@ class CaptureWorker(QThread):
                             'fps': smoothed_fps,
                             'nblobs': 0,
                             'state': 'CORRUPTED FRAME',
-                            'alert_confirmed': False,
+                            'alert_confirmed': bool(processor.active_ids),
                             'artifact_suspicious': True,
+                            'active_ids': list(processor.active_ids),
                         }
                         self._publish_frame(output, info)
                         frame_index += 1
@@ -879,7 +891,11 @@ class CaptureWorker(QThread):
                 proc_h, proc_w = processing_frame.shape[:2]
                 orig_h, orig_w = original_frame.shape[:2]
                 scaled_blobs = self._scale_blobs(
-                    processor.blobs, orig_w, orig_h, proc_w, proc_h
+                    self._boxes_as_blobs(result.get('confirmed_boxes', [])),
+                    orig_w,
+                    orig_h,
+                    proc_w,
+                    proc_h,
                 )
                 display_frame = self._draw_blobs_on_frame(display_frame, scaled_blobs)
                 frame_index += 1
@@ -1058,7 +1074,11 @@ class CaptureWorker(QThread):
             proc_h, proc_w = processing_frame.shape[:2]
             orig_h, orig_w = original_frame.shape[:2]
             scaled_blobs = self._scale_blobs(
-                processor.blobs, orig_w, orig_h, proc_w, proc_h
+                self._boxes_as_blobs(result.get('confirmed_boxes', [])),
+                orig_w,
+                orig_h,
+                proc_w,
+                proc_h,
             )
             display_frame = self._draw_blobs_on_frame(display_frame, scaled_blobs)
             self._writer.write(display_frame)
@@ -1118,6 +1138,7 @@ class CaptureWorker(QThread):
             'state': state,
             'alert_confirmed': result['alert_confirmed'],
             'artifact_suspicious': result['artifact_suspicious'],
+            'active_ids': sorted(int(track_id) for track_id in result.get('active_ids', [])),
         }
 
 
@@ -1549,6 +1570,11 @@ class MainWindow(QMainWindow):
                     settings[key] = int(stored_value)
             except (TypeError, ValueError):
                 settings[key] = default
+        if (
+            self.settings_store.contains('ocsort_max_age')
+            and not self.settings_store.contains('tracker_max_age')
+        ):
+            settings['tracker_max_age'] = settings['ocsort_max_age']
         settings['background_frames'] = max(1, settings['background_frames'])
         settings['signal_frames'] = max(1, settings['signal_frames'])
         if settings['processing_max_dimension'] not in (0, 320, 640):
@@ -1564,6 +1590,7 @@ class MainWindow(QMainWindow):
         settings['tracker_confirm_n'] = min(100, max(1, settings['tracker_confirm_n']))
         settings['tracker_confirm_m'] = min(100, max(1, settings['tracker_confirm_m']))
         settings['tracker_displacement_pct'] = min(100.0, max(0.0, settings['tracker_displacement_pct']))
+        settings['tracker_max_age'] = min(100, max(1, settings['tracker_max_age']))
         settings['background_adaptation'] = min(
             100,
             max(0, settings['background_adaptation']),
@@ -1648,6 +1675,7 @@ class MainWindow(QMainWindow):
         settings['tracker_confirm_n'] = min(100, max(1, settings['tracker_confirm_n']))
         settings['tracker_confirm_m'] = min(100, max(1, settings['tracker_confirm_m']))
         settings['tracker_displacement_pct'] = min(100.0, max(0.0, settings['tracker_displacement_pct']))
+        settings['tracker_max_age'] = min(100, max(1, settings['tracker_max_age']))
         settings['background_adaptation'] = min(
             100,
             max(0, settings['background_adaptation']),
@@ -2290,12 +2318,12 @@ class MainWindow(QMainWindow):
                 'Blobs pass to tracker if fixed_score > det_thresh. Default 1.0.'
             ),
         )
-        self.ocsort_max_age = self._add_spin(
+        self.tracker_max_age = self._add_spin(
             ocsort_tracker_layout,
-            'Max age (frames)',
+            'Track memory (frames)',
             1,
             100,
-            'ocsort_max_age',
+            'tracker_max_age',
         )
         self.ocsort_min_hits = self._add_spin(
             ocsort_tracker_layout,
@@ -2866,6 +2894,12 @@ class MainWindow(QMainWindow):
             'tracker_confirm_m': (
                 'Window size (M) for track confirmation.'
             ),
+            'tracker_max_age': (
+                'Frames a confirmed track is kept without a detection. The same '
+                'value controls OC-SORT max_age and the SimpleTracker miss limit, '
+                'and determines how long its id stays in the banner after the '
+                'object disappears.'
+            ),
             'tracker_displacement_pct': (
                 'Minimum displacement as % of frame diagonal to confirm a real '
                 'moving object, not grass swaying.'
@@ -2951,8 +2985,10 @@ class MainWindow(QMainWindow):
                 'Detection confidence threshold. Detections above this are used for '
                 'first-round association. We use fixed score 0.8 for all blobs.'
             ),
-            'ocsort_max_age': (
-                'Maximum frames to keep a track without updates before deleting it.'
+            'tracker_max_age': (
+                'Frames a confirmed track is kept without detection before it is '
+                'retired. Applies to both trackers; its id leaves the banner on '
+                'retirement.'
             ),
             'ocsort_min_hits': (
                 'Minimum hits to confirm a track (confirm N).'
@@ -3168,6 +3204,7 @@ class MainWindow(QMainWindow):
         )
         self.tracker_confirm_n.setValue(self.settings_values['tracker_confirm_n'])
         self.tracker_confirm_m.setValue(self.settings_values['tracker_confirm_m'])
+        self.tracker_max_age.setValue(self.settings_values['tracker_max_age'])
         self.tracker_displacement_pct.setValue(
             self.settings_values['tracker_displacement_pct']
         )
@@ -3212,8 +3249,8 @@ class MainWindow(QMainWindow):
             'tracker_confirm_n': self.tracker_confirm_n,
             'tracker_confirm_m': self.tracker_confirm_m,
             'tracker_displacement_pct': self.tracker_displacement_pct,
+            'tracker_max_age': self.tracker_max_age,
             'ocsort_det_thresh': self.ocsort_det_thresh,
-            'ocsort_max_age': self.ocsort_max_age,
             'ocsort_min_hits': self.ocsort_min_hits,
             'ocsort_iou_threshold': self.ocsort_iou_threshold,
             'ocsort_delta_t': self.ocsort_delta_t,
@@ -3675,10 +3712,7 @@ class MainWindow(QMainWindow):
 
     def _show_alert(self, message):
         print(message)
-        self.alert_banner.setText('SCENE CHANGE CONFIRMED · ' + message)
-        self.alert_banner.setProperty('alert', True)
-        self.alert_banner.style().unpolish(self.alert_banner)
-        self.alert_banner.style().polish(self.alert_banner)
+        self.event_label.setText(message)
         self._start_alarm()
 
     def _start_alarm(self):
@@ -3772,7 +3806,20 @@ class MainWindow(QMainWindow):
             )
         else:
             self.frame_label.setText('Frame {:,}'.format(info['frame_index']))
-        if not info['alert_confirmed'] and self.alert_banner.property('alert'):
+        active_ids = list(info.get('active_ids', []))
+        if active_ids:
+            banner_text = 'New moving object detected · {}'.format(
+                ', '.join('#{}'.format(track_id) for track_id in active_ids)
+            )
+            if (
+                self.alert_banner.text() != banner_text
+                or not self.alert_banner.property('alert')
+            ):
+                self.alert_banner.setText(banner_text)
+                self.alert_banner.setProperty('alert', True)
+                self.alert_banner.style().unpolish(self.alert_banner)
+                self.alert_banner.style().polish(self.alert_banner)
+        elif self.alert_banner.property('alert'):
             self.alert_banner.setText('Monitoring · no confirmed change')
             self.alert_banner.setProperty('alert', False)
             self.alert_banner.style().unpolish(self.alert_banner)

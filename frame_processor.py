@@ -95,7 +95,7 @@ DEFAULT_SUBSense_SETTINGS = {
 DEFAULT_OCSORT_SETTINGS = {
     'ocsort_det_thresh': 0.8,
     'ocsort_fixed_score': 1.0,
-    'ocsort_max_age': 30,
+    'ocsort_max_age': 15,  # legacy alias; tracker_max_age is authoritative
     'ocsort_min_hits': 3,
     'ocsort_iou_threshold': 0.3,
     'ocsort_delta_t': 3,
@@ -111,6 +111,7 @@ class SimpleTracker:
     def __init__(self):
         self.tracks = []
         self.next_id = 1
+        self.max_age = 15
         self.frame_width = 640
         self.frame_height = 480
         self.iou_threshold = 0.3
@@ -122,12 +123,22 @@ class SimpleTracker:
         self._confirmed_tracks = {}
         self._newly_confirmed_ids = []
 
-    def configure(self, iou_threshold, ioumin_threshold, confirm_n, confirm_m, displacement_pct):
+    def configure(
+        self,
+        iou_threshold,
+        ioumin_threshold,
+        confirm_n,
+        confirm_m,
+        displacement_pct,
+        max_age=None,
+    ):
         self.iou_threshold = iou_threshold
         self.ioumin_threshold = ioumin_threshold
         self.confirm_n = max(1, int(confirm_n))
         self.confirm_m = max(self.confirm_n, int(confirm_m))
         self.displacement_pct = displacement_pct
+        if max_age is not None:
+            self.max_age = max(1, int(max_age))
         for track in self.tracks:
             for key in ('history', 'positions', 'frames'):
                 track[key] = deque(track[key], maxlen=self.confirm_m)
@@ -328,7 +339,7 @@ class SimpleTracker:
 
         self.tracks = [
             track for track in self.tracks
-            if track['missed'] < self.confirm_m or track['history'][-1]
+            if track['missed'] < self.max_age or track['history'][-1]
         ]
 
         previous_ids = {
@@ -351,6 +362,17 @@ class SimpleTracker:
     def get_confirmed_count(self):
         return sum(1 for t in self.tracks if t['confirmed'])
 
+    def get_alive_confirmed_tracks(self):
+        """Confirmed, non-retired tracks, including coasting tracks."""
+        return {
+            track['id']: {
+                'box': tuple(track['box']),
+                'coasting': not track['history'][-1],
+            }
+            for track in self.tracks
+            if track['confirmed']
+        }
+
     def get_confirmed_tracks(self):
         return dict(self._confirmed_tracks)
 
@@ -367,6 +389,9 @@ class SimpleTracker:
             settings.get('tracker_confirm_n', 3),
             settings.get('tracker_confirm_m', 5),
             settings.get('tracker_displacement_pct', 10.0),
+            max_age=settings.get(
+                'tracker_max_age', settings.get('ocsort_max_age', 15)
+            ),
         )
 
 
@@ -391,9 +416,16 @@ class OCSortTracker:
         self._last_error_log = -float('inf')
         self.error_log_interval = 5.0
         self._confirmed_tracks = {}
+        self._alive_confirmed_tracks = {}
         self._newly_confirmed_ids = []
         self._previous_ids = set()
         self._init_tracker()
+
+    @staticmethod
+    def _max_age_from_settings(settings):
+        """One frame count controls OC-SORT retirement and track memory."""
+        value = settings.get('tracker_max_age', settings.get('ocsort_max_age', 15))
+        return max(1, int(value))
 
     def _log_error(self, operation, error):
         now = time.monotonic()
@@ -406,7 +438,7 @@ class OCSortTracker:
         try:
             self.tracker = OCSort(
                 det_thresh=self.settings.get('ocsort_det_thresh', 0.8),
-                max_age=self.settings.get('ocsort_max_age', 30),
+                max_age=self._max_age_from_settings(self.settings),
                 min_hits=self.settings.get('ocsort_min_hits', 3),
                 iou_threshold=self.settings.get('ocsort_iou_threshold', 0.3),
                 delta_t=self.settings.get('ocsort_delta_t', 3),
@@ -432,12 +464,13 @@ class OCSortTracker:
             return
         try:
             for key in (
-                'det_thresh', 'max_age', 'min_hits', 'iou_threshold',
+                'det_thresh', 'min_hits', 'iou_threshold',
                 'delta_t', 'inertia', 'use_byte',
             ):
                 setting = 'ocsort_' + key
                 if setting in settings:
                     setattr(self.tracker, key, settings[setting])
+            self.tracker.max_age = self._max_age_from_settings(settings)
             if 'ocsort_asso_func' in settings:
                 name = settings['ocsort_asso_func']
                 if name not in ASSO_FUNCS:
@@ -453,6 +486,7 @@ class OCSortTracker:
         if self.tracker:
             self.tracker.reset()
         self._confirmed_tracks = {}
+        self._alive_confirmed_tracks = {}
         self._newly_confirmed_ids = []
         self._previous_ids = set()
 
@@ -476,19 +510,42 @@ class OCSortTracker:
         try:
             result = self.tracker.update(dets)
             ids = [int(track_id) for track_id in result[:, 4]]
-            self._confirmed_tracks = {
-                track_id: tuple(float(value) for value in result[index, :4])
-                for index, track_id in enumerate(ids)
+            alive = None
+            if hasattr(self.tracker, 'get_alive_confirmed_tracks'):
+                try:
+                    alive = self.tracker.get_alive_confirmed_tracks()
+                except Exception as error:
+                    self._log_error('alive tracks', error)
+            if not isinstance(alive, dict):
+                alive = {
+                    track_id: {
+                        'box': tuple(float(value) for value in result[index, :4]),
+                        'coasting': False,
+                    }
+                    for index, track_id in enumerate(ids)
+                }
+            self._alive_confirmed_tracks = {
+                int(track_id): dict(info) for track_id, info in alive.items()
             }
+            self._confirmed_tracks = {
+                track_id: info['box']
+                for track_id, info in self._alive_confirmed_tracks.items()
+                if not info.get('coasting', False)
+            }
+            alive_ids = sorted(self._alive_confirmed_tracks)
             self._newly_confirmed_ids = [
-                track_id for track_id in ids
+                track_id for track_id in alive_ids
                 if track_id not in self._previous_ids
             ]
-            self._previous_ids = set(ids)
-            return ids
+            self._previous_ids = set(alive_ids)
+            return [
+                track_id for track_id in alive_ids
+                if not self._alive_confirmed_tracks[track_id].get('coasting', False)
+            ]
         except Exception as error:
             self._log_error('update', error)
         self._confirmed_tracks = {}
+        self._alive_confirmed_tracks = {}
         self._newly_confirmed_ids = []
         self._previous_ids = set()
         return []
@@ -497,6 +554,17 @@ class OCSortTracker:
         if self.tracker:
             return self.tracker.get_confirmed_count()
         return 0
+
+    def get_alive_confirmed_tracks(self):
+        """Alive confirmed tracks, including coasting tracks."""
+        if self.tracker:
+            try:
+                alive = self.tracker.get_alive_confirmed_tracks()
+                if isinstance(alive, dict):
+                    return alive
+            except Exception as error:
+                self._log_error('alive tracks', error)
+        return dict(self._alive_confirmed_tracks)
 
     def get_confirmed_tracks(self):
         return dict(self._confirmed_tracks)
@@ -542,6 +610,7 @@ class BaseProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
+        self.active_ids = []
         self.warmup_target = self._warmup_target_from_settings(settings)
         self.warmup_count = 0
         self.warmup_active = False
@@ -609,6 +678,7 @@ class BaseProcessor:
     def reset_alerts(self):
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
+        self.active_ids = []
         self.alerted_ids.clear()
         self.recent_alert_boxes.clear()
         self.blobs.clear()
@@ -660,7 +730,15 @@ class BaseProcessor:
         boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
         self.tracker.update(boxes, frame_idx)
 
-        confirmed_tracks = self.tracker.get_confirmed_tracks()
+        alive_tracks = self.tracker.get_alive_confirmed_tracks()
+        if not isinstance(alive_tracks, dict):
+            alive_tracks = self.tracker.get_confirmed_tracks()
+        self.active_ids = sorted(int(track_id) for track_id in alive_tracks)
+        confirmed_tracks = {
+            int(track_id): info['box']
+            for track_id, info in alive_tracks.items()
+            if not info.get('coasting', False)
+        }
         confirmed_boxes = [tuple(box) for box in confirmed_tracks.values()]
         now = time.monotonic()
         self.recent_alert_boxes = [
@@ -684,7 +762,7 @@ class BaseProcessor:
             if box is not None:
                 self.recent_alert_boxes.append((now, box))
 
-        self.alert_confirmed = bool(confirmed_boxes)
+        self.alert_confirmed = bool(self.active_ids)
         timer.lap('track')
         return (
             detected,
@@ -721,6 +799,7 @@ class BaseProcessor:
             'detected': detected,
             'confirmed_boxes': list(confirmed_boxes or []),
             'new_tracks': list(new_tracks or []),
+            'active_ids': list(self.active_ids),
         }
         if timings is not None:
             result['timings'] = timings
@@ -892,10 +971,11 @@ class FrameProcessor(BaseProcessor):
                         'calibration_count': self.calibration_count,
                         'calibration_target': self.calibration_target,
                         'nblobs': 0,
-                        'alert_confirmed': False,
+                        'alert_confirmed': bool(self.active_ids),
                         'new_alert': False,
                         'confirmed_boxes': [],
                         'new_tracks': [],
+                        'active_ids': list(self.active_ids),
                         'artifact_suspicious': True,
                         'detected': False,
                         'timings': timer.timings,
@@ -1051,6 +1131,7 @@ class MOG2FrameProcessor(BaseProcessor):
                     'new_alert': False,
                     'confirmed_boxes': [],
                     'new_tracks': [],
+                    'active_ids': [],
                     'artifact_suspicious': True,
                     'detected': False,
                     'timings': {},
@@ -1204,6 +1285,7 @@ class GSOCFrameProcessor(BaseProcessor):
                     'new_alert': False,
                     'confirmed_boxes': [],
                     'new_tracks': [],
+                    'active_ids': [],
                     'artifact_suspicious': True,
                     'detected': False,
                     'timings': {},
@@ -1337,6 +1419,7 @@ class SubsenseFrameProcessor(BaseProcessor):
                     'new_alert': False,
                     'confirmed_boxes': [],
                     'new_tracks': [],
+                    'active_ids': [],
                     'artifact_suspicious': True,
                     'detected': False,
                     'timings': {},

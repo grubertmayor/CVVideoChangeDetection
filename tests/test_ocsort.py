@@ -40,6 +40,21 @@ class OCSortRegressionTests(unittest.TestCase):
         self.assertEqual(output.shape, (1, 5))
         self.assertEqual(tracker.get_confirmed_count(), 1)
 
+    def test_confirmed_track_is_returned_while_coasting(self):
+        tracker = OCSort(min_hits=1, max_age=3)
+        dets = detection()
+
+        tracker.update(dets)  # track created with its first hit
+        tracker.update(dets)  # confirmed
+
+        output = tracker.update(np.empty((0, 5)))
+
+        self.assertEqual(output.shape, (1, 5))
+        self.assertEqual(tracker.get_confirmed_count(), 1)
+        alive = tracker.get_alive_confirmed_tracks()
+        self.assertEqual(len(alive), 1)
+        self.assertTrue(next(iter(alive.values()))['coasting'])
+
     def test_empty_detections_age_and_retire_tracks(self):
         tracker = OCSort(min_hits=1, max_age=2)
         dets = detection()
@@ -48,10 +63,17 @@ class OCSortRegressionTests(unittest.TestCase):
         self.assertEqual(tracker.update(dets).shape, (1, 5))
 
         empty = np.empty((0, 5))
-        for expected_tracks in (1, 0):
-            output = tracker.update(empty)
-            self.assertEqual(output.shape, (0, 5))
-            self.assertEqual(len(tracker.trackers), expected_tracks)
+        coasting = tracker.update(empty)
+        self.assertEqual(coasting.shape, (1, 5))
+        self.assertEqual(len(tracker.trackers), 1)
+        alive = tracker.get_alive_confirmed_tracks()
+        self.assertEqual(len(alive), 1)
+        self.assertTrue(next(iter(alive.values()))['coasting'])
+
+        retired = tracker.update(empty)
+        self.assertEqual(retired.shape, (0, 5))
+        self.assertEqual(len(tracker.trackers), 0)
+        self.assertEqual(tracker.get_alive_confirmed_tracks(), {})
 
     def test_track_dies_after_exactly_max_age_frames(self):
         tracker = OCSort(min_hits=1, max_age=3)
