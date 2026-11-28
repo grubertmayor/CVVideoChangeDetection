@@ -15,9 +15,12 @@ class OCSortRegressionTests(unittest.TestCase):
         tracker.predict()
         history_length = len(tracker.history)
 
+        self.assertEqual(tracker.hits, 1)
+        self.assertEqual(tracker.hit_streak, 1)
+
         tracker.update(None)
 
-        self.assertEqual(tracker.hits, 0)
+        self.assertEqual(tracker.hits, 1)
         self.assertEqual(tracker.hit_streak, 0)
         self.assertEqual(tracker.time_since_update, 1)
         self.assertEqual(len(tracker.history), history_length)
@@ -26,9 +29,9 @@ class OCSortRegressionTests(unittest.TestCase):
         tracker = OCSort(min_hits=3, max_age=10)
         dets = detection()
 
-        # The track is created at the end of the first call with hit_streak == 0,
-        # so the third consecutive hit is seen on the fourth call.
-        for _ in range(3):
+        # Creation counts as the first hit, so the third consecutive detection
+        # is confirmed on the third call.
+        for _ in range(2):
             output = tracker.update(dets)
             self.assertEqual(output.shape, (0, 5))
             self.assertEqual(tracker.get_confirmed_count(), 0)
@@ -41,7 +44,7 @@ class OCSortRegressionTests(unittest.TestCase):
         tracker = OCSort(min_hits=1, max_age=2)
         dets = detection()
 
-        tracker.update(dets)  # track created, hit_streak == 0
+        tracker.update(dets)  # track created with its first hit
         self.assertEqual(tracker.update(dets).shape, (1, 5))
 
         empty = np.empty((0, 5))
@@ -54,7 +57,7 @@ class OCSortRegressionTests(unittest.TestCase):
         tracker = OCSort(min_hits=1, max_age=3)
         dets = detection()
 
-        tracker.update(dets)  # track created, hit_streak == 0
+        tracker.update(dets)  # track created with its first hit
         tracker.update(dets)  # confirmed
 
         empty = np.empty((0, 5))

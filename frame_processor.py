@@ -3,14 +3,21 @@ Frame processing algorithms for change detection.
 """
 
 import mkl_compat  # noqa: F401  (must precede numpy import)
+import logging
+import time
+from collections import deque
+from pathlib import Path
+
 import cv2
 import numpy as np
-from pathlib import Path
 
 from library.DynamicData import DynamicData
 from library.Image import Image
 from library.FilePipeline import FilePipeline
 from library.utils import StageTimer, filter_blobs, _get_morph_kernels
+from ocsort import ASSO_FUNCS, OCSort
+
+_LOGGER = logging.getLogger(__name__)
 
 
 DEFAULT_MOG2_SETTINGS = {
@@ -87,6 +94,8 @@ DEFAULT_OCSORT_SETTINGS = {
 
 
 class SimpleTracker:
+    """IoU tracker with velocity-assisted association and motion confirmation."""
+
     def __init__(self):
         self.tracks = []
         self.next_id = 1
@@ -97,13 +106,17 @@ class SimpleTracker:
         self.confirm_n = 3
         self.confirm_m = 5
         self.displacement_pct = 10.0
+        self._frame_idx = 0
 
     def configure(self, iou_threshold, ioumin_threshold, confirm_n, confirm_m, displacement_pct):
         self.iou_threshold = iou_threshold
         self.ioumin_threshold = ioumin_threshold
-        self.confirm_n = confirm_n
-        self.confirm_m = confirm_m
+        self.confirm_n = max(1, int(confirm_n))
+        self.confirm_m = max(self.confirm_n, int(confirm_m))
         self.displacement_pct = displacement_pct
+        for track in self.tracks:
+            for key in ('history', 'positions', 'frames'):
+                track[key] = deque(track[key], maxlen=self.confirm_m)
 
     def set_frame_size(self, width, height):
         self.frame_width = width
@@ -112,6 +125,15 @@ class SimpleTracker:
     def reset(self):
         self.tracks = []
         self.next_id = 1
+        self._frame_idx = 0
+
+    @staticmethod
+    def _center(box):
+        return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+
+    @staticmethod
+    def _distance(first, second):
+        return ((first[0] - second[0]) ** 2 + (first[1] - second[1]) ** 2) ** 0.5
 
     def _iou(self, box1, box2):
         x1 = max(box1[0], box2[0])
@@ -140,113 +162,152 @@ class SimpleTracker:
                 box[2] >= self.frame_width - margin or
                 box[3] >= self.frame_height - margin)
 
-    def update(self, boxes):
-        if not boxes:
-            for track in self.tracks:
-                track['missed'] += 1
-            self.tracks = [t for t in self.tracks if t['missed'] < self.confirm_m]
-            return []
+    def _new_track(self, box, frame_idx):
+        track = {
+            'id': self.next_id,
+            'box': tuple(box),
+            'history': deque(maxlen=self.confirm_m),
+            'positions': deque(maxlen=self.confirm_m),
+            'frames': deque(maxlen=self.confirm_m),
+            'missed': 0,
+            'confirmed': False,
+            'start_center': self._center(box),
+            'velocity': None,
+            'last_frame': frame_idx,
+        }
+        self.next_id += 1
+        self._record_hit(track, box, frame_idx)
+        return track
 
-        if not self.tracks:
-            confirmed_ids = []
-            for box in boxes:
-                track = {
-                    'id': self.next_id,
-                    'box': box,
-                    'history': [True],
-                    'missed': 0,
-                    'confirmed': False,
-                    'start_center': ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2),
-                }
-                self.tracks.append(track)
-                self.next_id += 1
-                # Check if new track should be confirmed immediately
-                history = track['history'][-self.confirm_m:]
-                if len(history) >= self.confirm_m and sum(1 for h in history if h) >= self.confirm_n:
-                    cx, cy = (track['box'][0] + track['box'][2]) / 2, (track['box'][1] + track['box'][3]) / 2
-                    sx, sy = track['start_center']
-                    dist = ((cx - sx) ** 2 + (cy - sy) ** 2) ** 0.5
-                    diag = (self.frame_width ** 2 + self.frame_height ** 2) ** 0.5
-                    pct = dist / diag * 100.0 if diag > 0 else 0
-                    threshold = self.displacement_pct
-                    if self._touches_edge(track['box']):
-                        threshold /= 2.0
-                    if pct >= threshold:
-                        track['confirmed'] = True
-                        confirmed_ids.append(track['id'])
-            return confirmed_ids
+    def _last_valid_position(self, track):
+        for box, frame_idx in zip(reversed(track['positions']), reversed(track['frames'])):
+            if box is not None:
+                return box, frame_idx
+        return track['box'], track['last_frame']
 
-        iou_matrix = np.zeros((len(self.tracks), len(boxes)))
-        for i, track in enumerate(self.tracks):
-            for j, box in enumerate(boxes):
-                iou_matrix[i, j] = self._iou(track['box'], box)
+    def _record_hit(self, track, box, frame_idx):
+        previous_box, previous_frame = self._last_valid_position(track)
+        if frame_idx > previous_frame:
+            previous_center = self._center(previous_box)
+            current_center = self._center(box)
+            delta = frame_idx - previous_frame
+            track['velocity'] = (
+                (current_center[0] - previous_center[0]) / delta,
+                (current_center[1] - previous_center[1]) / delta,
+            )
+        track['box'] = tuple(box)
+        track['last_frame'] = frame_idx
+        track['missed'] = 0
+        track['history'].append(True)
+        track['positions'].append(tuple(box))
+        track['frames'].append(frame_idx)
 
+    def _record_miss(self, track, frame_idx):
+        track['missed'] += 1
+        track['history'].append(False)
+        track['positions'].append(None)
+        track['frames'].append(frame_idx)
+
+    def _predict_box(self, track, frame_idx):
+        box, last_frame = self._last_valid_position(track)
+        velocity = track.get('velocity')
+        if velocity is None or frame_idx <= last_frame:
+            return box
+        delta = frame_idx - last_frame
+        return (
+            box[0] + velocity[0] * delta,
+            box[1] + velocity[1] * delta,
+            box[2] + velocity[0] * delta,
+            box[3] + velocity[1] * delta,
+        )
+
+    def _match_score(self, track, box, frame_idx):
+        predicted = self._predict_box(track, frame_idx)
+        center_distance = self._distance(self._center(predicted), self._center(box))
+        size = max(
+            predicted[2] - predicted[0], predicted[3] - predicted[1],
+            box[2] - box[0], box[3] - box[1],
+        )
+        # A fast object can move more than one box width between frames, so a
+        # centre-distance gate supplements IoU/IoMin matching.
+        gate = max(2.5 * size, 8.0)
+        if center_distance > gate:
+            return None
+        iou = self._iou(predicted, box)
+        ioumin = self._ioumin(predicted, box)
+        overlap_score = max(iou, ioumin)
+        if iou < self.iou_threshold and ioumin < self.ioumin_threshold:
+            overlap_score = min(overlap_score, self.iou_threshold / 2.0)
+        return overlap_score + (1.0 - center_distance / gate)
+
+    def _is_confirmed(self, track):
+        if track['confirmed']:
+            return True
+        window = min(self.confirm_n, self.confirm_m)
+        if len(track['history']) < window or not all(list(track['history'])[-window:]):
+            return False
+
+        positions = list(track['positions'])[-window:]
+        if any(box is None for box in positions):
+            return False
+
+        displacement = self._distance(
+            self._center(positions[-1]),
+            self._center(positions[0]),
+        )
+        diagonal = (self.frame_width ** 2 + self.frame_height ** 2) ** 0.5
+        percentage = displacement / diagonal * 100.0 if diagonal > 0 else 0.0
+        threshold = self.displacement_pct
+        if self._touches_edge(track['box']):
+            threshold /= 2.0
+        return percentage >= threshold
+
+    def update(self, boxes, frame_idx=None):
+        if frame_idx is None:
+            self._frame_idx += 1
+            frame_idx = self._frame_idx
+        else:
+            frame_idx = int(frame_idx)
+            self._frame_idx = frame_idx
+
+        candidates = []
+        for track_index, track in enumerate(self.tracks):
+            for box_index, box in enumerate(boxes):
+                score = self._match_score(track, box, frame_idx)
+                if score is not None:
+                    candidates.append((score, track_index, box_index))
+
+        candidates.sort(reverse=True)
         matched_tracks = set()
         matched_boxes = set()
-
-        for _ in range(min(len(self.tracks), len(boxes))):
-            if iou_matrix.size == 0:
-                break
-            i, j = np.unravel_index(np.argmax(iou_matrix), iou_matrix.shape)
-            if iou_matrix[i, j] < self.iou_threshold:
-                break
-            if self._ioumin(self.tracks[i]['box'], boxes[j]) < self.ioumin_threshold:
-                iou_matrix[i, j] = 0
+        for _, track_index, box_index in candidates:
+            if track_index in matched_tracks or box_index in matched_boxes:
                 continue
-            matched_tracks.add(i)
-            matched_boxes.add(j)
-            self.tracks[i]['box'] = boxes[j]
-            self.tracks[i]['history'].append(True)
-            self.tracks[i]['missed'] = 0
-            iou_matrix[i, :] = 0
-            iou_matrix[:, j] = 0
+            self._record_hit(self.tracks[track_index], boxes[box_index], frame_idx)
+            matched_tracks.add(track_index)
+            matched_boxes.add(box_index)
 
-        for i, track in enumerate(self.tracks):
-            if i not in matched_tracks:
-                track['missed'] += 1
-                track['history'].append(False)
+        for index, track in enumerate(self.tracks):
+            if index not in matched_tracks:
+                self._record_miss(track, frame_idx)
 
-        new_tracks = []
-        for j, box in enumerate(boxes):
-            if j not in matched_boxes:
-                new_tracks.append({
-                    'id': self.next_id,
-                    'box': box,
-                    'history': [True],
-                    'missed': 0,
-                    'confirmed': False,
-                    'start_center': ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2),
-                })
-                self.next_id += 1
+        for box_index, box in enumerate(boxes):
+            if box_index not in matched_boxes:
+                self.tracks.append(self._new_track(box, frame_idx))
 
-        self.tracks = [t for i, t in enumerate(self.tracks) if i in matched_tracks or t['missed'] < self.confirm_m]
-        self.tracks.extend(new_tracks)
+        self.tracks = [
+            track for track in self.tracks
+            if track['missed'] < self.confirm_m or track['history'][-1]
+        ]
 
         for track in self.tracks:
-            if track['confirmed']:
-                continue
-            history = track['history'][-self.confirm_m:]
-            if len(history) < self.confirm_m:
-                continue
-            if sum(1 for h in history if h) < self.confirm_n:
-                continue
-
-            cx, cy = (track['box'][0] + track['box'][2]) / 2, (track['box'][1] + track['box'][3]) / 2
-            sx, sy = track['start_center']
-            dist = ((cx - sx) ** 2 + (cy - sy) ** 2) ** 0.5
-            diag = (self.frame_width ** 2 + self.frame_height ** 2) ** 0.5
-            pct = dist / diag * 100.0
-
-            threshold = self.displacement_pct
-            if self._touches_edge(track['box']):
-                threshold /= 2.0
-
-            if pct >= threshold:
+            if self._is_confirmed(track):
                 track['confirmed'] = True
-            else:
-                track['confirmed'] = False
 
-        return [t['id'] for t in self.tracks if t['confirmed'] and t['history'][-1]]
+        return [
+            track['id'] for track in self.tracks
+            if track['confirmed'] and track['history'][-1]
+        ]
 
     def get_confirmed_count(self):
         return sum(1 for t in self.tracks if t['confirmed'])
@@ -278,11 +339,20 @@ class OCSortTracker:
     def __init__(self, settings):
         self.settings = dict(settings)
         self.tracker = None
+        self.frame_idx = 0
+        self._last_error_log = -float('inf')
+        self.error_log_interval = 5.0
         self._init_tracker()
+
+    def _log_error(self, operation, error):
+        now = time.monotonic()
+        if now - self._last_error_log < self.error_log_interval:
+            return
+        self._last_error_log = now
+        _LOGGER.error('OC-SORT %s failed: %s', operation, error)
 
     def _init_tracker(self):
         try:
-            from ocsort import OCSort
             self.tracker = OCSort(
                 det_thresh=self.settings.get('ocsort_det_thresh', 0.8),
                 max_age=self.settings.get('ocsort_max_age', 30),
@@ -293,8 +363,8 @@ class OCSortTracker:
                 inertia=self.settings.get('ocsort_inertia', 0.2),
                 use_byte=self.settings.get('ocsort_use_byte', False),
             )
-        except ImportError:
-            # Fallback to simple tracker if OC-SORT not available
+        except Exception as error:
+            self._log_error('initialization', error)
             self.tracker = None
 
     def configure(self, iou_threshold, ioumin_threshold, confirm_n, confirm_m, displacement_pct):
@@ -309,23 +379,21 @@ class OCSortTracker:
         self.settings = dict(settings)
         if not self.tracker:
             return
-        # Update all OC-SORT specific parameters
-        if 'ocsort_det_thresh' in settings:
-            self.tracker.det_thresh = settings['ocsort_det_thresh']
-        if 'ocsort_max_age' in settings:
-            self.tracker.max_age = settings['ocsort_max_age']
-        if 'ocsort_min_hits' in settings:
-            self.tracker.min_hits = settings['ocsort_min_hits']
-        if 'ocsort_iou_threshold' in settings:
-            self.tracker.iou_threshold = settings['ocsort_iou_threshold']
-        if 'ocsort_delta_t' in settings:
-            self.tracker.delta_t = settings['ocsort_delta_t']
-        if 'ocsort_asso_func' in settings:
-            self.tracker.asso_func = ASSO_FUNCS[settings['ocsort_asso_func']]
-        if 'ocsort_inertia' in settings:
-            self.tracker.inertia = settings['ocsort_inertia']
-        if 'ocsort_use_byte' in settings:
-            self.tracker.use_byte = settings['ocsort_use_byte']
+        try:
+            for key in (
+                'det_thresh', 'max_age', 'min_hits', 'iou_threshold',
+                'delta_t', 'inertia', 'use_byte',
+            ):
+                setting = 'ocsort_' + key
+                if setting in settings:
+                    setattr(self.tracker, key, settings[setting])
+            if 'ocsort_asso_func' in settings:
+                name = settings['ocsort_asso_func']
+                if name not in ASSO_FUNCS:
+                    raise ValueError('unknown OC-SORT association function: {}'.format(name))
+                self.tracker.asso_func = ASSO_FUNCS[name]
+        except Exception as error:
+            self._log_error('settings update', error)
 
     def set_frame_size(self, width, height):
         pass
@@ -334,31 +402,52 @@ class OCSortTracker:
         if self.tracker:
             self.tracker.reset()
 
-    def update(self, boxes):
+    def update(self, boxes, frame_idx=None):
+        if frame_idx is None:
+            self.frame_idx += 1
+        else:
+            self.frame_idx = int(frame_idx)
         if not self.tracker:
             return []
-        if not boxes:
-            return []
-        # Convert boxes to format expected by OC-SORT
-        dets = np.array(boxes, dtype=np.float32)
-        # Add fixed score from settings (must be > det_thresh which defaults to 0.8)
+
+        dets = np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
+        # OC-SORT requires a five-column array even when there are no detections.
         fixed_score = self.settings.get('ocsort_fixed_score', 1.0)
-        scores = np.full((len(dets), 1), fixed_score, dtype=np.float32)
-        dets = np.concatenate([dets, scores], axis=1)
-        
+        if len(dets):
+            scores = np.full((len(dets), 1), fixed_score, dtype=np.float32)
+            dets = np.concatenate([dets, scores], axis=1)
+        else:
+            dets = np.empty((0, 5), dtype=np.float32)
+
         try:
             result = self.tracker.update(dets)
             if len(result) > 0:
-                # Return track IDs for confirmed tracks
                 return result[:, 4].astype(int).tolist()
-        except Exception:
-            pass
+        except Exception as error:
+            self._log_error('update', error)
         return []
 
     def get_confirmed_count(self):
         if self.tracker:
             return self.tracker.get_confirmed_count()
         return 0
+
+
+def create_tracker(settings):
+    """Create the tracker selected by the current settings."""
+    if settings.get('tracker_type', 'simple') == 'ocsort':
+        return OCSortTracker(settings)
+    tracker = SimpleTracker()
+    tracker.update_settings(settings)
+    return tracker
+
+
+def ensure_tracker(current_tracker, settings):
+    """Replace the tracker only when the selected tracker type changed."""
+    expected = OCSortTracker if settings.get('tracker_type', 'simple') == 'ocsort' else SimpleTracker
+    if isinstance(current_tracker, expected):
+        return current_tracker
+    return create_tracker(settings)
 
 
 class FrameProcessor:
@@ -377,11 +466,7 @@ class FrameProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
-        tracker_type = settings.get('tracker_type', 'simple')
-        if tracker_type == 'ocsort':
-            self.tracker = OCSortTracker(settings)
-        else:
-            self.tracker = SimpleTracker()
+        self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
             str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
@@ -394,6 +479,7 @@ class FrameProcessor:
     def update_settings(self, settings):
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
+        self.tracker = ensure_tracker(self.tracker, self.settings)
         self.tracker.update_settings(self.settings)
 
     def start_calibration(self, frames=None):
@@ -489,7 +575,7 @@ class FrameProcessor:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
         return mask
 
-    def process_frame(self, bgr_frame, use_artifact_filter=False):
+    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         if (
             not isinstance(bgr_frame, np.ndarray)
             or bgr_frame.dtype != np.uint8
@@ -609,7 +695,7 @@ class FrameProcessor:
             detected = bool(self.blobs)
             self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
             boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
-            confirmed = self.tracker.update(boxes)
+            confirmed = self.tracker.update(boxes, frame_idx)
             if confirmed and not self.alert_confirmed:
                 self.alert_confirmed = True
                 new_alert = True
@@ -666,11 +752,7 @@ class MOG2FrameProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
-        tracker_type = settings.get('tracker_type', 'simple')
-        if tracker_type == 'ocsort':
-            self.tracker = OCSortTracker(settings)
-        else:
-            self.tracker = SimpleTracker()
+        self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
             str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
@@ -702,6 +784,7 @@ class MOG2FrameProcessor:
         previous = self.settings
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
+        self.tracker = ensure_tracker(self.tracker, self.settings)
         self.tracker.update_settings(self.settings)
         if self._model is not None:
             self._model.setVarThreshold(self.settings['mog2_var_threshold'])
@@ -749,7 +832,7 @@ class MOG2FrameProcessor:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
         return mask
 
-    def process_frame(self, bgr_frame, use_artifact_filter=False):
+    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         if (
             not isinstance(bgr_frame, np.ndarray)
             or bgr_frame.dtype != np.uint8
@@ -814,7 +897,7 @@ class MOG2FrameProcessor:
             detected = bool(self.blobs)
             self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
             boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
-            confirmed_tracks = self.tracker.update(boxes)
+            confirmed_tracks = self.tracker.update(boxes, frame_idx)
             currently_confirmed = self.tracker.get_confirmed_count()
             if confirmed_tracks and not self.alert_confirmed:
                 self.alert_confirmed = True
@@ -867,11 +950,7 @@ class GSOCFrameProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
-        tracker_type = settings.get('tracker_type', 'simple')
-        if tracker_type == 'ocsort':
-            self.tracker = OCSortTracker(settings)
-        else:
-            self.tracker = SimpleTracker()
+        self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
             str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
@@ -905,6 +984,7 @@ class GSOCFrameProcessor:
         previous = self.settings
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
+        self.tracker = ensure_tracker(self.tracker, self.settings)
         self.tracker.update_settings(self.settings)
         if self._model is not None:
             if previous.get('gsoc_motion_compensation') != self.settings['gsoc_motion_compensation']:
@@ -955,7 +1035,7 @@ class GSOCFrameProcessor:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
         return mask
 
-    def process_frame(self, bgr_frame, use_artifact_filter=False):
+    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         if (
             not isinstance(bgr_frame, np.ndarray)
             or bgr_frame.dtype != np.uint8
@@ -1018,7 +1098,7 @@ class GSOCFrameProcessor:
             detected = bool(self.blobs)
             self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
             boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
-            confirmed_tracks = self.tracker.update(boxes)
+            confirmed_tracks = self.tracker.update(boxes, frame_idx)
             currently_confirmed = self.tracker.get_confirmed_count()
             if confirmed_tracks and not self.alert_confirmed:
                 self.alert_confirmed = True
@@ -1073,11 +1153,7 @@ class SubsenseFrameProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
-        tracker_type = settings.get('tracker_type', 'simple')
-        if tracker_type == 'ocsort':
-            self.tracker = OCSortTracker(settings)
-        else:
-            self.tracker = SimpleTracker()
+        self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
             str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
@@ -1101,6 +1177,7 @@ class SubsenseFrameProcessor:
         previous = self.settings
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
+        self.tracker = ensure_tracker(self.tracker, self.settings)
         self.tracker.update_settings(self.settings)
         # Note: pybgs SuBSENSE doesn't expose parameters at runtime, so we can't update them live.
         # If any SuBSENSE-specific settings changed, we'd need to reset the model (not supported by pybgs).
@@ -1142,7 +1219,7 @@ class SubsenseFrameProcessor:
         close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k))
         return open_kernel, close_kernel
 
-    def process_frame(self, bgr_frame, use_artifact_filter=False):
+    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         if (
             not isinstance(bgr_frame, np.ndarray)
             or bgr_frame.dtype != np.uint8
@@ -1219,7 +1296,7 @@ class SubsenseFrameProcessor:
             boxes = [
                 (b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs
             ]
-            confirmed_tracks = self.tracker.update(boxes)
+            confirmed_tracks = self.tracker.update(boxes, frame_idx)
             currently_confirmed = self.tracker.get_confirmed_count()
             if confirmed_tracks and not self.alert_confirmed:
                 self.alert_confirmed = True

@@ -381,12 +381,14 @@ class KalmanBoxTracker:
         self.id = KalmanBoxTracker.count
         KalmanBoxTracker.count += 1
         self.history = []
-        self.hits = 0
-        self.hit_streak = 0
+        # The detection that creates the track is its first hit, so a track is
+        # confirmed on the N-th consecutive detection with min_hits=N.
+        self.hits = 1
+        self.hit_streak = 1
         self.age = 0
-        self.last_observation = np.array([-1, -1, -1, -1, -1])
-        self.observations = dict()
-        self.history_observations = []
+        self.last_observation = bbox
+        self.observations = {0: bbox}
+        self.history_observations = [bbox]
         self.velocity = None
         self.delta_t = delta_t
 
@@ -414,6 +416,7 @@ class KalmanBoxTracker:
             self.kf.update(convert_bbox_to_z(bbox))
         else:
             self.kf.update(None)
+            self.hit_streak = 0
 
     def predict(self):
         if (self.kf.x[6] + self.kf.x[2]) <= 0:

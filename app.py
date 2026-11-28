@@ -851,6 +851,7 @@ class CaptureWorker(QThread):
                 result = processor.process_frame(
                     processing_frame,
                     use_artifact_filter=True,
+                    frame_idx=frame_index,
                 )
                 _t1 = time.perf_counter()
                 if frame_index % 5 == 0 and 'timings' in result:
@@ -1037,7 +1038,7 @@ class CaptureWorker(QThread):
                 last_settings_hash = settings_hash
 
             _t0 = time.perf_counter()
-            result = processor.process_frame(processing_frame)
+            result = processor.process_frame(processing_frame, frame_idx=frame_index)
             _t1 = time.perf_counter()
             if frame_index % 5 == 0 and 'timings' in result:
                 t = result['timings']
