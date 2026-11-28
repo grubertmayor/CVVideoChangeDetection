@@ -1,7 +1,8 @@
-import mkl_compat  # noqa: F401  (must precede numpy import)
+import re
 import unittest
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 from frame_processor import (
@@ -188,6 +189,58 @@ class FrameProcessorTests(unittest.TestCase):
 
         self.assertEqual(create_model.call_count, 2)
         self.assertEqual(create_model.call_args.args[1], 30)
+
+    def test_gsoc_positional_argument_order_matches_opencv_docstring(self):
+        # Check the order against the OpenCV build in use (4.13 in the app
+        # environment, 5.1 in .venv) instead of only our own hard-coded tuple.
+        docstring = cv2.bgsegm.createBackgroundSubtractorGSOC.__doc__ or ''
+        signature = docstring.splitlines()[0] if docstring else ''
+        expected_names = (
+            'mc',
+            'nSamples',
+            'replaceRate',
+            'propagationRate',
+            'hitsThreshold',
+            'alpha',
+            'beta',
+            'blinkingSupressionDecay',
+            'blinkingSupressionMultiplier',
+            'noiseRemovalThresholdFacBG',
+            'noiseRemovalThresholdFacFG',
+        )
+        expected_keys = (
+            'gsoc_motion_compensation',
+            'gsoc_samples',
+            'gsoc_replace_rate',
+            'gsoc_propagation_rate',
+            'gsoc_hits_threshold',
+            'gsoc_alpha',
+            'gsoc_beta',
+            'gsoc_blinking_suppression_decay',
+            'gsoc_blinking_suppression_multiplier',
+            'gsoc_noise_removal_background',
+            'gsoc_noise_removal_foreground',
+        )
+        self.assertEqual(re.findall(r'\[, (\w+)', signature), list(expected_names))
+
+        values = {
+            key: index for index, key in enumerate(expected_keys, start=101)
+        }
+        settings = dict(
+            DEFAULT_GSOC_SETTINGS,
+            signal_frames=2,
+            min_area=10,
+            **values,
+        )
+        with patch(
+            'frame_processor.cv2.bgsegm.createBackgroundSubtractorGSOC',
+            return_value=Mock(),
+        ) as create_model:
+            GSOCFrameProcessor(settings)
+
+        create_model.assert_called_once_with(
+            *(values[key] for key in expected_keys)
+        )
 
     def test_gsoc_uses_shared_minimum_area_and_signal_frames(self):
         settings = dict(

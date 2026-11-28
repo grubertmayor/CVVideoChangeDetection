@@ -1,9 +1,10 @@
-import mkl_compat  # noqa: F401  (must precede numpy import)
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import cv2
@@ -11,7 +12,7 @@ import numpy as np
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PySide6.QtCore import QEvent, QEventLoop, QPointF, Qt, QTimer
+from PySide6.QtCore import QEvent, QEventLoop, QPointF, QSettings, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QMouseEvent, QValidator
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QLabel
@@ -20,49 +21,135 @@ from app import DEFAULT_SETTINGS, CaptureWorker, LatestFrameReader, MainWindow
 
 
 class FakeCapture:
+    """Capture fake matching LatestFrameReader's grab()/retrieve() contract."""
+
     def __init__(self, opened=True, delay=0.001):
         self.opened = opened
         self.delay = delay
         self.released = False
         self.frame = np.full((48, 64, 3), 90, dtype=np.uint8)
+        self.first_frame_read = threading.Event()
+        self._lock = threading.Lock()
+        self._pending_frame = None
 
     def isOpened(self):
         return self.opened
 
     def read(self):
         time.sleep(self.delay)
-        return self.opened, self.frame
-
-    def release(self):
-        self.released = True
-
-
-class BurstCapture:
-    def __init__(self, frame_count):
-        self.frame_count = frame_count
-        self.read_count = 0
-        self.released = False
-
-    def read(self):
-        time.sleep(0.001)
-        if self.read_count >= self.frame_count:
+        if not self.opened:
             return False, None
-        frame = np.full(
-            (2, 2, 3),
-            self.read_count % 255,
-            dtype=np.uint8,
-        )
-        self.read_count += 1
+        self.first_frame_read.set()
+        return True, self.frame
+
+    def grab(self):
+        time.sleep(self.delay)
+        if not self.opened:
+            return False
+        with self._lock:
+            self._pending_frame = self.frame
+        return True
+
+    def retrieve(self):
+        with self._lock:
+            frame = self._pending_frame
+            self._pending_frame = None
+        if frame is None:
+            return False, None
+        self.first_frame_read.set()
         return True, frame
 
     def release(self):
         self.released = True
 
 
+class BurstCapture:
+    """Sequential fake whose frames are consumed by grab() then retrieve()."""
+
+    def __init__(self, frame_count):
+        self.frame_count = frame_count
+        self.read_count = 0
+        self.released = False
+        self.all_frames_consumed = threading.Event()
+        self._lock = threading.Lock()
+        self._pending_frame = None
+
+    def isOpened(self):
+        return True
+
+    def grab(self):
+        time.sleep(0.001)
+        with self._lock:
+            if self.read_count >= self.frame_count:
+                return False
+            frame = np.full(
+                (2, 2, 3),
+                self.read_count % 255,
+                dtype=np.uint8,
+            )
+            self._pending_frame = frame
+            self.read_count += 1
+        return True
+
+    def retrieve(self):
+        with self._lock:
+            frame = self._pending_frame
+            self._pending_frame = None
+            consumed = self.read_count
+        if frame is None:
+            return False, None
+        if consumed >= self.frame_count:
+            self.all_frames_consumed.set()
+        return True, frame
+
+    def read(self):
+        if not self.grab():
+            return False, None
+        return self.retrieve()
+
+    def release(self):
+        self.released = True
+
+
+class FakeCaptureContractTests(unittest.TestCase):
+    def test_fake_capture_retrieve_returns_grabbed_frame(self):
+        capture = FakeCapture(delay=0)
+
+        self.assertTrue(capture.grab())
+        ret, frame = capture.retrieve()
+
+        self.assertTrue(ret)
+        self.assertIs(frame, capture.frame)
+        self.assertTrue(capture.first_frame_read.is_set())
+
+    def test_burst_capture_signals_after_last_frame_is_consumed(self):
+        capture = BurstCapture(3)
+
+        for _ in range(3):
+            self.assertTrue(capture.grab())
+            ret, frame = capture.retrieve()
+            self.assertTrue(ret)
+            self.assertEqual(frame.shape, (2, 2, 3))
+
+        self.assertTrue(capture.all_frames_consumed.is_set())
+        self.assertFalse(capture.grab())
+
+
 class UiWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
+        # Keep persisted UI choices from leaking between tests/runs.
+        cls.settings_directory = tempfile.TemporaryDirectory()
+        QSettings.setPath(
+            QSettings.Format.IniFormat,
+            QSettings.Scope.UserScope,
+            cls.settings_directory.name,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.settings_directory.cleanup()
 
     def setUp(self):
         self.window = MainWindow(None, None)
@@ -83,7 +170,11 @@ class UiWorkflowTests(unittest.TestCase):
         )
         self.window.choose_setup_button.click()
 
-    def wait_for_worker(self, worker, stop_when=None):
+    def wait_for_worker(self, worker, stop_when=None, ready_event=None):
+        if ready_event is not None:
+            # The capture patch must stay active until the worker has really
+            # read a frame, so wait for the fake's Event instead of a delay.
+            self.assertTrue(ready_event.wait(5), 'capture never read a frame')
         loop = QEventLoop()
         poll = QTimer()
         poll.setInterval(5)
@@ -143,11 +234,10 @@ class UiWorkflowTests(unittest.TestCase):
         capture = BurstCapture(50)
         reader = LatestFrameReader(capture)
         try:
-            deadline = time.monotonic() + 2
-            while capture.read_count < capture.frame_count:
-                if time.monotonic() >= deadline:
-                    self.fail('reader did not consume the available frames')
-                time.sleep(0.001)
+            self.assertTrue(
+                capture.all_frames_consumed.wait(2),
+                'reader did not consume the available frames',
+            )
 
             ret, frame, sequence, _, _, _ = reader.read_latest(0, 0, 1)
 
@@ -167,14 +257,20 @@ class UiWorkflowTests(unittest.TestCase):
             source_frame,
             processing_frame,
         )
-        restored_frame = worker._restore_frame_size(
-            processing_frame,
-            source_frame,
+        # Full-resolution display frames are kept separately; blob coordinates
+        # are mapped back to source resolution instead of restoring the mask.
+        blob = SimpleNamespace(
+            minX=10, minY=20, maxX=30, maxY=40, width=20, height=20, id=7
         )
+        scaled_blob = worker._scale_blobs([blob], 640, 480, 320, 240)[0]
 
         self.assertEqual(processing_frame.shape, (240, 320, 3))
         self.assertEqual(processing_settings['min_area'], 100)
-        self.assertEqual(restored_frame.shape, source_frame.shape)
+        self.assertEqual(source_frame.shape, (480, 640, 3))
+        self.assertEqual(
+            (scaled_blob.minX, scaled_blob.minY, scaled_blob.maxX, scaled_blob.maxY),
+            (20, 40, 60, 80),
+        )
 
     def test_fast_processing_preserves_aspect_ratio_for_wide_sources(self):
         source_frame = np.full((1080, 1920, 3), 90, dtype=np.uint8)
@@ -218,19 +314,24 @@ class UiWorkflowTests(unittest.TestCase):
         self.window.show()
         QApplication.processEvents()
 
+        # Pin the current label text even though the CVVideoChange-only rows
+        # are hidden when an online subtractor is selected.
+        self.assertTrue(
+            any(
+                label.text() == 'Signal frames (CVVideoChange only)'
+                for label in self.window.findChildren(QLabel)
+            )
+        )
+
         items = self.window._copy_selection_items
-        start = next(
-            index
+        visible = [
+            (index, item)
             for index, item in enumerate(items)
-            if item['label'].text() == 'Background frames'
-        )
-        end = next(
-            index
-            for index, item in enumerate(items)
-            if item['label'].text() == 'Signal frames'
-        )
-        start_item = items[start]
-        end_item = items[end]
+            if self.window._copy_item_is_visible(item)
+        ]
+        self.assertGreaterEqual(len(visible), 2)
+        start, start_item = visible[0]
+        end, end_item = visible[-1]
         start_position = start_item['label'].mapToGlobal(
             start_item['label'].rect().center()
         )
@@ -274,9 +375,9 @@ class UiWorkflowTests(unittest.TestCase):
             ),
         )
 
-        expected = 'Background frames: {}\nSignal frames: {}'.format(
-            self.window.background_frames.value(),
-            self.window.signal_frames.value(),
+        expected = '\n'.join(
+            '{}: {}'.format(item['label'].text(), item['value_getter']())
+            for _, item in visible
         )
         self.assertEqual(QApplication.clipboard().text(), expected)
         self.assertTrue(start_item['row'].property('copySelected'))
@@ -284,6 +385,9 @@ class UiWorkflowTests(unittest.TestCase):
 
     def test_webcam_can_calibrate_detect_and_stop(self):
         self.choose_source('camera')
+        # The algorithm combo only lists online subtractors; this test covers
+        # the CVVideoChange calibration path.
+        self.window.selected_algorithm = 'cvvideochange'
         background_field = self.window.background_frames
         original_value = background_field.value()
         background_field.setValue(2)
@@ -297,6 +401,7 @@ class UiWorkflowTests(unittest.TestCase):
                 latest = self.wait_for_worker(
                     worker,
                     lambda frame: frame['info']['state'] == 'DETECTION ACTIVE',
+                    ready_event=capture.first_frame_read,
                 )
 
             self.assertIsNotNone(latest)
@@ -342,6 +447,7 @@ class UiWorkflowTests(unittest.TestCase):
                         lambda frame: (
                             frame['info']['state'] == 'DETECTION ACTIVE'
                         ),
+                        ready_event=capture.first_frame_read,
                     )
 
                 self.assertIsNotNone(latest)
@@ -385,6 +491,7 @@ class UiWorkflowTests(unittest.TestCase):
                         lambda frame: (
                             frame['info']['state'] == 'DETECTION ACTIVE'
                         ),
+                        ready_event=capture.first_frame_read,
                     )
 
                 self.assertIsNotNone(latest)
@@ -394,6 +501,7 @@ class UiWorkflowTests(unittest.TestCase):
 
     def test_enter_applies_new_background_count_during_live_detection(self):
         self.choose_source('camera')
+        self.window.selected_algorithm = 'cvvideochange'
         background_field = self.window.background_frames
         original_value = background_field.value()
         background_field.setValue(2)
@@ -404,6 +512,10 @@ class UiWorkflowTests(unittest.TestCase):
                 self.window._start_camera(0)
                 worker = self.window.worker
                 self.window._start_or_cancel_detection()
+                self.assertTrue(
+                    capture.first_frame_read.wait(5),
+                    'capture never read a frame',
+                )
                 self.wait_for_frame(
                     worker,
                     lambda frame: frame['info']['state'] == 'DETECTION ACTIVE',
@@ -641,15 +753,18 @@ class UiWorkflowTests(unittest.TestCase):
             self.window.background_frames.setValue(1)
             input_capture = cv2.VideoCapture(str(source))
             counted_capture = Mock(wraps=input_capture)
+            # Keep the patch alive until the worker has finished; otherwise
+            # it opens the real capture after the patch context exits.
             with patch(
                 'app.cv2.VideoCapture',
                 return_value=counted_capture,
             ), patch('app.QMessageBox.critical'):
                 self.window._start_video(str(source))
-            worker = self.window.worker
-            latest = self.wait_for_worker(worker)
-            QTest.qWait(100)
-            self.assertEqual(counted_capture.read.call_count, len(frames) + 1)
+                worker = self.window.worker
+                self.assertTrue(worker.wait(15000), 'video worker did not finish')
+                QApplication.processEvents()
+                latest = worker.take_latest_frame()
+                self.assertEqual(counted_capture.read.call_count, len(frames) + 1)
 
             output = Path(self.window.output_path.text())
             self.assertIsNotNone(latest)
@@ -696,7 +811,9 @@ class UiWorkflowTests(unittest.TestCase):
             ), patch('app.QMessageBox.critical'):
                 self.window._start_video(str(source))
                 worker = self.window.worker
-                latest = self.wait_for_worker(worker)
+                self.assertTrue(worker.wait(15000), 'video worker did not finish')
+                QApplication.processEvents()
+                latest = worker.take_latest_frame()
             self.assertEqual(counted_capture.read.call_count, len(frames) + 1)
 
             output = Path(self.window.output_path.text())

@@ -1,4 +1,3 @@
-import mkl_compat  # noqa: F401  (must precede numpy import)
 import unittest
 import os
 from unittest.mock import Mock, patch
@@ -8,11 +7,19 @@ import cv2
 from app import CaptureWorker, EventScreenshotCapture, is_valid_rtsp_url
 
 
+# app.py installs this low-latency default at import time with setdefault().
+EXPECTED_DEFAULT_CAPTURE_OPTIONS = (
+    'rtsp_transport=tcp;fflags=nobuffer+discardcorrupt+fastseek;'
+    'flags=low_delay;max_delay=500000;probesize=32768;analyzeduration=0;'
+    'buffer_size=65536;threads=0'
+)
+
+
 class RtspUrlTests(unittest.TestCase):
     def test_defaults_to_tcp_transport(self):
         self.assertEqual(
             os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS'),
-            'rtsp_transport;tcp',
+            EXPECTED_DEFAULT_CAPTURE_OPTIONS,
         )
 
     def test_accepts_rtsp_and_rtsps_urls_with_hosts(self):

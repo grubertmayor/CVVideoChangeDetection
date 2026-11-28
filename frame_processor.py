@@ -882,6 +882,11 @@ class GSOCFrameProcessor:
         self._reset_model()
 
     def _reset_model(self):
+        # OpenCV 4.13 and 5.1 both expose these positional parameters in the
+        # order documented below; keyword names differ from settings keys.
+        # mc, nSamples, replaceRate, propagationRate, hitsThreshold, alpha,
+        # beta, blinkingSupressionDecay, blinkingSupressionMultiplier,
+        # noiseRemovalThresholdFacBG, noiseRemovalThresholdFacFG.
         self._model = cv2.bgsegm.createBackgroundSubtractorGSOC(
             self.settings['gsoc_motion_compensation'],
             self.settings['gsoc_samples'],

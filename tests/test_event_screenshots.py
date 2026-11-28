@@ -1,4 +1,3 @@
-import mkl_compat  # noqa: F401  (must precede numpy import)
 import tempfile
 import unittest
 from pathlib import Path
