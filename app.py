@@ -114,6 +114,7 @@ DEFAULT_SETTINGS = {
     'background_adaptation': 100,
     'processing_max_dimension': FAST_PROCESSING_MAX_DIMENSION,
     'rtsp_transport': 'tcp',
+    'rtsp_open_timeout_s': 5.0,
     'corruption_laplacian_threshold': 0.0,
     'corruption_gradient_std_threshold': 0.0,
     'wind_stabilization': False,
@@ -148,6 +149,34 @@ def is_valid_rtsp_url(value):
     except ValueError:
         return False
     return parsed.scheme.lower() in ('rtsp', 'rtsps') and bool(parsed.hostname)
+
+
+def mask_rtsp_url(value):
+    """Hide credentials before an RTSP URL is shown or logged."""
+    text = str(value)
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return text
+    if parsed.username is None or '@' not in parsed.netloc:
+        return text
+    credentials = parsed.netloc.rsplit('@', 1)[0]
+    masked = '***:***' if ':' in credentials else '***'
+    return text.replace(credentials + '@', masked + '@', 1)
+
+
+def _clamp_rtsp_open_timeout(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 5.0
+    return min(30.0, max(1.0, seconds))
+
+
+def _rtsp_open_timeout_ms(settings):
+    return int(round(_clamp_rtsp_open_timeout(
+        settings.get('rtsp_open_timeout_s', 5.0)
+    ) * 1000.0))
 
 
 def create_session_directory(root=None):
@@ -451,6 +480,7 @@ class CaptureWorker(QThread):
         algorithm='cvvideochange',
         rtsp_transport='tcp',
         ignore_regions=None,
+        rtsp_transport_cache=None,
     ):
         super().__init__()
         self.source_type = source_type
@@ -460,6 +490,11 @@ class CaptureWorker(QThread):
         self.output_fps = output_fps
         self.screenshot_writer = screenshot_writer
         self.rtsp_transport = rtsp_transport
+        self.rtsp_transport_cache = (
+            rtsp_transport_cache if rtsp_transport_cache is not None else {}
+        )
+        self._active_rtsp_transport = None
+        self._rtsp_seen_urls = set()
         self.ignore_regions = ignore_regions if ignore_regions is not None else []
         self._previous_gray = None
         self._screenshot_capture = (
@@ -665,9 +700,9 @@ class CaptureWorker(QThread):
                 else:
                     self.statusChanged.emit('Stopped')
 
-    def _open_rtsp_capture(self):
-        transport = getattr(self, 'rtsp_transport', 'tcp') or 'tcp'
-        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = (
+    @staticmethod
+    def _rtsp_capture_options(transport):
+        return (
             'rtsp_transport={};'
             'fflags=nobuffer+discardcorrupt+fastseek+flush_packets+skip_initial_bytes;'
             'flags=low_delay;'
@@ -682,25 +717,82 @@ class CaptureWorker(QThread):
             'rtp_reorder_queue_size=0;'
             'skip_initial_bytes=1024'
         ).format(transport)
+
+    def _rtsp_transport_order(self):
+        cached = self.rtsp_transport_cache.get(self.source)
+        preferred = (cached or getattr(self, 'rtsp_transport', 'tcp') or 'tcp').lower()
+        if preferred not in ('tcp', 'udp'):
+            preferred = 'tcp'
+        alternate = 'udp' if preferred == 'tcp' else 'tcp'
+        return (preferred, alternate)
+
+    def _open_rtsp_once(self, transport, timeout_ms):
+        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = self._rtsp_capture_options(
+            transport
+        )
         parameters = []
         if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
-            parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 15000))
+            parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_ms))
         if hasattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC'):
             parameters.extend((cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000))
-        last_error = None
+        capture = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
+        if capture is not None and capture.isOpened():
+            if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
+                capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            return capture
+        if capture is not None:
+            capture.release()
+        return None
+
+    def _open_rtsp_capture(self):
+        first_sweep = self.source not in self._rtsp_seen_urls
+        self._rtsp_seen_urls.add(self.source)
+        timeout_ms = (
+            _rtsp_open_timeout_ms(self._settings_snapshot())
+            if first_sweep
+            else 15000
+        )
         while not self._stop_event.is_set():
-            try:
-                cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
-                if cap.isOpened():
-                    if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
-                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                    return cap
-                cap.release()
-            except cv2.error as exc:
-                last_error = exc
-            self.statusChanged.emit('RTSP stream lost · retrying in 1s')
+            transports = self._rtsp_transport_order()
+            for index, transport in enumerate(transports):
+                if self._stop_event.is_set():
+                    break
+                try:
+                    capture = self._open_rtsp_once(transport, timeout_ms)
+                except (cv2.error, OSError):
+                    capture = None
+                if capture is not None:
+                    self._active_rtsp_transport = transport
+                    self.rtsp_transport_cache[self.source] = transport
+                    self.statusChanged.emit(
+                        'RTSP connected via {} · {}'.format(
+                            transport.upper(), mask_rtsp_url(self.source)
+                        )
+                    )
+                    return capture
+                next_transport = (
+                    transports[index + 1] if index + 1 < len(transports) else None
+                )
+                if next_transport is not None:
+                    self.statusChanged.emit(
+                        'RTSP {} failed · trying {}'.format(
+                            transport.upper(), next_transport.upper()
+                        )
+                    )
+                else:
+                    self.statusChanged.emit('RTSP stream lost · retrying in 1s')
+            if self._stop_event.is_set():
+                break
             time.sleep(1.0)
-        raise RuntimeError('RTSP capture stopped by user.')
+        raise RuntimeError(
+            'Could not open RTSP stream {} with {}. Check the URL, camera '
+            'credentials, network reachability, and RTSP transport support.'.format(
+                mask_rtsp_url(self.source),
+                ' or '.join(
+                    transport.upper() for transport in self._rtsp_transport_order()
+                ),
+            )
+        )
 
     def _create_processor(self, settings):
         if self.algorithm == 'mog2':
@@ -878,7 +970,11 @@ class CaptureWorker(QThread):
             raise RuntimeError('Could not open webcam {}.'.format(self.source))
 
         processor = self._create_processor(self._settings_snapshot())
-        self.statusChanged.emit('Live preview')
+        self.statusChanged.emit(
+            'Live preview · RTSP via {}'.format(self._active_rtsp_transport.upper())
+            if is_rtsp and self._active_rtsp_transport
+            else 'Live preview'
+        )
         frame_index = 0
         last_frame_time = time.perf_counter()
         smoothed_fps = 0.0
@@ -982,7 +1078,13 @@ class CaptureWorker(QThread):
 
                 if signal_lost:
                     self.statusChanged.emit(
-                        'RTSP stream restored' if is_rtsp else 'Camera signal restored'
+                        'RTSP stream restored via {}'.format(
+                            self._active_rtsp_transport.upper()
+                        )
+                        if is_rtsp and self._active_rtsp_transport
+                        else 'RTSP stream restored'
+                        if is_rtsp
+                        else 'Camera signal restored'
                     )
                     signal_lost = False
 
@@ -1602,6 +1704,7 @@ class MainWindow(QMainWindow):
         )
         self.settings_store = QSettings('CVVideoChangeDetection', 'Frameguard')
         self.settings_values = self._load_settings()
+        self.rtsp_transport_cache = {}
         self.worker = None
         self.worker_source_type = None
         self.last_frame_sequence = 0
@@ -1822,6 +1925,9 @@ class MainWindow(QMainWindow):
             settings['tracker_max_age'] = settings['ocsort_max_age']
         settings['background_frames'] = max(1, settings['background_frames'])
         settings['signal_frames'] = max(1, settings['signal_frames'])
+        settings['rtsp_open_timeout_s'] = _clamp_rtsp_open_timeout(
+            settings.get('rtsp_open_timeout_s', 5.0)
+        )
         if settings['processing_max_dimension'] not in (0, 320, 640):
             settings['processing_max_dimension'] = FAST_PROCESSING_MAX_DIMENSION
         settings['artifact_sensitivity'] = min(100, max(0, settings['artifact_sensitivity']))
@@ -1907,6 +2013,9 @@ class MainWindow(QMainWindow):
     def _sanitize_settings(self, settings):
         settings['background_frames'] = max(1, settings['background_frames'])
         settings['signal_frames'] = max(1, settings['signal_frames'])
+        settings['rtsp_open_timeout_s'] = _clamp_rtsp_open_timeout(
+            settings.get('rtsp_open_timeout_s', 5.0)
+        )
         if settings['processing_max_dimension'] not in (0, 320, 640):
             settings['processing_max_dimension'] = FAST_PROCESSING_MAX_DIMENSION
         settings['artifact_sensitivity'] = min(100, max(0, settings['artifact_sensitivity']))
@@ -3806,6 +3915,7 @@ class MainWindow(QMainWindow):
             self.selected_algorithm,
             rtsp_transport,
             self.canvas.ignore_regions,
+            self.rtsp_transport_cache,
         )
         self.worker = worker
         worker.statusChanged.connect(
