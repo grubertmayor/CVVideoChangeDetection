@@ -135,6 +135,10 @@ class SimpleTracker:
     def _distance(first, second):
         return ((first[0] - second[0]) ** 2 + (first[1] - second[1]) ** 2) ** 0.5
 
+    @staticmethod
+    def _area(box):
+        return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
     def _iou(self, box1, box2):
         x1 = max(box1[0], box2[0])
         y1 = max(box1[1], box2[1])
@@ -228,9 +232,11 @@ class SimpleTracker:
             predicted[2] - predicted[0], predicted[3] - predicted[1],
             box[2] - box[0], box[3] - box[1],
         )
-        # A fast object can move more than one box width between frames, so a
-        # centre-distance gate supplements IoU/IoMin matching.
-        gate = max(2.5 * size, 8.0)
+        # A fast object can move more than one box width between frames. Scale
+        # the centre gate by the frame-number delta so skipped frames never
+        # cause an existing track to be replaced by a new identity.
+        elapsed = max(1, frame_idx - self._last_valid_position(track)[1])
+        gate = max(2.5 * size, 8.0) * min(elapsed, 30)
         if center_distance > gate:
             return None
         iou = self._iou(predicted, box)
@@ -256,7 +262,16 @@ class SimpleTracker:
             self._center(positions[0]),
         )
         diagonal = (self.frame_width ** 2 + self.frame_height ** 2) ** 0.5
-        percentage = displacement / diagonal * 100.0 if diagonal > 0 else 0.0
+        center_percentage = displacement / diagonal * 100.0 if diagonal > 0 else 0.0
+        first_area = self._area(positions[0])
+        last_area = self._area(positions[-1])
+        size_percentage = (
+            abs(last_area - first_area) / first_area * 100.0
+            if first_area > 0 else 0.0
+        )
+        # An object approaching the camera can keep its centre almost fixed
+        # while its bbox grows, so relative size change is part of the score.
+        percentage = max(center_percentage, size_percentage)
         threshold = self.displacement_pct
         if self._touches_edge(track['box']):
             threshold /= 2.0

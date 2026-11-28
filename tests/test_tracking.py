@@ -211,6 +211,64 @@ class TrackingRegressionTests(unittest.TestCase):
 
         tracker.update.assert_called_once_with([], 12)
 
+    def test_crossing_objects_keep_distinct_ids(self):
+        tracker = SimpleTracker()
+        tracker.set_frame_size(640, 480)
+        tracker.configure(0.3, 0.2, 3, 5, 10.0)
+        ids_by_frame = []
+
+        for frame_idx in range(1, 9):
+            left_to_right = (
+                100 + 20 * (frame_idx - 1),
+                100 + 4 * (frame_idx - 1),
+                120 + 20 * (frame_idx - 1),
+                120 + 4 * (frame_idx - 1),
+            )
+            right_to_left = (
+                320 - 20 * (frame_idx - 1),
+                140 - 4 * (frame_idx - 1),
+                340 - 20 * (frame_idx - 1),
+                160 - 4 * (frame_idx - 1),
+            )
+            tracker.update([left_to_right, right_to_left], frame_idx)
+            ids_by_frame.append(tuple(track['id'] for track in tracker.tracks))
+
+        first_id, second_id = ids_by_frame[0]
+        self.assertEqual(len(set(ids_by_frame[0])), 2)
+        for frame_ids in ids_by_frame[1:]:
+            self.assertEqual(frame_ids, (first_id, second_id))
+
+    def test_approaching_object_is_confirmed_by_size_growth(self):
+        tracker = SimpleTracker()
+        tracker.set_frame_size(640, 480)
+        tracker.configure(0.3, 0.2, 3, 5, 10.0)
+        sizes = (20, 26, 34, 44)
+        first_confirmation = None
+
+        for frame_idx, size in enumerate(sizes, start=1):
+            half = size / 2.0
+            box = (150 - half, 150 - half, 150 + half, 150 + half)
+            if tracker.update([box], frame_idx):
+                first_confirmation = frame_idx
+                break
+
+        self.assertIsNotNone(first_confirmation, 'approaching box was never confirmed')
+        self.assertLessEqual(first_confirmation, 4)
+        self.assertGreaterEqual(sizes[-1] ** 2 / sizes[0] ** 2, 2.0)
+
+    def test_frame_index_gaps_do_not_age_or_break_track(self):
+        tracker = SimpleTracker()
+        tracker.set_frame_size(640, 480)
+        tracker.configure(0.3, 0.2, 3, 5, 10.0)
+
+        tracker.update([(100, 100, 120, 120)], 1)
+        tracker.update([(280, 100, 300, 120)], 10)
+
+        self.assertEqual(len(tracker.tracks), 1)
+        self.assertEqual(tracker.tracks[0]['id'], 1)
+        self.assertEqual(tracker.tracks[0]['last_frame'], 10)
+        self.assertEqual(tracker.tracks[0]['missed'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()
