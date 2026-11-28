@@ -12,7 +12,6 @@ from frame_processor import (
     GSOCFrameProcessor,
     MOG2FrameProcessor,
 )
-from library.Image import Image
 
 
 def settings():
@@ -46,18 +45,12 @@ class FrameProcessorTests(unittest.TestCase):
         processor = FrameProcessor(settings())
         background = np.full((48, 64), 100, dtype=np.uint8)
         processor.set_background([background])
-        processor.change_detection_pipe = Mock(return_value=Image(background))
-        processor.bg_pipe = Mock()
-        processor.blob_pipe = Mock()
-        processor.mask_pipe = Mock(side_effect=lambda image: image)
 
         frame = np.zeros((48, 64, 3), dtype=np.uint8)
         result = processor.process_frame(frame, use_artifact_filter=True)
 
         self.assertTrue(result['artifact_suspicious'])
-        processor.change_detection_pipe.assert_called_once()
-        processor.blob_pipe.assert_called_once()
-        processor.bg_pipe.assert_not_called()
+        np.testing.assert_array_equal(processor.background, background)
         self.assertEqual(result['frame'].shape, frame.shape)
 
     def test_artifact_alert_waits_for_stable_frame_count(self):
@@ -93,7 +86,6 @@ class FrameProcessorTests(unittest.TestCase):
             large_region,
             large_region,
         ]
-        processor.mask_pipe = Mock(side_effect=lambda image: image)
         frame = np.full((48, 64, 3), 50, dtype=np.uint8)
 
         ignored = processor.process_frame(frame)
@@ -264,7 +256,6 @@ class FrameProcessorTests(unittest.TestCase):
             large_region,
             large_region,
         ]
-        processor.mask_pipe = Mock(side_effect=lambda image: image)
         frame = np.full((48, 64, 3), 50, dtype=np.uint8)
 
         ignored = processor.process_frame(frame)

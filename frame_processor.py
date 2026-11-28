@@ -6,14 +6,12 @@ import mkl_compat  # noqa: F401  (must precede numpy import)
 import logging
 import time
 from collections import deque
-from pathlib import Path
 
 import cv2
 import numpy as np
 
+from library.Blob import Blob
 from library.DynamicData import DynamicData
-from library.Image import Image
-from library.FilePipeline import FilePipeline
 from library.utils import StageTimer, filter_blobs, _get_morph_kernels
 from ocsort import ASSO_FUNCS, OCSort
 
@@ -30,6 +28,53 @@ def _box_iou(first, second):
     second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
     union = first_area + second_area - intersection
     return intersection / union if union > 0 else 0.0
+
+
+def draw_boxes(frame, boxes, color=(100, 255, 100), thickness=1):
+    """Draw confirmed boxes on a frame using OpenCV only."""
+    for box in boxes:
+        x1, y1, x2, y2 = box[:4]
+        cv2.rectangle(
+            frame,
+            (int(x1), int(y1)),
+            (int(x2), int(y2)),
+            color,
+            thickness,
+        )
+    return frame
+
+
+def extract_blobs(mask, min_distance=8, min_area=None):
+    """Extract and merge blobs from a raw single-channel OpenCV mask."""
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    blobs = []
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if area > 0 and (min_area is None or area >= min_area):
+            blobs.append(Blob([contour]))
+
+    index = 0
+    while index < len(blobs):
+        first = blobs[index]
+        other_index = index + 1
+        while other_index < len(blobs):
+            second = blobs[other_index]
+            should_join = (
+                min_distance == 0 and first.overlap(second)
+            ) or (
+                min_distance > 0 and first.minimalDistance(second, min_distance)
+            )
+            if should_join:
+                blobs[index] = first.join(second)
+                blobs.pop(other_index)
+                index -= 1
+                break
+            other_index += 1
+        index += 1
+
+    for index, blob in enumerate(blobs):
+        blob.id = index
+    return blobs
 
 
 DEFAULT_MOG2_SETTINGS = {
@@ -619,10 +664,6 @@ class BaseProcessor:
         self.recent_alert_boxes = []
         self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
-        self.mask_pipe = FilePipeline(
-            str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
-            {'blobs': self.blobs},
-        )
 
     @staticmethod
     def _warmup_target_from_settings(settings):
@@ -702,10 +743,11 @@ class BaseProcessor:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
         return mask
 
-    def _extract_blobs(self, mask_image, timer):
-        self.blobs[:] = mask_image.extractBlobs(
-            minDistance=8,
-            minArea=self.settings['min_area'],
+    def _extract_blobs(self, mask, timer):
+        self.blobs[:] = extract_blobs(
+            mask,
+            min_distance=8,
+            min_area=self.settings['min_area'],
         )
         timer.lap('blobs')
 
@@ -941,22 +983,6 @@ class FrameProcessor(BaseProcessor):
                 gray = cv2.GaussianBlur(gray, (blur_size, blur_size), 0)
             timer.lap('blur')
 
-            # Call change_detection_pipe if available (for testing) - use a temp mask
-            if hasattr(self, 'change_detection_pipe') and self.change_detection_pipe:
-                temp_mask = np.zeros_like(gray)
-                background_img = self.change_detection_pipe(Image(temp_mask))
-                if background_img is not None:
-                    bg_data = background_img.asByte().data
-                    if bg_data.ndim == 3 and bg_data.shape[2] == 3:
-                        self.background = cv2.cvtColor(bg_data, cv2.COLOR_BGR2GRAY)
-                    elif bg_data.ndim == 2:
-                        self.background = bg_data.copy()
-
-            # Call blob_pipe if available (for testing)
-            if hasattr(self, 'blob_pipe') and self.blob_pipe:
-                temp_mask = np.zeros_like(gray)
-                self.blob_pipe(Image(temp_mask))
-
             # Artifact filter: detect corrupted/abrupt frames
             artifact_suspicious = False
             if use_artifact_filter:
@@ -986,29 +1012,13 @@ class FrameProcessor(BaseProcessor):
             timer.lap('thresh')
             thresh = self._apply_morphology(thresh, self.settings['morph_open_size'], self.settings['morph_close_size'])
             timer.lap('morph')
-            mask_image = Image(thresh)
-
-            # Call change_detection_pipe if available (for testing)
-            if hasattr(self, 'change_detection_pipe') and self.change_detection_pipe:
-                background_img = self.change_detection_pipe(mask_image)
-                if background_img is not None:
-                    self.background = cv2.cvtColor(background_img.asByte().data, cv2.COLOR_BGR2GRAY)
-
-            # Call blob_pipe if available (for testing)
-            if hasattr(self, 'blob_pipe') and self.blob_pipe:
-                self.blob_pipe(mask_image)
-
-            self._extract_blobs(mask_image, timer)
+            self._extract_blobs(thresh, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
                 bgr_frame, frame_idx, timer
             )
 
-            # Call bg_pipe if available (for background update) - skip if artifact_suspicious
-            if not artifact_suspicious and hasattr(self, 'bg_pipe') and self.bg_pipe:
-                self.bg_pipe(gray)
-
-            output = self.mask_pipe(Image(bgr_frame)).asByte().data
+            output = draw_boxes(bgr_frame, confirmed_boxes)
             timer.lap('mask')
         else:
             self.merge_requested = False
@@ -1156,12 +1166,12 @@ class MOG2FrameProcessor(BaseProcessor):
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
-            self._extract_blobs(Image(foreground), timer)
+            self._extract_blobs(foreground, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
                 bgr_frame, frame_idx, timer
             )
-            output = self.mask_pipe(Image(bgr_frame)).asByte().data
+            output = draw_boxes(bgr_frame, confirmed_boxes)
             timer.lap('mask')
         else:
             self.merge_requested = False
@@ -1308,12 +1318,12 @@ class GSOCFrameProcessor(BaseProcessor):
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
-            self._extract_blobs(Image(foreground), timer)
+            self._extract_blobs(foreground, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
                 bgr_frame, frame_idx, timer
             )
-            output = self.mask_pipe(Image(bgr_frame)).asByte().data
+            output = draw_boxes(bgr_frame, confirmed_boxes)
             timer.lap('mask')
         else:
             self.merge_requested = False
@@ -1450,12 +1460,12 @@ class SubsenseFrameProcessor(BaseProcessor):
             if self.settings.get('subsense_morph_close_size', 7) > 0:
                 foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_CLOSE, close_kernel)
             timer.lap('morph')
-            self._extract_blobs(Image(foreground_mask), timer)
+            self._extract_blobs(foreground_mask, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
                 bgr_frame, frame_idx, timer
             )
-            output = self.mask_pipe(Image(bgr_frame)).asByte().data
+            output = draw_boxes(bgr_frame, confirmed_boxes)
             timer.lap('mask')
         else:
             self.merge_requested = False

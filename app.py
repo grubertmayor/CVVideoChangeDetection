@@ -73,6 +73,36 @@ from frame_processor import (
 FAST_PROCESSING_MAX_DIMENSION = 320
 WATCHDOG_TIMEOUT = 5.0
 REFERENCE_FRAME_INTERVAL = 25
+DEBUG_PERF = os.environ.get('FRAMEGUARD_DEBUG_PERF', '').strip().lower() in (
+    '1', 'true', 'yes', 'on'
+)
+
+
+class ScaledBlob:
+    """Lightweight box holder for drawing on the original-resolution frame."""
+
+    __slots__ = ('minX', 'minY', 'maxX', 'maxY', 'width', 'height', 'id')
+
+    def __init__(self, source, scale_x=1.0, scale_y=1.0, track_id=None):
+        self.minX = int(source.minX * scale_x)
+        self.minY = int(source.minY * scale_y)
+        self.maxX = int(source.maxX * scale_x)
+        self.maxY = int(source.maxY * scale_y)
+        self.width = self.maxX - self.minX
+        self.height = self.maxY - self.minY
+        self.id = getattr(source, 'id', 0) if track_id is None else track_id
+
+
+class BoxBlob:
+    """Adapter from a confirmed box tuple to the blob-shaped drawing API."""
+
+    __slots__ = ('minX', 'minY', 'maxX', 'maxY', 'width', 'height', 'id')
+
+    def __init__(self, box):
+        self.minX, self.minY, self.maxX, self.maxY = (int(value) for value in box[:4])
+        self.width = self.maxX - self.minX
+        self.height = self.maxY - self.minY
+        self.id = 0
 
 DEFAULT_SETTINGS = {
     'background_frames': 100,
@@ -439,6 +469,7 @@ class CaptureWorker(QThread):
         )
         self._settings_lock = threading.Lock()
         self._settings = dict(settings)
+        self._settings_version = 0
         self._frame_lock = threading.Lock()
         self._latest_frame = None
         self._reader = None
@@ -468,7 +499,39 @@ class CaptureWorker(QThread):
 
     def update_settings(self, settings):
         with self._settings_lock:
-            self._settings = dict(settings)
+            updated = dict(settings)
+            if updated == self._settings:
+                return
+            self._settings = updated
+            self._settings_version += 1
+
+    def settings_version(self):
+        """Return the monotonically increasing settings revision."""
+        with self._settings_lock:
+            return self._settings_version
+
+    def settings_revision(self):
+        """Return a matching ``(version, settings)`` pair atomically."""
+        with self._settings_lock:
+            return self._settings_version, dict(self._settings)
+
+    def _log_perf(self, frame_index, read_ms, timings, total_ms):
+        if not DEBUG_PERF:
+            return
+        print(
+            '[PERF] #{:04d} | read {:.1f} | blur {:.1f} | apply {:.1f} | morph {:.1f} | blobs {:.1f} | filter {:.1f} | track {:.1f} | mask {:.1f} | total {:.1f} ms'.format(
+                frame_index,
+                read_ms,
+                timings.get('blur', 0.0),
+                timings.get('apply', 0.0),
+                timings.get('morph', 0.0),
+                timings.get('blobs', 0.0),
+                timings.get('filter', 0.0),
+                timings.get('track', 0.0),
+                timings.get('mask', 0.0),
+                total_ms,
+            )
+        )
 
     def request(self, command):
         if command == 'stop':
@@ -779,31 +842,14 @@ class CaptureWorker(QThread):
             return blobs
         scale_x = src_width / dst_width
         scale_y = src_height / dst_height
-        scaled = []
-        for blob in blobs:
-            # Create a copy with scaled coordinates
-            class ScaledBlob:
-                def __init__(self, b, sx, sy):
-                    self.minX = int(b.minX * sx)
-                    self.minY = int(b.minY * sy)
-                    self.maxX = int(b.maxX * sx)
-                    self.maxY = int(b.maxY * sy)
-                    self.width = self.maxX - self.minX
-                    self.height = self.maxY - self.minY
-                    self.id = getattr(b, 'id', 0)
-            scaled.append(ScaledBlob(blob, scale_x, scale_y))
-        return scaled
+        return [
+            ScaledBlob(blob, scale_x, scale_y)
+            for blob in blobs
+        ]
 
     @staticmethod
     def _boxes_as_blobs(boxes):
         """Represent confirmed boxes in the shape expected by _scale_blobs."""
-        class BoxBlob:
-            def __init__(self, box):
-                self.minX, self.minY, self.maxX, self.maxY = (int(value) for value in box)
-                self.width = self.maxX - self.minX
-                self.height = self.maxY - self.minY
-                self.id = 0
-
         return [BoxBlob(box) for box in boxes]
 
     @staticmethod
@@ -843,11 +889,11 @@ class CaptureWorker(QThread):
         last_generation = 0
         last_good_frame_time = time.perf_counter()
         frames_since_good = 0
-        last_settings_hash = None
+        last_settings_version = -1
         try:
             while not self._stop_event.is_set():
                 self._drain_commands(processor)
-                settings = self._settings_snapshot()
+                settings_version, settings = self.settings_revision()
                 background_frames_changed = (
                     self.algorithm not in ('mog2', 'gsoc')
                     and settings['background_frames']
@@ -951,12 +997,12 @@ class CaptureWorker(QThread):
                 )
                 processing_frame = self._apply_ignore_mask(processing_frame, frame)
 
-                # Only update processor settings when they actually change
-                processing_settings = self._processing_settings(settings, frame, processing_frame)
-                settings_hash = hash(str(sorted(processing_settings.items())))
-                if settings_hash != last_settings_hash:
-                    processor.update_settings(processing_settings)
-                    last_settings_hash = settings_hash
+                # Only update processor settings when the settings revision changed
+                if settings_version != last_settings_version:
+                    processor.update_settings(
+                        self._processing_settings(settings, frame, processing_frame)
+                    )
+                    last_settings_version = settings_version
 
                 # Corruption check on processing resolution (after resize)
                 laplacian_threshold = settings.get(
@@ -1010,20 +1056,11 @@ class CaptureWorker(QThread):
                 )
                 _t1 = time.perf_counter()
                 if frame_index % 5 == 0 and 'timings' in result:
-                    t = result['timings']
-                    print(
-                        '[PERF] #{:04d} | read {:.1f} | blur {:.1f} | apply {:.1f} | morph {:.1f} | blobs {:.1f} | filter {:.1f} | track {:.1f} | mask {:.1f} | total {:.1f} ms'.format(
-                            frame_index,
-                            reader.last_read_ms,
-                            t.get('blur', 0.0),
-                            t.get('apply', 0.0),
-                            t.get('morph', 0.0),
-                            t.get('blobs', 0.0),
-                            t.get('filter', 0.0),
-                            t.get('track', 0.0),
-                            t.get('mask', 0.0),
-                            (_t1 - _t0) * 1000,
-                        )
+                    self._log_perf(
+                        frame_index,
+                        reader.last_read_ms,
+                        result['timings'],
+                        (_t1 - _t0) * 1000.0,
                     )
                 # Draw boxes on a reusable ORIGINAL-resolution buffer.
                 display_frame = self._display_frame_for(frame)
@@ -1172,7 +1209,7 @@ class CaptureWorker(QThread):
         frame_index = 0
         last_frame_time = time.perf_counter()
         smoothed_fps = 0.0
-        last_settings_hash = None
+        last_settings_version = -1
         while not self._stop_event.is_set():
             self._drain_commands(processor)
             while self._paused and not self._stop_event.is_set():
@@ -1188,7 +1225,7 @@ class CaptureWorker(QThread):
             if not ret:
                 break
             self._validate_frame(frame)
-            settings = self._settings_snapshot()
+            settings_version, settings = self.settings_revision()
 
             # Process a reusable buffer and keep the source frame intact.
             processing_frame = self._processing_frame_for(
@@ -1199,31 +1236,22 @@ class CaptureWorker(QThread):
             )
             processing_frame = self._apply_ignore_mask(processing_frame, frame)
 
-            # Only update processor settings when they actually change
-            processing_settings = self._processing_settings(settings, frame, processing_frame)
-            settings_hash = hash(str(sorted(processing_settings.items())))
-            if settings_hash != last_settings_hash:
-                processor.update_settings(processing_settings)
-                last_settings_hash = settings_hash
+            # Only update processor settings when the settings revision changed
+            if settings_version != last_settings_version:
+                processor.update_settings(
+                    self._processing_settings(settings, frame, processing_frame)
+                )
+                last_settings_version = settings_version
 
             _t0 = time.perf_counter()
             result = processor.process_frame(processing_frame, frame_idx=frame_index)
             _t1 = time.perf_counter()
             if frame_index % 5 == 0 and 'timings' in result:
-                t = result['timings']
-                print(
-                    '[PERF] #{:04d} | read {:.1f} | blur {:.1f} | apply {:.1f} | morph {:.1f} | blobs {:.1f} | filter {:.1f} | track {:.1f} | mask {:.1f} | total {:.1f} ms'.format(
-                        frame_index,
-                        read_ms,
-                        t.get('blur', 0.0),
-                        t.get('apply', 0.0),
-                        t.get('morph', 0.0),
-                        t.get('blobs', 0.0),
-                        t.get('filter', 0.0),
-                        t.get('track', 0.0),
-                        t.get('mask', 0.0),
-                        (_t1 - _t0) * 1000,
-                    )
+                self._log_perf(
+                    frame_index,
+                    read_ms,
+                    result['timings'],
+                    (_t1 - _t0) * 1000.0,
                 )
             # Draw boxes on a reusable ORIGINAL-resolution buffer.
             display_frame = self._display_frame_for(frame)

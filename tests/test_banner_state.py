@@ -11,7 +11,6 @@ from frame_processor import (
     OCSortTracker,
     SimpleTracker,
 )
-from library.Image import Image
 
 
 MAX_AGE = 6
@@ -55,7 +54,6 @@ class BannerStateTests(unittest.TestCase):
         model = Mock()
         model.apply.side_effect = masks
         processor._model = model
-        processor.mask_pipe = Mock(side_effect=lambda image: image)
         return processor
 
     def _run(self, tracker_type, masks):
@@ -140,9 +138,6 @@ class BannerStateTests(unittest.TestCase):
         processor = FrameProcessor(settings)
         background = np.full((48, 64), 100, dtype=np.uint8)
         processor.set_background([background])
-        processor.change_detection_pipe = Mock(return_value=Image(background))
-        processor.bg_pipe = Mock()
-        processor.mask_pipe = Mock(side_effect=lambda image: image)
         processor.blobs.append(Mock(minX=4, minY=8, maxX=16, maxY=20))
         processor._update_tracking(
             np.full((48, 64, 3), 50, dtype=np.uint8), 1, Mock()
