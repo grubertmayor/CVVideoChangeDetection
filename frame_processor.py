@@ -4,8 +4,12 @@ Frame processing algorithms for change detection.
 
 import mkl_compat  # noqa: F401  (must precede numpy import)
 import logging
+import os
+import tempfile
+import threading
 import time
 from collections import deque
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -148,6 +152,86 @@ DEFAULT_OCSORT_SETTINGS = {
     'ocsort_inertia': 0.2,
     'ocsort_use_byte': False,
 }
+
+_SUBSENSE_CONFIG_LOCK = threading.Lock()
+
+
+def _subsense_app_data_directory():
+    for name in ('FRAMEGUARD_APP_DATA_DIR', 'LOCALAPPDATA', 'APPDATA', 'XDG_DATA_HOME'):
+        value = os.environ.get(name)
+        if value:
+            directory = Path(value)
+            if name == 'FRAMEGUARD_APP_DATA_DIR':
+                return directory
+            return directory / 'CVVideoChangeDetection'
+    return Path.home() / '.cvvideochangedetection'
+
+
+def _writable_subsense_directory(directory):
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / '.frameguard-write-test'
+        probe.write_text('', encoding='utf-8')
+        probe.unlink()
+        return directory
+    except OSError:
+        fallback = Path(tempfile.gettempdir()) / 'CVVideoChangeDetection'
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def _write_subsense_config(settings):
+    """Write the XML that pybgs SuBSENSE reads when its model is constructed."""
+    directory = _writable_subsense_directory(_subsense_app_data_directory())
+    config_directory = directory / 'config'
+    config_directory.mkdir(parents=True, exist_ok=True)
+    config_path = config_directory / 'SuBSENSE.xml'
+    values = (
+        ('fRelLBSPThreshold', repr(float(settings.get(
+            'subsense_rel_lbsp_threshold', DEFAULT_SUBSense_SETTINGS[
+                'subsense_rel_lbsp_threshold'
+            ]
+        )))),
+        ('nDescDistThresholdOffset', int(settings.get(
+            'subsense_desc_dist_threshold_offset',
+            DEFAULT_SUBSense_SETTINGS['subsense_desc_dist_threshold_offset'],
+        ))),
+        ('nMinColorDistThreshold', int(settings.get(
+            'subsense_min_color_dist_threshold',
+            DEFAULT_SUBSense_SETTINGS['subsense_min_color_dist_threshold'],
+        ))),
+        ('nBGSamples', int(settings.get(
+            'subsense_bg_samples',
+            DEFAULT_SUBSense_SETTINGS['subsense_bg_samples'],
+        ))),
+        ('nRequiredBGSamples', int(settings.get(
+            'subsense_required_bg_samples',
+            DEFAULT_SUBSense_SETTINGS['subsense_required_bg_samples'],
+        ))),
+        ('nSamplesForMovingAvgs', int(settings.get(
+            'subsense_samples_for_moving_avgs',
+            DEFAULT_SUBSense_SETTINGS['subsense_samples_for_moving_avgs'],
+        ))),
+        ('showOutput', 0),
+    )
+    lines = ['<?xml version="1.0"?>', '<opencv_storage>']
+    lines.extend('<{}>{}</{}>'.format(name, value, name) for name, value in values)
+    lines.append('</opencv_storage>')
+    config_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return directory
+
+
+def create_subsense_model(settings):
+    """Create pybgs.SuBSENSE from a writable cwd without leaking that chdir."""
+    directory = _write_subsense_config(settings)
+    import pybgs
+    with _SUBSENSE_CONFIG_LOCK:
+        previous_directory = os.getcwd()
+        try:
+            os.chdir(str(directory))
+            return pybgs.SuBSENSE()
+        finally:
+            os.chdir(previous_directory)
 
 
 class SimpleTracker:
@@ -1362,8 +1446,7 @@ class SubsenseFrameProcessor(BaseProcessor):
 
     def _reset_model(self):
         try:
-            import pybgs
-            self._model = pybgs.SuBSENSE()
+            self._model = create_subsense_model(self.settings)
         except ImportError:
             raise RuntimeError(
                 'SuBSENSE requires pybgs. Install with: pixi run -e default python -c "import pybgs" '
@@ -1374,9 +1457,9 @@ class SubsenseFrameProcessor(BaseProcessor):
     def update_settings(self, settings):
         previous = self.settings
         super().update_settings(settings)
-        # Note: pybgs SuBSENSE doesn't expose parameters at runtime, so we can't update them live.
-        # If any SuBSENSE-specific settings changed, we'd need to reset the model (not supported by pybgs).
-        # For now, only post-processing params are live-updatable.
+        # pybgs reads its parameters from config/SuBSENSE.xml at construction time.
+        # Numeric LBSP settings are written to that XML before each model reset;
+        # they are not live-updatable on an already-created model.
         if self._model is not None:
             for key in ('morph_open_size', 'morph_close_size', 'max_area', 'fill_ratio'):
                 if previous.get(key) != self.settings[key]:

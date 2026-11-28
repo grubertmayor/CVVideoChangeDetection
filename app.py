@@ -3224,27 +3224,33 @@ class MainWindow(QMainWindow):
             ),
             'subsense_rel_lbsp_threshold': (
                 'Relative similarity threshold for LBSP descriptor matching. '
-                'Lower values are stricter; 0.333 is the default.'
+                'Lower values are stricter; 0.333 is the default. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_desc_dist_threshold_offset': (
                 'Offset added to descriptor distance threshold for self-balancing. '
-                'Higher values make the detector more tolerant to descriptor variations.'
+                'Higher values make the detector more tolerant to descriptor variations. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_min_color_dist_threshold': (
                 'Minimum color distance for pixel similarity (initial R value). '
-                'Pixels with smaller color differences are considered similar.'
+                'Pixels with smaller color differences are considered similar. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_bg_samples': (
                 'Number of background samples per pixel (N). More samples can model '
-                'complex backgrounds but use more memory.'
+                'complex backgrounds but use more memory. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_required_bg_samples': (
                 'Number of matching samples required to classify a pixel as background '
-                '(#_min). Lower values make the detector more sensitive.'
+                '(#_min). Lower values make the detector more sensitive. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_samples_for_moving_avgs': (
                 'Number of samples used to compute learning rate moving averages. '
-                'Affects how quickly the model adapts.'
+                'Affects how quickly the model adapts. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_morph_open_size': (
                 'Elliptical MORPH_OPEN kernel size for SuBSENSE. '
