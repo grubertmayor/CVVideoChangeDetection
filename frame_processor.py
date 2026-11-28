@@ -482,6 +482,9 @@ class BaseProcessor:
         self.alert_confirmation_frames = settings['signal_frames']
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
+        self.warmup_target = self._warmup_target_from_settings(settings)
+        self.warmup_count = 0
+        self.warmup_active = False
         self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
         self.mask_pipe = FilePipeline(
@@ -489,15 +492,54 @@ class BaseProcessor:
             {'blobs': self.blobs},
         )
 
+    @staticmethod
+    def _warmup_target_from_settings(settings):
+        for key in ('warmup_frames', 'gsoc_warmup_frames', 'background_frames'):
+            if key in settings:
+                return max(0, int(settings[key]))
+        return 0
+
     def update_settings(self, settings):
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
+        if not self.detection_enabled and not self.warmup_active:
+            self.warmup_target = self._warmup_target_from_settings(settings)
         self.tracker = ensure_tracker(self.tracker, self.settings)
         self.tracker.update_settings(self.settings)
 
+    def start_warmup(self, frames=None):
+        """Feed the model without producing tracks or alerts for ``frames`` frames."""
+        if frames is not None:
+            self.warmup_target = max(0, int(frames))
+        self.warmup_count = 0
+        self.warmup_active = self.warmup_target > 0
+        self.calibration_active = self.warmup_active
+        self.calibration_count = 0
+        self.calibration_target = self.warmup_target
+        self.tracker.reset()
+        self.reset_alerts()
+
+    def restart_warmup(self):
+        """Restart warm-up only when detection is currently active."""
+        if self.detection_enabled:
+            self.start_warmup()
+
+    def _consume_warmup_frame(self):
+        if not self.warmup_active:
+            return False
+        self.warmup_count += 1
+        self.calibration_count = self.warmup_count
+        if self.warmup_count >= self.warmup_target:
+            self.warmup_active = False
+            self.calibration_active = False
+            self.reset_alerts()
+        return True
+
     def cancel_calibration(self):
         self.calibration_active = False
+        self.warmup_active = False
         self.calibration_count = 0
+        self.warmup_count = 0
         self.reset_alerts()
 
     def reset_alerts(self):
@@ -601,16 +643,12 @@ class FrameProcessor(BaseProcessor):
         self.artifact_detection_frames = 0
 
     def start_calibration(self, frames=None):
-        if frames is not None:
-            self.calibration_target = frames
-        self.calibration_active = True
-        self.calibration_count = 0
+        self.start_warmup(frames)
         self.calibration_sum = None
         self.calibration_samples = []
         self.background = None
         self.background_ready = False
         self.detection_enabled = False
-        self.reset_alerts()
 
     def start_detection(self):
         self.calibration_active = False
@@ -633,6 +671,7 @@ class FrameProcessor(BaseProcessor):
             self.background = backgrounds[0].copy()
             self.background_ready = True
             self.calibration_active = False
+            self.warmup_active = False
             self.calibration_count = 0
             self.detection_enabled = True
             self.reset_alerts()
@@ -702,6 +741,7 @@ class FrameProcessor(BaseProcessor):
                 self.background = (self.calibration_sum / self.calibration_target).astype(np.uint8)
                 self.background_ready = True
                 self.calibration_active = False
+                self.warmup_active = False
                 self.detection_enabled = True
                 self.reset_alerts()
 
@@ -839,6 +879,7 @@ class MOG2FrameProcessor(BaseProcessor):
         self._model.setComplexityReductionThreshold(self.settings['mog2_complexity_reduction'])
         self._model.setShadowValue(self.settings['mog2_shadow_value'])
         self._model.setShadowThreshold(self.settings['mog2_shadow_threshold'])
+        self.restart_warmup()
 
     def update_settings(self, settings):
         previous = self.settings
@@ -866,10 +907,10 @@ class MOG2FrameProcessor(BaseProcessor):
                 self._reset_model()
 
     def start_detection(self):
-        self._reset_model()
         self.calibration_active = False
         self.detection_enabled = True
         self.background_ready = True
+        self._reset_model()
         self.reset_alerts()
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
@@ -909,6 +950,17 @@ class MOG2FrameProcessor(BaseProcessor):
                     'timings': {},
                 }
             timer.lap('apply')
+            if self._consume_warmup_frame():
+                return self._build_result(
+                    bgr_frame,
+                    False,
+                    False,
+                    False,
+                    self.calibration_active,
+                    self.calibration_count,
+                    self.calibration_target,
+                    timings=timer.timings,
+                )
             if self.settings['mog2_detect_shadows']:
                 _, foreground = cv2.threshold(foreground, 200, 255, cv2.THRESH_BINARY)
             foreground = self._apply_morphology(
@@ -971,6 +1023,7 @@ class GSOCFrameProcessor(BaseProcessor):
             self.settings['gsoc_noise_removal_background'],
             self.settings['gsoc_noise_removal_foreground'],
         )
+        self.restart_warmup()
 
     def update_settings(self, settings):
         previous = self.settings
@@ -1000,11 +1053,9 @@ class GSOCFrameProcessor(BaseProcessor):
                 self._reset_model()
 
     def start_detection(self):
-        self._reset_model()
-        self.calibration_active = True
-        self.calibration_count = 0
         self.detection_enabled = True
         self.background_ready = True
+        self._reset_model()
         self.reset_alerts()
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
@@ -1044,6 +1095,17 @@ class GSOCFrameProcessor(BaseProcessor):
                     'timings': {},
                 }
             timer.lap('apply')
+            if self._consume_warmup_frame():
+                return self._build_result(
+                    bgr_frame,
+                    False,
+                    False,
+                    False,
+                    self.calibration_active,
+                    self.calibration_count,
+                    self.calibration_target,
+                    timings=timer.timings,
+                )
             foreground = self._apply_morphology(
                 foreground,
                 self.settings['morph_open_size'],
@@ -1095,6 +1157,7 @@ class SubsenseFrameProcessor(BaseProcessor):
                 'SuBSENSE requires pybgs. Install with: pixi run -e default python -c "import pybgs" '
                 'or ensure pybgs is available in the Python environment.'
             )
+        self.restart_warmup()
 
     def update_settings(self, settings):
         previous = self.settings
@@ -1108,10 +1171,9 @@ class SubsenseFrameProcessor(BaseProcessor):
                     pass  # Post-processing params don't require model reset
 
     def start_detection(self):
-        self._reset_model()
-        self.calibration_active = False
         self.detection_enabled = True
         self.background_ready = True
+        self._reset_model()
         self.reset_alerts()
 
     @staticmethod
@@ -1158,6 +1220,17 @@ class SubsenseFrameProcessor(BaseProcessor):
                     'timings': {},
                 }
             timer.lap('apply')
+            if self._consume_warmup_frame():
+                return self._build_result(
+                    bgr_frame,
+                    False,
+                    False,
+                    False,
+                    self.calibration_active,
+                    self.calibration_count,
+                    self.calibration_target,
+                    timings=timer.timings,
+                )
             # pybgs returns 0/255 mask
             foreground_mask = np.where(foreground == 255, 255, 0).astype(np.uint8)
             # Adaptive morphology kernels based on resolution

@@ -221,6 +221,15 @@ class UiWorkflowTests(unittest.TestCase):
             time.sleep(0.001)
         self.fail('expected frame state was not reached')
 
+    def wait_for_status(self, text, timeout=2):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if self.window.status_chip.text() == text:
+                return
+            time.sleep(0.001)
+        self.assertEqual(self.window.status_chip.text(), text)
+
     def test_webcam_connection_uses_selected_camera_index(self):
         self.choose_source('camera')
         self.window.camera_index.setValue(2)
@@ -407,7 +416,7 @@ class UiWorkflowTests(unittest.TestCase):
             self.assertIsNotNone(latest)
             self.assertEqual(latest['info']['state'], 'DETECTION ACTIVE')
             self.assertTrue(capture.released)
-            self.assertEqual(self.window.status_chip.text(), 'STOPPED')
+            self.wait_for_status('STOPPED')
         finally:
             background_field.setValue(original_value)
 
@@ -453,7 +462,7 @@ class UiWorkflowTests(unittest.TestCase):
                 self.assertIsNotNone(latest)
                 self.assertEqual(latest['info']['state'], 'DETECTION ACTIVE')
                 self.assertTrue(capture.released)
-                self.assertEqual(self.window.status_chip.text(), 'STOPPED')
+                self.wait_for_status('STOPPED')
 
     def test_gsoc_runs_with_webcam_and_rtsp_sources(self):
         self.window.algorithm_combo.setCurrentIndex(
@@ -497,7 +506,7 @@ class UiWorkflowTests(unittest.TestCase):
                 self.assertIsNotNone(latest)
                 self.assertEqual(latest['info']['state'], 'DETECTION ACTIVE')
                 self.assertTrue(capture.released)
-                self.assertEqual(self.window.status_chip.text(), 'STOPPED')
+                self.wait_for_status('STOPPED')
 
     def test_enter_applies_new_background_count_during_live_detection(self):
         self.choose_source('camera')
@@ -529,7 +538,7 @@ class UiWorkflowTests(unittest.TestCase):
                 self.assertEqual(worker._settings_snapshot()['background_frames'], 3)
                 calibration = self.wait_for_frame(
                     worker,
-                    lambda frame: frame['info']['state'].startswith('BUILDING BACKGROUND'),
+                    lambda frame: frame['info']['state'].startswith('WARMING UP'),
                 )
                 self.assertTrue(calibration['info']['state'].endswith('/3'))
                 completed = self.wait_for_frame(

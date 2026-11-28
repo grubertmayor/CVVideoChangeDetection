@@ -194,6 +194,7 @@ class TrackingRegressionTests(unittest.TestCase):
             DEFAULT_SETTINGS,
             preprocessing_blur_size=0,
             mog2_detect_shadows=False,
+            warmup_frames=0,
         ))
         processor.start_detection()
         processor._model = Mock()

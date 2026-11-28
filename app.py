@@ -727,7 +727,7 @@ class CaptureWorker(QThread):
                             else 'Camera signal lost · retrying'
                         )
                         signal_lost = True
-                    processor.reset_alerts()
+                    processor.restart_warmup()
                     if processor.calibration_active:
                         processor.calibration_count = 0
                         processor.calibration_sum = None
@@ -776,7 +776,7 @@ class CaptureWorker(QThread):
                 ):
                     if self._screenshot_capture is not None:
                         self._screenshot_capture.finish()
-                    processor.reset_alerts()
+                    processor.restart_warmup()
                     continue
 
                 if signal_lost:
@@ -1116,7 +1116,7 @@ class CaptureWorker(QThread):
     @staticmethod
     def _frame_info(result, frame_index, total_frames, fps):
         if result['calibrating']:
-            state = 'BUILDING BACKGROUND · {}/{}'.format(
+            state = 'WARMING UP {}/{}'.format(
                 result['calibration_count'],
                 result['calibration_target'],
             )
@@ -3743,7 +3743,7 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, 'Screenshot save error', message)
 
     def _refresh_frame(self):
-        if self.worker is None:
+        if self.worker is None or not self.worker.isRunning():
             return
         latest = self.worker.take_latest_frame()
         if latest is None or latest['sequence'] == self.last_frame_sequence:
@@ -3752,7 +3752,7 @@ class MainWindow(QMainWindow):
         info = latest['info']
         self.canvas.set_frame(latest['frame'])
         self.live_status.setText(info['state'])
-        if info['state'].startswith('BUILDING BACKGROUND'):
+        if info['state'].startswith('WARMING UP'):
             self.status_chip.setText('CALIBRATING')
             self.start_detection_button.setText('Cancel calibration')
             self.start_detection_button.setEnabled(True)
