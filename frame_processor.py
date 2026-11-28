@@ -882,17 +882,17 @@ class GSOCFrameProcessor:
 
     def _reset_model(self):
         self._model = cv2.bgsegm.createBackgroundSubtractorGSOC(
-            mc=self.settings['gsoc_motion_compensation'],
-            nSamples=self.settings['gsoc_samples'],
-            replaceRate=self.settings['gsoc_replace_rate'],
-            propagationRate=self.settings['gsoc_propagation_rate'],
-            hitsThreshold=self.settings['gsoc_hits_threshold'],
-            alpha=self.settings['gsoc_alpha'],
-            beta=self.settings['gsoc_beta'],
-            blinkingSupressionDecay=self.settings['gsoc_blinking_suppression_decay'],
-            blinkingSupressionMultiplier=self.settings['gsoc_blinking_suppression_multiplier'],
-            noiseRemovalThresholdFacBG=self.settings['gsoc_noise_removal_background'],
-            noiseRemovalThresholdFacFG=self.settings['gsoc_noise_removal_foreground'],
+            self.settings['gsoc_motion_compensation'],
+            self.settings['gsoc_samples'],
+            self.settings['gsoc_replace_rate'],
+            self.settings['gsoc_propagation_rate'],
+            self.settings['gsoc_hits_threshold'],
+            self.settings['gsoc_alpha'],
+            self.settings['gsoc_beta'],
+            self.settings['gsoc_blinking_suppression_decay'],
+            self.settings['gsoc_blinking_suppression_multiplier'],
+            self.settings['gsoc_noise_removal_background'],
+            self.settings['gsoc_noise_removal_foreground'],
         )
 
     def update_settings(self, settings):
