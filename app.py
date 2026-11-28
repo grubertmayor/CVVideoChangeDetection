@@ -274,6 +274,11 @@ class LatestFrameReader:
         self._stopped = False
         self.last_read_ms = 0.0
         self._drop_stale = drop_stale
+        self._latest_captured_at = 0.0
+        self._last_processed_sequence = 0
+        self._last_display_sequence = 0
+        self._dropped_frames = 0
+        self._dropped_display_frames = 0
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
 
@@ -294,13 +299,25 @@ class LatestFrameReader:
                 except cv2.error as exc:
                     ret, frame = False, None
                     error = exc
+                captured_at = time.perf_counter() if ret else 0.0
                 self.last_read_ms = (time.perf_counter() - _t0) * 1000.0
 
                 with self._condition:
                     self._generation += 1
                     if ret:
+                        if (
+                            self._latest_frame is not None
+                            and self._frame_sequence > self._last_processed_sequence
+                        ):
+                            self._dropped_frames += 1
+                        if (
+                            self._latest_frame is not None
+                            and self._frame_sequence > self._last_display_sequence
+                        ):
+                            self._dropped_display_frames += 1
                         self._frame_sequence += 1
                         self._latest_frame = frame
+                        self._latest_captured_at = captured_at
                         self._failure_count = 0
                         self._error = None
                     else:
@@ -323,6 +340,7 @@ class LatestFrameReader:
                     timeout,
                 )
             if self._frame_sequence > last_sequence:
+                self._last_processed_sequence = self._frame_sequence
                 return (
                     True,
                     self._latest_frame,
@@ -339,6 +357,42 @@ class LatestFrameReader:
                 self._failure_count,
                 self._error,
             )
+
+    def read_latest_detailed(self, last_sequence, last_generation, timeout):
+        """Read the newest frame with its reader-thread capture timestamp."""
+        ret, frame, sequence, generation, failures, error = self.read_latest(
+            last_sequence, last_generation, timeout
+        )
+        with self._condition:
+            return {
+                'ret': ret,
+                'frame': frame,
+                'sequence': sequence,
+                'generation': generation,
+                'failure_count': failures,
+                'error': error,
+                'captured_at': self._latest_captured_at if ret else 0.0,
+                'dropped_frames': self._dropped_frames,
+                'dropped_display_frames': self._dropped_display_frames,
+            }
+
+    def read_display(self, last_sequence=0):
+        """Return the newest full-res frame for display without blocking."""
+        with self._condition:
+            if (
+                self._latest_frame is not None
+                and self._frame_sequence > last_sequence
+            ):
+                self._last_display_sequence = self._frame_sequence
+                return {
+                    'sequence': self._frame_sequence,
+                    'frame': self._latest_frame,
+                    'captured_at': self._latest_captured_at,
+                    'generation': self._generation,
+                    'dropped_frames': self._dropped_frames,
+                    'display_dropped_frames': self._dropped_display_frames,
+                }
+        return None
 
     def stop(self, timeout=5.0):
         self._stop_event.set()
@@ -387,6 +441,23 @@ class CaptureWorker(QThread):
         self._settings = dict(settings)
         self._frame_lock = threading.Lock()
         self._latest_frame = None
+        self._reader = None
+        self._last_display_sequence = 0
+        self._metrics_lock = threading.Lock()
+        self._metrics = {
+            'processing_fps': 0.0,
+            'dropped_frames': 0,
+            'alert_latency_ms': 0.0,
+            'stage_timings': {},
+            'capture_sequence': 0,
+            'captured_at': 0.0,
+        }
+        self._overlay_lock = threading.Lock()
+        self._overlay = {
+            'boxes': [],
+            'sequence': 0,
+            'captured_at': 0.0,
+        }
         self._commands = queue.Queue()
         self._stop_event = threading.Event()
         self._capture = None
@@ -406,6 +477,49 @@ class CaptureWorker(QThread):
     def take_latest_frame(self):
         with self._frame_lock:
             return self._latest_frame
+
+    def take_display_frame(self):
+        reader = self._reader
+        if reader is None:
+            return None
+        display = reader.read_display(self._last_display_sequence)
+        if display is not None:
+            self._last_display_sequence = display['sequence']
+        return display
+
+    def take_overlay(self):
+        with self._overlay_lock:
+            return dict(self._overlay)
+
+    def take_metrics(self):
+        with self._metrics_lock:
+            return dict(self._metrics)
+
+    def publish_processing_result(
+        self,
+        result,
+        capture_info,
+        processing_fps,
+        alert_latency_ms=None,
+        overlay_boxes=None,
+    ):
+        boxes = result.get('confirmed_boxes', []) if overlay_boxes is None else overlay_boxes
+        with self._overlay_lock:
+            self._overlay = {
+                'boxes': [tuple(box) for box in boxes],
+                'sequence': int(capture_info.get('sequence', 0)),
+                'captured_at': float(capture_info.get('captured_at', 0.0)),
+            }
+        with self._metrics_lock:
+            self._metrics['processing_fps'] = float(processing_fps)
+            self._metrics['stage_timings'] = dict(result.get('timings') or {})
+            self._metrics['capture_sequence'] = int(capture_info.get('sequence', 0))
+            self._metrics['captured_at'] = float(capture_info.get('captured_at', 0.0))
+            self._metrics['dropped_frames'] = int(
+                capture_info.get('dropped_frames', self._metrics['dropped_frames'])
+            )
+            if alert_latency_ms is not None:
+                self._metrics['alert_latency_ms'] = max(0.0, float(alert_latency_ms))
 
     def _settings_snapshot(self):
         with self._settings_lock:
@@ -698,6 +812,7 @@ class CaptureWorker(QThread):
         smoothed_fps = 0.0
         signal_lost = False
         reader = LatestFrameReader(self._capture)
+        self._reader = reader
         last_sequence = 0
         last_generation = 0
         last_good_frame_time = time.perf_counter()
@@ -718,14 +833,15 @@ class CaptureWorker(QThread):
                 ):
                     processor.start_calibration(settings['background_frames'])
 
-                (
-                    ret,
-                    frame,
-                    last_sequence,
-                    last_generation,
-                    failure_count,
-                    read_error,
-                ) = reader.read_latest(last_sequence, last_generation, 0.1)
+                frame_details = reader.read_latest_detailed(
+                    last_sequence, last_generation, 0.1
+                )
+                ret = frame_details['ret']
+                frame = frame_details['frame']
+                last_sequence = frame_details['sequence']
+                last_generation = frame_details['generation']
+                failure_count = frame_details['failure_count']
+                read_error = frame_details['error']
                 now = time.perf_counter()
                 if not ret:
                     frames_since_good += 1
@@ -767,6 +883,8 @@ class CaptureWorker(QThread):
                         if not self._capture.isOpened():
                             raise RuntimeError('Could not reopen video source.')
                         reader = LatestFrameReader(self._capture)
+                        self._reader = reader
+                        self._last_display_sequence = 0
                         last_sequence = 0
                         last_generation = 0
                         last_good_frame_time = time.perf_counter()
@@ -845,6 +963,7 @@ class CaptureWorker(QThread):
                             'alert_confirmed': bool(processor.active_ids),
                             'artifact_suspicious': True,
                             'active_ids': list(processor.active_ids),
+                            'metrics': self.take_metrics(),
                         }
                         self._publish_frame(output, info)
                         frame_index += 1
@@ -898,6 +1017,10 @@ class CaptureWorker(QThread):
                     proc_h,
                 )
                 display_frame = self._draw_blobs_on_frame(display_frame, scaled_blobs)
+                overlay_boxes = [
+                    (blob.minX, blob.minY, blob.maxX, blob.maxY)
+                    for blob in scaled_blobs
+                ]
                 frame_index += 1
                 if frame_index % 500 == 0:
                     gc.collect()
@@ -910,7 +1033,21 @@ class CaptureWorker(QThread):
                     else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
                 )
                 last_frame_time = now
-                info = self._frame_info(result, frame_index, None, smoothed_fps)
+                alert_latency_ms = None
+                if result.get('new_tracks') and frame_details['captured_at']:
+                    alert_latency_ms = (
+                        time.perf_counter() - frame_details['captured_at']
+                    ) * 1000.0
+                self.publish_processing_result(
+                    result,
+                    frame_details,
+                    smoothed_fps,
+                    alert_latency_ms,
+                    overlay_boxes=overlay_boxes,
+                )
+                info = self._frame_info(
+                    result, frame_index, None, smoothed_fps, self.take_metrics()
+                )
                 self._publish_frame(display_frame, info)
                 if self._screenshot_capture is not None:
                     self._screenshot_capture.update(
@@ -925,9 +1062,11 @@ class CaptureWorker(QThread):
         finally:
             if not reader.stop():
                 raise RuntimeError('Could not stop the live video reader thread.')
+            self._reader = None
 
     def _run_video(self):
         self.statusChanged.emit('Opening video')
+        self._reader = None
         self._capture = cv2.VideoCapture(str(self.source))
         if not self._capture.isOpened():
             raise RuntimeError('Could not open video file: {}'.format(self.source))
@@ -1023,6 +1162,7 @@ class CaptureWorker(QThread):
 
             _read_t0 = time.perf_counter()
             ret, frame = self._capture.read()
+            captured_at = time.perf_counter() if ret else 0.0
             read_ms = (time.perf_counter() - _read_t0) * 1000.0
             if not ret:
                 break
@@ -1081,6 +1221,10 @@ class CaptureWorker(QThread):
                 proc_h,
             )
             display_frame = self._draw_blobs_on_frame(display_frame, scaled_blobs)
+            overlay_boxes = [
+                (blob.minX, blob.minY, blob.maxX, blob.maxY)
+                for blob in scaled_blobs
+            ]
             self._writer.write(display_frame)
             frame_index += 1
             if frame_index % 500 == 0:
@@ -1094,9 +1238,30 @@ class CaptureWorker(QThread):
                 else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
             )
             last_frame_time = now
+            alert_latency_ms = None
+            if result.get('new_tracks') and captured_at:
+                alert_latency_ms = (time.perf_counter() - captured_at) * 1000.0
+            capture_info = {
+                'sequence': frame_index,
+                'captured_at': captured_at,
+                'dropped_frames': 0,
+            }
+            self.publish_processing_result(
+                result,
+                capture_info,
+                smoothed_fps,
+                alert_latency_ms,
+                overlay_boxes=overlay_boxes,
+            )
             self._publish_frame(
                 display_frame,
-                self._frame_info(result, frame_index, total_frames, smoothed_fps),
+                self._frame_info(
+                    result,
+                    frame_index,
+                    total_frames,
+                    smoothed_fps,
+                    self.take_metrics(),
+                ),
             )
             for track_id in result.get('new_tracks', []):
                 self.alertRaised.emit(
@@ -1120,7 +1285,7 @@ class CaptureWorker(QThread):
             raise ValueError('The source returned a frame with an invalid format.')
 
     @staticmethod
-    def _frame_info(result, frame_index, total_frames, fps):
+    def _frame_info(result, frame_index, total_frames, fps, metrics=None):
         if result['calibrating']:
             state = 'WARMING UP {}/{}'.format(
                 result['calibration_count'],
@@ -1130,7 +1295,7 @@ class CaptureWorker(QThread):
             state = 'DETECTION ACTIVE'
         else:
             state = 'LIVE PREVIEW'
-        return {
+        info = {
             'frame_index': frame_index,
             'total_frames': total_frames,
             'fps': fps,
@@ -1140,6 +1305,9 @@ class CaptureWorker(QThread):
             'artifact_suspicious': result['artifact_suspicious'],
             'active_ids': sorted(int(track_id) for track_id in result.get('active_ids', [])),
         }
+        if metrics is not None:
+            info['metrics'] = dict(metrics)
+        return info
 
 
 class VideoCanvas(QWidget):
@@ -1149,6 +1317,8 @@ class VideoCanvas(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._frame_reference = None
         self._image = QImage()
+        self._overlay_boxes = []
+        self._overlay_age = 0
         self.draw_mode = False
         self.ignore_regions = []
         self.show_regions = True
@@ -1209,8 +1379,10 @@ class VideoCanvas(QWidget):
         cy = offset_y + int(src_y / self._image.height() * image_size.height())
         return cx, cy
 
-    def set_frame(self, frame):
+    def set_frame(self, frame, overlay_boxes=None, overlay_age=0):
         self._frame_reference = frame
+        self._overlay_boxes = [tuple(box) for box in (overlay_boxes or [])]
+        self._overlay_age = int(overlay_age)
         self._empty_label.hide()
         height, width = frame.shape[:2]
         self._image = QImage(
@@ -1241,6 +1413,28 @@ class VideoCanvas(QWidget):
         )
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         painter.drawImage(target, self._image)
+
+        if self._overlay_boxes:
+            painter.setPen(QPen(QColor(100, 255, 100), 2))
+            for box in self._overlay_boxes:
+                if len(box) < 4:
+                    continue
+                x1, y1, x2, y2 = box[:4]
+                cx1, cy1 = self._source_to_canvas(x1, y1)
+                cx2, cy2 = self._source_to_canvas(x2, y2)
+                rect = QRect(
+                    min(cx1, cx2),
+                    min(cy1, cy2),
+                    abs(cx2 - cx1),
+                    abs(cy2 - cy1),
+                )
+                painter.drawRect(rect)
+                if self._overlay_age > 0:
+                    painter.drawText(
+                        rect.left(),
+                        max(rect.top() - 4, 0),
+                        '{}f'.format(self._overlay_age),
+                    )
 
         if self._drawing and self._draw_start and self._draw_current:
             x1, y1 = self._draw_start
@@ -1315,6 +1509,8 @@ class VideoCanvas(QWidget):
     def clear_frame(self):
         self._frame_reference = None
         self._image = QImage()
+        self._overlay_boxes = []
+        self._overlay_age = 0
         self._empty_label.show()
         self.update()
 
@@ -1374,6 +1570,10 @@ class MainWindow(QMainWindow):
         self._copy_drag_end = None
         self._copy_drag_active = False
         self._copy_selected_text = None
+        self._display_fps = 0.0
+        self._last_display_refresh = None
+        self._last_display_sequence = 0
+        self._last_info_sequence = 0
         self._build_ui()
         self._install_copy_selection_filters()
         self._enable_label_text_selection()
@@ -1844,6 +2044,16 @@ class MainWindow(QMainWindow):
         self.region_count.setText('0 regions')
         self.frame_label.setText('Frame —')
         self.fps_chip.setText('-- FPS')
+        self.display_fps_chip.setText('-- display FPS')
+        self.processing_fps_label.setText('-- process FPS')
+        self.latency_label.setText('Display — ms · Alert — ms')
+        self.dropped_frames_label.setText('dropped —')
+        self.display_latency_label.setText('Display — ms')
+        self.stage_timing_label.setText('Stages —')
+        self._display_fps = 0.0
+        self._last_display_refresh = None
+        self._last_display_sequence = 0
+        self._last_info_sequence = 0
         self.event_label.setText('Ready')
         self.status_chip.setText('READY')
         self.start_detection_button.setText('Enable detection')
@@ -1919,6 +2129,24 @@ class MainWindow(QMainWindow):
         self.fps_chip = QLabel('-- FPS')
         self.fps_chip.setObjectName('fpsChip')
         header.addWidget(self.fps_chip)
+        self.display_fps_chip = QLabel('-- display FPS')
+        self.display_fps_chip.setObjectName('metricLabel')
+        header.addWidget(self.display_fps_chip)
+        self.processing_fps_label = QLabel('-- process FPS')
+        self.processing_fps_label.setObjectName('metricLabel')
+        header.addWidget(self.processing_fps_label)
+        self.latency_label = QLabel('Display — ms · Alert — ms')
+        self.latency_label.setObjectName('metricLabel')
+        header.addWidget(self.latency_label)
+        self.dropped_frames_label = QLabel('dropped —')
+        self.dropped_frames_label.setObjectName('metricLabel')
+        header.addWidget(self.dropped_frames_label)
+        self.display_latency_label = QLabel('Display — ms')
+        self.display_latency_label.setObjectName('mutedLabel')
+        header.addWidget(self.display_latency_label)
+        self.stage_timing_label = QLabel('Stages —')
+        self.stage_timing_label.setObjectName('mutedLabel')
+        header.addWidget(self.stage_timing_label)
         root.addLayout(header)
 
         body = QHBoxLayout()
@@ -3513,6 +3741,10 @@ class MainWindow(QMainWindow):
         self.worker_source_type = source_type
         self.source_label.setText(self.current_source)
         self.last_frame_sequence = 0
+        self._last_display_sequence = 0
+        self._last_info_sequence = 0
+        self._display_fps = 0.0
+        self._last_display_refresh = None
         worker = CaptureWorker(
             source_type,
             source,
@@ -3762,15 +3994,48 @@ class MainWindow(QMainWindow):
         self.event_label.setText(message)
         QMessageBox.critical(self, 'Screenshot save error', message)
 
-    def _refresh_frame(self):
-        if self.worker is None or not self.worker.isRunning():
-            return
-        latest = self.worker.take_latest_frame()
-        if latest is None or latest['sequence'] == self.last_frame_sequence:
-            return
-        self.last_frame_sequence = latest['sequence']
-        info = latest['info']
-        self.canvas.set_frame(latest['frame'])
+    def _update_display_fps(self):
+        now = time.perf_counter()
+        if self._last_display_refresh is not None:
+            elapsed = max(now - self._last_display_refresh, 1e-6)
+            instantaneous = 1.0 / elapsed
+            self._display_fps = (
+                instantaneous
+                if self._display_fps == 0
+                else 0.9 * self._display_fps + 0.1 * instantaneous
+            )
+        self._last_display_refresh = now
+        self.display_fps_chip.setText('{:.1f} display FPS'.format(self._display_fps))
+
+    def _set_latency_labels(self, display, metrics):
+        captured_at = float(display.get('captured_at', 0.0))
+        display_ms = (
+            max(0.0, (time.perf_counter() - captured_at) * 1000.0)
+            if captured_at > 0
+            else 0.0
+        )
+        alert_ms = float(metrics.get('alert_latency_ms', 0.0))
+        self.display_latency_label.setText('Display {:.0f} ms'.format(display_ms))
+        self.latency_label.setText(
+            'Capture→display {:.0f} ms · Capture→alert {:.0f} ms'.format(
+                display_ms, alert_ms
+            )
+        )
+        self.dropped_frames_label.setText(
+            'dropped {}'.format(int(metrics.get('dropped_frames', 0)))
+        )
+        self.processing_fps_label.setText(
+            'process {:.1f} FPS'.format(float(metrics.get('processing_fps', 0.0)))
+        )
+        timings = metrics.get('stage_timings') or {}
+        self.stage_timing_label.setText(
+            'Stages ' + ', '.join(
+                '{}={:.2f}'.format(stage, value)
+                for stage, value in timings.items()
+            ) if timings else 'Stages —'
+        )
+
+    def _apply_frame_info(self, info):
         self.live_status.setText(info['state'])
         if info['state'].startswith('WARMING UP'):
             self.status_chip.setText('CALIBRATING')
@@ -3806,6 +4071,11 @@ class MainWindow(QMainWindow):
             )
         else:
             self.frame_label.setText('Frame {:,}'.format(info['frame_index']))
+        metrics = info.get('metrics')
+        if metrics is not None:
+            self._set_latency_labels(
+                {'captured_at': metrics.get('captured_at', 0.0)}, metrics
+            )
         active_ids = list(info.get('active_ids', []))
         if active_ids:
             banner_text = 'New moving object detected · {}'.format(
@@ -3826,6 +4096,37 @@ class MainWindow(QMainWindow):
             self.alert_banner.style().polish(self.alert_banner)
         if info['artifact_suspicious']:
             self.event_label.setText('Abrupt frame · background update held')
+
+    def _refresh_frame(self):
+        worker = self.worker
+        if worker is None or not worker.isRunning():
+            return
+
+        if self.worker_source_type in ('camera', 'rtsp'):
+            display = worker.take_display_frame()
+            if display is not None and display['sequence'] != self._last_display_sequence:
+                self._last_display_sequence = display['sequence']
+                overlay = worker.take_overlay()
+                age = max(
+                    0,
+                    display['sequence'] - int(overlay.get('sequence', display['sequence'])),
+                )
+                self.canvas.set_frame(
+                    display['frame'],
+                    overlay_boxes=overlay.get('boxes', []),
+                    overlay_age=age,
+                )
+                self._update_display_fps()
+                self._set_latency_labels(display, worker.take_metrics())
+
+        latest = worker.take_latest_frame()
+        if latest is None or latest['sequence'] == self.last_frame_sequence:
+            return
+        self.last_frame_sequence = latest['sequence']
+        if self.worker_source_type not in ('camera', 'rtsp'):
+            self.canvas.set_frame(latest['frame'])
+            self._update_display_fps()
+        self._apply_frame_info(latest['info'])
 
     def _apply_styles(self):
         self.setStyleSheet(
