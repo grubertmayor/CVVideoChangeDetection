@@ -450,15 +450,16 @@ def ensure_tracker(current_tracker, settings):
     return create_tracker(settings)
 
 
-class FrameProcessor:
+class BaseProcessor:
+    """Shared post-processing for all change-detection processors."""
+
     def __init__(self, settings):
         self.settings = dict(settings)
         self.blobs = []
-        self.background = None
         self.background_ready = False
         self.detection_enabled = False
         self.calibration_active = False
-        self.calibration_target = settings['background_frames']
+        self.calibration_target = 0
         self.calibration_count = 0
         self.calibration_sum = None
         self.calibration_samples = []
@@ -472,15 +473,117 @@ class FrameProcessor:
             str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
             {'blobs': self.blobs},
         )
-        self.artifact_filter = None
-        self.artifact_notification_pending = False
-        self.artifact_detection_frames = 0
 
     def update_settings(self, settings):
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
         self.tracker = ensure_tracker(self.tracker, self.settings)
         self.tracker.update_settings(self.settings)
+
+    def cancel_calibration(self):
+        self.calibration_active = False
+        self.calibration_count = 0
+        self.reset_alerts()
+
+    def reset_alerts(self):
+        self.consecutive_detection_frames = 0
+        self.alert_confirmed = False
+        self.blobs.clear()
+        self.data.nblobs = 0
+
+    @staticmethod
+    def _validate_frame(bgr_frame):
+        if (
+            not isinstance(bgr_frame, np.ndarray)
+            or bgr_frame.dtype != np.uint8
+            or bgr_frame.ndim != 3
+            or bgr_frame.shape[2] != 3
+            or bgr_frame.size == 0
+        ):
+            raise ValueError('Camera or video returned a frame with an invalid format.')
+
+    @staticmethod
+    def _apply_morphology(mask, open_size, close_size):
+        open_kernel, close_kernel = _get_morph_kernels(open_size, close_size)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
+        return mask
+
+    def _extract_blobs(self, mask_image, timer):
+        self.blobs[:] = mask_image.extractBlobs(
+            minDistance=8,
+            minArea=self.settings['min_area'],
+        )
+        timer.lap('blobs')
+
+    def _filter_blobs(self, bgr_frame, timer):
+        max_area_pct = self.settings.get('max_area', 0)
+        max_area_px = int(
+            max_area_pct / 100.0 * bgr_frame.shape[0] * bgr_frame.shape[1]
+        )
+        self.blobs[:] = filter_blobs(
+            self.blobs,
+            max_area_px,
+            self.settings.get('fill_ratio', 0.0),
+        )
+        timer.lap('filter')
+        self.data.nblobs = len(self.blobs)
+        for index, blob in enumerate(self.blobs):
+            blob.id = index
+
+    def _update_tracking(self, bgr_frame, frame_idx, timer):
+        detected = bool(self.blobs)
+        self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
+        boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
+        confirmed_tracks = self.tracker.update(boxes, frame_idx)
+        currently_confirmed = self.tracker.get_confirmed_count()
+        new_alert = False
+        if confirmed_tracks and not self.alert_confirmed:
+            self.alert_confirmed = True
+            new_alert = True
+        elif not detected:
+            self.alert_confirmed = False
+            self.tracker.reset()
+        timer.lap('track')
+        return detected, new_alert, currently_confirmed
+
+    def _build_result(
+        self,
+        output,
+        detected,
+        new_alert,
+        artifact_suspicious,
+        calibrating,
+        calibration_count,
+        calibration_target,
+        timings=None,
+    ):
+        result = {
+            'frame': output,
+            'detection_enabled': self.detection_enabled,
+            'calibrating': calibrating,
+            'calibration_count': calibration_count,
+            'calibration_target': calibration_target,
+            'nblobs': len(self.blobs),
+            'nconfirmed': self.tracker.get_confirmed_count() if self.detection_enabled else 0,
+            'alert_confirmed': self.alert_confirmed,
+            'new_alert': new_alert,
+            'artifact_suspicious': artifact_suspicious,
+            'detected': detected,
+        }
+        if timings is not None:
+            result['timings'] = timings
+        return result
+
+
+class FrameProcessor(BaseProcessor):
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.background = None
+        self.calibration_target = settings['background_frames']
+        self.artifact_filter = None
+        self.artifact_notification_pending = False
+        self.artifact_detection_frames = 0
 
     def start_calibration(self, frames=None):
         if frames is not None:
@@ -494,11 +597,6 @@ class FrameProcessor:
         self.detection_enabled = False
         self.reset_alerts()
 
-    def cancel_calibration(self):
-        self.calibration_active = False
-        self.calibration_count = 0
-        self.reset_alerts()
-
     def start_detection(self):
         self.calibration_active = False
         self.detection_enabled = True
@@ -510,10 +608,7 @@ class FrameProcessor:
             self.merge_requested = True
 
     def reset_alerts(self):
-        self.consecutive_detection_frames = 0
-        self.alert_confirmed = False
-        self.blobs.clear()
-        self.data.nblobs = 0
+        super().reset_alerts()
         self.artifact_notification_pending = False
         self.artifact_detection_frames = 0
 
@@ -569,21 +664,8 @@ class FrameProcessor:
 
         return False
 
-    def _apply_morphology(self, mask, open_size, close_size):
-        open_kernel, close_kernel = _get_morph_kernels(open_size, close_size)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
-        return mask
-
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
-        if (
-            not isinstance(bgr_frame, np.ndarray)
-            or bgr_frame.dtype != np.uint8
-            or bgr_frame.ndim != 3
-            or bgr_frame.shape[2] != 3
-            or bgr_frame.size == 0
-        ):
-            raise ValueError('Camera or video returned a frame with an invalid format.')
+        self._validate_frame(bgr_frame)
 
         output = bgr_frame
         new_alert = False
@@ -683,26 +765,9 @@ class FrameProcessor:
             if hasattr(self, 'blob_pipe') and self.blob_pipe:
                 self.blob_pipe(mask_image)
 
-            self.blobs[:] = mask_image.extractBlobs(minDistance=8, minArea=self.settings['min_area'])
-            timer.lap('blobs')
-            max_area_pct = self.settings.get('max_area', 0)
-            max_area_px = int(max_area_pct / 100.0 * bgr_frame.shape[0] * bgr_frame.shape[1])
-            self.blobs[:] = filter_blobs(self.blobs, max_area_px, self.settings.get('fill_ratio', 0.0))
-            timer.lap('filter')
-            self.data.nblobs = len(self.blobs)
-            for index, blob in enumerate(self.blobs):
-                blob.id = index
-            detected = bool(self.blobs)
-            self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
-            boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
-            confirmed = self.tracker.update(boxes, frame_idx)
-            if confirmed and not self.alert_confirmed:
-                self.alert_confirmed = True
-                new_alert = True
-            elif not detected:
-                self.alert_confirmed = False
-                self.tracker.reset()
-            timer.lap('track')
+            self._extract_blobs(mask_image, timer)
+            self._filter_blobs(bgr_frame, timer)
+            detected, new_alert, _ = self._update_tracking(bgr_frame, frame_idx, timer)
 
             # Call bg_pipe if available (for background update) - skip if artifact_suspicious
             if not artifact_suspicious and hasattr(self, 'bg_pipe') and self.bg_pipe:
@@ -718,46 +783,26 @@ class FrameProcessor:
         if not self.detection_enabled:
             output = bgr_frame
 
-        currently_confirmed = self.tracker.get_confirmed_count() if self.detection_enabled else 0
-        result = {
-            'frame': output,
-            'detection_enabled': self.detection_enabled,
-            'calibrating': self.calibration_active,
-            'calibration_count': self.calibration_count,
-            'calibration_target': self.calibration_target,
-            'nblobs': len(self.blobs),
-            'nconfirmed': currently_confirmed,
-            'alert_confirmed': self.alert_confirmed,
-            'new_alert': new_alert,
-            'artifact_suspicious': artifact_suspicious,
-            'detected': detected,
-        }
-        if self.detection_enabled and 'timer' in locals():
-            result['timings'] = timer.timings
-        return result
-
-
-class MOG2FrameProcessor:
-    def __init__(self, settings):
-        self.settings = dict(settings)
-        self.blobs = []
-        self.background_ready = False
-        self.detection_enabled = False
-        self.calibration_active = False
-        self.calibration_target = 0
-        self.calibration_count = 0
-        self.calibration_sum = None
-        self.calibration_samples = []
-        self.merge_requested = False
-        self.alert_confirmation_frames = settings['signal_frames']
-        self.consecutive_detection_frames = 0
-        self.alert_confirmed = False
-        self.tracker = create_tracker(settings)
-        self.data = DynamicData().noVisual()
-        self.mask_pipe = FilePipeline(
-            str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
-            {'blobs': self.blobs},
+        timings = (
+            timer.timings
+            if self.detection_enabled and 'timer' in locals()
+            else None
         )
+        return self._build_result(
+            output,
+            detected,
+            new_alert,
+            artifact_suspicious,
+            self.calibration_active,
+            self.calibration_count,
+            self.calibration_target,
+            timings=timings,
+        )
+
+
+class MOG2FrameProcessor(BaseProcessor):
+    def __init__(self, settings):
+        super().__init__(settings)
         self._model = None
         self._shadow_model = None
         self.update_settings(settings)
@@ -782,10 +827,7 @@ class MOG2FrameProcessor:
 
     def update_settings(self, settings):
         previous = self.settings
-        self.settings = dict(settings)
-        self.alert_confirmation_frames = self.settings['signal_frames']
-        self.tracker = ensure_tracker(self.tracker, self.settings)
-        self.tracker.update_settings(self.settings)
+        super().update_settings(settings)
         if self._model is not None:
             self._model.setVarThreshold(self.settings['mog2_var_threshold'])
             self._model.setBackgroundRatio(self.settings['mog2_background_ratio'])
@@ -815,32 +857,8 @@ class MOG2FrameProcessor:
         self.background_ready = True
         self.reset_alerts()
 
-    def cancel_calibration(self):
-        self.calibration_active = False
-        self.calibration_count = 0
-        self.reset_alerts()
-
-    def reset_alerts(self):
-        self.consecutive_detection_frames = 0
-        self.alert_confirmed = False
-        self.blobs.clear()
-        self.data.nblobs = 0
-
-    def _apply_morphology(self, mask, open_size, close_size):
-        open_kernel, close_kernel = _get_morph_kernels(open_size, close_size)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
-        return mask
-
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
-        if (
-            not isinstance(bgr_frame, np.ndarray)
-            or bgr_frame.dtype != np.uint8
-            or bgr_frame.ndim != 3
-            or bgr_frame.shape[2] != 3
-            or bgr_frame.size == 0
-        ):
-            raise ValueError('Camera or video returned a frame with an invalid format.')
+        self._validate_frame(bgr_frame)
 
         output = bgr_frame
         new_alert = False
@@ -884,28 +902,9 @@ class MOG2FrameProcessor:
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
-            mask_image = Image(foreground)
-            self.blobs[:] = mask_image.extractBlobs(minDistance=8, minArea=self.settings['min_area'])
-            timer.lap('blobs')
-            max_area_pct = self.settings.get('max_area', 0)
-            max_area_px = int(max_area_pct / 100.0 * bgr_frame.shape[0] * bgr_frame.shape[1])
-            self.blobs[:] = filter_blobs(self.blobs, max_area_px, self.settings.get('fill_ratio', 0.0))
-            timer.lap('filter')
-            self.data.nblobs = len(self.blobs)
-            for index, blob in enumerate(self.blobs):
-                blob.id = index
-            detected = bool(self.blobs)
-            self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
-            boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
-            confirmed_tracks = self.tracker.update(boxes, frame_idx)
-            currently_confirmed = self.tracker.get_confirmed_count()
-            if confirmed_tracks and not self.alert_confirmed:
-                self.alert_confirmed = True
-                new_alert = True
-            elif not detected:
-                self.alert_confirmed = False
-                self.tracker.reset()
-            timer.lap('track')
+            self._extract_blobs(Image(foreground), timer)
+            self._filter_blobs(bgr_frame, timer)
+            detected, new_alert, _ = self._update_tracking(bgr_frame, frame_idx, timer)
             output = self.mask_pipe(Image(bgr_frame)).asByte().data
             timer.lap('mask')
         else:
@@ -916,46 +915,24 @@ class MOG2FrameProcessor:
         if not self.detection_enabled:
             output = bgr_frame
 
-        currently_confirmed = self.tracker.get_confirmed_count() if self.detection_enabled else 0
-        result = {
-            'frame': output,
-            'detection_enabled': self.detection_enabled,
-            'calibrating': False,
-            'calibration_count': 0,
-            'calibration_target': 0,
-            'nblobs': len(self.blobs),
-            'nconfirmed': currently_confirmed,
-            'alert_confirmed': self.alert_confirmed,
-            'new_alert': new_alert,
-            'artifact_suspicious': artifact_suspicious,
-            'detected': detected,
-        }
-        if self.detection_enabled:
-            result['timings'] = timer.timings
-        return result
+        timings = timer.timings if self.detection_enabled else None
+        return self._build_result(
+            output,
+            detected,
+            new_alert,
+            artifact_suspicious,
+            False,
+            0,
+            0,
+            timings=timings,
+        )
 
 
-class GSOCFrameProcessor:
+class GSOCFrameProcessor(BaseProcessor):
     def __init__(self, settings):
-        self.settings = dict(settings)
-        self.blobs = []
-        self.background_ready = False
-        self.detection_enabled = False
+        super().__init__(settings)
         self.calibration_active = True
         self.calibration_target = settings.get('gsoc_warmup_frames', 30)
-        self.calibration_count = 0
-        self.calibration_sum = None
-        self.calibration_samples = []
-        self.merge_requested = False
-        self.alert_confirmation_frames = settings['signal_frames']
-        self.consecutive_detection_frames = 0
-        self.alert_confirmed = False
-        self.tracker = create_tracker(settings)
-        self.data = DynamicData().noVisual()
-        self.mask_pipe = FilePipeline(
-            str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
-            {'blobs': self.blobs},
-        )
         self._model = None
         self.update_settings(settings)
         self._reset_model()
@@ -982,10 +959,7 @@ class GSOCFrameProcessor:
 
     def update_settings(self, settings):
         previous = self.settings
-        self.settings = dict(settings)
-        self.alert_confirmation_frames = self.settings['signal_frames']
-        self.tracker = ensure_tracker(self.tracker, self.settings)
-        self.tracker.update_settings(self.settings)
+        super().update_settings(settings)
         if self._model is not None:
             if previous.get('gsoc_motion_compensation') != self.settings['gsoc_motion_compensation']:
                 self._reset_model()
@@ -1018,32 +992,8 @@ class GSOCFrameProcessor:
         self.background_ready = True
         self.reset_alerts()
 
-    def cancel_calibration(self):
-        self.calibration_active = False
-        self.calibration_count = 0
-        self.reset_alerts()
-
-    def reset_alerts(self):
-        self.consecutive_detection_frames = 0
-        self.alert_confirmed = False
-        self.blobs.clear()
-        self.data.nblobs = 0
-
-    def _apply_morphology(self, mask, open_size, close_size):
-        open_kernel, close_kernel = _get_morph_kernels(open_size, close_size)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
-        return mask
-
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
-        if (
-            not isinstance(bgr_frame, np.ndarray)
-            or bgr_frame.dtype != np.uint8
-            or bgr_frame.ndim != 3
-            or bgr_frame.shape[2] != 3
-            or bgr_frame.size == 0
-        ):
-            raise ValueError('Camera or video returned a frame with an invalid format.')
+        self._validate_frame(bgr_frame)
 
         output = bgr_frame
         new_alert = False
@@ -1085,28 +1035,9 @@ class GSOCFrameProcessor:
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
-            mask_image = Image(foreground)
-            self.blobs[:] = mask_image.extractBlobs(minDistance=8, minArea=self.settings['min_area'])
-            timer.lap('blobs')
-            max_area_pct = self.settings.get('max_area', 0)
-            max_area_px = int(max_area_pct / 100.0 * bgr_frame.shape[0] * bgr_frame.shape[1])
-            self.blobs[:] = filter_blobs(self.blobs, max_area_px, self.settings.get('fill_ratio', 0.0))
-            timer.lap('filter')
-            self.data.nblobs = len(self.blobs)
-            for index, blob in enumerate(self.blobs):
-                blob.id = index
-            detected = bool(self.blobs)
-            self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
-            boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
-            confirmed_tracks = self.tracker.update(boxes, frame_idx)
-            currently_confirmed = self.tracker.get_confirmed_count()
-            if confirmed_tracks and not self.alert_confirmed:
-                self.alert_confirmed = True
-                new_alert = True
-            elif not detected:
-                self.alert_confirmed = False
-                self.tracker.reset()
-            timer.lap('track')
+            self._extract_blobs(Image(foreground), timer)
+            self._filter_blobs(bgr_frame, timer)
+            detected, new_alert, _ = self._update_tracking(bgr_frame, frame_idx, timer)
             output = self.mask_pipe(Image(bgr_frame)).asByte().data
             timer.lap('mask')
         else:
@@ -1117,48 +1048,25 @@ class GSOCFrameProcessor:
         if not self.detection_enabled:
             output = bgr_frame
 
-        currently_confirmed = self.tracker.get_confirmed_count() if self.detection_enabled else 0
-        result = {
-            'frame': output,
-            'detection_enabled': self.detection_enabled,
-            'calibrating': self.calibration_active,
-            'calibration_count': self.calibration_count,
-            'calibration_target': self.calibration_target,
-            'nblobs': len(self.blobs),
-            'nconfirmed': currently_confirmed,
-            'alert_confirmed': self.alert_confirmed,
-            'new_alert': new_alert,
-            'artifact_suspicious': artifact_suspicious,
-            'detected': detected,
-        }
-        if self.detection_enabled:
-            result['timings'] = timer.timings
-        return result
+        timings = timer.timings if self.detection_enabled else None
+        return self._build_result(
+            output,
+            detected,
+            new_alert,
+            artifact_suspicious,
+            self.calibration_active,
+            self.calibration_count,
+            self.calibration_target,
+            timings=timings,
+        )
 
 
-class SubsenseFrameProcessor:
+class SubsenseFrameProcessor(BaseProcessor):
     """SuBSENSE background subtractor via pybgs with GSOC-style post-processing."""
 
     def __init__(self, settings):
+        super().__init__(settings)
         self.settings = {}
-        self.blobs = []
-        self.background_ready = False
-        self.detection_enabled = False
-        self.calibration_active = False
-        self.calibration_target = 0
-        self.calibration_count = 0
-        self.calibration_sum = None
-        self.calibration_samples = []
-        self.merge_requested = False
-        self.alert_confirmation_frames = settings['signal_frames']
-        self.consecutive_detection_frames = 0
-        self.alert_confirmed = False
-        self.tracker = create_tracker(settings)
-        self.data = DynamicData().noVisual()
-        self.mask_pipe = FilePipeline(
-            str(Path(__file__).resolve().parent / 'pipelines' / 'mask.pipe.py'),
-            {'blobs': self.blobs},
-        )
         self._model = None
         self.update_settings(settings)
         self._reset_model()
@@ -1175,10 +1083,7 @@ class SubsenseFrameProcessor:
 
     def update_settings(self, settings):
         previous = self.settings
-        self.settings = dict(settings)
-        self.alert_confirmation_frames = self.settings['signal_frames']
-        self.tracker = ensure_tracker(self.tracker, self.settings)
-        self.tracker.update_settings(self.settings)
+        super().update_settings(settings)
         # Note: pybgs SuBSENSE doesn't expose parameters at runtime, so we can't update them live.
         # If any SuBSENSE-specific settings changed, we'd need to reset the model (not supported by pybgs).
         # For now, only post-processing params are live-updatable.
@@ -1193,17 +1098,6 @@ class SubsenseFrameProcessor:
         self.detection_enabled = True
         self.background_ready = True
         self.reset_alerts()
-
-    def cancel_calibration(self):
-        self.calibration_active = False
-        self.calibration_count = 0
-        self.reset_alerts()
-
-    def reset_alerts(self):
-        self.consecutive_detection_frames = 0
-        self.alert_confirmed = False
-        self.blobs.clear()
-        self.data.nblobs = 0
 
     @staticmethod
     def _get_adaptive_kernels(open_size, close_size, frame_width):
@@ -1220,14 +1114,7 @@ class SubsenseFrameProcessor:
         return open_kernel, close_kernel
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
-        if (
-            not isinstance(bgr_frame, np.ndarray)
-            or bgr_frame.dtype != np.uint8
-            or bgr_frame.ndim != 3
-            or bgr_frame.shape[2] != 3
-            or bgr_frame.size == 0
-        ):
-            raise ValueError('Camera or video returned a frame with an invalid format.')
+        self._validate_frame(bgr_frame)
         output = bgr_frame
         new_alert = False
         detected = False
@@ -1270,41 +1157,9 @@ class SubsenseFrameProcessor:
             if self.settings.get('subsense_morph_close_size', 7) > 0:
                 foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_CLOSE, close_kernel)
             timer.lap('morph')
-            mask_image = Image(foreground_mask)
-            self.blobs[:] = mask_image.extractBlobs(
-                minDistance=8,
-                minArea=self.settings['min_area'],
-            )
-            timer.lap('blobs')
-            max_area_pct = self.settings.get('max_area', 0)
-            max_area_px = int(
-                max_area_pct / 100.0 * bgr_frame.shape[0] * bgr_frame.shape[1]
-            )
-            self.blobs[:] = filter_blobs(
-                self.blobs,
-                max_area_px,
-                self.settings.get('fill_ratio', 0.0),
-            )
-            timer.lap('filter')
-            self.data.nblobs = len(self.blobs)
-            for index, blob in enumerate(self.blobs):
-                blob.id = index
-            detected = bool(self.blobs)
-            self.tracker.set_frame_size(
-                bgr_frame.shape[1], bgr_frame.shape[0]
-            )
-            boxes = [
-                (b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs
-            ]
-            confirmed_tracks = self.tracker.update(boxes, frame_idx)
-            currently_confirmed = self.tracker.get_confirmed_count()
-            if confirmed_tracks and not self.alert_confirmed:
-                self.alert_confirmed = True
-                new_alert = True
-            elif not detected:
-                self.alert_confirmed = False
-                self.tracker.reset()
-            timer.lap('track')
+            self._extract_blobs(Image(foreground_mask), timer)
+            self._filter_blobs(bgr_frame, timer)
+            detected, new_alert, _ = self._update_tracking(bgr_frame, frame_idx, timer)
             output = self.mask_pipe(Image(bgr_frame)).asByte().data
             timer.lap('mask')
         else:
@@ -1312,20 +1167,14 @@ class SubsenseFrameProcessor:
             self.reset_alerts()
             output = bgr_frame
 
-        currently_confirmed = self.tracker.get_confirmed_count() if self.detection_enabled else 0
-        result = {
-            'frame': output,
-            'detection_enabled': self.detection_enabled,
-            'calibrating': False,
-            'calibration_count': 0,
-            'calibration_target': 0,
-            'nblobs': len(self.blobs),
-            'nconfirmed': currently_confirmed,
-            'alert_confirmed': self.alert_confirmed,
-            'new_alert': new_alert,
-            'artifact_suspicious': artifact_suspicious,
-            'detected': detected,
-        }
-        if self.detection_enabled:
-            result['timings'] = timer.timings
-        return result
+        timings = timer.timings if self.detection_enabled else None
+        return self._build_result(
+            output,
+            detected,
+            new_alert,
+            artifact_suspicious,
+            False,
+            0,
+            0,
+            timings=timings,
+        )
