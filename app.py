@@ -252,7 +252,7 @@ class EventScreenshotCapture:
         self._counter += 1
         if self._counter % self.frame_interval == 0:
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-            self.writer.enqueue_frame(frame, timestamp)
+            self.writer.enqueue_frame(frame.copy(), timestamp)
         return None
 
     def finish(self):
@@ -452,6 +452,8 @@ class CaptureWorker(QThread):
             'capture_sequence': 0,
             'captured_at': 0.0,
         }
+        self._processing_buffer = None
+        self._display_buffer = None
         self._overlay_lock = threading.Lock()
         self._overlay = {
             'boxes': [],
@@ -747,6 +749,30 @@ class CaptureWorker(QThread):
         return processing_settings
 
     @staticmethod
+    def _reusable_buffer(buffer, frame):
+        if (
+            buffer is None
+            or buffer.shape != frame.shape
+            or buffer.dtype != frame.dtype
+        ):
+            buffer = np.empty_like(frame)
+        np.copyto(buffer, frame)
+        return buffer
+
+    def _processing_frame_for(self, frame, max_dimension):
+        prepared = self._prepare_processing_frame(frame, max_dimension)
+        if prepared is frame:
+            self._processing_buffer = self._reusable_buffer(
+                self._processing_buffer, frame
+            )
+            return self._processing_buffer
+        return prepared
+
+    def _display_frame_for(self, frame):
+        self._display_buffer = self._reusable_buffer(self._display_buffer, frame)
+        return self._display_buffer
+
+    @staticmethod
     def _scale_blobs(blobs, src_width, src_height, dst_width, dst_height):
         """Scale blob coordinates from processing resolution to source resolution."""
         if src_width == dst_width and src_height == dst_height:
@@ -914,18 +940,16 @@ class CaptureWorker(QThread):
                     )
                     signal_lost = False
 
-                # Save original full-res frame for display BEFORE any processing
-                original_frame = frame.copy()
-
-                frame = self._prepare_processing_frame(
+                # Process a reusable buffer; the reader frame stays untouched
+                # for immediate display in the UI thread.
+                processing_frame = self._processing_frame_for(
                     frame,
                     settings['processing_max_dimension'],
                 )
-                frame = self._stabilize_frame(
-                    frame, settings.get('wind_stabilization', False)
+                processing_frame = self._stabilize_frame(
+                    processing_frame, settings.get('wind_stabilization', False)
                 )
-                original_processing = frame.copy()
-                processing_frame = self._apply_ignore_mask(frame, frame)
+                processing_frame = self._apply_ignore_mask(processing_frame, frame)
 
                 # Only update processor settings when they actually change
                 processing_settings = self._processing_settings(settings, frame, processing_frame)
@@ -1001,14 +1025,11 @@ class CaptureWorker(QThread):
                             (_t1 - _t0) * 1000,
                         )
                     )
-                # Draw boxes on ORIGINAL resolution frame for maximum quality
-                display_frame = original_frame.copy()
-                display_frame = self._restore_ignore_regions(
-                    display_frame, original_processing, original_frame
-                )
+                # Draw boxes on a reusable ORIGINAL-resolution buffer.
+                display_frame = self._display_frame_for(frame)
                 # Scale blobs from processing resolution to original
                 proc_h, proc_w = processing_frame.shape[:2]
-                orig_h, orig_w = original_frame.shape[:2]
+                orig_h, orig_w = frame.shape[:2]
                 scaled_blobs = self._scale_blobs(
                     self._boxes_as_blobs(result.get('confirmed_boxes', [])),
                     orig_w,
@@ -1169,14 +1190,13 @@ class CaptureWorker(QThread):
             self._validate_frame(frame)
             settings = self._settings_snapshot()
 
-            # Save original full-res frame for display BEFORE any processing
-            original_frame = frame.copy()
-
-            processing_frame = self._prepare_processing_frame(frame)
+            # Process a reusable buffer and keep the source frame intact.
+            processing_frame = self._processing_frame_for(
+                frame, FAST_PROCESSING_MAX_DIMENSION
+            )
             processing_frame = self._stabilize_frame(
                 processing_frame, settings.get('wind_stabilization', False)
             )
-            original_processing = processing_frame.copy()
             processing_frame = self._apply_ignore_mask(processing_frame, frame)
 
             # Only update processor settings when they actually change
@@ -1205,14 +1225,11 @@ class CaptureWorker(QThread):
                         (_t1 - _t0) * 1000,
                     )
                 )
-            # Draw boxes on ORIGINAL resolution frame for maximum quality
-            display_frame = original_frame.copy()
-            display_frame = self._restore_ignore_regions(
-                display_frame, original_processing, original_frame
-            )
+            # Draw boxes on a reusable ORIGINAL-resolution buffer.
+            display_frame = self._display_frame_for(frame)
             # Scale blobs from processing resolution to original
             proc_h, proc_w = processing_frame.shape[:2]
-            orig_h, orig_w = original_frame.shape[:2]
+            orig_h, orig_w = frame.shape[:2]
             scaled_blobs = self._scale_blobs(
                 self._boxes_as_blobs(result.get('confirmed_boxes', [])),
                 orig_w,

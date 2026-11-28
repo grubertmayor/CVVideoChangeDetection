@@ -35,8 +35,9 @@ class EventScreenshotTests(unittest.TestCase):
             )
 
         self.assertEqual(len(writer.frames), 2)
-        self.assertIs(writer.frames[0][0], frames[4])
-        self.assertIs(writer.frames[1][0], frames[9])
+        np.testing.assert_array_equal(writer.frames[0][0], frames[4])
+        np.testing.assert_array_equal(writer.frames[1][0], frames[9])
+        self.assertIsNot(writer.frames[0][0], frames[4])
 
     def test_no_screenshots_when_not_confirmed(self):
         writer = FakeScreenshotWriter()
@@ -62,7 +63,8 @@ class EventScreenshotTests(unittest.TestCase):
             )
 
         self.assertEqual(len(writer.frames), 1)
-        self.assertIs(writer.frames[0][0], frames[4])
+        np.testing.assert_array_equal(writer.frames[0][0], frames[4])
+        self.assertIsNot(writer.frames[0][0], frames[4])
 
     def test_session_directories_increment(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
