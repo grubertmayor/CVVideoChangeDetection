@@ -41,10 +41,13 @@ from PySide6.QtGui import (
     QFontDatabase,
     QFontMetrics,
     QImage,
+    QKeySequence,
     QPainter,
     QPen,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -62,6 +65,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QSpinBox,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -83,6 +87,7 @@ from params import (
     migrate_warmup_settings,
     sanitize_settings,
 )
+from roi import RoiState, normalize_rects, _clamp
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
@@ -501,7 +506,7 @@ class CaptureWorker(QThread):
         screenshot_writer=None,
         algorithm='cvvideochange',
         rtsp_transport='tcp',
-        ignore_regions=None,
+        roi_zones=None,
     ):
         super().__init__()
         self.source_type = source_type
@@ -512,7 +517,7 @@ class CaptureWorker(QThread):
         self.screenshot_writer = screenshot_writer
         self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
         self._active_rtsp_transport = None
-        self.ignore_regions = ignore_regions if ignore_regions is not None else []
+        self.roi_zones = normalize_rects(roi_zones)
         self._previous_gray = None
         self._screenshot_capture = (
             EventScreenshotCapture(screenshot_writer)
@@ -590,6 +595,9 @@ class CaptureWorker(QThread):
             self._stop_event.set()
         else:
             self._commands.put(command)
+
+    def set_roi_zones(self, zones):
+        self._commands.put(('roi_zones', normalize_rects(zones)))
 
     def take_latest_frame(self):
         with self._frame_lock:
@@ -671,7 +679,9 @@ class CaptureWorker(QThread):
             except queue.Empty:
                 break
 
-            if command == 'start_detection':
+            if isinstance(command, tuple) and command[0] == 'roi_zones':
+                processor.set_roi_zones(command[1])
+            elif command == 'start_detection':
                 if self.algorithm in ('mog2', 'gsoc', 'subsense'):
                     processor.start_detection()
                     self.statusChanged.emit('Detection active')
@@ -781,12 +791,15 @@ class CaptureWorker(QThread):
 
     def _create_processor(self, settings):
         if self.algorithm == 'mog2':
-            return MOG2FrameProcessor(settings)
-        if self.algorithm == 'gsoc':
-            return GSOCFrameProcessor(settings)
-        if self.algorithm == 'subsense':
-            return SubsenseFrameProcessor(settings)
-        return FrameProcessor(settings)
+            processor = MOG2FrameProcessor(settings)
+        elif self.algorithm == 'gsoc':
+            processor = GSOCFrameProcessor(settings)
+        elif self.algorithm == 'subsense':
+            processor = SubsenseFrameProcessor(settings)
+        else:
+            processor = FrameProcessor(settings)
+        processor.set_roi_zones(self.roi_zones)
+        return processor
 
     @staticmethod
     def _prepare_processing_frame(
@@ -832,44 +845,6 @@ class CaptureWorker(QThread):
             frame = cv2.warpAffine(
                 frame, M, (w, h), borderMode=cv2.BORDER_REPLICATE
             )
-        return frame
-
-    def _apply_ignore_mask(self, processing_frame, source_frame):
-        regions = list(self.ignore_regions)
-        if not regions:
-            return processing_frame
-        h, w = processing_frame.shape[:2]
-        src_h, src_w = source_frame.shape[:2]
-        if src_w <= 0 or src_h <= 0:
-            return processing_frame
-        sx = w / src_w
-        sy = h / src_h
-        for x1, y1, x2, y2 in regions:
-            rx1 = max(0, int(x1 * sx))
-            ry1 = max(0, int(y1 * sy))
-            rx2 = min(w, int(x2 * sx))
-            ry2 = min(h, int(y2 * sy))
-            if rx2 > rx1 and ry2 > ry1:
-                processing_frame[ry1:ry2, rx1:rx2] = 0
-        return processing_frame
-
-    def _restore_ignore_regions(self, frame, original_frame, source_frame):
-        regions = list(self.ignore_regions)
-        if not regions:
-            return frame
-        h, w = frame.shape[:2]
-        src_h, src_w = source_frame.shape[:2]
-        if src_w <= 0 or src_h <= 0:
-            return frame
-        sx = w / src_w
-        sy = h / src_h
-        for x1, y1, x2, y2 in regions:
-            rx1 = max(0, int(x1 * sx))
-            ry1 = max(0, int(y1 * sy))
-            rx2 = min(w, int(x2 * sx))
-            ry2 = min(h, int(y2 * sy))
-            if rx2 > rx1 and ry2 > ry1:
-                frame[ry1:ry2, rx1:rx2] = original_frame[ry1:ry2, rx1:rx2]
         return frame
 
     @staticmethod
@@ -1085,7 +1060,6 @@ class CaptureWorker(QThread):
                 processing_frame = self._stabilize_frame(
                     processing_frame, settings.get('wind_stabilization', False)
                 )
-                processing_frame = self._apply_ignore_mask(processing_frame, frame)
 
                 # Only update processor settings when the settings revision changed
                 if settings_version != last_settings_version:
@@ -1329,7 +1303,6 @@ class CaptureWorker(QThread):
             processing_frame = self._stabilize_frame(
                 processing_frame, settings.get('wind_stabilization', False)
             )
-            processing_frame = self._apply_ignore_mask(processing_frame, frame)
 
             # Only update processor settings when the settings revision changed
             if settings_version != last_settings_version:
@@ -1460,16 +1433,19 @@ class VideoCanvas(QWidget):
         super().__init__()
         self.setMinimumSize(520, 360)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
         self._frame_reference = None
         self._image = QImage()
         self._overlay_boxes = []
         self._overlay_age = 0
         self.draw_mode = False
-        self.ignore_regions = []
+        self.roi_state = RoiState()
         self.show_regions = True
+        self.roi_changed = None
         self._drawing = False
         self._draw_start = None
         self._draw_current = None
+        self._hover_position = (2.0, 2.0)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         self._empty_label = QLabel(
@@ -1482,47 +1458,54 @@ class VideoCanvas(QWidget):
         layout.addWidget(self._empty_label)
 
     def set_draw_mode(self, enabled):
-        self.draw_mode = enabled
+        self.draw_mode = bool(enabled)
         self.setCursor(
-            Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor
+            Qt.CursorShape.CrossCursor
+            if self.draw_mode
+            else Qt.CursorShape.ArrowCursor
         )
         self.update()
 
     def clear_ignore_regions(self):
-        self.ignore_regions.clear()
+        self.roi_state.clear()
+        self._notify_roi_changed()
         self.update()
 
-    def _canvas_to_source(self, canvas_x, canvas_y):
+    def _image_geometry(self):
         if self._image.isNull():
-            return canvas_x, canvas_y
+            return None
         image_size = self._image.size().scaled(
             self.size(), Qt.AspectRatioMode.KeepAspectRatio
         )
-        offset_x = (self.width() - image_size.width()) // 2
-        offset_y = (self.height() - image_size.height()) // 2
         if image_size.width() <= 0 or image_size.height() <= 0:
-            return canvas_x, canvas_y
-        src_x = int(
-            (canvas_x - offset_x) / image_size.width() * self._image.width()
+            return None
+        return QRect(
+            (self.width() - image_size.width()) // 2,
+            (self.height() - image_size.height()) // 2,
+            image_size.width(),
+            image_size.height(),
         )
-        src_y = int(
-            (canvas_y - offset_y) / image_size.height() * self._image.height()
-        )
-        return src_x, src_y
+
+    def _canvas_to_source(self, canvas_x, canvas_y):
+        target = self._image_geometry()
+        if target is None:
+            return 0.0, 0.0
+        x = _clamp((canvas_x - target.left()) / target.width(), 0.0, 1.0)
+        y = _clamp((canvas_y - target.top()) / target.height(), 0.0, 1.0)
+        return x, y
 
     def _source_to_canvas(self, src_x, src_y):
-        if self._image.isNull():
-            return src_x, src_y
-        image_size = self._image.size().scaled(
-            self.size(), Qt.AspectRatioMode.KeepAspectRatio
+        target = self._image_geometry()
+        if target is None:
+            return int(src_x), int(src_y)
+        return (
+            target.left() + int(src_x * target.width()),
+            target.top() + int(src_y * target.height()),
         )
-        offset_x = (self.width() - image_size.width()) // 2
-        offset_y = (self.height() - image_size.height()) // 2
-        if self._image.width() <= 0 or self._image.height() <= 0:
-            return src_x, src_y
-        cx = offset_x + int(src_x / self._image.width() * image_size.width())
-        cy = offset_y + int(src_y / self._image.height() * image_size.height())
-        return cx, cy
+
+    def _is_in_image(self, position):
+        target = self._image_geometry()
+        return target is not None and target.contains(position)
 
     def set_frame(self, frame, overlay_boxes=None, overlay_age=0):
         self._frame_reference = frame
@@ -1581,71 +1564,143 @@ class VideoCanvas(QWidget):
                         '{}f'.format(self._overlay_age),
                     )
 
-        if self._drawing and self._draw_start and self._draw_current:
-            x1, y1 = self._draw_start
-            x2, y2 = self._draw_current
-            cx1, cy1 = self._source_to_canvas(x1, y1)
-            cx2, cy2 = self._source_to_canvas(x2, y2)
-            rx = min(cx1, cx2)
-            ry = min(cy1, cy2)
-            rw = abs(cx2 - cx1)
-            rh = abs(cy2 - cy1)
-            painter.fillRect(rx, ry, rw, rh, QColor(255, 0, 0, 80))
-            painter.setPen(QPen(QColor(255, 0, 0, 220), 2, Qt.PenStyle.DashLine))
-            painter.drawRect(rx, ry, rw, rh)
+        self._paint_roi_overlay(painter)
 
-        if self.show_regions:
-            for region in self.ignore_regions:
-                x1, y1, x2, y2 = region
-                cx1, cy1 = self._source_to_canvas(x1, y1)
-                cx2, cy2 = self._source_to_canvas(x2, y2)
-                rx = min(cx1, cx2)
-                ry = min(cy1, cy2)
-                rw = abs(cx2 - cx1)
-                rh = abs(cy2 - cy1)
-                painter.fillRect(rx, ry, rw, rh, QColor(255, 0, 0, 60))
-                painter.setPen(QPen(QColor(255, 0, 0, 180), 1))
-                painter.drawRect(rx, ry, rw, rh)
+    def _rect_to_canvas(self, rect):
+        x1, y1, x2, y2 = rect
+        cx1, cy1 = self._source_to_canvas(x1, y1)
+        cx2, cy2 = self._source_to_canvas(x2, y2)
+        return QRect(
+            min(cx1, cx2),
+            min(cy1, cy2),
+            max(1, abs(cx2 - cx1)),
+            max(1, abs(cy2 - cy1)),
+        )
+
+    def _paint_roi_overlay(self, painter):
+        if not self.show_regions:
+            return
+        for index, rect in enumerate(self.roi_state.working):
+            target = self._rect_to_canvas(rect)
+            applied = rect in self.roi_state.committed
+            painter.fillRect(
+                target,
+                QColor(255, 70, 70, 80)
+                if applied
+                else QColor(255, 220, 70, 80),
+            )
+            if applied:
+                pen = QPen(QColor(255, 80, 80, 230), 2)
+            else:
+                pen = QPen(QColor(255, 210, 60, 240), 2, Qt.PenStyle.DashLine)
+            if (
+                self.draw_mode
+                and index == self.roi_state.index_at(self._hover_position)
+            ):
+                pen.setColor(QColor(255, 255, 255, 255))
+                pen.setWidth(3)
+            painter.setPen(pen)
+            painter.drawRect(target)
+
+        if self._drawing and self._draw_start and self._draw_current:
+            start_x, start_y = self._draw_start
+            current_x, current_y = self._draw_current
+            preview = self._rect_to_canvas(
+                (
+                    min(start_x, current_x),
+                    min(start_y, current_y),
+                    max(start_x, current_x),
+                    max(start_y, current_y),
+                )
+            )
+            painter.fillRect(preview, QColor(255, 220, 70, 70))
+            painter.setPen(QPen(QColor(255, 220, 70, 240), 2, Qt.PenStyle.DashLine))
+            painter.drawRect(preview)
+
+    def _notify_roi_changed(self):
+        if self.roi_changed is not None:
+            self.roi_changed()
 
     def mousePressEvent(self, event):
-        if not self.draw_mode or event.button() != Qt.MouseButton.LeftButton:
-            super().mousePressEvent(event)
+        if not self.draw_mode:
+            event.ignore()
             return
-        pos = event.position().toPoint()
-        self._drawing = True
-        self._draw_start = self._canvas_to_source(pos.x(), pos.y())
-        self._draw_current = self._draw_start
-        self.update()
+        position = event.position().toPoint()
+        if not self._is_in_image(position):
+            event.ignore()
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            point = self._canvas_to_source(position.x(), position.y())
+            if self.roi_state.remove_at(point) is not None:
+                self._notify_roi_changed()
+                self.update()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drawing = True
+            self._draw_start = self._canvas_to_source(position.x(), position.y())
+            self._draw_current = self._draw_start
+            self.update()
+            event.accept()
+            return
+        event.ignore()
 
     def mouseMoveEvent(self, event):
-        if not self._drawing:
-            super().mouseMoveEvent(event)
+        position = event.position().toPoint()
+        self._hover_position = self._canvas_to_source(position.x(), position.y())
+        if self.draw_mode:
+            self.update()
+        if self._drawing:
+            self._draw_current = self._canvas_to_source(position.x(), position.y())
+            self.update()
+            event.accept()
             return
-        pos = event.position().toPoint()
-        self._draw_current = self._canvas_to_source(pos.x(), pos.y())
-        self.update()
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if not self._drawing or event.button() != Qt.MouseButton.LeftButton:
-            super().mouseReleaseEvent(event)
+            event.ignore()
             return
         self._drawing = False
         if self._draw_start and self._draw_current:
-            x1, y1 = self._draw_start
-            x2, y2 = self._draw_current
-            x_min, x_max = min(x1, x2), max(x1, x2)
-            y_min, y_max = min(y1, y2), max(y1, y2)
-            if x_max - x_min > 5 and y_max - y_min > 5:
-                self.ignore_regions.append((x_min, y_min, x_max, y_max))
+            start_x, start_y = self._draw_start
+            current_x, current_y = self._draw_current
+            target = self._image_geometry()
+            if target is not None and target.width() > 0 and target.height() > 0:
+                width = abs(current_x - start_x) * target.width()
+                height = abs(current_y - start_y) * target.height()
+                if width >= 6.0 and height >= 6.0:
+                    self.roi_state.add(
+                        (
+                            min(start_x, current_x),
+                            min(start_y, current_y),
+                            max(start_x, current_x),
+                            max(current_y, start_y),
+                        )
+                    )
+                    self._notify_roi_changed()
         self._draw_start = None
         self._draw_current = None
         self.update()
+        event.accept()
 
     def mouseDoubleClickEvent(self, event):
-        if event.button() != Qt.MouseButton.LeftButton:
-            super().mouseDoubleClickEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._draw_start is not None or self._drawing:
+                self._drawing = False
+                self._draw_start = None
+                self._draw_current = None
+            else:
+                self.set_draw_mode(not self.draw_mode)
+            event.accept()
             return
-        self.set_draw_mode(not self.draw_mode)
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):
+        if self.draw_mode:
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     def toggle_show_regions(self):
         self.show_regions = not self.show_regions
@@ -1720,6 +1775,7 @@ class MainWindow(QMainWindow):
         self._last_display_sequence = 0
         self._last_info_sequence = 0
         self._build_ui()
+        self._refresh_roi_controls()
         self._install_copy_selection_filters()
         self._enable_label_text_selection()
         self._restore_controls()
@@ -2457,9 +2513,24 @@ class MainWindow(QMainWindow):
         self.ignore_mask_button.clicked.connect(self._toggle_show_masks)
         action_layout.addWidget(self.ignore_mask_button)
         self.clear_masks_button = QPushButton('Clear masks')
-        self.clear_masks_button.setToolTip('Remove all ignore regions.')
+        self.clear_masks_button.setToolTip(
+            'Immediately remove all working and applied ignore zones. '
+            'Detection ignores stop applying at once.'
+        )
         self.clear_masks_button.clicked.connect(self._clear_ignore_masks)
         action_layout.addWidget(self.clear_masks_button)
+        self.apply_roi_button = QPushButton('Ігнорувати вибрані зони')
+        self.apply_roi_button.setObjectName('applyRoiButton')
+        self.apply_roi_button.setToolTip(
+            'Apply the drawn ignore zones to detection. '
+            'Zones take effect only after this button is pressed.'
+        )
+        self.apply_roi_button.setEnabled(False)
+        self.apply_roi_button.clicked.connect(self._apply_roi_zones)
+        action_layout.addWidget(self.apply_roi_button)
+        self.roi_status_label = QLabel('ROI: активних зон 0')
+        self.roi_status_label.setObjectName('roiStatusLabel')
+        action_layout.addWidget(self.roi_status_label)
         self.confirm_change_button = QPushButton('Confirm change (silence alarm)')
         self.confirm_change_button.setToolTip(
             'Stop the alarm sound and acknowledge the current scene change. '
@@ -2563,7 +2634,19 @@ class MainWindow(QMainWindow):
 
         self.canvas = VideoCanvas()
         self.canvas.setObjectName('videoCanvas')
+        self.canvas.roi_changed = self._on_roi_changed
         content.addWidget(self.canvas, 1)
+
+        self.roi_shortcut = QShortcut(QKeySequence('R'), self)
+        self.roi_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self.roi_shortcut.activated.connect(self._toggle_roi_edit_mode)
+
+        self.roi_hint = QLabel(
+            'R або подвійний клік - режим редагування · ЛКМ+перетягування - додати · ПКМ - видалити · потім «Ігнорувати вибрані зони»'
+        )
+        self.roi_hint.setObjectName('hintLabel')
+        self.roi_hint.setWordWrap(False)
+        content.addWidget(self.roi_hint)
 
         footer = QHBoxLayout()
         self.frame_label = QLabel('Frame —')
@@ -3392,7 +3475,7 @@ class MainWindow(QMainWindow):
             self.screenshot_writer,
             self.selected_algorithm,
             rtsp_transport,
-            self.canvas.ignore_regions,
+            self.canvas.roi_state.committed,
         )
         self.worker = worker
         worker.statusChanged.connect(
@@ -3487,7 +3570,53 @@ class MainWindow(QMainWindow):
 
     def _clear_ignore_masks(self):
         self.canvas.clear_ignore_regions()
+        self._publish_roi_zones()
         self._set_status('Ignore masks cleared')
+
+    def _toggle_roi_edit_mode(self):
+        focus = QApplication.focusWidget()
+        if isinstance(
+            focus,
+            (QLineEdit, QTextEdit, QAbstractSpinBox),
+        ):
+            return
+        self.canvas.set_draw_mode(not self.canvas.draw_mode)
+        self._refresh_roi_controls()
+
+    def _on_roi_changed(self):
+        self._refresh_roi_controls()
+
+    def _publish_roi_zones(self):
+        worker = self.worker
+        if worker is not None:
+            worker.set_roi_zones(self.canvas.roi_state.committed)
+
+    def _apply_roi_zones(self):
+        if not self.canvas.roi_state.apply():
+            return
+        self.canvas.set_draw_mode(False)
+        self._publish_roi_zones()
+        self._refresh_roi_controls()
+
+    def _refresh_roi_controls(self):
+        state = self.canvas.roi_state
+        dirty = state.dirty
+        self.apply_roi_button.setEnabled(dirty)
+        self.apply_roi_button.setText(
+            'Ігнорувати вибрані зони •' if dirty else 'Ігнорувати вибрані зони'
+        )
+        self.apply_roi_button.setStyleSheet(
+            'QPushButton#applyRoiButton { background: #ffd34d; color: #18202e; font-weight: 700; }'
+            if dirty
+            else ''
+        )
+        if self.canvas.draw_mode:
+            message = 'ROI: редагування увімкнено'
+        elif dirty:
+            message = 'ROI: є незастосовані зміни'
+        else:
+            message = 'ROI: активних зон {}'.format(len(state.committed))
+        self.roi_status_label.setText(message)
 
     def _stop_source(self):
         if self.worker is not None and self.worker.isRunning():
