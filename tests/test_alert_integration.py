@@ -1,6 +1,8 @@
 import itertools
 import time
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock
 
 import numpy as np
@@ -27,7 +29,28 @@ def synthetic_frames():
         yield frame
 
 
-class AlertIntegrationTests(unittest.TestCase):
+def contained_object_frames():
+    rng = np.random.default_rng(20261129)
+    background = rng.integers(40, 60, size=(120, 160), dtype=np.uint8)
+    for frame_number in range(1, 40):
+        noise = rng.integers(-2, 3, size=background.shape).astype(np.int16)
+        gray = np.clip(background.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        frame = np.dstack((gray, gray, gray))
+        x = 20 + ((frame_number - 1) * 3) % 110
+        frame[54:70, x:x + 12] = 220
+        yield frame
+
+
+def static_frames(count):
+    rng = np.random.default_rng(20261130)
+    background = rng.integers(40, 60, size=(120, 160), dtype=np.uint8)
+    for _ in range(count):
+        noise = rng.integers(-1, 2, size=background.shape).astype(np.int16)
+        gray = np.clip(background.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        yield np.dstack((gray, gray, gray))
+
+
+class AlertIntegrationTests(WatchdogTestCase):
     def _settings(self, tracker_type):
         return dict(
             DEFAULT_SETTINGS,
@@ -86,6 +109,49 @@ class AlertIntegrationTests(unittest.TestCase):
                         elapsed,
                     )
                 )
+
+    def test_object_moving_only_inside_applied_zone_produces_no_alert(self):
+        zone = (0.0, 45.0 / 120.0, 1.0, 80.0 / 120.0)
+        combinations = itertools.product(
+            (MOG2FrameProcessor, GSOCFrameProcessor),
+            ('simple', 'ocsort'),
+        )
+        for processor_class, tracker_type in combinations:
+            with self.subTest(processor=processor_class.__name__, tracker=tracker_type):
+                processor = processor_class(self._settings(tracker_type))
+                processor.start_detection()
+                processor.mask_pipe = Mock(side_effect=lambda image: image)
+                processor.set_roi_zones([zone])
+                for frame_number, frame in enumerate(contained_object_frames(), start=1):
+                    result = processor.process_frame(frame, frame_idx=frame_number)
+                    self.assertEqual(result['new_tracks'], [])
+                    self.assertFalse(result['alert_confirmed'])
+
+    def test_applying_zone_over_static_scene_produces_no_alert(self):
+        zone = (0.25, 0.25, 0.75, 0.75)
+        combinations = itertools.product(
+            (MOG2FrameProcessor, GSOCFrameProcessor),
+            ('simple', 'ocsort'),
+        )
+        for processor_class, tracker_type in combinations:
+            with self.subTest(processor=processor_class.__name__, tracker=tracker_type):
+                processor = processor_class(self._settings(tracker_type))
+                processor.start_detection()
+                processor.mask_pipe = Mock(side_effect=lambda image: image)
+                frames = list(static_frames(20))
+                for frame_number, frame in enumerate(frames[:10], start=1):
+                    processor.process_frame(frame, frame_idx=frame_number)
+
+                warmup_count = processor.warmup_count
+                model = getattr(processor, '_model', None)
+                processor.set_roi_zones([zone])
+                self.assertEqual(processor.warmup_count, warmup_count)
+                self.assertIs(getattr(processor, '_model', None), model)
+
+                for frame_number, frame in enumerate(frames[10:], start=11):
+                    result = processor.process_frame(frame, frame_idx=frame_number)
+                    self.assertEqual(result['new_tracks'], [])
+                    self.assertFalse(result['alert_confirmed'])
 
 
 if __name__ == '__main__':

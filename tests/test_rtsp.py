@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock, patch
 
 import cv2
@@ -27,7 +29,7 @@ def transport_from_options(options):
     return None
 
 
-class RtspUrlTests(unittest.TestCase):
+class RtspUrlTests(WatchdogTestCase):
     def test_defaults_to_tcp_transport(self):
         self.assertEqual(
             os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS'),
@@ -86,7 +88,7 @@ class RtspUrlTests(unittest.TestCase):
         self.assertIs(worker._screenshot_capture.writer, screenshot_writer)
 
 
-class RtspStrictTransportTests(unittest.TestCase):
+class RtspStrictTransportTests(WatchdogTestCase):
     def mask_environment(self):
         return patch.dict(
             os.environ,
@@ -248,7 +250,7 @@ class RtspStrictTransportTests(unittest.TestCase):
         )
 
 
-class RtspTimeoutParameterPolicyTests(unittest.TestCase):
+class RtspTimeoutParameterPolicyTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

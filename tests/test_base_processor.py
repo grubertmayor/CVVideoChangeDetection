@@ -1,5 +1,7 @@
 import unittest
 
+from tests import WatchdogTestCase
+
 from frame_processor import (
     BaseProcessor,
     FrameProcessor,
@@ -9,7 +11,7 @@ from frame_processor import (
 )
 
 
-class BaseProcessorTests(unittest.TestCase):
+class BaseProcessorTests(WatchdogTestCase):
     def test_all_processors_share_the_base_class(self):
         for processor_class in (
             FrameProcessor,

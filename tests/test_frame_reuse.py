@@ -1,4 +1,6 @@
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock
 
 import numpy as np
@@ -6,7 +8,7 @@ import numpy as np
 from app import CaptureWorker, EventScreenshotCapture
 
 
-class FrameReuseTests(unittest.TestCase):
+class FrameReuseTests(WatchdogTestCase):
     def test_processing_frame_uses_reusable_buffer_when_no_resize(self):
         worker = CaptureWorker('rtsp', 'rtsp://example', '', {})
         first = np.full((32, 48, 3), 10, dtype=np.uint8)

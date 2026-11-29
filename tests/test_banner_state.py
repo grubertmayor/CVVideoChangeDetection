@@ -1,4 +1,6 @@
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -47,7 +49,7 @@ def _mask(box=None):
     return mask
 
 
-class BannerStateTests(unittest.TestCase):
+class BannerStateTests(WatchdogTestCase):
     def _processor(self, tracker_type, masks):
         processor = MOG2FrameProcessor(_settings(tracker_type))
         processor.start_detection()

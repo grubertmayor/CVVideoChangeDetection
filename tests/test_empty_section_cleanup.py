@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -74,7 +76,7 @@ class FakeCaptureWorker:
         return False
 
 
-class LegacyAlgorithmCardRemovalTests(unittest.TestCase):
+class LegacyAlgorithmCardRemovalTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
@@ -152,7 +154,7 @@ class LegacyAlgorithmCardRemovalTests(unittest.TestCase):
         self.assertFalse(subsections['paramSubsection:GSOC'].isHidden())
 
 
-class RtspSourceOwnershipTests(unittest.TestCase):
+class RtspSourceOwnershipTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

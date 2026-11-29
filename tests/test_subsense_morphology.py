@@ -1,4 +1,6 @@
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock, patch
 
 import cv2
@@ -9,7 +11,7 @@ import params
 from frame_processor import SubsenseFrameProcessor
 
 
-class SubsenseMorphologyTests(unittest.TestCase):
+class SubsenseMorphologyTests(WatchdogTestCase):
     def _settings(self, **overrides):
         settings = dict(DEFAULT_SETTINGS)
         settings.update(

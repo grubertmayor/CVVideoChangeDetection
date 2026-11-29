@@ -1,4 +1,6 @@
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock
 
 import numpy as np
@@ -19,7 +21,7 @@ def detection(x=10.0):
     return np.array([[x, 10.0, x + 20.0, 30.0, 0.9]])
 
 
-class TrackingRegressionTests(unittest.TestCase):
+class TrackingRegressionTests(WatchdogTestCase):
     def settings(self, **overrides):
         values = dict(DEFAULT_SETTINGS)
         values.update(overrides)

@@ -3,6 +3,8 @@ import tempfile
 import threading
 import time
 import unittest
+
+from tests import WatchdogTestCase
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -120,7 +122,7 @@ class BurstCapture:
         self.released = True
 
 
-class FakeCaptureContractTests(unittest.TestCase):
+class FakeCaptureContractTests(WatchdogTestCase):
     def test_fake_capture_retrieve_returns_grabbed_frame(self):
         capture = FakeCapture(delay=0)
 
@@ -144,7 +146,7 @@ class FakeCaptureContractTests(unittest.TestCase):
         self.assertFalse(capture.grab())
 
 
-class UiWorkflowTests(unittest.TestCase):
+class UiWorkflowTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
@@ -161,6 +163,14 @@ class UiWorkflowTests(unittest.TestCase):
         cls.settings_directory.cleanup()
 
     def setUp(self):
+        super().setUp()
+        # A worker error must never open a modal dialog and block an event loop.
+        self._modal_patchers = [
+            patch('app.QMessageBox.' + name)
+            for name in ('critical', 'warning', 'information', 'question')
+        ]
+        for patcher in self._modal_patchers:
+            patcher.start()
         self.window = MainWindow(None, None)
 
     def tearDown(self):
@@ -172,6 +182,9 @@ class UiWorkflowTests(unittest.TestCase):
         QApplication.processEvents()
         self.window.refresh_timer.stop()
         self.window.close()
+        for patcher in self._modal_patchers:
+            patcher.stop()
+        super().tearDown()
 
     def test_banner_follows_active_track_ids(self):
         frame = np.full((48, 64, 3), 90, dtype=np.uint8)

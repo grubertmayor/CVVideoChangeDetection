@@ -1,13 +1,15 @@
 import time
 import unittest
 
+from tests import WatchdogTestCase
+
 from PySide6.QtGui import QFontDatabase, QFontMetrics
 from PySide6.QtWidgets import QApplication, QSizePolicy
 
 from app import MainWindow
 
 
-class MetricIndicatorLayoutTests(unittest.TestCase):
+class MetricIndicatorLayoutTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

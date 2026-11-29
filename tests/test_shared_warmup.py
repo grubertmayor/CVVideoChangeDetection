@@ -1,4 +1,6 @@
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -14,7 +16,7 @@ from frame_processor import (
 )
 
 
-class SharedWarmupTests(unittest.TestCase):
+class SharedWarmupTests(WatchdogTestCase):
     def _settings(self, warmup_frames=4):
         settings = dict(DEFAULT_SETTINGS)
         settings.update(

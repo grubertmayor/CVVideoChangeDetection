@@ -2,6 +2,8 @@ import os
 import threading
 import time
 import unittest
+
+from tests import WatchdogTestCase
 from collections import deque
 from unittest.mock import Mock
 
@@ -53,7 +55,7 @@ class GatedCapture:
             self._condition.notify_all()
 
 
-class LatencyTests(unittest.TestCase):
+class LatencyTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

@@ -1,6 +1,8 @@
 import json
 import tempfile
 import unittest
+
+from tests import WatchdogTestCase
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -46,7 +48,7 @@ def synthetic_frames(total_frames=43, first_visible=13):
         yield frame
 
 
-class EvalEventsTests(unittest.TestCase):
+class EvalEventsTests(WatchdogTestCase):
     def test_load_labels_supports_json_mapping_and_list(self):
         with tempfile.TemporaryDirectory() as directory:
             mapping_path = Path(directory) / 'labels.json'

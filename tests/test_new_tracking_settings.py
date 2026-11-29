@@ -1,5 +1,7 @@
 import unittest
 
+from tests import WatchdogTestCase
+
 from app import DEFAULT_SETTINGS
 from frame_processor import (
     BaseProcessor,
@@ -21,7 +23,7 @@ NEW_SETTINGS = {
 }
 
 
-class NewTrackingSettingsTests(unittest.TestCase):
+class NewTrackingSettingsTests(WatchdogTestCase):
     def test_all_new_settings_are_registered_with_current_defaults(self):
         for key, default in NEW_SETTINGS.items():
             with self.subTest(key=key):

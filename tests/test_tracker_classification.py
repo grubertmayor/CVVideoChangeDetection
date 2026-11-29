@@ -1,6 +1,8 @@
 import os
 import unittest
 
+from tests import WatchdogTestCase
+
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PySide6.QtWidgets import QApplication, QWidget
@@ -36,7 +38,7 @@ OCSORT_KEYS = frozenset({
 ALL_KEYS = COMMON_KEYS | SIMPLE_KEYS | OCSORT_KEYS
 
 
-class TrackerClassificationTests(unittest.TestCase):
+class TrackerClassificationTests(WatchdogTestCase):
     def test_classification_covers_every_tracker_key(self):
         rows = params.tracker_classification()
         classified = {key: (tracker_class, reason) for key, tracker_class, reason in rows}
@@ -72,7 +74,7 @@ class TrackerClassificationTests(unittest.TestCase):
         )
 
 
-class TrackerVisibilityTests(unittest.TestCase):
+class TrackerVisibilityTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

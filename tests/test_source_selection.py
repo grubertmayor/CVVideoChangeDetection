@@ -1,6 +1,8 @@
 import os
 import unittest
 
+from tests import WatchdogTestCase
+
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PySide6.QtWidgets import QApplication, QWidget
@@ -8,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 from app import MainWindow
 
 
-class SourceSelectionTests(unittest.TestCase):
+class SourceSelectionTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

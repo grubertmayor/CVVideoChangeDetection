@@ -1,4 +1,6 @@
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock
 
 import numpy as np
@@ -7,7 +9,7 @@ from app import DEFAULT_SETTINGS
 from frame_processor import MOG2FrameProcessor
 
 
-class AlertEventTests(unittest.TestCase):
+class AlertEventTests(WatchdogTestCase):
     def _mask(self, box=None):
         mask = np.zeros((48, 64), dtype=np.uint8)
         if box is not None:

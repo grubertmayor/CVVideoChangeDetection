@@ -1,5 +1,7 @@
 import tempfile
 import unittest
+
+from tests import WatchdogTestCase
 from pathlib import Path
 
 import cv2
@@ -21,7 +23,7 @@ class FakeScreenshotWriter:
         self.frames.append((frame, timestamp))
 
 
-class EventScreenshotTests(unittest.TestCase):
+class EventScreenshotTests(WatchdogTestCase):
     def test_screenshots_every_five_frames_while_confirmed(self):
         writer = FakeScreenshotWriter()
         capture = EventScreenshotCapture(writer, frame_interval=5)

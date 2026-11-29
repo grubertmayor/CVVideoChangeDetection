@@ -2,6 +2,8 @@ import os
 import re
 import unittest
 
+from tests import WatchdogTestCase
+
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PySide6.QtWidgets import QApplication
@@ -13,7 +15,7 @@ from tools import dump_ui_tree
 LINE = re.compile(r'^.+ -> .+ -> .+ \([^)]+\)(?: \[NEW\])?$')
 
 
-class DumpUiTreeTests(unittest.TestCase):
+class DumpUiTreeTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

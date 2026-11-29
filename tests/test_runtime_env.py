@@ -3,6 +3,8 @@ import subprocess
 import sys
 import unittest
 
+from tests import WatchdogTestCase
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -19,7 +21,7 @@ def _run_with_clean_mkl_env(code):
     )
 
 
-class RuntimeEnvironmentTests(unittest.TestCase):
+class RuntimeEnvironmentTests(WatchdogTestCase):
     def test_ocsort_import_uses_sequential_mkl_before_numpy_import(self):
         result = _run_with_clean_mkl_env(
             'import ocsort, os, numpy as np; '

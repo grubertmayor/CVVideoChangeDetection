@@ -18,6 +18,7 @@ from library.Blob import Blob
 from library.DynamicData import DynamicData
 from library.utils import StageTimer, filter_blobs, _get_morph_kernels
 from ocsort import ASSO_FUNCS, OCSort
+from roi import RoiMaskCache, normalize_rects
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -863,6 +864,31 @@ class BaseProcessor:
         self.recent_alert_boxes = []
         self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
+        self.roi_zones = []
+        self.roi_mask_cache = RoiMaskCache()
+
+    def set_roi_zones(self, zones):
+        """Replace committed ignore zones without touching model or warm-up."""
+        self.roi_zones = normalize_rects(zones)
+
+    def _roi_mask(self, array):
+        return self.roi_mask_cache.get(
+            self.roi_zones,
+            array.shape[1],
+            array.shape[0],
+        )
+
+    def _apply_roi_to_input(self, frame):
+        if not self.roi_zones:
+            return frame
+        frame[self._roi_mask(frame) != 0] = 0
+        return frame
+
+    def _apply_roi_to_mask(self, mask):
+        if not self.roi_zones:
+            return mask
+        mask[self._roi_mask(mask) != 0] = 0
+        return mask
 
     @staticmethod
     def _warmup_target_from_settings(settings):
@@ -1133,6 +1159,7 @@ class FrameProcessor(BaseProcessor):
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         self._validate_frame(bgr_frame)
+        bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
         new_alert = False
@@ -1210,6 +1237,7 @@ class FrameProcessor(BaseProcessor):
             timer.lap('thresh')
             thresh = self._apply_morphology(thresh, self.settings['morph_open_size'], self.settings['morph_close_size'])
             timer.lap('morph')
+            thresh = self._apply_roi_to_mask(thresh)
             self._extract_blobs(thresh, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
@@ -1305,6 +1333,7 @@ class MOG2FrameProcessor(BaseProcessor):
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         self._validate_frame(bgr_frame)
+        bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
         new_alert = False
@@ -1364,6 +1393,7 @@ class MOG2FrameProcessor(BaseProcessor):
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
+            foreground = self._apply_roi_to_mask(foreground)
             self._extract_blobs(foreground, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
@@ -1459,6 +1489,7 @@ class GSOCFrameProcessor(BaseProcessor):
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         self._validate_frame(bgr_frame)
+        bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
         new_alert = False
@@ -1516,6 +1547,7 @@ class GSOCFrameProcessor(BaseProcessor):
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
+            foreground = self._apply_roi_to_mask(foreground)
             self._extract_blobs(foreground, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
@@ -1599,6 +1631,7 @@ class SubsenseFrameProcessor(BaseProcessor):
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         self._validate_frame(bgr_frame)
+        bgr_frame = self._apply_roi_to_input(bgr_frame)
         output = bgr_frame
         new_alert = False
         detected = False
@@ -1663,6 +1696,7 @@ class SubsenseFrameProcessor(BaseProcessor):
                         foreground_mask, cv2.MORPH_CLOSE, close_kernel
                     )
             timer.lap('morph')
+            foreground_mask = self._apply_roi_to_mask(foreground_mask)
             self._extract_blobs(foreground_mask, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(

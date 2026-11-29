@@ -1,4 +1,6 @@
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock
 
 import numpy as np
@@ -19,7 +21,7 @@ def detections(*boxes):
     ).reshape(-1, 5)
 
 
-class OCSortRegressionTests(unittest.TestCase):
+class OCSortRegressionTests(WatchdogTestCase):
     def test_none_update_does_not_register_hit_or_reset_age(self):
         tracker = KalmanBoxTracker(np.array([10.0, 10.0, 30.0, 30.0]))
         tracker.predict()
@@ -115,7 +117,7 @@ class OCSortRegressionTests(unittest.TestCase):
         self.assertEqual(KalmanBoxTracker.count, start_count + 2)
 
 
-class OCSortAssociationRegressionTests(unittest.TestCase):
+class OCSortAssociationRegressionTests(WatchdogTestCase):
     def test_one_detection_continues_while_second_track_is_lost(self):
         tracker = OCSort(min_hits=1, max_age=3, iou_threshold=0.3)
         both = detections((10, 10, 30, 30), (100, 10, 120, 30))
@@ -235,7 +237,7 @@ class OCSortAssociationRegressionTests(unittest.TestCase):
                     previous_ids = set(ids)
 
 
-class OCSortWrapperFailureTests(unittest.TestCase):
+class OCSortWrapperFailureTests(WatchdogTestCase):
     def settings(self):
         return dict(
             DEFAULT_SETTINGS,

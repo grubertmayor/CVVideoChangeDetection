@@ -2,6 +2,8 @@ import inspect
 import io
 import os
 import unittest
+
+from tests import WatchdogTestCase
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
@@ -33,7 +35,7 @@ def processor_settings():
     }
 
 
-class HotPathTests(unittest.TestCase):
+class HotPathTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

@@ -1,6 +1,8 @@
 import os
 import unittest
 
+from tests import WatchdogTestCase
+
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PySide6.QtWidgets import QApplication, QCheckBox
@@ -18,7 +20,7 @@ ODD_OR_OFF_KEYS = (
 )
 
 
-class TooltipPolicyTests(unittest.TestCase):
+class TooltipPolicyTests(WatchdogTestCase):
     def test_tooltips_do_not_repeat_bounds_in_legacy_lines(self):
         for key, spec in params.PARAM_SPECS.items():
             with self.subTest(key=key):
@@ -28,7 +30,7 @@ class TooltipPolicyTests(unittest.TestCase):
                 self.assertIn('Діапазон:', tooltip)
 
 
-class BooleanPolicyTests(unittest.TestCase):
+class BooleanPolicyTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
@@ -57,7 +59,7 @@ class BooleanPolicyTests(unittest.TestCase):
         self.assertIs(DEFAULT_SETTINGS['wind_stabilization'], False)
 
 
-class OddKernelPolicyTests(unittest.TestCase):
+class OddKernelPolicyTests(WatchdogTestCase):
     def test_even_and_overflowing_sizes_become_odd_or_off(self):
         cases = (
             ('preprocessing_blur_size', 4, 5),

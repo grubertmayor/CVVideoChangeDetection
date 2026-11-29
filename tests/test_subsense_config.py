@@ -2,6 +2,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from tests import WatchdogTestCase
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -15,7 +17,7 @@ REPOSITORY_ROOT = str(Path(__file__).resolve().parents[1])
 CONFIG_ERROR = 'Failed to open ./config/SuBSENSE.xml'
 
 
-class SubsenseConfigTests(unittest.TestCase):
+class SubsenseConfigTests(WatchdogTestCase):
     def test_model_creation_tolerates_unwritable_cwd_and_restores_it(self):
         script = r'''
 import os

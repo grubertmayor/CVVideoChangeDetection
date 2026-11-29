@@ -3,6 +3,8 @@ import os
 import tempfile
 import unittest
 
+from tests import WatchdogTestCase
+
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PySide6.QtCore import QEvent, QPoint, QSettings
@@ -125,7 +127,7 @@ def widgets_by_object_name(widget, object_name):
     ]
 
 
-class ParamRegistryTests(unittest.TestCase):
+class ParamRegistryTests(WatchdogTestCase):
     def test_pipeline_order_is_exact(self):
         self.assertEqual(
             list(PIPELINE_ORDER),
@@ -217,7 +219,7 @@ class ParamRegistryTests(unittest.TestCase):
                 }[spec.type])
 
 
-class ParamUiTests(unittest.TestCase):
+class ParamUiTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

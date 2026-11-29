@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+
+from tests import WatchdogTestCase
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 
@@ -49,7 +51,7 @@ EMPTY_SECTIONS = (
 )
 
 
-class FormRemovalTests(unittest.TestCase):
+class FormRemovalTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])

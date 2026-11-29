@@ -1,5 +1,7 @@
 import re
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock, patch
 
 import cv2
@@ -26,7 +28,7 @@ def settings():
     }
 
 
-class FrameProcessorTests(unittest.TestCase):
+class FrameProcessorTests(WatchdogTestCase):
     def test_calibration_enables_detection_after_requested_frames(self):
         processor = FrameProcessor(settings())
         processor.start_calibration(2)
