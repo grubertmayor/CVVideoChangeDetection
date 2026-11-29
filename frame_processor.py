@@ -890,6 +890,27 @@ class BaseProcessor:
         mask[self._roi_mask(mask) != 0] = 0
         return mask
 
+    def _box_center_in_roi(self, box, bgr_frame):
+        """Return True when a track box center lands in a committed zone.
+
+        Detection already zeroes the input and foreground inside committed
+        zones, but tracking can extrapolate a box over a zone. This defensive
+        check uses the same cached processing-resolution ROI mask so such a
+        track produces neither a drawn box nor a new alert. Boxes whose center
+        is outside zones are unaffected.
+        """
+        if not self.roi_zones:
+            return False
+        height, width = bgr_frame.shape[:2]
+        if width <= 0 or height <= 0:
+            return False
+        x1, y1, x2, y2 = box
+        center_x = int(round((float(x1) + float(x2)) / 2.0))
+        center_y = int(round((float(y1) + float(y2)) / 2.0))
+        if not (0 <= center_x < width and 0 <= center_y < height):
+            return False
+        return bool(self._roi_mask(bgr_frame)[center_y, center_x])
+
     @staticmethod
     def _warmup_target_from_settings(settings):
         value = settings.get('warmup_frames', DEFAULT_WARMUP_FRAMES)
@@ -999,12 +1020,23 @@ class BaseProcessor:
         alive_tracks = self.tracker.get_alive_confirmed_tracks()
         if not isinstance(alive_tracks, dict):
             alive_tracks = self.tracker.get_confirmed_tracks()
-        self.active_ids = sorted(int(track_id) for track_id in alive_tracks)
-        confirmed_tracks = {
-            int(track_id): info['box']
-            for track_id, info in alive_tracks.items()
-            if not info.get('coasting', False)
-        }
+        ignored_ids = set()
+        confirmed_tracks = {}
+        for track_id, info in alive_tracks.items():
+            if info.get('coasting', False):
+                continue
+            box = info['box']
+            # Defensive ROI rule: a confirmed box whose center is inside a
+            # committed ignore zone is suppressed for drawing and alerts.
+            if self._box_center_in_roi(box, bgr_frame):
+                ignored_ids.add(int(track_id))
+                continue
+            confirmed_tracks[int(track_id)] = box
+        self.active_ids = sorted(
+            int(track_id)
+            for track_id in alive_tracks
+            if int(track_id) not in ignored_ids
+        )
         confirmed_boxes = [tuple(box) for box in confirmed_tracks.values()]
         now = time.monotonic()
         self.recent_alert_boxes = [
@@ -1015,9 +1047,9 @@ class BaseProcessor:
 
         new_tracks = []
         for track_id in self.tracker.get_newly_confirmed_ids():
-            if track_id in self.alerted_ids:
+            if track_id in self.alerted_ids or track_id not in confirmed_tracks:
                 continue
-            box = confirmed_tracks.get(track_id)
+            box = confirmed_tracks[track_id]
             if box is not None and any(
                 _box_iou(box, alerted_box) > self.alert_dedup_iou
                 for _, alerted_box in self.recent_alert_boxes

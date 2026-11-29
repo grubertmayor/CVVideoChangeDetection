@@ -1126,7 +1126,8 @@ class CaptureWorker(QThread):
                         result['timings'],
                         (_t1 - _t0) * 1000.0,
                     )
-                # Draw boxes on a reusable ORIGINAL-resolution buffer.
+                # Keep the display frame clean: confirmed boxes are QPainter
+                # overlays on VideoCanvas, never painted into the frame buffer.
                 display_frame = self._display_frame_for(frame)
                 # Scale blobs from processing resolution to original
                 proc_h, proc_w = processing_frame.shape[:2]
@@ -1138,7 +1139,6 @@ class CaptureWorker(QThread):
                     proc_w,
                     proc_h,
                 )
-                display_frame = self._draw_blobs_on_frame(display_frame, scaled_blobs)
                 overlay_boxes = [
                     (blob.minX, blob.minY, blob.maxX, blob.maxY)
                     for blob in scaled_blobs
@@ -1321,7 +1321,8 @@ class CaptureWorker(QThread):
                     result['timings'],
                     (_t1 - _t0) * 1000.0,
                 )
-            # Draw boxes on a reusable ORIGINAL-resolution buffer.
+            # Keep the display frame clean: confirmed boxes are QPainter
+            # overlays on VideoCanvas, never painted into the frame buffer.
             display_frame = self._display_frame_for(frame)
             # Scale blobs from processing resolution to original
             proc_h, proc_w = processing_frame.shape[:2]
@@ -1333,7 +1334,6 @@ class CaptureWorker(QThread):
                 proc_w,
                 proc_h,
             )
-            display_frame = self._draw_blobs_on_frame(display_frame, scaled_blobs)
             overlay_boxes = [
                 (blob.minX, blob.minY, blob.maxX, blob.maxY)
                 for blob in scaled_blobs
@@ -1494,13 +1494,33 @@ class VideoCanvas(QWidget):
         y = _clamp((canvas_y - target.top()) / target.height(), 0.0, 1.0)
         return x, y
 
-    def _source_to_canvas(self, src_x, src_y):
+    def _norm_to_canvas(self, nx, ny):
+        """Convert normalized (0..1) image coordinates to canvas pixels."""
         target = self._image_geometry()
         if target is None:
-            return int(src_x), int(src_y)
+            return int(nx), int(ny)
         return (
-            target.left() + int(src_x * target.width()),
-            target.top() + int(src_y * target.height()),
+            target.left() + int(round(float(nx) * target.width())),
+            target.top() + int(round(float(ny) * target.height())),
+        )
+
+    def _pixel_to_canvas(self, px, py):
+        """Convert source-pixel coordinates to canvas pixels.
+
+        Overlay boxes arrive in current frame pixels; dividing by the current
+        QImage size is what makes them land on the displayed image for every
+        source resolution and letterbox layout.
+        """
+        target = self._image_geometry()
+        image_width = self._image.width()
+        image_height = self._image.height()
+        if target is None or image_width <= 0 or image_height <= 0:
+            return int(px), int(py)
+        return (
+            target.left()
+            + int(round(float(px) * target.width() / image_width)),
+            target.top()
+            + int(round(float(py) * target.height() / image_height)),
         )
 
     def _is_in_image(self, position):
@@ -1544,12 +1564,12 @@ class VideoCanvas(QWidget):
 
         if self._overlay_boxes:
             painter.setPen(QPen(QColor(100, 255, 100), 2))
-            for box in self._overlay_boxes:
-                if len(box) < 4:
+            for box_px in self._overlay_boxes:
+                if len(box_px) < 4:
                     continue
-                x1, y1, x2, y2 = box[:4]
-                cx1, cy1 = self._source_to_canvas(x1, y1)
-                cx2, cy2 = self._source_to_canvas(x2, y2)
+                x1_px, y1_px, x2_px, y2_px = box_px[:4]
+                cx1, cy1 = self._pixel_to_canvas(x1_px, y1_px)
+                cx2, cy2 = self._pixel_to_canvas(x2_px, y2_px)
                 rect = QRect(
                     min(cx1, cx2),
                     min(cy1, cy2),
@@ -1566,10 +1586,10 @@ class VideoCanvas(QWidget):
 
         self._paint_roi_overlay(painter)
 
-    def _rect_to_canvas(self, rect):
-        x1, y1, x2, y2 = rect
-        cx1, cy1 = self._source_to_canvas(x1, y1)
-        cx2, cy2 = self._source_to_canvas(x2, y2)
+    def _rect_to_canvas(self, rect_norm):
+        x1, y1, x2, y2 = rect_norm
+        cx1, cy1 = self._norm_to_canvas(x1, y1)
+        cx2, cy2 = self._norm_to_canvas(x2, y2)
         return QRect(
             min(cx1, cx2),
             min(cy1, cy2),
@@ -2523,7 +2543,9 @@ class MainWindow(QMainWindow):
         self.apply_roi_button.setObjectName('applyRoiButton')
         self.apply_roi_button.setToolTip(
             'Apply the drawn ignore zones to detection. '
-            'Zones take effect only after this button is pressed.'
+            'Zones take effect only after this button is pressed. '
+            'Confirmed tracks whose box center lies inside an applied zone are '
+            'neither drawn nor treated as new alerts.'
         )
         self.apply_roi_button.setEnabled(False)
         self.apply_roi_button.clicked.connect(self._apply_roi_zones)
