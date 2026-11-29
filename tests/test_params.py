@@ -442,6 +442,50 @@ class ParamUiTests(unittest.TestCase):
                 self.window._load_parameters()
         self.assertEqual(self.window.settings_values['warmup_frames'], 23)
 
+    def test_legacy_qsettings_subsense_morphology_is_migrated(self):
+        store = QSettings('CVVideoChangeDetection', 'Frameguard')
+        keys = (
+            'morph_open_size',
+            'morph_close_size',
+            'subsense_morph_open_size',
+            'subsense_morph_close_size',
+        )
+        previous = {key: store.value(key, None) for key in keys}
+        for key in keys:
+            store.remove(key)
+        store.setValue('subsense_morph_open_size', 15)
+        store.setValue('subsense_morph_close_size', 21)
+        store.sync()
+
+        window = MainWindow(None, None)
+        try:
+            self.assertEqual(window.settings_values['morph_open_size'], 15)
+            self.assertEqual(window.settings_values['morph_close_size'], 21)
+        finally:
+            window.close()
+            for key in keys:
+                store.remove(key)
+                if previous[key] is not None:
+                    store.setValue(key, previous[key])
+            store.sync()
+
+    def test_legacy_json_subsense_morphology_is_migrated(self):
+        payload = dict(DEFAULT_SETTINGS)
+        payload.pop('morph_open_size')
+        payload.pop('morph_close_size')
+        payload['subsense_morph_open_size'] = 13
+        payload['subsense_morph_close_size'] = 19
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'legacy_morphology.json')
+            with open(path, 'w', encoding='utf-8') as handle:
+                json.dump(payload, handle)
+            with patch(
+                'app.QFileDialog.getOpenFileName', return_value=(path, '')
+            ):
+                self.window._load_parameters()
+        self.assertEqual(self.window.settings_values['morph_open_size'], 13)
+        self.assertEqual(self.window.settings_values['morph_close_size'], 19)
+
     def test_each_group_has_a_reset_action(self):
         buttons = widgets_by_object_name(
             self.window.params_panel, 'paramSectionReset'

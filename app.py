@@ -79,6 +79,7 @@ from params import (
     PIPELINE_ORDER,
     SHOW_NEW_BADGE,
     default_settings,
+    migrate_morphology_settings,
     migrate_warmup_settings,
     sanitize_settings,
 )
@@ -1911,6 +1912,7 @@ class MainWindow(QMainWindow):
                 'ocsort_max_age', DEFAULT_SETTINGS['tracker_max_age']
             )
         stored = migrate_warmup_settings(stored)
+        stored = migrate_morphology_settings(stored)
         settings = dict(DEFAULT_SETTINGS)
         settings.update(stored)
         settings = self._sanitize_settings(settings)
@@ -3458,6 +3460,7 @@ class MainWindow(QMainWindow):
             if key in loaded
         }
         stored = migrate_warmup_settings(stored)
+        stored = migrate_morphology_settings(stored)
         settings = dict(DEFAULT_SETTINGS)
         settings.update(stored)
         settings = self._sanitize_settings(settings)

@@ -136,8 +136,6 @@ DEFAULT_SUBSense_SETTINGS = {
     'subsense_required_bg_samples': 2,
     'subsense_samples_for_moving_avgs': 50,
     'warmup_frames': DEFAULT_WARMUP_FRAMES,
-    'subsense_morph_open_size': 3,
-    'subsense_morph_close_size': 7,
     'morph_open_size': 3,
     'morph_close_size': 7,
     'max_area': 0,
@@ -1535,17 +1533,23 @@ class SubsenseFrameProcessor(BaseProcessor):
                 )
             # pybgs returns 0/255 mask
             foreground_mask = np.where(foreground == 255, 255, 0).astype(np.uint8)
-            # Adaptive morphology kernels based on resolution
-            open_kernel, close_kernel = self._get_adaptive_kernels(
-                self.settings['morph_open_size'],
-                self.settings['morph_close_size'],
-                bgr_frame.shape[1]
-            )
-            # Only apply if kernel size > 0
-            if self.settings.get('subsense_morph_open_size', 3) > 0:
-                foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_OPEN, open_kernel)
-            if self.settings.get('subsense_morph_close_size', 7) > 0:
-                foreground_mask = cv2.morphologyEx(foreground_mask, cv2.MORPH_CLOSE, close_kernel)
+            # Shared morphology settings: 0 means that operation is disabled.
+            open_size = int(self.settings.get('morph_open_size', 3))
+            close_size = int(self.settings.get('morph_close_size', 7))
+            if open_size > 0 or close_size > 0:
+                open_kernel, close_kernel = self._get_adaptive_kernels(
+                    open_size,
+                    close_size,
+                    bgr_frame.shape[1],
+                )
+                if open_size > 0:
+                    foreground_mask = cv2.morphologyEx(
+                        foreground_mask, cv2.MORPH_OPEN, open_kernel
+                    )
+                if close_size > 0:
+                    foreground_mask = cv2.morphologyEx(
+                        foreground_mask, cv2.MORPH_CLOSE, close_kernel
+                    )
             timer.lap('morph')
             self._extract_blobs(foreground_mask, timer)
             self._filter_blobs(bgr_frame, timer)

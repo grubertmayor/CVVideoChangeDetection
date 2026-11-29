@@ -511,17 +511,21 @@ _SPECS = (
     ),
     # 8. Морфологія
     _spec(
-        'morph_open_size', 'Морфологія: відкриття', 'int', 3, 1, 30, 1, 'px',
-        'Розмір операції відкриття для видалення дрібного шуму.',
+        'morph_open_size', 'Морфологія: відкриття', 'int', 3, 0, 30, 1, 'px',
+        'Розмір операції відкриття для видалення дрібного шуму. '
+        'Використовуються непарні значення (1, 3, 5...); парні збільшуються на 1. '
+        '0 = вимкнено.',
         'Більше видаляє шум, але може знищити дрібні об’єкти.',
-        'Менше зберігає дрібні об’єкти, але більше шуму.',
+        'Менше зберігає дрібні об’єкти, 0 повністю вимикає відкриття.',
         PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
     ),
     _spec(
-        'morph_close_size', 'Морфологія: закриття', 'int', 7, 1, 50, 1, 'px',
-        'Розмір операції закриття для заповнення дірок.',
+        'morph_close_size', 'Морфологія: закриття', 'int', 7, 0, 50, 1, 'px',
+        'Розмір операції закриття для заповнення дірок. '
+        'Використовуються непарні значення (1, 3, 5...); парні збільшуються на 1. '
+        '0 = вимкнено.',
         'Більше зливає сусідні об’єкти, але закриває дірки.',
-        'Менше зберігає межі, але залишає дірки.',
+        'Менше зберігає межі, 0 повністю вимикає закриття.',
         PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
     ),
     _spec(
@@ -707,6 +711,10 @@ PARAM_SPECS = OrderedDict((spec.key, spec) for spec in _SPECS)
 # Internal values are kept for backward compatibility but are implementation
 # details, not user controls.
 LEGACY_WARMUP_KEYS = ('gsoc_warmup_frames', 'background_frames')
+LEGACY_SUBSENSE_MORPH_KEYS = {
+    'morph_open_size': 'subsense_morph_open_size',
+    'morph_close_size': 'subsense_morph_close_size',
+}
 INTERNAL_KEYS = frozenset({'ocsort_fixed_score', 'ocsort_max_age'})
 INTERNAL_DEFAULTS = {
     'ocsort_fixed_score': 1.0,
@@ -736,6 +744,19 @@ def migrate_warmup_settings(settings):
         if key in result and result[key] is not None:
             result['warmup_frames'] = result[key]
             break
+    return result
+
+
+def migrate_morphology_settings(settings):
+    """Copy legacy SuBSENSE-only kernel sizes into the shared keys.
+
+    Explicit shared values always win; legacy keys are retained so the saved
+    settings stay loadable.
+    """
+    result = dict(settings)
+    for key, legacy_key in LEGACY_SUBSENSE_MORPH_KEYS.items():
+        if result.get(key) is None and result.get(legacy_key) is not None:
+            result[key] = result[legacy_key]
     return result
 
 
