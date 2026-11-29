@@ -92,7 +92,10 @@ class ParamSpec:
     def tooltip(self):
         parts = []
         if self.new:
-            parts.append('[NEW] ')
+            marker = '[NEW]'
+            if self.guessed:
+                marker += ' [ПРИПУЩЕННЯ]'
+            parts.append(marker + ' ')
         parts.append(_sentence(self.what))
         parts.append(
             'Збільшення: {}. Зменшення: {}.'.format(

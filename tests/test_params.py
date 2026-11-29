@@ -196,8 +196,13 @@ class ParamRegistryTests(WatchdogTestCase):
             with self.subTest(key=key):
                 if spec.new:
                     self.assertTrue(spec.tooltip.startswith('[NEW] '))
+                    if spec.guessed:
+                        self.assertIn('[ПРИПУЩЕННЯ] ', spec.tooltip)
+                    else:
+                        self.assertNotIn('[ПРИПУЩЕННЯ]', spec.tooltip)
                 else:
                     self.assertFalse(spec.tooltip.startswith('[NEW] '))
+                    self.assertNotIn('[ПРИПУЩЕННЯ]', spec.tooltip)
 
     def test_sanitize_is_registry_driven(self):
         for key, spec in PARAM_SPECS.items():
