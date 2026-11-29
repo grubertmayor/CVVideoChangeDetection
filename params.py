@@ -1,0 +1,764 @@
+"""Central registry for every user-facing setting.
+
+The registry is the single source of truth for defaults, limits, UI controls,
+tooltips and validation.  Values in ``DEFAULT_SETTINGS`` are derived from it.
+"""
+
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Tuple
+
+
+SHOW_NEW_BADGE = True
+
+PIPELINE_ORDER = (
+    'Джерело та захоплення',
+    'Перевірка битих кадрів',
+    'Масштабування',
+    'ROI-зони ігнорування',
+    'Стабілізація та захист від засвітлення',
+    'Попередня обробка',
+    'Алгоритм фону',
+    'Морфологія',
+    'Фільтри блобів',
+    'Придушення хибних тривог',
+    'Трекінг',
+    'Тривога та вивід',
+    'Продуктивність і діагностика',
+)
+
+APPLY_NOTES = {
+    'live': '',
+    'restarts_model': 'Перезапускає модель, потрібен новий warm-up.',
+    'restarts_source': 'Перезапускає джерело; поточний потік буде перевідкрито.',
+}
+
+
+def _clause(text):
+    return '{}'.format(text).rstrip(' .')
+
+
+def _sentence(text):
+    return _clause(text) + '.'
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    key: str
+    label: str
+    type: str
+    default: Any
+    min: float
+    max: float
+    step: float
+    unit: str
+    group: str
+    section: str
+    impact: str
+    apply_mode: str
+    what: str
+    increase: str
+    decrease: str
+    subsection: str = ''
+    algorithm: str = 'all'
+    new: bool = True
+    options: Tuple[Any, ...] = field(default_factory=tuple)
+    guessed: bool = False
+    note: str = ''
+
+    @property
+    def range_text(self):
+        return (
+            'Діапазон: {min}-{max} (крок {step}, {unit}). '
+            'За замовчуванням: {default}.'
+        ).format(
+            min=self.min,
+            max=self.max,
+            step=self.step,
+            unit=self.unit,
+            default=self.default,
+        )
+
+    @property
+    def tooltip(self):
+        parts = []
+        if self.new:
+            parts.append('[NEW] ')
+        parts.append(_sentence(self.what))
+        parts.append(
+            'Збільшення: {}. Зменшення: {}.'.format(
+                _clause(self.increase),
+                _clause(self.decrease),
+            )
+        )
+        parts.append(self.range_text)
+        parts.append('Minimum: {}\nMaximum: {}'.format(self.min, self.max))
+        if self.options:
+            parts.append(
+                'Варіанти: {}.'.format(', '.join(str(item) for item in self.options))
+            )
+        note = APPLY_NOTES.get(self.apply_mode, '')
+        if note:
+            parts.append(note)
+        if self.note:
+            parts.append(self.note)
+        return '\n'.join(parts)
+
+
+def _spec(
+    key,
+    label,
+    type_,
+    default,
+    minimum,
+    maximum,
+    step,
+    unit,
+    what,
+    increase,
+    decrease,
+    section,
+    *,
+    group='Basic',
+    impact='accuracy',
+    apply_mode='live',
+    subsection='',
+    algorithm='all',
+    new=False,
+    options=(),
+    guessed=False,
+    note='',
+):
+    return ParamSpec(
+        key=key,
+        label=label,
+        type=type_,
+        default=default,
+        min=minimum,
+        max=maximum,
+        step=step,
+        unit=unit,
+        group=group,
+        section=section,
+        impact=impact,
+        apply_mode=apply_mode,
+        what=what,
+        increase=increase,
+        decrease=decrease,
+        subsection=subsection,
+        algorithm=algorithm,
+        new=new,
+        options=tuple(options),
+        guessed=guessed,
+        note=note,
+    )
+
+
+_SPECS = (
+    # 1. Джерело та захоплення
+    _spec(
+        'rtsp_transport', 'Транспорт RTSP', 'choice', 'tcp', 0, 1, 1, '',
+        'Примусово вибирає TCP або UDP для RTSP-потоку.',
+        'TCP надійніший на нестабільній мережі, але має більшу затримку.',
+        'UDP менш затримує кадри, але може втрачати пакети.',
+        PIPELINE_ORDER[0], group='Advanced', impact='latency',
+        apply_mode='restarts_source', options=('tcp', 'udp'),
+    ),
+    _spec(
+        'rtsp_open_timeout_s', 'Таймаут відкриття RTSP (с)', 'float', 5.0, 1.0, 30.0, 0.5, 'с',
+        'Обмежує час однієї спроби підключення до камери.',
+        'Довше чекає повільну камеру, але затримує повідомлення про помилку.',
+        'Швидше повідомляє про помилку, але може не дочекатися відповіді.',
+        PIPELINE_ORDER[0], group='Advanced', impact='latency',
+        apply_mode='restarts_source', new=True,
+    ),
+    # 2. Перевірка битих кадрів
+    _spec(
+        'corruption_laplacian_threshold', 'Поріг лапласіана битих кадрів', 'float', 0.0, 0.0, 200.0, 1.0, '',
+        'Відсіює кадри з аномальною різкістю (0 вимикає перевірку).',
+        'Більше кадрів вважається битими: менше хибних тривог, більше пропусків.',
+        'Менше відсіювання: рідше пропускаємо об’єкти, але можливі хибні тривоги.',
+        PIPELINE_ORDER[1], group='Advanced', impact='both', guessed=True,
+    ),
+    _spec(
+        'corruption_gradient_std_threshold', 'Поріг градієнта битих кадрів', 'float', 0.0, 0.0, 50.0, 0.5, '',
+        'Відсіює кадри з аномальним розкидом градієнта (0 вимикає перевірку).',
+        'Більше кадрів вважається битими: менше хибних тривог, більше пропусків.',
+        'Менше відсіювання: рідше пропускаємо об’єкти, але можливі хибні тривоги.',
+        PIPELINE_ORDER[1], group='Advanced', impact='both', guessed=True,
+    ),
+    # 3. Масштабування
+    _spec(
+        'processing_max_dimension', 'Максимальний розмір обробки', 'choice', 320, 0, 2, 1, 'px',
+        'Обмежує сторону кадру перед детекцією; 0 означає повну роздільну здатність.',
+        'Більший кадр точніший, але повільніший.',
+        'Менший кадр швидший, але дрібні об’єкти пропускаються.',
+        PIPELINE_ORDER[2], impact='both', options=(0, 320, 640),
+    ),
+    # 5. Стабілізація та захист від засвітлення
+    _spec(
+        'wind_stabilization', 'Стабілізація від коливань', 'bool', False, 0, 1, 1, '',
+        'Компенсує невеликі зсуви камери від вітру.',
+        'Краще пригнічує хитання, але може згладжувати реальний рух.',
+        'Менше згладжування: краще бачить швидкий рух, але більше хибних тривог.',
+        PIPELINE_ORDER[4], group='Advanced', impact='both', guessed=True,
+    ),
+    # 6. Попередня обробка
+    _spec(
+        'preprocessing_blur_size', 'Розмір розмиття', 'int', 5, 0, 31, 1, 'px',
+        'Згладжує шум перед побудовою фону (непарне значення).',
+        'Сильніше пригнічує шум і хибні тривоги, але розмиває дрібні об’єкти.',
+        'Менше розмиття: різкіші контури, але більше хибних тривог.',
+        PIPELINE_ORDER[5], group='Advanced', impact='both',
+        apply_mode='restarts_model', guessed=True,
+    ),
+    # 7. Алгоритм фону — спільний warm-up
+    _spec(
+        'background_frames', 'Кадрів для навчання фону', 'int', 100, 1, 100000, 1, 'кадрів',
+        'Кількість кадрів калібрування перед детекцією.',
+        'Фон точніший і менше хибних тривог, але довший warm-up.',
+        'Швидший старт, але фон менш стабільний.',
+        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        subsection='Спільний warm-up',
+    ),
+    _spec(
+        'signal_frames', 'Кадрів сигналів', 'int', 10, 1, 100000, 1, 'кадрів',
+        'Скільки кадрів використовується для оцінки стабільності сигналу.',
+        'Стабільніша оцінка, але повільніша реакція.',
+        'Швидша реакція, але більше хибних спрацьовувань.',
+        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        subsection='Спільний warm-up', guessed=True,
+    ),
+    # 7. MOG2
+    _spec(
+        'mog2_history', 'MOG2: історія', 'int', 500, 1, 100000, 1, 'кадрів',
+        'Довжина історії для оцінки фону MOG2.',
+        'Стабільніший фон, але більше пам’яті й повільніше навчання.',
+        'Швидше навчання, але фон чутливіший до шуму.',
+        PIPELINE_ORDER[6], group='Advanced', impact='both',
+        apply_mode='restarts_model', subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_mixtures', 'MOG2: компоненти', 'int', 5, 1, 10, 1, '',
+        'Кількість гаусових компонент на піксель.',
+        'Краще описує складний фон, але дорожче.',
+        'Швидше, але простий фон може давати хибні тривоги.',
+        PIPELINE_ORDER[6], group='Advanced', impact='both',
+        apply_mode='restarts_model', subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_background_ratio', 'MOG2: частка фону', 'float', 0.9, 0.0, 1.0, 0.1, '',
+        'Яка частка компонент вважається фоном.',
+        'Більше компонент стає фоном: менше хибних тривог, більше пропусків.',
+        'Менше фону: чутливіший детектор, більше хибних тривог.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        apply_mode='restarts_model', subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_var_threshold', 'MOG2: поріг дисперсії', 'float', 16.0, 0.1, 1000.0, 0.1, '',
+        'Поріг відхилення пікселя від фону.',
+        'Менш чутливий детектор: менше хибних тривог, більше пропусків.',
+        'Чутливіший детектор: більше дрібних об’єктів і шуму.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_var_threshold_gen', 'MOG2: генерація фону', 'float', 9.0, 0.1, 1000.0, 0.1, '',
+        'Поріг створення нової фонової компоненти.',
+        'Рідше створює компоненти: стабільніший фон, гірша адаптація.',
+        'Частіше створює компоненти: швидша адаптація, більше шуму.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_var_init', 'MOG2: початкова дисперсія', 'float', 15.0, 0.1, 1000.0, 0.1, '',
+        'Дисперсія нової компоненти фону.',
+        'Ширша компонента: менше хибних тривог, розмиті межі.',
+        'Вужча компонента: різкіші межі, більше хибних тривог.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_var_min', 'MOG2: мінімальна дисперсія', 'float', 4.0, 0.1, 1000.0, 0.1, '',
+        'Нижня межа дисперсії компоненти.',
+        'Ширша нижня межа: менше чутливості до дрібного шуму.',
+        'Нижча межа: чутливіший детектор, більше хибних тривог.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_var_max', 'MOG2: максимальна дисперсія', 'float', 75.0, 0.1, 1000.0, 0.1, '',
+        'Верхня межа дисперсії компоненти.',
+        'Ширша верхня межа: фон терпить більші зміни, але пропускає об’єкти.',
+        'Вужча межа: чутливіший детектор, але більше хибних тривог.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_complexity_reduction', 'MOG2: зменшення складності', 'float', 0.05, 0.0, 1.0, 0.1, '',
+        'Скільки компонент можна об’єднати для економії часу.',
+        'Швидше, але менш точна модель фону.',
+        'Повільніше, але модель фону точніша.',
+        PIPELINE_ORDER[6], group='Advanced', impact='speed',
+        subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_detect_shadows', 'MOG2: знаходити тіні', 'bool', True, 0, 1, 1, '',
+        'Позначає тіні окремо від реальних об’єктів.',
+        'Краще відділяє тіні, але коштує продуктивності.',
+        'Швидше, але тіні можуть стати хибними об’єктами.',
+        PIPELINE_ORDER[6], group='Advanced', impact='both',
+        subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_shadow_value', 'MOG2: значення тіні', 'int', 127, 0, 255, 1, '',
+        'Яскравість маски тіні.',
+        'Яскравіша маска тіні помітніша, але може заважати.',
+        'Темніша маска менше заважає, але тінь важче помітити.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_shadow_threshold', 'MOG2: поріг тіні', 'float', 0.5, 0.0, 1.0, 0.1, '',
+        'Поріг класифікації пікселя як тіні.',
+        'Більше пікселів стає тінями: менше хибних об’єктів, більше пропусків.',
+        'Менше тіней: більше хибних об’єктів.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        subsection='MOG2', algorithm='mog2',
+    ),
+    _spec(
+        'mog2_learning_rate', 'MOG2: швидкість навчання', 'float', -1.0, -1.0, 1.0, 0.01, '',
+        'Швидкість оновлення фону; -1 означає автоматичний вибір.',
+        'Швидше адаптується, але може «забути» об’єкт.',
+        'Повільніше адаптується: стабільніший фон, гірша реакція на зміни.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        subsection='MOG2', algorithm='mog2',
+    ),
+    # 7. GSOC
+    _spec(
+        'gsoc_motion_compensation', 'GSOC: компенсація руху', 'choice', 0, 0, 1, 1, '',
+        'Вмикає компенсацію руху камери в GSOC.',
+        'Краще на рухомій камері, але дорожче.',
+        'Швидше на статичній камері, але рух камери дає хибні тривоги.',
+        PIPELINE_ORDER[6], group='Advanced', impact='both',
+        apply_mode='restarts_model', subsection='GSOC', algorithm='gsoc',
+        options=(0, 1), note='Варіанти: None, Lucas-Kanade.',
+    ),
+    _spec(
+        'gsoc_samples', 'GSOC: зразки', 'int', 20, 1, 1000, 1, 'зразків',
+        'Кількість зразків у моделі фону GSOC.',
+        'Стабільніший фон, але більше пам’яті й повільніший старт.',
+        'Швидший старт, але фон менш надійний.',
+        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_replace_rate', 'GSOC: частота заміни', 'float', 0.003, 0.0, 1.0, 0.1, '',
+        'Як часто GSOC замінює зразки фону.',
+        'Швидше оновлює фон, але може втратити повільний об’єкт.',
+        'Повільніше оновлює: стабільніший фон, гірша адаптація.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_propagation_rate', 'GSOC: швидкість поширення', 'float', 0.01, 0.0, 1.0, 0.1, '',
+        'Швидкість поширення оновлень сусіднім пікселям.',
+        'Швидше адаптується, але може поширити хибну тривогу.',
+        'Повільніше: менше хибних тривог, повільніша адаптація.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_hits_threshold', 'GSOC: поріг хітів', 'int', 32, 1, 10000, 1, 'хітів',
+        'Скільки хітів потрібно для підтвердження фонового зразка.',
+        'Більше хитів: менше хибних тривог, повільніше навчання.',
+        'Менше хитів: швидше навчання, більше хибних тривог.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_alpha', 'GSOC: alpha', 'float', 0.01, 0.0, 1.0, 0.1, '',
+        'Параметр швидкості оновлення фону GSOC.',
+        'Швидше адаптується, але менш стабільний фон.',
+        'Стабільніший фон, але повільніша адаптація.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_beta', 'GSOC: beta', 'float', 0.0022, 0.0, 1.0, 0.1, '',
+        'Параметр пригнічення мерехтіння GSOC.',
+        'Сильніше пригнічує мерехтіння, але може пропустити об’єкт.',
+        'Менше пригнічення: чутливіший детектор, більше шуму.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_blinking_suppression_decay', 'GSOC: затухання мерехтіння', 'float', 0.1, 0.0, 1.0, 0.1, '',
+        'Як швидко зникає стан мерехтіння.',
+        'Швидше забуває мерехтіння: більше хибних тривог.',
+        'Повільніше забуває: менше хибних тривог, можна пропустити об’єкт.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_blinking_suppression_multiplier', 'GSOC: множник мерехтіння', 'float', 0.1, 0.0, 1.0, 0.1, '',
+        'Сила пригнічення мерехтливих пікселів.',
+        'Сильніше пригнічення: менше хибних тривог, більше пропусків.',
+        'Слабше пригнічення: чутливіший детектор.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_noise_removal_background', 'GSOC: шум фону', 'float', 0.0004, 0.0, 1.0, 0.0001, '',
+        'Поріг видалення шуму з фону.',
+        'Більше шуму видаляється: чистіший фон, можливі пропуски.',
+        'Менше видаляється: більше хибних тривог.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_noise_removal_foreground', 'GSOC: шум переднього плану', 'float', 0.0008, 0.0, 1.0, 0.0001, '',
+        'Поріг видалення шуму з переднього плану.',
+        'Більше шуму видаляється: менше хибних об’єктів.',
+        'Менше видаляється: чутливіший детектор, більше шуму.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_learning_rate', 'GSOC: швидкість навчання', 'float', -1.0, -1.0, 1.0, 0.01, '',
+        'Швидкість навчання GSOC; -1 означає автоматичний вибір.',
+        'Швидше адаптується, але фон менш стабільний.',
+        'Повільніше адаптується: стабільніший фон, гірша реакція на зміни.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    _spec(
+        'gsoc_warmup_frames', 'GSOC: warm-up', 'int', 30, 0, 300, 1, 'кадрів',
+        'Цільова кількість кадрів прогрівання для GSOC.',
+        'Більш стабільний фон GSOC, але пізніша перша тривога.',
+        'Швидший старт, але більше хибних тривог на початку.',
+        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        subsection='GSOC', algorithm='gsoc',
+    ),
+    # 7. SuBSENSE
+    _spec(
+        'subsense_rel_lbsp_threshold', 'SuBSENSE: LBSP', 'float', 0.333, 0.0, 1.0, 0.001, '',
+        'Відносний поріг LBSP для SuBSENSE.',
+        'Більш жорстка порівняльність: менше хибних тривог, більше пропусків.',
+        'М’якший поріг: чутливіший детектор, більше шуму.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='SuBSENSE', algorithm='subsense',
+    ),
+    _spec(
+        'subsense_desc_dist_threshold_offset', 'SuBSENSE: зсув дескриптора', 'int', 3, 0, 20, 1, '',
+        'Додатковий зсув порога відстані дескрипторів.',
+        'Більший зсув: менше хибних тривог, більше пропусків.',
+        'Менший зсув: чутливіший детектор.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='SuBSENSE', algorithm='subsense',
+    ),
+    _spec(
+        'subsense_min_color_dist_threshold', 'SuBSENSE: колірна відстань', 'int', 30, 1, 255, 1, '',
+        'Мінімальна колірна відстань для оновлення зразка.',
+        'Більша відстань: стабільніший фон, менше хибних тривог.',
+        'Менша відстань: швидша адаптація, більше шуму.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='SuBSENSE', algorithm='subsense',
+    ),
+    _spec(
+        'subsense_bg_samples', 'SuBSENSE: зразки фону', 'int', 20, 1, 200, 1, 'зразків',
+        'Кількість зразків у моделі SuBSENSE.',
+        'Стабільніший фон, але повільніший старт.',
+        'Швидший старт, але менш надійний фон.',
+        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        subsection='SuBSENSE', algorithm='subsense',
+    ),
+    _spec(
+        'subsense_required_bg_samples', 'SuBSENSE: потрібні зразки', 'int', 2, 1, 50, 1, 'зразків',
+        'Скільки зразків потрібно для підтвердження фону.',
+        'Більше зразків: менше хибних тривог, повільніше навчання.',
+        'Менше зразків: швидше навчання, більше хибних тривог.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
+        apply_mode='restarts_model', subsection='SuBSENSE', algorithm='subsense',
+    ),
+    _spec(
+        'subsense_samples_for_moving_avgs', 'SuBSENSE: ковзні середні', 'int', 50, 10, 500, 1, 'зразків',
+        'Глибина ковзних середніх SuBSENSE.',
+        'Стабільніші середні, але повільніша реакція.',
+        'Швидша реакція, але більше шуму.',
+        PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
+        subsection='SuBSENSE', algorithm='subsense',
+    ),
+    _spec(
+        'background_adaptation', 'Адаптація фону (legacy)', 'int', 100, 0, 100, 1, '%',
+        'Застаріле налаштування швидкості адаптації фону.',
+        'Більше значення раніше прискорювало адаптацію.',
+        'Менше значення раніше уповільнювало адаптацію.',
+        PIPELINE_ORDER[6], impact='accuracy', guessed=True,
+        subsection='Legacy',
+    ),
+    # 8. Морфологія
+    _spec(
+        'morph_open_size', 'Морфологія: відкриття', 'int', 3, 1, 30, 1, 'px',
+        'Розмір операції відкриття для видалення дрібного шуму.',
+        'Більше видаляє шум, але може знищити дрібні об’єкти.',
+        'Менше зберігає дрібні об’єкти, але більше шуму.',
+        PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
+    ),
+    _spec(
+        'morph_close_size', 'Морфологія: закриття', 'int', 7, 1, 50, 1, 'px',
+        'Розмір операції закриття для заповнення дірок.',
+        'Більше зливає сусідні об’єкти, але закриває дірки.',
+        'Менше зберігає межі, але залишає дірки.',
+        PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
+    ),
+    _spec(
+        'subsense_morph_open_size', 'SuBSENSE: відкриття', 'int', 3, 0, 30, 1, 'px',
+        'Власне відкриття для маски SuBSENSE.',
+        'Більше пригнічує шум, але може втратити дрібні об’єкти.',
+        'Менше зберігає деталі, але збільшує шум.',
+        PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
+        subsection='SuBSENSE', algorithm='subsense',
+    ),
+    _spec(
+        'subsense_morph_close_size', 'SuBSENSE: закриття', 'int', 7, 0, 50, 1, 'px',
+        'Власне закриття для маски SuBSENSE.',
+        'Більше зливає об’єкти, але закриває дірки.',
+        'Менше зберігає окремі об’єкти, але залишає дірки.',
+        PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
+        subsection='SuBSENSE', algorithm='subsense',
+    ),
+    # 9. Фільтри блобів
+    _spec(
+        'min_area', 'Мінімальна площа', 'int', 10, 0, 1000, 1, 'px',
+        'Відсіює блоби менше зазначеної площі.',
+        'Більше відсіювання: менше хибних тривог, можна втратити дрібні об’єкти.',
+        'Менше відсіювання: більше дрібних об’єктів і шуму.',
+        PIPELINE_ORDER[8], impact='accuracy',
+    ),
+    _spec(
+        'max_area', 'Максимальна площа', 'int', 0, 0, 100, 1, '%',
+        'Відсіює надто великі блоби; 0 вимикає фільтр.',
+        'Менший поріг відсіює великі тіні й хибні області.',
+        'Більший поріг пропускає великі області, але менше відсікає хибні.',
+        PIPELINE_ORDER[8], impact='accuracy', guessed=True,
+    ),
+    _spec(
+        'fill_ratio', 'Коефіцієнт заповнення', 'float', 0.0, 0.0, 1.0, 0.05, '',
+        'Відсіює блоби з низьким співвідношенням площі до меж.',
+        'Більший поріг: менше хибних тривог, більше пропусків.',
+        'Менший поріг: чутливіший детектор, більше шуму.',
+        PIPELINE_ORDER[8], impact='accuracy', guessed=True,
+    ),
+    # 10. Придушення хибних тривог
+    _spec(
+        'threshold', 'Поріг виявлення', 'int', 40, 0, 255, 1, '',
+        'Поріг різниці для перетворення в бінарну маску.',
+        'Вищий поріг: менше хибних тривог, більше пропусків.',
+        'Нижчий поріг: чутливіший детектор, більше шуму.',
+        PIPELINE_ORDER[9], impact='accuracy',
+    ),
+    _spec(
+        'artifact_sensitivity', 'Чутливість до артефактів', 'int', 50, 0, 100, 1, '%',
+        'Наскільки суворо перевіряються підозрілі кадри.',
+        'Більша чутливість: менше хибних тривог, більше пропусків.',
+        'Менша чутливість: рідше пропускаємо об’єкти, але більше хибних тривог.',
+        PIPELINE_ORDER[9], impact='both', guessed=True,
+    ),
+    _spec(
+        'artifact_stable_frames', 'Стабільних кадрів артефакту', 'int', 3, 1, 100000, 1, 'кадрів',
+        'Скільки кадрів потрібно, щоб підозра стала підтвердженою.',
+        'Більше кадрів: менше хибних тривог, повільніша реакція.',
+        'Менше кадрів: швидша реакція, більше хибних тривог.',
+        PIPELINE_ORDER[9], impact='both', guessed=True,
+    ),
+    # 11. Трекінг
+    _spec(
+        'tracker_type', 'Тип трекера', 'choice', 'simple', 0, 1, 1, '',
+        'Вибір простого трекера або OC-SORT.',
+        'OC-SORT краще утримує траєкторії, але дорожчий.',
+        'Простий трекер швидший, але гірше утримує об’єкти при перетині.',
+        PIPELINE_ORDER[10], impact='both', apply_mode='restarts_model',
+        options=('simple', 'ocsort'),
+    ),
+    _spec(
+        'tracker_iou_threshold', 'Трекер: IoU', 'float', 0.3, 0.0, 1.0, 0.05, '',
+        'Поріг IoU для зіставлення детекцій із треками.',
+        'Вищий поріг: менше помилкових злиттів, більше втрачених треків.',
+        'Нижчий поріг: краще утримує треки, але може переплутати їх.',
+        PIPELINE_ORDER[10], impact='accuracy',
+    ),
+    _spec(
+        'tracker_ioumin_threshold', 'Трекер: мінімальний IoU', 'float', 0.2, 0.0, 1.0, 0.05, '',
+        'Додатковий мінімальний IoU для підтвердження треку.',
+        'Вищий поріг: менше хибних підтверджень, більше пропусків.',
+        'Нижчий поріг: швидше підтвердження, більше хибних треків.',
+        PIPELINE_ORDER[10], impact='accuracy', guessed=True,
+    ),
+    _spec(
+        'tracker_confirm_n', 'Трекер: підтвердження N', 'int', 3, 1, 100, 1, 'кадрів',
+        'Скільки кадрів потрібно для створення треку.',
+        'Більше кадрів: менше хибних треків, пізніша тривога.',
+        'Менше кадрів: швидша тривога, більше хибних треків.',
+        PIPELINE_ORDER[10], impact='accuracy', guessed=True,
+    ),
+    _spec(
+        'tracker_confirm_m', 'Трекер: підтвердження M', 'int', 5, 1, 100, 1, 'кадрів',
+        'Скільки останніх кадрів враховується при підтвердженні.',
+        'Більше кадрів: стабільніше підтвердження, повільніша реакція.',
+        'Менше кадрів: швидша реакція, менш стабільні треки.',
+        PIPELINE_ORDER[10], impact='accuracy', guessed=True,
+    ),
+    _spec(
+        'tracker_displacement_pct', 'Трекер: максимальний зсув', 'float', 10.0, 0.0, 100.0, 1.0, '%',
+        'Допустимий зсув центру між кадрами.',
+        'Більший зсув: краще для швидких об’єктів, більше переплутувань.',
+        'Менший зсув: менше переплутувань, втрата швидких об’єктів.',
+        PIPELINE_ORDER[10], impact='accuracy', guessed=True,
+    ),
+    _spec(
+        'tracker_max_age', 'Трекер: час життя', 'int', 15, 1, 100, 1, 'кадрів',
+        'Скільки кадрів трек живе без нових детекцій.',
+        'Більше кадрів: краще переживає короткі втрати, довше тримає хибні треки.',
+        'Менше кадрів: швидше зникають хибні треки, можна втратити об’єкт.',
+        PIPELINE_ORDER[10], impact='accuracy', new=True, guessed=True,
+    ),
+    _spec(
+        'ocsort_det_thresh', 'OC-SORT: поріг детекції', 'float', 0.8, 0.0, 1.0, 0.05, '',
+        'Мінімальна впевненість детекції для OC-SORT.',
+        'Вищий поріг: менше хибних детекцій, більше пропусків.',
+        'Нижчий поріг: чутливіший трекер, більше хибних треків.',
+        PIPELINE_ORDER[10], group='Advanced', impact='accuracy',
+        subsection='OC-SORT', algorithm='ocsort',
+    ),
+    _spec(
+        'ocsort_min_hits', 'OC-SORT: мінімум хітів', 'int', 3, 1, 10, 1, 'хітів',
+        'Скільки хітів потрібно для активації треку OC-SORT.',
+        'Більше хитів: менше хибних треків, пізніша тривога.',
+        'Менше хитів: швидша тривога, більше хибних треків.',
+        PIPELINE_ORDER[10], group='Advanced', impact='accuracy',
+        subsection='OC-SORT', algorithm='ocsort',
+    ),
+    _spec(
+        'ocsort_iou_threshold', 'OC-SORT: IoU', 'float', 0.3, 0.0, 1.0, 0.05, '',
+        'Поріг IoU для асоціації OC-SORT.',
+        'Вищий поріг: менше переплутувань, більше втрат.',
+        'Нижчий поріг: краще утримує треки, але може переплутати їх.',
+        PIPELINE_ORDER[10], group='Advanced', impact='accuracy',
+        subsection='OC-SORT', algorithm='ocsort',
+    ),
+    _spec(
+        'ocsort_delta_t', 'OC-SORT: delta t', 'int', 3, 1, 10, 1, 'кадрів',
+        'Інтервал для оцінки швидкості в OC-SORT.',
+        'Більший інтервал: стабільніша швидкість, повільніша реакція.',
+        'Менший інтервал: швидша реакція, більше шуму в швидкості.',
+        PIPELINE_ORDER[10], group='Advanced', impact='accuracy', guessed=True,
+        subsection='OC-SORT', algorithm='ocsort',
+    ),
+    _spec(
+        'ocsort_asso_func', 'OC-SORT: функція асоціації', 'choice', 'iou', 0, 4, 1, '',
+        'Метрика для асоціації детекцій і треків.',
+        'GIoU/DIoU/CIoU точніші за IoU, але дорожчі.',
+        'IoU найшвидший, але гірше поводиться при перекриттях.',
+        PIPELINE_ORDER[10], group='Advanced', impact='both',
+        subsection='OC-SORT', algorithm='ocsort',
+        options=('iou', 'giou', 'ciou', 'diou', 'ct_dist'),
+    ),
+    _spec(
+        'ocsort_inertia', 'OC-SORT: інерція', 'float', 0.2, 0.0, 1.0, 0.05, '',
+        'Вага напрямку руху при асоціації.',
+        'Більша інерція: стабільніші траєкторії, гірша реакція на поворот.',
+        'Менша інерція: краще слідує поворотам, більше переплутувань.',
+        PIPELINE_ORDER[10], group='Advanced', impact='accuracy', guessed=True,
+        subsection='OC-SORT', algorithm='ocsort',
+    ),
+    _spec(
+        'ocsort_use_byte', 'OC-SORT: BYTE', 'bool', False, 0, 1, 1, '',
+        'Додає другий етап асоціації для слабких детекцій.',
+        'Краще утримує об’єкти, але дорожче й може дати хибні треки.',
+        'Швидше й менше хибних треків, але легше втратити об’єкт.',
+        PIPELINE_ORDER[10], group='Advanced', impact='both',
+        subsection='OC-SORT', algorithm='ocsort',
+    ),
+    # 12. Тривога та вивід
+    _spec(
+        'alert_cooldown_s', 'Пауза між тривогами (с)', 'float', 0.1, 0.0, 60.0, 0.1, 'с',
+        'Мінімальний інтервал між повторними сповіщеннями.',
+        'Більша пауза: менше повторів, можна пропустити нову подію.',
+        'Менша пауза: швидші повторні тривоги, більше спаму.',
+        PIPELINE_ORDER[11], impact='latency', new=True,
+    ),
+)
+
+PARAM_SPECS = OrderedDict((spec.key, spec) for spec in _SPECS)
+
+# Internal values are kept for backward compatibility but are implementation
+# details, not user controls.
+INTERNAL_KEYS = frozenset({'ocsort_fixed_score', 'ocsort_max_age'})
+INTERNAL_DEFAULTS = {
+    'ocsort_fixed_score': 1.0,
+    'ocsort_max_age': 15,
+}
+
+
+def default_settings():
+    """Build DEFAULT_SETTINGS from the registry, including legacy keys."""
+    settings = OrderedDict(
+        (key, spec.default) for key, spec in PARAM_SPECS.items()
+    )
+    settings.update(INTERNAL_DEFAULTS)
+    return settings
+
+
+def _coerce(spec, value):
+    if spec.type == 'bool':
+        if isinstance(value, str):
+            return value.strip().lower() in ('1', 'true', 'yes')
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return bool(spec.default)
+        return bool(min(spec.max, max(spec.min, numeric)))
+    if spec.type == 'choice':
+        if value in spec.options:
+            return value
+        try:
+            numeric = int(value) if isinstance(spec.default, int) else float(value)
+        except (TypeError, ValueError):
+            return spec.default
+        return numeric if numeric in spec.options else spec.default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return spec.default
+    if spec.type == 'int':
+        number = int(number)
+    return min(spec.max, max(spec.min, number))
+
+
+def sanitize_settings(settings):
+    """Clamp and type every registered value; preserve unknown keys."""
+    result = dict(settings)
+    for key, spec in PARAM_SPECS.items():
+        result[key] = _coerce(spec, result.get(key, spec.default))
+    for key, value in INTERNAL_DEFAULTS.items():
+        stored = result.get(key, value)
+        try:
+            if isinstance(value, bool):
+                result[key] = str(stored).strip().lower() in ('1', 'true', 'yes') if isinstance(stored, str) else bool(stored)
+            elif isinstance(value, float):
+                result[key] = float(stored)
+            else:
+                result[key] = int(stored)
+        except (TypeError, ValueError):
+            result[key] = value
+    variance_keys = ('mog2_var_min', 'mog2_var_init', 'mog2_var_max')
+    if all(key in settings for key in variance_keys):
+        result['mog2_var_max'] = max(
+            result['mog2_var_min'], result['mog2_var_max']
+        )
+        result['mog2_var_init'] = min(
+            result['mog2_var_max'],
+            max(result['mog2_var_min'], result['mog2_var_init']),
+        )
+    return result

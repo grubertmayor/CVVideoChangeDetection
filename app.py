@@ -67,15 +67,19 @@ from PySide6.QtWidgets import (
 )
 
 from frame_processor import (
-    DEFAULT_GSOC_SETTINGS,
-    DEFAULT_MOG2_SETTINGS,
-    DEFAULT_OCSORT_SETTINGS,
-    DEFAULT_SUBSense_SETTINGS,
     FrameProcessor,
     GSOCFrameProcessor,
     MOG2FrameProcessor,
     OCSortTracker,
     SubsenseFrameProcessor,
+)
+from params import (
+    INTERNAL_KEYS,
+    PARAM_SPECS,
+    PIPELINE_ORDER,
+    SHOW_NEW_BADGE,
+    default_settings,
+    sanitize_settings,
 )
 
 
@@ -113,37 +117,8 @@ class BoxBlob:
         self.height = self.maxY - self.minY
         self.id = 0
 
-DEFAULT_SETTINGS = {
-    'background_frames': 100,
-    'signal_frames': 10,
-    'artifact_sensitivity': 50,
-    'artifact_stable_frames': 3,
-    'threshold': 40,
-    'min_area': 10,
-    'background_adaptation': 100,
-    'processing_max_dimension': FAST_PROCESSING_MAX_DIMENSION,
-    'rtsp_transport': 'tcp',
-    'rtsp_open_timeout_s': 5.0,
-    'corruption_laplacian_threshold': 0.0,
-    'corruption_gradient_std_threshold': 0.0,
-    'wind_stabilization': False,
-    'morph_open_size': 3,
-    'morph_close_size': 11,
-    'max_area': 0,
-    'fill_ratio': 0.0,
-    'tracker_iou_threshold': 0.3,
-    'tracker_ioumin_threshold': 0.2,
-    'tracker_confirm_n': 3,
-    'tracker_confirm_m': 5,
-    'tracker_displacement_pct': 10.0,
-    'tracker_max_age': 15,
-    'tracker_type': 'simple',
-    'alert_cooldown_s': 0.1,
-}
-DEFAULT_SETTINGS.update(DEFAULT_MOG2_SETTINGS)
-DEFAULT_SETTINGS.update(DEFAULT_GSOC_SETTINGS)
-DEFAULT_SETTINGS.update(DEFAULT_SUBSense_SETTINGS)
-DEFAULT_SETTINGS.update(DEFAULT_OCSORT_SETTINGS)
+# The registry is the single source of truth for defaults and limits.
+DEFAULT_SETTINGS = default_settings()
 
 
 def is_valid_rtsp_url(value):
@@ -1902,200 +1877,18 @@ class MainWindow(QMainWindow):
     def _load_settings(self):
         settings = dict(DEFAULT_SETTINGS)
         for key, default in DEFAULT_SETTINGS.items():
-            try:
-                stored_value = self.settings_store.value(key, default)
-                if isinstance(default, bool):
-                    if isinstance(stored_value, str):
-                        settings[key] = stored_value.strip().lower() in (
-                            '1',
-                            'true',
-                            'yes',
-                        )
-                    else:
-                        settings[key] = bool(stored_value)
-                elif isinstance(default, float):
-                    settings[key] = float(stored_value)
-                else:
-                    settings[key] = int(stored_value)
-            except (TypeError, ValueError):
-                settings[key] = default
+            settings[key] = self.settings_store.value(key, default)
         if (
             self.settings_store.contains('ocsort_max_age')
             and not self.settings_store.contains('tracker_max_age')
         ):
-            settings['tracker_max_age'] = settings['ocsort_max_age']
-        settings['background_frames'] = max(1, settings['background_frames'])
-        settings['signal_frames'] = max(1, settings['signal_frames'])
-        settings['rtsp_open_timeout_s'] = _clamp_rtsp_open_timeout(
-            settings.get('rtsp_open_timeout_s', 5.0)
-        )
-        if settings['processing_max_dimension'] not in (0, 320, 640):
-            settings['processing_max_dimension'] = FAST_PROCESSING_MAX_DIMENSION
-        settings['artifact_sensitivity'] = min(100, max(0, settings['artifact_sensitivity']))
-        settings['artifact_stable_frames'] = max(1, settings['artifact_stable_frames'])
-        settings['threshold'] = min(255, max(0, settings['threshold']))
-        settings['min_area'] = min(1000, max(0, settings['min_area']))
-        settings['max_area'] = min(100, max(0, settings['max_area']))
-        settings['fill_ratio'] = min(1.0, max(0.0, settings['fill_ratio']))
-        settings['tracker_iou_threshold'] = min(1.0, max(0.0, settings['tracker_iou_threshold']))
-        settings['tracker_ioumin_threshold'] = min(1.0, max(0.0, settings['tracker_ioumin_threshold']))
-        settings['tracker_confirm_n'] = min(100, max(1, settings['tracker_confirm_n']))
-        settings['tracker_confirm_m'] = min(100, max(1, settings['tracker_confirm_m']))
-        settings['tracker_displacement_pct'] = min(100.0, max(0.0, settings['tracker_displacement_pct']))
-        settings['tracker_max_age'] = min(100, max(1, settings['tracker_max_age']))
-        settings['background_adaptation'] = min(
-            100,
-            max(0, settings['background_adaptation']),
-        )
-        for key in ('mog2_history',):
-            settings[key] = min(100000, max(1, settings[key]))
-        settings['mog2_mixtures'] = min(10, max(1, settings['mog2_mixtures']))
-        for key in (
-            'mog2_background_ratio',
-            'mog2_complexity_reduction',
-            'mog2_shadow_threshold',
-        ):
-            settings[key] = min(1.0, max(0.0, settings[key]))
-        for key in (
-            'mog2_var_threshold',
-            'mog2_var_threshold_gen',
-            'mog2_var_init',
-            'mog2_var_min',
-            'mog2_var_max',
-        ):
-            settings[key] = min(1000.0, max(0.1, settings[key]))
-        settings['mog2_var_max'] = max(
-            settings['mog2_var_min'],
-            settings['mog2_var_max'],
-        )
-        settings['mog2_var_init'] = min(
-            settings['mog2_var_max'],
-            max(settings['mog2_var_min'], settings['mog2_var_init']),
-        )
-        settings['mog2_shadow_value'] = min(255, max(0, settings['mog2_shadow_value']))
-        settings['mog2_learning_rate'] = min(
-            1.0,
-            max(-1.0, settings['mog2_learning_rate']),
-        )
-        settings['gsoc_motion_compensation'] = min(
-            1,
-            max(0, settings['gsoc_motion_compensation']),
-        )
-        settings['gsoc_samples'] = min(1000, max(1, settings['gsoc_samples']))
-        settings['gsoc_hits_threshold'] = min(
-            10000,
-            max(1, settings['gsoc_hits_threshold']),
-        )
-        for key in (
-            'gsoc_replace_rate',
-            'gsoc_propagation_rate',
-            'gsoc_alpha',
-            'gsoc_beta',
-            'gsoc_blinking_suppression_decay',
-            'gsoc_blinking_suppression_multiplier',
-            'gsoc_noise_removal_background',
-            'gsoc_noise_removal_foreground',
-        ):
-            settings[key] = min(1.0, max(0.0, settings[key]))
-        settings['gsoc_learning_rate'] = min(
-            1.0,
-            max(-1.0, settings['gsoc_learning_rate']),
-        )
-        settings['gsoc_warmup_frames'] = min(
-            300,
-            max(0, settings['gsoc_warmup_frames']),
-        )
-        settings['morph_open_size'] = min(30, max(1, settings['morph_open_size']))
-        settings['morph_close_size'] = min(50, max(1, settings['morph_close_size']))
-        settings['subsense_morph_open_size'] = min(30, max(0, settings['subsense_morph_open_size']))
-        settings['subsense_morph_close_size'] = min(50, max(0, settings['subsense_morph_close_size']))
-        return settings
+            settings['tracker_max_age'] = self.settings_store.value(
+                'ocsort_max_age', DEFAULT_SETTINGS['tracker_max_age']
+            )
+        return self._sanitize_settings(settings)
 
     def _sanitize_settings(self, settings):
-        settings['background_frames'] = max(1, settings['background_frames'])
-        settings['signal_frames'] = max(1, settings['signal_frames'])
-        settings['rtsp_open_timeout_s'] = _clamp_rtsp_open_timeout(
-            settings.get('rtsp_open_timeout_s', 5.0)
-        )
-        if settings['processing_max_dimension'] not in (0, 320, 640):
-            settings['processing_max_dimension'] = FAST_PROCESSING_MAX_DIMENSION
-        settings['artifact_sensitivity'] = min(100, max(0, settings['artifact_sensitivity']))
-        settings['artifact_stable_frames'] = max(1, settings['artifact_stable_frames'])
-        settings['threshold'] = min(255, max(0, settings['threshold']))
-        settings['min_area'] = min(1000, max(0, settings['min_area']))
-        settings['max_area'] = min(100, max(0, settings['max_area']))
-        settings['fill_ratio'] = min(1.0, max(0.0, settings['fill_ratio']))
-        settings['tracker_iou_threshold'] = min(1.0, max(0.0, settings['tracker_iou_threshold']))
-        settings['tracker_ioumin_threshold'] = min(1.0, max(0.0, settings['tracker_ioumin_threshold']))
-        settings['tracker_confirm_n'] = min(100, max(1, settings['tracker_confirm_n']))
-        settings['tracker_confirm_m'] = min(100, max(1, settings['tracker_confirm_m']))
-        settings['tracker_displacement_pct'] = min(100.0, max(0.0, settings['tracker_displacement_pct']))
-        settings['tracker_max_age'] = min(100, max(1, settings['tracker_max_age']))
-        settings['background_adaptation'] = min(
-            100,
-            max(0, settings['background_adaptation']),
-        )
-        for key in ('mog2_history',):
-            settings[key] = min(100000, max(1, settings[key]))
-        settings['mog2_mixtures'] = min(10, max(1, settings['mog2_mixtures']))
-        for key in (
-            'mog2_background_ratio',
-            'mog2_complexity_reduction',
-            'mog2_shadow_threshold',
-        ):
-            settings[key] = min(1.0, max(0.0, settings[key]))
-        for key in (
-            'mog2_var_threshold',
-            'mog2_var_threshold_gen',
-            'mog2_var_init',
-            'mog2_var_min',
-            'mog2_var_max',
-        ):
-            settings[key] = min(1000.0, max(0.1, settings[key]))
-        settings['mog2_var_max'] = max(
-            settings['mog2_var_min'],
-            settings['mog2_var_max'],
-        )
-        settings['mog2_var_init'] = min(
-            settings['mog2_var_max'],
-            max(settings['mog2_var_min'], settings['mog2_var_init']),
-        )
-        settings['mog2_shadow_value'] = min(255, max(0, settings['mog2_shadow_value']))
-        settings['mog2_learning_rate'] = min(
-            1.0,
-            max(-1.0, settings['mog2_learning_rate']),
-        )
-        settings['gsoc_motion_compensation'] = min(
-            1,
-            max(0, settings['gsoc_motion_compensation']),
-        )
-        settings['gsoc_samples'] = min(1000, max(1, settings['gsoc_samples']))
-        settings['gsoc_hits_threshold'] = min(
-            10000,
-            max(1, settings['gsoc_hits_threshold']),
-        )
-        for key in (
-            'gsoc_replace_rate',
-            'gsoc_propagation_rate',
-            'gsoc_alpha',
-            'gsoc_beta',
-            'gsoc_blinking_suppression_decay',
-            'gsoc_blinking_suppression_multiplier',
-            'gsoc_noise_removal_background',
-            'gsoc_noise_removal_foreground',
-        ):
-            settings[key] = min(1.0, max(0.0, settings[key]))
-        settings['gsoc_learning_rate'] = min(
-            1.0,
-            max(-1.0, settings['gsoc_learning_rate']),
-        )
-        settings['gsoc_warmup_frames'] = min(
-            300,
-            max(0, settings['gsoc_warmup_frames']),
-        )
-        settings['morph_open_size'] = min(30, max(1, settings['morph_open_size']))
-        settings['morph_close_size'] = min(50, max(1, settings['morph_close_size']))
-        return settings
+        return sanitize_settings(settings)
 
     def _build_selection_page(self):
         page = QWidget()
@@ -2252,6 +2045,21 @@ class MainWindow(QMainWindow):
         is_ocsort = self.settings_values.get('tracker_type', 'simple') == 'ocsort'
         self.simple_tracker_widget.setVisible(not is_ocsort)
         self.ocsort_tracker_widget.setVisible(is_ocsort)
+
+        # Registry subsections follow the selected algorithm.
+        for sections in getattr(self, '_param_algorithm_sections', {}).values():
+            for subsection, widget in sections.items():
+                if subsection == 'MOG2':
+                    visible = is_mog2
+                elif subsection == 'GSOC':
+                    visible = is_gsoc
+                elif subsection == 'SuBSENSE':
+                    visible = is_subsense
+                elif subsection == 'OC-SORT':
+                    visible = is_ocsort
+                else:
+                    visible = True
+                widget.setVisible(visible)
 
     def _show_selection_page(self):
         if self._ensure_stopped():
@@ -2594,7 +2402,8 @@ class MainWindow(QMainWindow):
         action_layout.addWidget(self.stop_source_button)
         sidebar_layout.addWidget(action_card)
 
-        background_card, background_layout = self._make_card('BACKGROUND & ALERTS')
+        self.background_card, background_layout = self._make_card('BACKGROUND & ALERTS')
+        background_card = self.background_card
         self._add_section(background_layout, 'RESIZE & CORRUPTION CHECK')
         self.processing_max_dimension = self._add_combo(
             background_layout,
@@ -2690,7 +2499,8 @@ class MainWindow(QMainWindow):
         self.artifact_card = artifact_card
         sidebar_layout.addWidget(self.artifact_card)
 
-        processing_card, processing_layout = self._make_card('PROCESSING')
+        self.processing_card, processing_layout = self._make_card('PROCESSING')
+        processing_card = self.processing_card
         self._add_section(processing_layout, 'BLOB FILTERING')
         self.min_area = self._add_spin(
             processing_layout,
@@ -3277,6 +3087,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(self.output_card)
         sidebar_layout.addWidget(self.screenshot_card)
 
+        self._build_parameter_panel(sidebar_layout)
         sidebar_layout.addStretch(1)
         sidebar_scroll.setWidget(sidebar)
         body.addWidget(sidebar_scroll)
@@ -3345,6 +3156,191 @@ class MainWindow(QMainWindow):
         heading.setObjectName('sectionHeading')
         heading.setStyleSheet('font-weight: bold; color: #888; margin-top: 8px; margin-bottom: 4px;')
         layout.addWidget(heading)
+
+    def _make_param_control(self, spec):
+        key = spec.key
+        if spec.type == 'int':
+            field = NoWheelSpinBox()
+            field.setRange(int(spec.min), int(spec.max))
+            field.setValue(int(self.settings_values[key]))
+            field.setKeyboardTracking(False)
+            field.valueChanged.connect(
+                lambda value, setting=key: self._setting_changed(setting, value)
+            )
+        elif spec.type == 'float':
+            field = NoWheelDoubleSpinBox()
+            field.setRange(float(spec.min), float(spec.max))
+            field.setSingleStep(float(spec.step))
+            field.setValue(float(self.settings_values[key]))
+            field.setKeyboardTracking(False)
+            field.valueChanged.connect(
+                lambda value, setting=key: self._setting_changed(setting, value)
+            )
+        elif spec.type == 'bool':
+            field = QCheckBox()
+            field.setChecked(bool(self.settings_values[key]))
+            field.toggled.connect(
+                lambda checked, setting=key: self._setting_changed(setting, checked)
+            )
+        else:
+            field = QComboBox()
+            for option in spec.options:
+                field.addItem(str(option), option)
+            field.setCurrentIndex(field.findData(self.settings_values[key]))
+            field.currentIndexChanged.connect(
+                lambda _index, setting=key, widget=field: self._setting_changed(
+                    setting, widget.currentData()
+                )
+            )
+        field.setObjectName('paramControl:{}'.format(key))
+        field.setToolTip(spec.tooltip)
+        return field
+
+    @staticmethod
+    def _set_control_value(field, value):
+        previous = field.blockSignals(True)
+        try:
+            if isinstance(field, QComboBox):
+                field.setCurrentIndex(field.findData(value))
+            elif isinstance(field, QCheckBox):
+                field.setChecked(bool(value))
+            else:
+                field.setValue(value)
+        finally:
+            field.blockSignals(previous)
+
+    def _build_parameter_panel(self, sidebar_layout):
+        card, layout = self._make_card('PARAMETERS')
+        layout.setSpacing(6)
+        self.params_panel = card
+        self._param_controls = {}
+        self._param_labels = {}
+        self._param_algorithm_sections = {}
+        subsection_containers = {}
+        current_section = None
+
+        for key, spec in PARAM_SPECS.items():
+            if spec.section != current_section:
+                heading = QLabel(spec.section)
+                heading.setObjectName('paramSectionHeading')
+                heading.setStyleSheet(
+                    'font-weight: bold; color: #888; margin-top: 8px; margin-bottom: 4px;'
+                )
+                layout.addWidget(heading)
+                reset = QPushButton('Скинути розділ')
+                reset.setObjectName('paramSectionReset')
+                reset.setProperty('section', spec.section)
+                reset.setToolTip(
+                    'Скинути всі параметри розділу «{}» до значень за замовчуванням.'.format(
+                        spec.section
+                    )
+                )
+                reset.clicked.connect(
+                    lambda _checked=False, section=spec.section: self._reset_section(
+                        section
+                    )
+                )
+                layout.addWidget(reset)
+                current_section = spec.section
+
+            target_layout = layout
+            subsection_key = (spec.section, spec.subsection)
+            if spec.subsection:
+                if subsection_key not in subsection_containers:
+                    wrapper = QWidget()
+                    wrapper.setObjectName(
+                        'paramSubsection:{}'.format(spec.subsection)
+                    )
+                    wrapper_layout = QVBoxLayout(wrapper)
+                    wrapper_layout.setContentsMargins(0, 0, 0, 0)
+                    wrapper_layout.setSpacing(4)
+                    title = QLabel(spec.subsection)
+                    title.setObjectName('paramSubheading')
+                    title.setStyleSheet('font-weight: bold; color: #6f9;')
+                    wrapper_layout.addWidget(title)
+                    layout.addWidget(wrapper)
+                    subsection_containers[subsection_key] = wrapper_layout
+                    if spec.algorithm in ('mog2', 'gsoc', 'subsense', 'ocsort'):
+                        self._param_algorithm_sections.setdefault(
+                            spec.section, {}
+                        )[spec.subsection] = wrapper
+                target_layout = subsection_containers[subsection_key]
+
+            row_widget = QWidget()
+            row_widget.setObjectName('paramRow:{}'.format(key))
+            row = QHBoxLayout(row_widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            label = QLabel(spec.label)
+            label.setObjectName('paramLabel:{}'.format(key))
+            label.setToolTip(spec.tooltip)
+            row.addWidget(label)
+            if spec.new and SHOW_NEW_BADGE:
+                badge = QLabel('NEW')
+                badge.setObjectName('paramBadge:{}'.format(key))
+                badge.setStyleSheet('color: #4caf50; font-size: 10px; font-weight: bold;')
+                badge.setToolTip(spec.tooltip)
+                row.addWidget(badge)
+            row.addStretch(1)
+            control = self._make_param_control(spec)
+            row.addWidget(control)
+            target_layout.addWidget(row_widget)
+
+            self._param_labels[key] = label
+            self._param_controls[key] = control
+            if spec.type == 'bool':
+                getter = lambda field=control: 'Enabled' if field.isChecked() else 'Disabled'
+            elif spec.type == 'choice':
+                getter = lambda field=control: field.currentText()
+            else:
+                getter = lambda field=control: field.value()
+            self._register_copyable_row(row_widget, label, getter)
+
+        self._bind_legacy_parameter_attributes()
+        for key in ('mog2_var_min', 'mog2_var_init', 'mog2_var_max'):
+            field = self._param_controls[key]
+            field.valueChanged.connect(
+                lambda value, setting=key: self._constrain_mog2_variances(
+                    setting, value
+                )
+            )
+        self._hide_legacy_parameter_rows()
+        sidebar_layout.addWidget(card)
+
+    def _bind_legacy_parameter_attributes(self):
+        for key, control in self._param_controls.items():
+            setattr(self, key, control)
+        aliases = {
+            'rtsp_open_timeout': 'rtsp_open_timeout_s',
+            'mog2_preprocessing_blur_size': 'preprocessing_blur_size',
+            'gsoc_preprocessing_blur_size': 'preprocessing_blur_size',
+        }
+        for attribute, key in aliases.items():
+            setattr(self, attribute, self._param_controls[key])
+
+    def _hide_legacy_parameter_rows(self):
+        containers = (
+            getattr(self, 'background_card', None),
+            getattr(self, 'artifact_card', None),
+            getattr(self, 'processing_card', None),
+            getattr(self, 'mog2_card', None),
+            getattr(self, 'gsoc_card', None),
+            getattr(self, 'subsense_card', None),
+            getattr(self, 'simple_tracker_widget', None),
+            getattr(self, 'ocsort_tracker_widget', None),
+            getattr(self, 'rtsp_controls', None),
+        )
+        for root in containers:
+            if root is None:
+                continue
+            for child in root.findChildren(QWidget):
+                if child.objectName() == 'copySelectableRow':
+                    child.hide()
+        for label in self.findChildren(QLabel):
+            if label.text() in ('RTSP transport', 'RTSP open timeout (s) · NEW'):
+                parent = label.parentWidget()
+                if parent is not None:
+                    parent.hide()
 
     def _add_spin(self, layout, label, minimum, maximum, key):
         descriptions = {
@@ -3688,117 +3684,51 @@ class MainWindow(QMainWindow):
                 self._setting_changed(key, value)
 
     def _restore_controls(self):
-        self.background_frames.setValue(self.settings_values['background_frames'])
-        self.signal_frames.setValue(self.settings_values['signal_frames'])
-        self.artifact_sensitivity.setValue(self.settings_values['artifact_sensitivity'])
-        self.artifact_stable_frames.setValue(self.settings_values['artifact_stable_frames'])
-        self.threshold.setValue(self.settings_values['threshold'])
-        self.min_area.setValue(self.settings_values['min_area'])
-        self.max_area.setValue(self.settings_values['max_area'])
-        self.fill_ratio.setValue(self.settings_values['fill_ratio'])
-        self.tracker_iou_threshold.setValue(
-            self.settings_values['tracker_iou_threshold']
-        )
-        self.tracker_ioumin_threshold.setValue(
-            self.settings_values['tracker_ioumin_threshold']
-        )
-        self.tracker_confirm_n.setValue(self.settings_values['tracker_confirm_n'])
-        self.tracker_confirm_m.setValue(self.settings_values['tracker_confirm_m'])
-        self.tracker_max_age.setValue(self.settings_values['tracker_max_age'])
-        self.tracker_displacement_pct.setValue(
-            self.settings_values['tracker_displacement_pct']
-        )
-        self.background_adaptation.setValue(self.settings_values['background_adaptation'])
-        for key, field in self._mog2_numeric_fields().items():
-            field.setValue(self.settings_values[key])
-        self.mog2_detect_shadows.setChecked(
-            self.settings_values['mog2_detect_shadows']
-        )
-        self.gsoc_motion_compensation.setCurrentIndex(
-            self.gsoc_motion_compensation.findData(
-                self.settings_values['gsoc_motion_compensation']
+        for key, field in self._param_controls.items():
+            self._set_control_value(field, self.settings_values[key])
+        if hasattr(self, 'ocsort_fixed_score'):
+            self._set_control_value(
+                self.ocsort_fixed_score,
+                self.settings_values['ocsort_fixed_score'],
             )
-        )
-        for key, field in self._gsoc_numeric_fields().items():
-            field.setValue(self.settings_values[key])
-        self.corruption_laplacian_threshold.setValue(
-            self.settings_values['corruption_laplacian_threshold']
-        )
-        self.corruption_gradient_std_threshold.setValue(
-            self.settings_values['corruption_gradient_std_threshold']
-        )
-        self.rtsp_transport.setCurrentIndex(
-            self.rtsp_transport.findData(self.settings_values['rtsp_transport'])
-        )
-        self.rtsp_open_timeout.setValue(
-            self.settings_values['rtsp_open_timeout_s']
-        )
-        self.wind_stabilization.setChecked(self.settings_values['wind_stabilization'])
-        self.morph_open_size.setValue(self.settings_values['morph_open_size'])
-        self.morph_close_size.setValue(self.settings_values['morph_close_size'])
 
     def _parameter_controls(self):
-        return {
-            'background_frames': self.background_frames,
-            'signal_frames': self.signal_frames,
-            'artifact_sensitivity': self.artifact_sensitivity,
-            'artifact_stable_frames': self.artifact_stable_frames,
-            'threshold': self.threshold,
-            'min_area': self.min_area,
-            'max_area': self.max_area,
-            'fill_ratio': self.fill_ratio,
-            'tracker_iou_threshold': self.tracker_iou_threshold,
-            'tracker_ioumin_threshold': self.tracker_ioumin_threshold,
-            'tracker_confirm_n': self.tracker_confirm_n,
-            'tracker_confirm_m': self.tracker_confirm_m,
-            'tracker_displacement_pct': self.tracker_displacement_pct,
-            'tracker_max_age': self.tracker_max_age,
-            'ocsort_det_thresh': self.ocsort_det_thresh,
-            'ocsort_min_hits': self.ocsort_min_hits,
-            'ocsort_iou_threshold': self.ocsort_iou_threshold,
-            'ocsort_delta_t': self.ocsort_delta_t,
-            'ocsort_asso_func': self.ocsort_asso_func,
-            'ocsort_inertia': self.ocsort_inertia,
-            'ocsort_use_byte': self.ocsort_use_byte,
-            'background_adaptation': self.background_adaptation,
-            'mog2_detect_shadows': self.mog2_detect_shadows,
-            'wind_stabilization': self.wind_stabilization,
-            'morph_open_size': self.morph_open_size,
-            'morph_close_size': self.morph_close_size,
-            **self._mog2_numeric_fields(),
-            **self._gsoc_fields(),
-            'rtsp_transport': self.rtsp_transport,
-            'rtsp_open_timeout_s': self.rtsp_open_timeout,
-            'corruption_laplacian_threshold': self.corruption_laplacian_threshold,
-            'corruption_gradient_std_threshold': (
-                self.corruption_gradient_std_threshold
-            ),
-        }
+        return dict(self._param_controls)
+
+    def _parameter_labels(self):
+        return dict(self._param_labels)
 
     def _reset_parameters(self):
-        defaults = {
-            key: value
-            for key, value in DEFAULT_SETTINGS.items()
-            if key != 'processing_max_dimension'
-        }
-        self.settings_values.update(defaults)
-        for key, field in self._parameter_controls().items():
-            previous_signals_blocked = field.blockSignals(True)
-            try:
-                default = defaults[key]
-                if isinstance(field, QComboBox):
-                    field.setCurrentIndex(field.findData(default))
-                elif isinstance(field, QCheckBox):
-                    field.setChecked(default)
-                else:
-                    field.setValue(default)
-            finally:
-                field.blockSignals(previous_signals_blocked)
+        self.settings_values.update(DEFAULT_SETTINGS)
+        for key, field in self._param_controls.items():
+            self._set_control_value(field, DEFAULT_SETTINGS[key])
+        if hasattr(self, 'ocsort_fixed_score'):
+            self._set_control_value(
+                self.ocsort_fixed_score,
+                DEFAULT_SETTINGS['ocsort_fixed_score'],
+            )
+        for key, value in DEFAULT_SETTINGS.items():
+            self.settings_store.setValue(key, value)
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.update_settings(self.settings_values)
+        self._update_algorithm_controls()
 
+    def _reset_section(self, section):
+        keys = [
+            key for key, spec in PARAM_SPECS.items() if spec.section == section
+        ]
+        defaults = {key: DEFAULT_SETTINGS[key] for key in keys}
+        self.settings_values.update(defaults)
+        for key, field in self._param_controls.items():
+            if key in defaults:
+                self._set_control_value(field, defaults[key])
         for key, value in defaults.items():
             self.settings_store.setValue(key, value)
         if self.worker is not None and self.worker.isRunning():
             self.worker.update_settings(self.settings_values)
+        if 'tracker_type' in defaults:
+            self._update_algorithm_controls()
+        self._set_status('Параметри розділу «{}» скинуто.'.format(section))
 
     def _setting_changed(self, key, value):
         self.settings_values[key] = value
@@ -3848,19 +3778,9 @@ class MainWindow(QMainWindow):
             )
             return
         settings = dict(DEFAULT_SETTINGS)
-        for key, default in DEFAULT_SETTINGS.items():
-            if key not in loaded:
-                continue
-            value = loaded[key]
-            try:
-                if isinstance(default, bool):
-                    settings[key] = bool(value)
-                elif isinstance(default, float):
-                    settings[key] = float(value)
-                else:
-                    settings[key] = int(value)
-            except (TypeError, ValueError):
-                settings[key] = default
+        for key in DEFAULT_SETTINGS:
+            if key in loaded:
+                settings[key] = loaded[key]
         settings = self._sanitize_settings(settings)
         self.settings_values = settings
         for key, value in settings.items():
