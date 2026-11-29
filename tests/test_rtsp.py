@@ -282,8 +282,7 @@ class RtspTimeoutParameterPolicyTests(unittest.TestCase):
         self.assertEqual(field.minimum(), 1.0)
         self.assertEqual(field.maximum(), 30.0)
         self.assertEqual(field.value(), 5.0)
-        self.assertIn('Minimum: 1', field.toolTip())
-        self.assertIn('Maximum: 30', field.toolTip())
+        self.assertIn('Діапазон: 1.0-30.0', field.toolTip())
         self.assertIn('rtsp_open_timeout_s', self.window._parameter_controls())
 
         labels = [label.text() for label in self.window.findChildren(QLabel)]

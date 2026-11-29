@@ -61,8 +61,9 @@ class SourceSelectionTests(unittest.TestCase):
         )
         for field, minimum, maximum in fields:
             with self.subTest(field=field.objectName() or type(field).__name__):
-                self.assertIn('Minimum: {}'.format(minimum), field.toolTip())
-                self.assertIn('Maximum: {}'.format(maximum), field.toolTip())
+                self.assertIn(
+                    'Діапазон: {}-{}'.format(minimum, maximum), field.toolTip()
+                )
                 self.assertTrue(field.toolTip())
 
         self.assertTrue(self.window.rtsp_url.toolTip())
@@ -94,8 +95,9 @@ class SourceSelectionTests(unittest.TestCase):
         )
         for field, minimum, maximum in parameters:
             with self.subTest(field=field.objectName() or type(field).__name__):
-                self.assertIn('Minimum: {}'.format(minimum), field.toolTip())
-                self.assertIn('Maximum: {}'.format(maximum), field.toolTip())
+                self.assertIn(
+                    'Діапазон: {}-{}'.format(minimum, maximum), field.toolTip()
+                )
 
     def test_mog2_variance_fields_stay_in_valid_order(self):
         self.window.algorithm_combo.setCurrentIndex(
@@ -150,8 +152,9 @@ class SourceSelectionTests(unittest.TestCase):
         )
         for field, minimum, maximum in parameters:
             with self.subTest(field=field.objectName() or type(field).__name__):
-                self.assertIn('Minimum: {}'.format(minimum), field.toolTip())
-                self.assertIn('Maximum: {}'.format(maximum), field.toolTip())
+                self.assertIn(
+                    'Діапазон: {}-{}'.format(minimum, maximum), field.toolTip()
+                )
 
 
 if __name__ == '__main__':

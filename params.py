@@ -99,7 +99,6 @@ class ParamSpec:
             )
         )
         parts.append(self.range_text)
-        parts.append('Minimum: {}\nMaximum: {}'.format(self.min, self.max))
         if self.options:
             parts.append(
                 'Варіанти: {}.'.format(', '.join(str(item) for item in self.options))
@@ -219,7 +218,8 @@ _SPECS = (
     # 6. Попередня обробка
     _spec(
         'preprocessing_blur_size', 'Розмір розмиття', 'int', 5, 0, 31, 1, 'px',
-        'Згладжує шум перед побудовою фону (непарне значення).',
+        'Згладжує шум перед побудовою фону. Використовуються непарні значення '
+        '(1, 3, 5...); парні збільшуються на 1. 0 = вимкнено.',
         'Сильніше пригнічує шум і хибні тривоги, але розмиває дрібні об’єкти.',
         'Менше розмиття: різкіші контури, але більше хибних тривог.',
         PIPELINE_ORDER[5], group='Advanced', impact='both',
@@ -540,7 +540,8 @@ _SPECS = (
     ),
     _spec(
         'subsense_morph_open_size', 'SuBSENSE: відкриття', 'int', 3, 0, 30, 1, 'px',
-        'Власне відкриття для маски SuBSENSE.',
+        'Власне відкриття для маски SuBSENSE. Використовуються непарні значення '
+        '(1, 3, 5...); парні збільшуються на 1. 0 = вимкнено.',
         'Більше пригнічує шум, але може втратити дрібні об’єкти.',
         'Менше зберігає деталі, але збільшує шум.',
         PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
@@ -548,7 +549,8 @@ _SPECS = (
     ),
     _spec(
         'subsense_morph_close_size', 'SuBSENSE: закриття', 'int', 7, 0, 50, 1, 'px',
-        'Власне закриття для маски SuBSENSE.',
+        'Власне закриття для маски SuBSENSE. Використовуються непарні значення '
+        '(1, 3, 5...); парні збільшуються на 1. 0 = вимкнено.',
         'Більше зливає об’єкти, але закриває дірки.',
         'Менше зберігає окремі об’єкти, але залишає дірки.',
         PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
@@ -860,6 +862,13 @@ def print_tracker_classification():
 # Internal values are kept for backward compatibility but are implementation
 # details, not user controls.
 LEGACY_WARMUP_KEYS = ('gsoc_warmup_frames', 'background_frames')
+ODD_OR_OFF_KEYS = frozenset({
+    'preprocessing_blur_size',
+    'morph_open_size',
+    'morph_close_size',
+    'subsense_morph_open_size',
+    'subsense_morph_close_size',
+})
 LEGACY_SUBSENSE_MORPH_KEYS = {
     'morph_open_size': 'subsense_morph_open_size',
     'morph_close_size': 'subsense_morph_close_size',
@@ -935,11 +944,23 @@ def _coerce(spec, value):
     return min(spec.max, max(spec.min, number))
 
 
+def _normalize_odd_or_off(spec, value):
+    """Keep kernel and blur sizes odd, with zero reserved for disabled."""
+    if spec.key not in ODD_OR_OFF_KEYS or value == 0:
+        return value
+    value = int(value)
+    if value % 2 == 0:
+        value += 1
+    limit = spec.max if spec.max % 2 else spec.max - 1
+    return min(limit, max(1, value))
+
+
 def sanitize_settings(settings):
     """Clamp and type every registered value; preserve unknown keys."""
     result = dict(settings)
     for key, spec in PARAM_SPECS.items():
-        result[key] = _coerce(spec, result.get(key, spec.default))
+        coerced = _coerce(spec, result.get(key, spec.default))
+        result[key] = _normalize_odd_or_off(spec, coerced)
     for key, value in INTERNAL_DEFAULTS.items():
         stored = result.get(key, value)
         try:

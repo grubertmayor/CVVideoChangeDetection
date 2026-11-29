@@ -2264,7 +2264,7 @@ class MainWindow(QMainWindow):
         self.camera_index.setKeyboardTracking(False)
         self.camera_index.setToolTip(
             'Select the webcam device number. Usually 0 is the first connected camera.\n'
-            'Minimum: 0\nMaximum: 32'
+            'Діапазон: 0-32'
         )
         camera_index_label = QLabel('Camera index')
         camera_index_label.setToolTip(self.camera_index.toolTip())
@@ -2377,7 +2377,7 @@ class MainWindow(QMainWindow):
         )
         timeout_tooltip = (
             'Timeout for one RTSP connection attempt. The selected transport is '
-            'never changed automatically.\nMinimum: 1\nMaximum: 30'
+            'never changed automatically.\nДіапазон: 1.0-30.0'
         )
         self.rtsp_open_timeout.setToolTip(timeout_tooltip)
         timeout_label.setToolTip(timeout_tooltip)
@@ -3189,7 +3189,7 @@ class MainWindow(QMainWindow):
         spin.setValue(self.settings_values[key])
         spin.setKeyboardTracking(False)
         spin.valueChanged.connect(lambda value, setting=key: self._setting_changed(setting, value))
-        tooltip = '{}\nMinimum: {}\nMaximum: {}'.format(
+        tooltip = '{}\nДіапазон: {}-{}'.format(
             descriptions[key],
             minimum,
             maximum,
@@ -3260,7 +3260,7 @@ class MainWindow(QMainWindow):
         spin.valueChanged.connect(
             lambda value, setting=key: self._setting_changed(setting, value)
         )
-        tooltip = '{}\nMinimum: {}\nMaximum: {}'.format(
+        tooltip = '{}\nДіапазон: {}-{}'.format(
             description or descriptions[key],
             minimum,
             maximum,
