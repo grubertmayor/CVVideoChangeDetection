@@ -79,6 +79,7 @@ from params import (
     PIPELINE_ORDER,
     SHOW_NEW_BADGE,
     default_settings,
+    migrate_warmup_settings,
     sanitize_settings,
 )
 
@@ -1887,17 +1888,27 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _load_settings(self):
-        settings = dict(DEFAULT_SETTINGS)
-        for key, default in DEFAULT_SETTINGS.items():
-            settings[key] = self.settings_store.value(key, default)
+        stored = {
+            key: self.settings_store.value(key, default)
+            for key, default in DEFAULT_SETTINGS.items()
+            if self.settings_store.contains(key)
+        }
         if (
             self.settings_store.contains('ocsort_max_age')
             and not self.settings_store.contains('tracker_max_age')
         ):
-            settings['tracker_max_age'] = self.settings_store.value(
+            stored['tracker_max_age'] = self.settings_store.value(
                 'ocsort_max_age', DEFAULT_SETTINGS['tracker_max_age']
             )
-        return self._sanitize_settings(settings)
+        stored = migrate_warmup_settings(stored)
+        settings = dict(DEFAULT_SETTINGS)
+        settings.update(stored)
+        settings = self._sanitize_settings(settings)
+        if 'warmup_frames' in stored and any(
+            key in stored for key in ('gsoc_warmup_frames', 'background_frames')
+        ):
+            self.settings_store.setValue('warmup_frames', settings['warmup_frames'])
+        return settings
 
     def _sanitize_settings(self, settings):
         return sanitize_settings(settings)
@@ -2646,13 +2657,6 @@ class MainWindow(QMainWindow):
                 'from each frame.'
             ),
         )
-        self.gsoc_warmup_frames = self._add_spin(
-            gsoc_layout,
-            'Warm-up frames',
-            0,
-            300,
-            'gsoc_warmup_frames',
-        )
         self._add_section(gsoc_layout, 'MORPHOLOGY')
         self.morph_open_size = self._add_spin(
             gsoc_layout,
@@ -3063,9 +3067,9 @@ class MainWindow(QMainWindow):
             'gsoc_hits_threshold': (
                 'Number of positive matches required before a sample can be replaced.'
             ),
-            'gsoc_warmup_frames': (
-                'Number of frames to process without generating alerts after '
-                'start or reconnect, so GSOC can build background statistics.'
+            'warmup_frames': (
+                'Number of frames to process without tracking or alerts after '
+                'start or reconnect, so the background model can settle.'
             ),
             'morph_open_size': (
                 'Elliptical MORPH_OPEN kernel size for GSOC and MOG2. '
@@ -3426,10 +3430,14 @@ class MainWindow(QMainWindow):
                 'The file does not contain a valid parameter object.',
             )
             return
+        stored = {
+            key: loaded[key]
+            for key in DEFAULT_SETTINGS
+            if key in loaded
+        }
+        stored = migrate_warmup_settings(stored)
         settings = dict(DEFAULT_SETTINGS)
-        for key in DEFAULT_SETTINGS:
-            if key in loaded:
-                settings[key] = loaded[key]
+        settings.update(stored)
         settings = self._sanitize_settings(settings)
         self.settings_values = settings
         for key, value in settings.items():
@@ -3474,7 +3482,6 @@ class MainWindow(QMainWindow):
             'gsoc_noise_removal_background': self.gsoc_noise_removal_background,
             'gsoc_noise_removal_foreground': self.gsoc_noise_removal_foreground,
             'gsoc_learning_rate': self.gsoc_learning_rate,
-            'gsoc_warmup_frames': self.gsoc_warmup_frames,
             'preprocessing_blur_size': self.gsoc_preprocessing_blur_size,
             'morph_open_size': self.morph_open_size,
             'morph_close_size': self.morph_close_size,

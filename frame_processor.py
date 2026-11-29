@@ -21,6 +21,8 @@ from ocsort import ASSO_FUNCS, OCSort
 
 _LOGGER = logging.getLogger(__name__)
 
+DEFAULT_WARMUP_FRAMES = 30
+
 
 def _box_iou(first, second):
     x1 = max(first[0], second[0])
@@ -95,6 +97,7 @@ DEFAULT_MOG2_SETTINGS = {
     'mog2_shadow_value': 127,
     'mog2_shadow_threshold': 0.5,
     'mog2_learning_rate': -1.0,
+    'warmup_frames': DEFAULT_WARMUP_FRAMES,
     'preprocessing_blur_size': 5,
     'morph_open_size': 3,
     'morph_close_size': 11,
@@ -116,7 +119,7 @@ DEFAULT_GSOC_SETTINGS = {
     'gsoc_noise_removal_background': 0.0004,
     'gsoc_noise_removal_foreground': 0.0008,
     'gsoc_learning_rate': -1.0,
-    'gsoc_warmup_frames': 30,
+    'warmup_frames': DEFAULT_WARMUP_FRAMES,
     'preprocessing_blur_size': 5,
     'morph_open_size': 3,
     'morph_close_size': 11,
@@ -132,6 +135,7 @@ DEFAULT_SUBSense_SETTINGS = {
     'subsense_bg_samples': 20,
     'subsense_required_bg_samples': 2,
     'subsense_samples_for_moving_avgs': 50,
+    'warmup_frames': DEFAULT_WARMUP_FRAMES,
     'subsense_morph_open_size': 3,
     'subsense_morph_close_size': 7,
     'morph_open_size': 3,
@@ -753,10 +757,8 @@ class BaseProcessor:
 
     @staticmethod
     def _warmup_target_from_settings(settings):
-        for key in ('warmup_frames', 'gsoc_warmup_frames', 'background_frames'):
-            if key in settings:
-                return max(0, int(settings[key]))
-        return 0
+        value = settings.get('warmup_frames', DEFAULT_WARMUP_FRAMES)
+        return max(0, int(value))
 
     def update_settings(self, settings):
         self.settings = dict(settings)

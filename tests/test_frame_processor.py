@@ -68,6 +68,7 @@ class FrameProcessorTests(unittest.TestCase):
     def test_mog2_starts_immediately_and_uses_area_and_signal_thresholds(self):
         settings = dict(
             DEFAULT_MOG2_SETTINGS,
+            warmup_frames=0,
             signal_frames=2,
             min_area=10,
             tracker_confirm_n=1,
@@ -239,7 +240,7 @@ class FrameProcessorTests(unittest.TestCase):
             DEFAULT_GSOC_SETTINGS,
             signal_frames=2,
             min_area=10,
-            gsoc_warmup_frames=0,
+            warmup_frames=0,
             tracker_confirm_n=1,
             tracker_confirm_m=1,
             tracker_displacement_pct=0.0,

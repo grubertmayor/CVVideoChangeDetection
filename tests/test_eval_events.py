@@ -143,7 +143,6 @@ class EvalEventsTests(unittest.TestCase):
         settings = dict(
             BASE_SETTINGS,
             warmup_frames=6,
-            gsoc_warmup_frames=6,
             preprocessing_blur_size=0,
             mog2_detect_shadows=False,
             morph_open_size=1,

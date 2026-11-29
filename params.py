@@ -217,12 +217,21 @@ _SPECS = (
     ),
     # 7. Алгоритм фону — спільний warm-up
     _spec(
-        'background_frames', 'Кадрів для навчання фону', 'int', 100, 1, 100000, 1, 'кадрів',
-        'Кількість кадрів калібрування перед детекцією.',
-        'Фон точніший і менше хибних тривог, але довший warm-up.',
-        'Швидший старт, але фон менш стабільний.',
+        'warmup_frames', 'Кадрів прогрівання', 'int', 30, 0, 300, 1, 'кадрів',
+        'Скільки кадрів обробляється без трекінгу й тривог після запуску або '
+        'перепідключення.',
+        'Стабільніший фон і менше хибних тривог, але пізніша перша тривога.',
+        'Швидша перша тривога, але фон менш стабільний на початку.',
         PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
-        subsection='Спільний warm-up', ui=False,
+        subsection='Спільний warm-up', new=True,
+    ),
+    _spec(
+        'background_frames', 'Кадрів для навчання фону', 'int', 100, 1, 100000, 1, 'кадрів',
+        'Застаріле джерело значення спільного warm-up.',
+        'Більше значення раніше подовжувало навчання фону.',
+        'Менше значення раніше прискорювало старт.',
+        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        ui=False,
     ),
     _spec(
         'signal_frames', 'Кадрів сигналів', 'int', 10, 1, 100000, 1, 'кадрів',
@@ -230,7 +239,7 @@ _SPECS = (
         'Стабільніша оцінка, але повільніша реакція.',
         'Швидша реакція, але більше хибних спрацьовувань.',
         PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
-        subsection='Спільний warm-up', guessed=True, ui=False,
+        guessed=True, ui=False,
     ),
     # 7. MOG2
     _spec(
@@ -436,12 +445,12 @@ _SPECS = (
         subsection='GSOC', algorithm='gsoc',
     ),
     _spec(
-        'gsoc_warmup_frames', 'GSOC: warm-up', 'int', 30, 0, 300, 1, 'кадрів',
-        'Цільова кількість кадрів прогрівання для GSOC.',
-        'Більш стабільний фон GSOC, але пізніша перша тривога.',
-        'Швидший старт, але більше хибних тривог на початку.',
+        'gsoc_warmup_frames', 'GSOC: warm-up (legacy)', 'int', 30, 0, 300, 1, 'кадрів',
+        'Застаріле джерело значення спільного warm-up для GSOC.',
+        'Більше значення раніше подовжувало прогрівання GSOC.',
+        'Менше значення раніше прискорювало старт GSOC.',
         PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
-        subsection='GSOC', algorithm='gsoc',
+        ui=False,
     ),
     # 7. SuBSENSE
     _spec(
@@ -697,6 +706,7 @@ PARAM_SPECS = OrderedDict((spec.key, spec) for spec in _SPECS)
 
 # Internal values are kept for backward compatibility but are implementation
 # details, not user controls.
+LEGACY_WARMUP_KEYS = ('gsoc_warmup_frames', 'background_frames')
 INTERNAL_KEYS = frozenset({'ocsort_fixed_score', 'ocsort_max_age'})
 INTERNAL_DEFAULTS = {
     'ocsort_fixed_score': 1.0,
@@ -711,6 +721,22 @@ def default_settings():
     )
     settings.update(INTERNAL_DEFAULTS)
     return settings
+
+
+def migrate_warmup_settings(settings):
+    """Copy the first stored legacy warm-up value into ``warmup_frames``.
+
+    The new key always wins.  Legacy keys are preserved so old JSON files and
+    QSettings remain loadable, but only ``warmup_frames`` drives the processor.
+    """
+    result = dict(settings)
+    if result.get('warmup_frames') is not None:
+        return result
+    for key in LEGACY_WARMUP_KEYS:
+        if key in result and result[key] is not None:
+            result['warmup_frames'] = result[key]
+            break
+    return result
 
 
 def _coerce(spec, value):

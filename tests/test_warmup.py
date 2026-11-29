@@ -126,11 +126,11 @@ class WarmupTests(unittest.TestCase):
 
         self.assertEqual(info['state'], 'WARMING UP 2/3')
 
-    def test_default_gsoc_warmup_target_is_thirty_frames(self):
+    def test_default_shared_warmup_target_is_thirty_frames(self):
         settings = dict(DEFAULT_SETTINGS)
         processor = GSOCFrameProcessor(settings)
 
-        self.assertEqual(processor.warmup_target, settings['gsoc_warmup_frames'])
+        self.assertEqual(processor.warmup_target, settings['warmup_frames'])
         self.assertEqual(processor.warmup_target, 30)
 
 

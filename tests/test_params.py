@@ -394,6 +394,54 @@ class ParamUiTests(unittest.TestCase):
         self.assertEqual(self.window.settings_values['threshold'], 88)
         self.assertNotIn('obsolete_unknown_key', self.window.settings_values)
 
+    def test_shared_warmup_subsection_has_exactly_one_control(self):
+        wrappers = widgets_by_object_name(
+            self.window.params_panel, 'paramSubsection:Спільний warm-up'
+        )
+        self.assertEqual(len(wrappers), 1)
+        labels = [
+            widget.objectName()
+            for widget in wrappers[0].findChildren(QLabel)
+            if widget.objectName().startswith('paramLabel:')
+        ]
+        self.assertEqual(labels, ['paramLabel:warmup_frames'])
+
+    def test_legacy_qsettings_warmup_values_are_migrated(self):
+        store = QSettings('CVVideoChangeDetection', 'Frameguard')
+        keys = ('warmup_frames', 'gsoc_warmup_frames', 'background_frames')
+        previous = {key: store.value(key, None) for key in keys}
+        for key in keys:
+            store.remove(key)
+        store.setValue('gsoc_warmup_frames', 17)
+        store.setValue('background_frames', 99)
+        store.sync()
+
+        window = MainWindow(None, None)
+        try:
+            self.assertEqual(window.settings_values['warmup_frames'], 17)
+        finally:
+            window.close()
+            for key in keys:
+                store.remove(key)
+                if previous[key] is not None:
+                    store.setValue(key, previous[key])
+            store.sync()
+
+    def test_legacy_json_warmup_value_is_migrated(self):
+        payload = dict(DEFAULT_SETTINGS)
+        payload.pop('warmup_frames')
+        payload['gsoc_warmup_frames'] = 23
+        payload['background_frames'] = 99
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'legacy_warmup.json')
+            with open(path, 'w', encoding='utf-8') as handle:
+                json.dump(payload, handle)
+            with patch(
+                'app.QFileDialog.getOpenFileName', return_value=(path, '')
+            ):
+                self.window._load_parameters()
+        self.assertEqual(self.window.settings_values['warmup_frames'], 23)
+
     def test_each_group_has_a_reset_action(self):
         buttons = widgets_by_object_name(
             self.window.params_panel, 'paramSectionReset'

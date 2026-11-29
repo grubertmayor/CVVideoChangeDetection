@@ -32,7 +32,6 @@ class AlertIntegrationTests(unittest.TestCase):
         return dict(
             DEFAULT_SETTINGS,
             warmup_frames=WARMUP_FRAMES,
-            gsoc_warmup_frames=WARMUP_FRAMES,
             tracker_type=tracker_type,
             preprocessing_blur_size=0,
             mog2_detect_shadows=False,
