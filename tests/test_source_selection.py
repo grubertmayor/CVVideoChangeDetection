@@ -3,7 +3,7 @@ import unittest
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from app import MainWindow
 
@@ -75,7 +75,10 @@ class SourceSelectionTests(unittest.TestCase):
         )
         self.window._confirm_selection()
 
-        self.assertFalse(self.window.mog2_card.isHidden())
+        self.assertIsNone(self.window.findChild(QWidget, 'legacyCard:mog2'))
+        self.assertFalse(
+            self.window.params_panel.findChild(QWidget, 'paramSubsection:MOG2').isHidden()
+        )
         self.assertFalse(self.window.min_area.isHidden())
         self.assertTrue(self.window.mog2_detect_shadows.toolTip())
 
@@ -131,8 +134,14 @@ class SourceSelectionTests(unittest.TestCase):
         )
         self.window._confirm_selection()
 
-        self.assertTrue(self.window.mog2_card.isHidden())
-        self.assertFalse(self.window.gsoc_card.isHidden())
+        self.assertIsNone(self.window.findChild(QWidget, 'legacyCard:mog2'))
+        self.assertIsNone(self.window.findChild(QWidget, 'legacyCard:gsoc'))
+        self.assertTrue(
+            self.window.params_panel.findChild(QWidget, 'paramSubsection:MOG2').isHidden()
+        )
+        self.assertFalse(
+            self.window.params_panel.findChild(QWidget, 'paramSubsection:GSOC').isHidden()
+        )
         self.assertFalse(self.window.min_area.isHidden())
         self.assertIn('Lucas-Kanade', self.window.gsoc_motion_compensation.toolTip())
         self.assertEqual(self.window.gsoc_noise_removal_background.value(), 0.0004)

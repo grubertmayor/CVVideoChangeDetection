@@ -2070,8 +2070,6 @@ class MainWindow(QMainWindow):
         is_subsense = self.selected_algorithm == 'subsense'
         is_ocsort = self.settings_values.get('tracker_type', 'simple') == 'ocsort'
         is_simple = not is_ocsort
-        self.mog2_card.setVisible(is_mog2)
-        self.gsoc_card.setVisible(is_gsoc)
 
         # Registry subsections follow the selected algorithm.
         for sections in getattr(self, '_param_algorithm_sections', {}).values():
@@ -2351,6 +2349,11 @@ class MainWindow(QMainWindow):
             )
         )
         self.rtsp_transport.setToolTip(rtsp_transport_label.toolTip())
+        self.rtsp_transport.currentIndexChanged.connect(
+            lambda _index, field=self.rtsp_transport: self._setting_changed(
+                'rtsp_transport', field.currentData()
+            )
+        )
         rtsp_transport_row_layout.addWidget(rtsp_transport_label)
         rtsp_transport_row_layout.addStretch(1)
         rtsp_transport_row_layout.addWidget(self.rtsp_transport)
@@ -2453,253 +2456,6 @@ class MainWindow(QMainWindow):
         self.stop_source_button.clicked.connect(self._stop_source)
         action_layout.addWidget(self.stop_source_button)
         sidebar_layout.addWidget(action_card)
-
-        self.mog2_card, mog2_layout = self._make_card('MOG2 PARAMETERS')
-        self.mog2_card.setObjectName('legacyCard:mog2')
-        self._add_section(mog2_layout, 'PREPROCESSING')
-        self.mog2_preprocessing_blur_size = self._add_spin(
-            mog2_layout,
-            'Preprocessing blur (0=disable)',
-            0,
-            31,
-            'preprocessing_blur_size',
-        )
-        self._add_section(mog2_layout, 'BACKGROUND MODEL')
-        self.mog2_history = self._add_spin(
-            mog2_layout, 'History', 1, 100000, 'mog2_history'
-        )
-        self.mog2_mixtures = self._add_spin(
-            mog2_layout, 'Gaussian mixtures', 1, 10, 'mog2_mixtures'
-        )
-        self.mog2_background_ratio = self._add_double(
-            mog2_layout, 'Background ratio', 0.0, 1.0, 'mog2_background_ratio'
-        )
-        self._add_section(mog2_layout, 'VARIANCE THRESHOLDS')
-        self.mog2_var_threshold = self._add_double(
-            mog2_layout, 'Variance threshold', 0.1, 1000.0, 'mog2_var_threshold'
-        )
-        self.mog2_var_threshold_gen = self._add_double(
-            mog2_layout,
-            'Generation variance threshold',
-            0.1,
-            1000.0,
-            'mog2_var_threshold_gen',
-        )
-        self.mog2_var_init = self._add_double(
-            mog2_layout, 'Initial variance', 0.1, 1000.0, 'mog2_var_init'
-        )
-        self.mog2_var_min = self._add_double(
-            mog2_layout, 'Minimum variance', 0.1, 1000.0, 'mog2_var_min'
-        )
-        self.mog2_var_max = self._add_double(
-            mog2_layout, 'Maximum variance', 0.1, 1000.0, 'mog2_var_max'
-        )
-        self.mog2_var_init.setToolTip(
-            self.mog2_var_init.toolTip()
-            + '\nMust be between the minimum and maximum variance.'
-        )
-        self.mog2_var_min.setToolTip(
-            self.mog2_var_min.toolTip()
-            + '\nMust not exceed the initial or maximum variance.'
-        )
-        self.mog2_var_max.setToolTip(
-            self.mog2_var_max.toolTip()
-            + '\nMust be at least the minimum and initial variance.'
-        )
-        self.mog2_var_init.valueChanged.connect(
-            lambda value: self._constrain_mog2_variances('mog2_var_init', value)
-        )
-        self.mog2_var_min.valueChanged.connect(
-            lambda value: self._constrain_mog2_variances('mog2_var_min', value)
-        )
-        self.mog2_var_max.valueChanged.connect(
-            lambda value: self._constrain_mog2_variances('mog2_var_max', value)
-        )
-        self.mog2_complexity_reduction = self._add_double(
-            mog2_layout,
-            'Complexity reduction threshold',
-            0.0,
-            1.0,
-            'mog2_complexity_reduction',
-        )
-        self._add_section(mog2_layout, 'SHADOWS')
-        self.mog2_detect_shadows = self._add_check(
-            mog2_layout,
-            'Detect shadows',
-            'mog2_detect_shadows',
-            'If enabled, MOG2 labels shadows separately. The detector ignores shadow pixels.',
-        )
-        self.mog2_shadow_value = self._add_spin(
-            mog2_layout, 'Shadow mask value', 0, 255, 'mog2_shadow_value'
-        )
-        self.mog2_shadow_threshold = self._add_double(
-            mog2_layout,
-            'Shadow detection threshold',
-            0.0,
-            1.0,
-            'mog2_shadow_threshold',
-        )
-        self._add_section(mog2_layout, 'LEARNING')
-        self.mog2_learning_rate = self._add_double(
-            mog2_layout,
-            'Learning rate',
-            -1.0,
-            1.0,
-            'mog2_learning_rate',
-            step=0.01,
-            description=(
-                '-1 uses automatic learning; 0 freezes the model; 1 relearns the model '
-                'from each frame.'
-            ),
-        )
-        self._add_section(mog2_layout, 'MORPHOLOGY')
-        self.morph_open_size = self._add_spin(
-            mog2_layout,
-            'Morph open kernel',
-            1,
-            30,
-            'morph_open_size',
-        )
-        self.morph_close_size = self._add_spin(
-            mog2_layout,
-            'Morph close kernel',
-            1,
-            50,
-            'morph_close_size',
-        )
-        self.mog2_shadow_value.setEnabled(self.settings_values['mog2_detect_shadows'])
-        self.mog2_detect_shadows.toggled.connect(self.mog2_shadow_value.setEnabled)
-        sidebar_layout.addWidget(self.mog2_card)
-
-        self.gsoc_card, gsoc_layout = self._make_card('GSOC PARAMETERS')
-        self.gsoc_card.setObjectName('legacyCard:gsoc')
-        self._add_section(gsoc_layout, 'PREPROCESSING')
-        self.gsoc_preprocessing_blur_size = self._add_spin(
-            gsoc_layout,
-            'Preprocessing blur (0=disable)',
-            0,
-            31,
-            'preprocessing_blur_size',
-        )
-        self._add_section(gsoc_layout, 'MOTION COMPENSATION')
-        self.gsoc_motion_compensation = self._add_combo(
-            gsoc_layout,
-            'Camera motion compensation',
-            'gsoc_motion_compensation',
-            (
-                ('None', 0),
-                ('Lucas-Kanade', 1),
-            ),
-            'Whether to compensate for camera movement using Lucas-Kanade optical flow.',
-        )
-        self._add_section(gsoc_layout, 'BACKGROUND MODEL')
-        self.gsoc_samples = self._add_spin(
-            gsoc_layout, 'Samples per pixel', 1, 1000, 'gsoc_samples'
-        )
-        self.gsoc_replace_rate = self._add_double(
-            gsoc_layout,
-            'Sample replacement rate',
-            0.0,
-            1.0,
-            'gsoc_replace_rate',
-            description=(
-                'Probability of replacing an old sample; higher values adapt the '
-                'background faster.'
-            ),
-        )
-        self.gsoc_propagation_rate = self._add_double(
-            gsoc_layout,
-            'Neighbor propagation rate',
-            0.0,
-            1.0,
-            'gsoc_propagation_rate',
-            description='Probability that a sample propagates to neighboring pixels.',
-        )
-        self.gsoc_hits_threshold = self._add_spin(
-            gsoc_layout, 'Hits threshold', 1, 10000, 'gsoc_hits_threshold'
-        )
-        self._add_section(gsoc_layout, 'THRESHOLDS')
-        self.gsoc_alpha = self._add_double(
-            gsoc_layout,
-            'Threshold scale (alpha)',
-            0.0,
-            1.0,
-            'gsoc_alpha',
-            description='Scale coefficient for the foreground classification threshold.',
-        )
-        self.gsoc_beta = self._add_double(
-            gsoc_layout,
-            'Threshold bias (beta)',
-            0.0,
-            1.0,
-            'gsoc_beta',
-            description='Bias coefficient for the foreground classification threshold.',
-        )
-        self._add_section(gsoc_layout, 'BLINKING SUPPRESSION')
-        self.gsoc_blinking_suppression_decay = self._add_double(
-            gsoc_layout,
-            'Blinking suppression decay',
-            0.0,
-            1.0,
-            'gsoc_blinking_suppression_decay',
-            description='Decay factor used to suppress flickering foreground detections.',
-        )
-        self.gsoc_blinking_suppression_multiplier = self._add_double(
-            gsoc_layout,
-            'Blinking suppression multiplier',
-            0.0,
-            1.0,
-            'gsoc_blinking_suppression_multiplier',
-            description='Strength multiplier for blinking suppression.',
-        )
-        self._add_section(gsoc_layout, 'NOISE REMOVAL')
-        self.gsoc_noise_removal_background = self._add_double(
-            gsoc_layout,
-            'Background noise removal',
-            0.0,
-            1.0,
-            'gsoc_noise_removal_background',
-            step=0.0001,
-            description='Noise-removal strength for pixels classified as background.',
-        )
-        self.gsoc_noise_removal_foreground = self._add_double(
-            gsoc_layout,
-            'Foreground noise removal',
-            0.0,
-            1.0,
-            'gsoc_noise_removal_foreground',
-            step=0.0001,
-            description='Noise-removal strength for pixels classified as foreground.',
-        )
-        self._add_section(gsoc_layout, 'LEARNING')
-        self.gsoc_learning_rate = self._add_double(
-            gsoc_layout,
-            'Learning rate',
-            -1.0,
-            1.0,
-            'gsoc_learning_rate',
-            step=0.01,
-            description=(
-                '-1 uses automatic learning; 0 freezes the model; 1 relearns the model '
-                'from each frame.'
-            ),
-        )
-        self._add_section(gsoc_layout, 'MORPHOLOGY')
-        self.morph_open_size = self._add_spin(
-            gsoc_layout,
-            'Morph open kernel',
-            1,
-            30,
-            'morph_open_size',
-        )
-        self.morph_close_size = self._add_spin(
-            gsoc_layout,
-            'Morph close kernel',
-            1,
-            50,
-            'morph_close_size',
-        )
-        sidebar_layout.addWidget(self.gsoc_card)
 
         self.reset_parameters_button = QPushButton('Reset parameters to defaults')
         self.reset_parameters_button.setToolTip(
@@ -2990,36 +2746,17 @@ class MainWindow(QMainWindow):
                     setting, value
                 )
             )
-        self._hide_legacy_parameter_rows()
         sidebar_layout.addWidget(card)
 
     def _bind_legacy_parameter_attributes(self):
         for key, control in self._param_controls.items():
             setattr(self, key, control)
         aliases = {
-            'rtsp_open_timeout': 'rtsp_open_timeout_s',
             'mog2_preprocessing_blur_size': 'preprocessing_blur_size',
             'gsoc_preprocessing_blur_size': 'preprocessing_blur_size',
         }
         for attribute, key in aliases.items():
             setattr(self, attribute, self._param_controls[key])
-
-    def _hide_legacy_parameter_rows(self):
-        containers = (
-            getattr(self, 'mog2_card', None),
-            getattr(self, 'gsoc_card', None),
-        )
-        for root in containers:
-            if root is None:
-                continue
-            for child in root.findChildren(QWidget):
-                name = child.objectName()
-                if name.startswith('sourceWidget:'):
-                    source_key = name.split(':', 1)[1]
-                    if source_key in SOURCE_WIDGET_KEYS:
-                        continue
-                if name == 'copySelectableRow' or name.startswith('legacyRow:'):
-                    child.hide()
 
     def _add_spin(self, layout, label, minimum, maximum, key):
         descriptions = {
@@ -3374,6 +3111,12 @@ class MainWindow(QMainWindow):
                 self._setting_changed(key, value)
 
     def _restore_controls(self):
+        self._set_control_value(
+            self.rtsp_transport, self.settings_values['rtsp_transport']
+        )
+        self._set_control_value(
+            self.rtsp_open_timeout, self.settings_values['rtsp_open_timeout_s']
+        )
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])
 
@@ -3385,8 +3128,7 @@ class MainWindow(QMainWindow):
 
     def _reset_parameters(self):
         self.settings_values.update(DEFAULT_SETTINGS)
-        for key, field in self._param_controls.items():
-            self._set_control_value(field, DEFAULT_SETTINGS[key])
+        self._restore_controls()
         for key, value in DEFAULT_SETTINGS.items():
             self.settings_store.setValue(key, value)
         if self.worker is not None and self.worker.isRunning():

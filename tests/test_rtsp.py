@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import cv2
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLabel
+from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLabel, QWidget
 
 import app
 from app import CaptureWorker, EventScreenshotCapture, MainWindow, is_valid_rtsp_url
@@ -275,22 +275,30 @@ class RtspTimeoutParameterPolicyTests(unittest.TestCase):
         self.window.close()
         QApplication.processEvents()
 
-    def test_timeout_control_follows_parameter_policy(self):
-        field = self.window.rtsp_open_timeout
+    def test_timeout_control_is_owned_by_ip_camera_input(self):
+        field = self.window.findChild(QDoubleSpinBox, 'sourceRtspOpenTimeout')
 
         self.assertIsInstance(field, QDoubleSpinBox)
         self.assertEqual(field.minimum(), 1.0)
         self.assertEqual(field.maximum(), 30.0)
         self.assertEqual(field.value(), 5.0)
         self.assertIn('Діапазон: 1.0-30.0', field.toolTip())
-        self.assertIn('rtsp_open_timeout_s', self.window._parameter_controls())
+        self.assertNotIn('rtsp_open_timeout_s', self.window._parameter_controls())
 
         labels = [label.text() for label in self.window.findChildren(QLabel)]
         self.assertTrue(
             any('NEW' in text and 'timeout' in text.lower() for text in labels),
             labels,
         )
-        self.assertIn('Джерело та захоплення', labels)
+        headings = [
+            label.text()
+            for label in self.window.params_panel.findChildren(QLabel)
+            if label.objectName() == 'paramSectionHeading'
+        ]
+        self.assertNotIn('Джерело та захоплення', headings)
+        self.assertIsNone(
+            self.window.params_panel.findChild(QWidget, 'paramControl:rtsp_open_timeout_s')
+        )
 
 
 if __name__ == '__main__':

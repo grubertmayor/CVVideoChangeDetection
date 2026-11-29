@@ -174,7 +174,7 @@ _SPECS = (
         'TCP надійніший на нестабільній мережі, але має більшу затримку.',
         'UDP менш затримує кадри, але може втрачати пакети.',
         PIPELINE_ORDER[0], group='Advanced', impact='latency',
-        apply_mode='restarts_source', options=('tcp', 'udp'),
+        apply_mode='restarts_source', options=('tcp', 'udp'), ui=False,
     ),
     _spec(
         'rtsp_open_timeout_s', 'Таймаут відкриття RTSP (с)', 'float', 5.0, 1.0, 30.0, 0.5, 'с',
@@ -182,7 +182,7 @@ _SPECS = (
         'Довше чекає повільну камеру, але затримує повідомлення про помилку.',
         'Швидше повідомляє про помилку, але може не дочекатися відповіді.',
         PIPELINE_ORDER[0], group='Advanced', impact='latency',
-        apply_mode='restarts_source', new=True,
+        apply_mode='restarts_source', new=True, ui=False,
     ),
     # 2. Перевірка битих кадрів
     _spec(
