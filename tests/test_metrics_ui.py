@@ -1,3 +1,4 @@
+import time
 import unittest
 
 from PySide6.QtGui import QFontDatabase, QFontMetrics
@@ -13,7 +14,8 @@ class MetricIndicatorLayoutTests(unittest.TestCase):
 
     def setUp(self):
         self.window = MainWindow(None, None)
-        self.window.resize(1400, 900)
+        self.window.resize(1280, 800)
+        self.window.page_stack.setCurrentWidget(self.window.configuration_page)
         self.window.show()
         QApplication.processEvents()
 
@@ -30,18 +32,24 @@ class MetricIndicatorLayoutTests(unittest.TestCase):
             self.window.display_latency_label,
             self.window.latency_label,
             self.window.dropped_frames_label,
+            self.window.stage_timing_label,
         ]
 
     def all_indicator_labels(self):
         return self.window._metric_caption_labels + self.labels()
 
     def geometry(self):
-        self.window.layout().activate()
+        self.window.configuration_page.layout().activate()
         QApplication.processEvents()
         return {
             id(label): (label.pos().x(), label.width())
             for label in self.all_indicator_labels()
         }
+
+    def ordered_pairs(self):
+        self.window.configuration_page.layout().activate()
+        QApplication.processEvents()
+        return list(zip(self.window._metric_caption_labels, self.labels()))
 
     def test_value_text_changes_do_not_move_or_resize_indicators(self):
         labels = self.labels()
@@ -52,14 +60,16 @@ class MetricIndicatorLayoutTests(unittest.TestCase):
             '0.0 ms',
             '0.0 ms',
             '0',
+            '—',
         ]
         largest = [
             '999.9 FPS',
             '999.9 FPS',
             '999.9 FPS',
-            '9999.9 ms',
-            '9999.9 ms',
+            '99999 ms',
+            '99999 ms',
             '>9999',
+            'track=999.99, blur=999.99, morph=999.99',
         ]
 
         for label, text in zip(labels, smallest):
@@ -98,6 +108,73 @@ class MetricIndicatorLayoutTests(unittest.TestCase):
 
         for label in captions:
             self.assertTrue(label.toolTip())
+
+    def test_metric_columns_do_not_overlap(self):
+        pairs = self.ordered_pairs()
+        self.assertTrue(pairs)
+
+        for caption, value in pairs:
+            with self.subTest(caption=caption.text()):
+                self.assertEqual(caption.geometry().left(), value.geometry().left())
+                self.assertEqual(caption.width(), value.width())
+
+        for (_, left), (right_caption, right) in zip(pairs, pairs[1:]):
+            with self.subTest(right=right_caption.text()):
+                self.assertLess(
+                    left.geometry().right(), right.geometry().left()
+                )
+
+    def test_caption_texts_are_not_compressed(self):
+        for caption in self.window._metric_caption_labels:
+            with self.subTest(caption=caption.text()):
+                text_width = QFontMetrics(caption.font()).horizontalAdvance(
+                    caption.text()
+                )
+                self.assertGreaterEqual(caption.width(), text_width)
+                self.assertLessEqual(caption.height(), 28)
+
+    def test_live_metric_values_remain_visible(self):
+        self.window._set_latency_labels(
+            {'captured_at': time.perf_counter() - 0.042},
+            {
+                'processing_fps': 29.7,
+                'alert_latency_ms': 18.0,
+                'dropped_frames': 3,
+                'stage_timings': {
+                    'track': 3.0,
+                    'blur': 1.0,
+                    'morph': 0.5,
+                },
+            },
+        )
+        self.window._set_metric_text(self.window.fps_chip, '24.0 FPS')
+        self.window._set_metric_text(self.window.display_fps_chip, '23.9 FPS')
+        QApplication.processEvents()
+
+        expected_parts = (
+            '24.0 FPS',
+            '23.9 FPS',
+            '29.7 FPS',
+            '42 ms',
+            '18 ms',
+            '3',
+            'track=3.00',
+        )
+        for label, part in zip(self.labels(), expected_parts):
+            with self.subTest(label=label.objectName()):
+                self.assertIn(part, label.text())
+                self.assertNotIn('…', label.text())
+        stage_text = self.window.stage_timing_label.text()
+        self.assertIn('blur=1.00', stage_text)
+        self.assertIn('morph=0.50', stage_text)
+
+        for caption, value in self.ordered_pairs():
+            with self.subTest(caption=caption.text()):
+                text_width = QFontMetrics(value.font()).horizontalAdvance(
+                    value.text()
+                )
+                self.assertLessEqual(text_width, value.width(), value.text())
+                self.assertLessEqual(value.geometry().right(), self.window.width())
 
 
 if __name__ == '__main__':

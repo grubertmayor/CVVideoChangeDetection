@@ -164,11 +164,11 @@ class LatencyTests(unittest.TestCase):
         try:
             window._refresh_frame()
             self.assertIs(window.canvas._frame_reference, frame)
-            self.assertGreaterEqual(float(window.display_latency_label.text().split()[1]), 40)
-            self.assertIn('process 11.0 FPS', window.processing_fps_label.text())
-            self.assertIn('dropped 2', window.dropped_frames_label.text())
+            self.assertGreaterEqual(float(window.display_latency_label.text().split()[0]), 40)
+            self.assertEqual(window.processing_fps_label.text(), '11.0 FPS')
+            self.assertEqual(window.dropped_frames_label.text(), '2')
             self.assertIn('track=3.00', window.stage_timing_label.text())
-            self.assertIn('alert 44 ms', window.latency_label.text())
+            self.assertEqual(window.latency_label.text(), '44 ms')
             self.assertEqual(window.canvas._overlay_age, 1)
         finally:
             window.refresh_timer.stop()

@@ -2028,11 +2028,11 @@ class MainWindow(QMainWindow):
         self.frame_label.setText('Frame —')
         self._set_metric_text(self.fps_chip, '-- FPS')
         self._set_metric_text(self.display_fps_chip, '-- FPS')
-        self._set_metric_text(self.processing_fps_label, 'process -- FPS')
-        self._set_metric_text(self.latency_label, 'alert -- ms')
-        self._set_metric_text(self.dropped_frames_label, 'dropped --')
-        self._set_metric_text(self.display_latency_label, 'Display -- ms')
-        self._set_metric_text(self.stage_timing_label, 'Stages —')
+        self._set_metric_text(self.processing_fps_label, '-- FPS')
+        self._set_metric_text(self.latency_label, '-- ms')
+        self._set_metric_text(self.dropped_frames_label, '--')
+        self._set_metric_text(self.display_latency_label, '-- ms')
+        self._set_metric_text(self.stage_timing_label, '—')
         self._display_fps = 0.0
         self._last_display_refresh = None
         self._last_display_sequence = 0
@@ -2092,12 +2092,13 @@ class MainWindow(QMainWindow):
         if self._ensure_stopped():
             self.page_stack.setCurrentWidget(self.selection_page)
 
-    def _metric_caption(self, text, tooltip):
+    def _metric_caption(self, text, tooltip, width):
         label = QLabel(text)
         label.setObjectName('mutedLabel')
         label.setToolTip(tooltip)
         label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
-        label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        text_width = QFontMetrics(label.font()).horizontalAdvance(text) + 4
+        label.setFixedWidth(max(width, text_width))
         self._metric_caption_labels.append(label)
         return label
 
@@ -2106,14 +2107,16 @@ class MainWindow(QMainWindow):
         label.setObjectName(object_name)
         label.setToolTip(tooltip)
         font = QFont(QFontDatabase.systemFont(QFontDatabase.FixedFont).family())
+        font.setPixelSize(11)
         label.setFont(font)
-        # The global stylesheet sets Segoe UI on every QWidget; keep metric
-        # values monospaced so fixed widths remain stable as digits change.
-        label.setStyleSheet('font-family: "{}";'.format(font.family()))
+        # The global stylesheet sets Segoe UI on every QWidget. Pin both the
+        # family and the size so the measured width matches what is rendered.
+        label.setStyleSheet(
+            'font-family: "{}"; font-size: 11px;'.format(font.family())
+        )
         metrics = QFontMetrics(font)
-        width = max(metrics.horizontalAdvance(sample) for sample in samples) + 20
-        label.setMinimumWidth(width)
-        label.setMaximumWidth(width)
+        width = max(metrics.horizontalAdvance(sample) for sample in samples) + 12
+        label.setFixedWidth(width)
         label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return label
@@ -2184,37 +2187,40 @@ class MainWindow(QMainWindow):
             '-- FPS',
             'metricLabel',
             'Frames shown in the preview per second.',
-            ('-- FPS', '0.0 FPS', '999.9 FPS', '999.9 display FPS'),
+            ('-- FPS', '0.0 FPS', '999.9 FPS'),
         )
         self.processing_fps_label = self._metric_value(
-            'process -- FPS',
+            '-- FPS',
             'metricLabel',
             'Frames processed by the detector per second.',
-            ('process -- FPS', 'process 999.9 FPS', '999.9 FPS'),
+            ('-- FPS', '999.9 FPS'),
         )
         self.display_latency_label = self._metric_value(
-            'Display -- ms',
+            '-- ms',
             'mutedLabel',
             'Time from camera capture to preview refresh.',
-            ('Display -- ms', 'Display 99999 ms', '9999.9 ms'),
+            ('-- ms', '99999 ms'),
         )
         self.latency_label = self._metric_value(
-            'alert -- ms',
+            '-- ms',
             'metricLabel',
             'Time from camera capture to the alert notification.',
-            ('alert -- ms', 'alert 99999 ms', '9999.9 ms'),
+            ('-- ms', '99999 ms'),
         )
         self.dropped_frames_label = self._metric_value(
-            'dropped --',
+            '--',
             'metricLabel',
             'Preview frames skipped to keep the display current.',
-            ('dropped --', 'dropped >9999', 'dropped 99999', '>9999'),
+            ('--', '>9999'),
         )
         self.stage_timing_label = self._metric_value(
-            'Stages —',
+            '—',
             'mutedLabel',
             'Average processing time per detector stage, in milliseconds.',
-            ('Stages —', 'Stages track=999.99, blur=999.99'),
+            (
+                '—',
+                'track=999.99, blur=999.99, morph=999.99 +99',
+            ),
         )
 
         metric_pairs = (
@@ -2227,10 +2233,20 @@ class MainWindow(QMainWindow):
             ('stages', self.stage_timing_label, 'Per-stage timings.'),
         )
         for column, (caption, value, tooltip) in enumerate(metric_pairs):
-            metrics.addWidget(self._metric_caption(caption, tooltip), 0, column)
+            caption_label = self._metric_caption(
+                caption, tooltip, value.maximumWidth()
+            )
+            value.setFixedWidth(caption_label.width())
+            metrics.addWidget(caption_label, 0, column)
             metrics.addWidget(value, 1, column)
-        header.addLayout(metrics)
         root.addLayout(header)
+
+        metrics_row = QHBoxLayout()
+        metrics_row.setContentsMargins(0, 0, 0, 0)
+        metrics_row.addStretch(1)
+        metrics_row.addLayout(metrics)
+        metrics_row.addStretch(1)
+        root.addLayout(metrics_row)
 
         body = QHBoxLayout()
         body.setSpacing(16)
@@ -3628,27 +3644,29 @@ class MainWindow(QMainWindow):
         )
         alert_ms = float(metrics.get('alert_latency_ms', 0.0))
         self._set_metric_text(
-            self.display_latency_label, 'Display {:.0f} ms'.format(display_ms)
+            self.display_latency_label, '{:.0f} ms'.format(display_ms)
         )
         self._set_metric_text(
-            self.latency_label, 'alert {:.0f} ms'.format(alert_ms)
+            self.latency_label, '{:.0f} ms'.format(alert_ms)
         )
         self._set_metric_text(
             self.dropped_frames_label,
-            'dropped {}'.format(int(metrics.get('dropped_frames', 0))),
+            '{}'.format(int(metrics.get('dropped_frames', 0))),
         )
         self._set_metric_text(
             self.processing_fps_label,
-            'process {:.1f} FPS'.format(float(metrics.get('processing_fps', 0.0))),
+            '{:.1f} FPS'.format(float(metrics.get('processing_fps', 0.0))),
         )
         timings = metrics.get('stage_timings') or {}
-        self._set_metric_text(
-            self.stage_timing_label,
-            'Stages ' + ', '.join(
-                '{}={:.2f}'.format(stage, value)
-                for stage, value in timings.items()
-            ) if timings else 'Stages —',
-        )
+        shown = [
+            '{}={:.2f}'.format(stage, value)
+            for stage, value in list(timings.items())[:3]
+        ]
+        extra = max(0, len(timings) - len(shown))
+        stage_text = ', '.join(shown)
+        if extra:
+            stage_text += ' +{}'.format(extra)
+        self._set_metric_text(self.stage_timing_label, stage_text or '—')
 
     def _apply_frame_info(self, info):
         self.live_status.setText(info['state'])
