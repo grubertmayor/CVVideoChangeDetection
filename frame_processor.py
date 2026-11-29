@@ -297,6 +297,235 @@ def motion_confirmer_from_settings(
     )
 
 
+class StickyIdentityTracker:
+    """Keep one alert identity across tracker gaps and box splits.
+
+    The native trackers may retire an id while the physical object is still
+    visible, or split one merged blob into several fresh raw tracks.  Counting
+    those raw ids as new events creates duplicate alerts.  This class maps raw
+    tracks back to a retained identity by size-normalised centre continuity,
+    keeps the identity confirmed while it is alive, and re-runs the shared
+    statistical gate on the combined history when a raw id changes.  It never
+    filters an alert by IoU or proximity alone: it only preserves identity.
+    """
+
+    MATCH_BODIES = 1.5
+
+    def __init__(self, max_age=15, confirmer=None):
+        self.max_age = max(1, int(max_age))
+        self.confirmer = confirmer if confirmer is not None else MotionConfirmer()
+        self.reset()
+
+    def reset(self):
+        self.identities = {}
+        self._raw_to_id = {}
+        self._next_id = 1
+        self._frame_decisions = []
+        self.alert_details = []
+        self.confirmed_tracks = {}
+        self.active_ids = []
+
+    @staticmethod
+    def _center(box):
+        return ((float(box[0]) + float(box[2])) / 2.0,
+                (float(box[1]) + float(box[3])) / 2.0)
+
+    @staticmethod
+    def _body(box):
+        return max(abs(float(box[2]) - float(box[0])),
+                   abs(float(box[3]) - float(box[1])))
+
+    @classmethod
+    def _predict_box(cls, frames, frame_index):
+        items = sorted(
+            (int(frame), tuple(box))
+            for frame, box in frames.items()
+            if box is not None
+        )
+        if not items:
+            return None
+        last_frame, last_box = items[-1]
+        center = cls._center(last_box)
+        velocity = (0.0, 0.0)
+        if len(items) >= 2:
+            previous_frame, previous_box = items[-2]
+            elapsed = max(1, last_frame - previous_frame)
+            previous_center = cls._center(previous_box)
+            velocity = (
+                (center[0] - previous_center[0]) / elapsed,
+                (center[1] - previous_center[1]) / elapsed,
+            )
+        delta = max(0, int(frame_index) - last_frame)
+        return (
+            last_box[0] + velocity[0] * delta,
+            last_box[1] + velocity[1] * delta,
+            last_box[2] + velocity[0] * delta,
+            last_box[3] + velocity[1] * delta,
+        )
+
+    @classmethod
+    def _identity_distance(cls, frames, frame_index, box):
+        predicted = cls._predict_box(frames, frame_index)
+        if predicted is None or box is None:
+            return float('inf')
+        first = cls._center(predicted)
+        second = cls._center(box)
+        distance = ((first[0] - second[0]) ** 2 +
+                    (first[1] - second[1]) ** 2) ** 0.5
+        body = max(cls._body(predicted), cls._body(box), 1.0)
+        return distance / body
+
+    def _retain_frames(self, frames):
+        limit = max(self.confirmer.stat_window_max + 2, 4)
+        ordered = sorted(frames, key=lambda value: int(value))
+        return {frame: frames[frame] for frame in ordered[-limit:]}
+
+    def _is_confirmed(self, frames, frame_index, continuation):
+        window = max(self.confirmer.stat_window_max, self.confirmer.min_hits)
+        first = int(frame_index) - window + 1
+        indices = list(range(first, int(frame_index) + 1))
+        boxes = [frames.get(index) for index in indices]
+        return bool(self.confirmer.is_confirmed(boxes, indices))
+
+    def observe(
+        self, raw_id, box, frames, frame_index, raw_confirmed, coasting=False
+    ):
+        """Observe one raw track and return its effective alert decision."""
+        frame_index = int(frame_index)
+        raw_id = None if raw_id is None else int(raw_id)
+        identity = None
+        continuation = False
+        if raw_id is not None and raw_id in self._raw_to_id:
+            identity = self.identities[self._raw_to_id[raw_id]]
+            continuation = raw_id in identity['continued_raw_ids']
+        else:
+            best_score = None
+            for candidate in self.identities.values():
+                if frame_index - candidate['last_frame'] > self.max_age:
+                    continue
+                if (
+                    candidate['last_frame'] == frame_index
+                    and candidate['had_box_this_frame']
+                ):
+                    continue
+                score = self._identity_distance(
+                    candidate['frames'], frame_index, box
+                )
+                if score > self.MATCH_BODIES:
+                    continue
+                if best_score is None or score < best_score:
+                    best_score = score
+                    identity = candidate
+            continuation = identity is not None
+
+        if identity is None:
+            canonical_id = self._next_id
+            self._next_id += 1
+            identity = {
+                'id': canonical_id,
+                'raw_id': raw_id,
+                'frames': {},
+                'box': None,
+                'last_frame': frame_index,
+                'confirmed': False,
+                'ever_confirmed': False,
+                'continued_raw_ids': set(),
+                'had_box_this_frame': False,
+            }
+            self.identities[canonical_id] = identity
+        else:
+            canonical_id = identity['id']
+            identity['raw_id'] = raw_id if raw_id is not None else identity['raw_id']
+            identity['last_frame'] = frame_index
+
+        merged = dict(identity['frames'])
+        for observed_frame, observed_box in (frames or {}).items():
+            if observed_box is not None:
+                merged[int(observed_frame)] = tuple(observed_box)
+        identity['had_box_this_frame'] = not coasting and box is not None
+        if identity['had_box_this_frame']:
+            merged[frame_index] = tuple(box)
+            identity['box'] = tuple(box)
+        identity['frames'] = self._retain_frames(merged)
+        if raw_id is not None:
+            self._raw_to_id[raw_id] = canonical_id
+            if continuation:
+                identity['continued_raw_ids'].add(raw_id)
+
+        already_confirmed = identity['ever_confirmed']
+        if already_confirmed:
+            confirmed = True
+        elif continuation:
+            confirmed = bool(self._is_confirmed(
+                identity['frames'], frame_index, True
+            ))
+        else:
+            confirmed = bool(raw_confirmed)
+        if confirmed:
+            identity['confirmed'] = True
+            identity['ever_confirmed'] = True
+
+        first_confirmation = confirmed and not already_confirmed
+        if already_confirmed:
+            reason = 'same identity'
+        elif first_confirmation and continuation:
+            reason = 'sticky continuation from raw {}'.format(raw_id)
+        elif first_confirmation:
+            reason = 'new object'
+        else:
+            reason = 'candidate'
+
+        decision = {
+            'id': canonical_id,
+            'raw_id': raw_id,
+            'box': identity['box'],
+            'frame': frame_index,
+            'confirmed': confirmed,
+            'new': first_confirmation,
+            'coasting': bool(coasting or box is None),
+            'reason': reason,
+        }
+        self._frame_decisions.append(decision)
+        self.alert_details.append({
+            'frame': frame_index,
+            'id': canonical_id,
+            'raw_id': raw_id,
+            'box': identity['box'],
+            'reason': reason,
+            'confirmed': confirmed,
+            'new': first_confirmation,
+            'active_ids': [],
+        })
+        return decision
+
+    def finish_frame(self, frame_index):
+        """Close one frame and retire identities older than ``max_age``."""
+        frame_index = int(frame_index)
+        self.confirmed_tracks = {
+            decision['id']: decision['box']
+            for decision in self._frame_decisions
+            if decision['confirmed'] and not decision['coasting']
+            and decision['box'] is not None
+        }
+        self.active_ids = sorted({
+            decision['id'] for decision in self._frame_decisions
+            if decision['confirmed']
+        })
+        for detail in self.alert_details:
+            if detail['frame'] == frame_index:
+                detail['active_ids'] = list(self.active_ids)
+
+        for identity_id, identity in list(self.identities.items()):
+            if frame_index - identity['last_frame'] <= self.max_age:
+                continue
+            self.identities.pop(identity_id, None)
+            for raw_id, mapped_id in list(self._raw_to_id.items()):
+                if mapped_id == identity_id:
+                    self._raw_to_id.pop(raw_id, None)
+        self._frame_decisions = []
+        return self.confirmed_tracks
+
+
 class SimpleTracker:
     """IoU tracker with velocity-assisted association and motion confirmation."""
 
@@ -599,6 +828,22 @@ class SimpleTracker:
     def get_newly_confirmed_ids(self):
         return list(self._newly_confirmed_ids)
 
+    def get_track_states(self):
+        """Expose all tracks, including candidates, for sticky identities."""
+        states = []
+        for track in self.tracks:
+            observed = dict(zip(
+                (int(frame) for frame in track['frames']), track['positions']
+            ))
+            states.append({
+                'id': track['id'],
+                'box': tuple(track['box']),
+                'frames': observed,
+                'confirmed': bool(track['confirmed']),
+                'coasting': not bool(track['history'][-1]) if track['history'] else False,
+            })
+        return states
+
     def update_settings(self, settings):
         self.configure(
             settings.get('tracker_iou_threshold', 0.3),
@@ -830,6 +1075,26 @@ class OCSortTracker:
     def get_newly_confirmed_ids(self):
         return list(self._newly_confirmed_ids)
 
+    def get_track_states(self):
+        """Expose all OC-SORT tracks, including candidates, for sticky IDs."""
+        if not self.tracker:
+            return []
+        states = []
+        for track in self.tracker.trackers:
+            frames = {
+                self.frame_idx - (track.age - int(age)): tuple(float(value) for value in box[:4])
+                for age, box in track.observations.items()
+                if box is not None
+            }
+            states.append({
+                'id': track.id + 1,
+                'box': tuple(float(value) for value in track.last_observation[:4]),
+                'frames': frames,
+                'confirmed': bool(track.confirmed),
+                'coasting': track.time_since_update > 0,
+            })
+        return states
+
 
 def _legacy_aware_value(settings, new_key, legacy_key, new_default, legacy_default):
     """Resolve a newly exposed key without breaking older saved settings.
@@ -893,6 +1158,10 @@ class BaseProcessor:
         self.alert_dedup_iou = float(settings.get('alert_dedup_iou', 0.3))
         self.alerted_ids = set()
         self.recent_alert_boxes = []
+        self._sticky = None
+        self._fallback_frame = 0
+        self.confirmed_tracks = {}
+        self.alert_details = []
         self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
         self.roi_zones = []
@@ -998,6 +1267,10 @@ class BaseProcessor:
         self.active_ids = []
         self.alerted_ids.clear()
         self.recent_alert_boxes.clear()
+        self.confirmed_tracks = {}
+        self.alert_details = []
+        if self._sticky is not None:
+            self._sticky.reset()
         self.blobs.clear()
         self.data.nblobs = 0
 
@@ -1042,21 +1315,106 @@ class BaseProcessor:
         for index, blob in enumerate(self.blobs):
             blob.id = index
 
+    def _sticky_max_age(self):
+        if isinstance(self.tracker, SimpleTracker):
+            return self.tracker.max_age
+        if isinstance(self.tracker, OCSortTracker):
+            return self.tracker._max_age_from_settings(self.tracker.settings)
+        return int(self.settings.get('tracker_max_age', 15))
+
+    def _sticky_for_current_tracker(self):
+        confirmer = getattr(self.tracker, 'motion_confirmer', None)
+        if confirmer is None:
+            confirmer = MotionConfirmer()
+        max_age = self._sticky_max_age()
+        if (
+            self._sticky is None
+            or self._sticky.confirmer is not confirmer
+            or self._sticky.max_age != max_age
+        ):
+            self._sticky = StickyIdentityTracker(max_age, confirmer)
+        return self._sticky
+
+    def _tracking_frame_index(self, frame_idx):
+        if frame_idx is not None:
+            return int(frame_idx)
+        if hasattr(self.tracker, 'frame_idx'):
+            return int(self.tracker.frame_idx)
+        if hasattr(self.tracker, '_frame_idx'):
+            return int(self.tracker._frame_idx)
+        self._fallback_frame += 1
+        return self._fallback_frame
+
+    def _native_track_states(self):
+        """Return all raw track states, or None for a custom/mock tracker."""
+        getter = getattr(self.tracker, 'get_track_states', None)
+        if not callable(getter):
+            return None
+        try:
+            states = getter()
+        except Exception:
+            return None
+        if not isinstance(states, (list, tuple)):
+            return None
+        return list(states)
+
+    @staticmethod
+    def _alive_track_dict(tracker):
+        getter = getattr(tracker, 'get_alive_confirmed_tracks', None)
+        alive = getter() if callable(getter) else None
+        if not isinstance(alive, dict):
+            getter = getattr(tracker, 'get_confirmed_tracks', None)
+            alive = getter() if callable(getter) else None
+        return alive if isinstance(alive, dict) else {}
+
     def _update_tracking(self, bgr_frame, frame_idx, timer):
         detected = bool(self.blobs)
         self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
         boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
         self.tracker.update(boxes, frame_idx)
 
-        alive_tracks = self.tracker.get_alive_confirmed_tracks()
-        if not isinstance(alive_tracks, dict):
-            alive_tracks = self.tracker.get_confirmed_tracks()
+        tracking_frame = self._tracking_frame_index(frame_idx)
+        states = self._native_track_states()
+        sticky = self._sticky_for_current_tracker()
+        legacy_new_ids = []
+        if states is None:
+            # Custom trackers and test doubles may only expose the legacy
+            # confirmed/new-id interface.  Keep that path working unchanged.
+            alive_tracks = self._alive_track_dict(self.tracker)
+            self.confirmed_tracks = {
+                int(track_id): info['box']
+                for track_id, info in alive_tracks.items()
+                if not info.get('coasting', False)
+            }
+            active_ids = [int(track_id) for track_id in alive_tracks]
+            self.alert_details = []
+            getter = getattr(self.tracker, 'get_newly_confirmed_ids', None)
+            if callable(getter):
+                try:
+                    legacy_new_ids = [int(track_id) for track_id in getter()]
+                except Exception:
+                    legacy_new_ids = []
+        else:
+            for state in states:
+                sticky.observe(
+                    state['id'],
+                    state['box'],
+                    state['frames'],
+                    tracking_frame,
+                    state['confirmed'],
+                    coasting=state['coasting'],
+                )
+            sticky.finish_frame(tracking_frame)
+            self.confirmed_tracks = dict(sticky.confirmed_tracks)
+            active_ids = sticky.active_ids
+            self.alert_details = [
+                detail for detail in sticky.alert_details
+                if detail['frame'] == tracking_frame
+            ]
+
         ignored_ids = set()
         confirmed_tracks = {}
-        for track_id, info in alive_tracks.items():
-            if info.get('coasting', False):
-                continue
-            box = info['box']
+        for track_id, box in self.confirmed_tracks.items():
             # Defensive ROI rule: a confirmed box whose center is inside a
             # committed ignore zone is suppressed for drawing and alerts.
             if self._box_center_in_roi(box, bgr_frame):
@@ -1065,7 +1423,7 @@ class BaseProcessor:
             confirmed_tracks[int(track_id)] = box
         self.active_ids = sorted(
             int(track_id)
-            for track_id in alive_tracks
+            for track_id in active_ids
             if int(track_id) not in ignored_ids
         )
         confirmed_boxes = [tuple(box) for box in confirmed_tracks.values()]
@@ -1076,10 +1434,22 @@ class BaseProcessor:
             if now - alerted_at <= self.alert_cooldown_s
         ]
 
+        candidates = [
+            (int(detail['id']), detail)
+            for detail in self.alert_details
+            if detail['new'] and detail['confirmed']
+        ]
+        candidates.extend((track_id, None) for track_id in legacy_new_ids)
         new_tracks = []
-        for track_id in self.tracker.get_newly_confirmed_ids():
-            if track_id in self.alerted_ids or track_id not in confirmed_tracks:
+        considered_ids = set()
+        for track_id, detail in candidates:
+            if (
+                track_id in considered_ids
+                or track_id in self.alerted_ids
+                or track_id not in confirmed_tracks
+            ):
                 continue
+            considered_ids.add(track_id)
             box = confirmed_tracks[track_id]
             if box is not None and any(
                 _box_iou(box, alerted_box) > self.alert_dedup_iou
@@ -1088,6 +1458,19 @@ class BaseProcessor:
                 continue
             new_tracks.append(track_id)
             self.alerted_ids.add(track_id)
+            if detail is None:
+                detail = {
+                    'frame': tracking_frame,
+                    'id': track_id,
+                    'raw_id': track_id,
+                    'box': box,
+                    'active_ids': list(self.active_ids),
+                    'reason': 'new object',
+                    'confirmed': True,
+                    'new': True,
+                }
+                self.alert_details.append(detail)
+            detail['alerted'] = True
             if box is not None:
                 self.recent_alert_boxes.append((now, box))
 

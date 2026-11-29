@@ -126,6 +126,7 @@ class ClipResult:
     frame_count: int
     alerts: list = field(default_factory=list)
     timings: dict = field(default_factory=dict)
+    alert_details: list = field(default_factory=list)
 
     @property
     def valid_alerts(self):
@@ -335,6 +336,7 @@ def evaluate_clip(
 ):
     """Run one clip and return alert/timing metrics."""
     alerts = []
+    alert_details = []
     timings = {}
     frame_count = 0
     for frame_number, frame in enumerate(frames, start=1):
@@ -347,8 +349,29 @@ def evaluate_clip(
             frame_idx=frame_number,
         )
         frame_count += 1
-        for track_id in result.get('new_tracks', []):
-            alerts.append((frame_number, int(track_id)))
+        alerted_ids = {
+            int(track_id) for track_id in result.get('new_tracks', [])
+        }
+        for track_id in sorted(alerted_ids):
+            alerts.append((frame_number, track_id))
+        details = list(result.get('alert_details') or [])
+        if not details:
+            processor_details = getattr(processor, 'alert_details', None) or []
+            details = [
+                dict(detail) for detail in processor_details
+                if detail.get('frame') == frame_number
+            ]
+        for detail in details:
+            detail.setdefault('frame', frame_number)
+            detail.setdefault('box', None)
+            detail.setdefault('active_ids', [])
+            detail.setdefault('reason', 'new object')
+            detail.setdefault('new', True)
+            detail.setdefault('confirmed', True)
+            detail.setdefault(
+                'alerted', int(detail.get('id', -1)) in alerted_ids
+            )
+        alert_details.extend(details)
         for stage, milliseconds in (result.get('timings') or {}).items():
             timings.setdefault(stage, []).append(float(milliseconds))
     return ClipResult(
@@ -358,6 +381,7 @@ def evaluate_clip(
         frame_count=frame_count,
         alerts=alerts,
         timings=timings,
+        alert_details=alert_details,
     )
 
 
@@ -447,6 +471,39 @@ def summarize_combination(algorithm, tracker, results):
 
 def _format_number(value, digits=1):
     return '—' if value is None else '{:.{}f}'.format(value, digits)
+
+
+def format_alert_timeline(result):
+    """Print every alert with identity, box, active ids and its reason."""
+    lines = ['--- Alert timeline: {} ---'.format(result.name)]
+    details = sorted(
+        (
+            detail for detail in result.alert_details
+            if detail.get('alerted', True)
+            and detail.get('new', True)
+            and detail.get('confirmed', True)
+        ),
+        key=lambda detail: (int(detail.get('frame', 0)), int(detail.get('id', 0))),
+    )
+    if not details:
+        lines.append('no alerts')
+        return '\n'.join(lines)
+
+    for index, detail in enumerate(details):
+        prefix = 'second alert reason' if index == 1 else 'reason'
+        lines.append(
+            'frame {frame}: track {id} (raw {raw}) box={box} '
+            'active={active} {prefix}={reason}'.format(
+                frame=int(detail.get('frame', 0)),
+                id=int(detail.get('id', 0)),
+                raw=detail.get('raw_id'),
+                box=detail.get('box'),
+                active=list(detail.get('active_ids') or []),
+                prefix=prefix,
+                reason=detail.get('reason', 'unknown'),
+            )
+        )
+    return '\n'.join(lines)
 
 
 def format_summary(summary):
@@ -575,6 +632,9 @@ def main(argv=None):
             args.clips_dir, labels, algorithm, tracker, settings, args
         )
         print(format_summary(summarize_combination(algorithm, tracker, results)))
+        if algorithm == 'mog2' and tracker == 'ocsort':
+            for result in results:
+                print(format_alert_timeline(result))
     return 0
 
 
