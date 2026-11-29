@@ -84,6 +84,15 @@ from params import (
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
+
+# Source-block controls are hand-written because this registry has no text type.
+# They must never be hidden by the generated-row cleanup.
+SOURCE_WIDGET_KEYS = frozenset({
+    'rtsp_url',
+    'rtsp_transport',
+    'rtsp_open_timeout_s',
+})
+
 WATCHDOG_TIMEOUT = 5.0
 REFERENCE_FRAME_INTERVAL = 25
 DEBUG_PERF = os.environ.get('FRAMEGUARD_DEBUG_PERF', '').strip().lower() in (
@@ -1732,7 +1741,10 @@ class MainWindow(QMainWindow):
             widget.installEventFilter(self)
 
     def _register_copyable_row(self, row, label, value_getter):
-        row.setObjectName('copySelectableRow')
+        if not row.objectName().startswith(
+            ('legacyRow:', 'sourceWidget:', 'paramRow:')
+        ):
+            row.setObjectName('copySelectableRow')
         row.setProperty('copySelected', False)
         self._copy_selection_items.append(
             {
@@ -2105,7 +2117,9 @@ class MainWindow(QMainWindow):
     def _build_ui(self):
         self.page_stack = QStackedWidget()
         self.selection_page = self._build_selection_page()
+        self.selection_page.setObjectName('page:selection')
         central = QWidget()
+        central.setObjectName('page:configuration')
         root = QVBoxLayout(central)
         root.setContentsMargins(22, 18, 22, 18)
         root.setSpacing(16)
@@ -2208,6 +2222,7 @@ class MainWindow(QMainWindow):
         self.source_card_heading = source_layout.itemAt(0).widget()
 
         self.camera_controls = QWidget()
+        self.camera_controls.setObjectName('sourceControls:camera')
         camera_controls_layout = QVBoxLayout(self.camera_controls)
         camera_controls_layout.setContentsMargins(0, 0, 0, 0)
         camera_controls_layout.setSpacing(10)
@@ -2243,6 +2258,7 @@ class MainWindow(QMainWindow):
         camera_controls_layout.addWidget(self.connect_camera_button)
 
         self.video_controls = QWidget()
+        self.video_controls.setObjectName('sourceControls:video')
         video_controls_layout = QVBoxLayout(self.video_controls)
         video_controls_layout.setContentsMargins(0, 0, 0, 0)
         self.open_video_button = QPushButton('Open video file')
@@ -2253,19 +2269,23 @@ class MainWindow(QMainWindow):
         video_controls_layout.addWidget(self.open_video_button)
 
         self.rtsp_controls = QWidget()
+        self.rtsp_controls.setObjectName('sourceControls:rtsp')
         rtsp_controls_layout = QVBoxLayout(self.rtsp_controls)
         rtsp_controls_layout.setContentsMargins(0, 0, 0, 0)
         rtsp_url_row_widget = QWidget()
+        rtsp_url_row_widget.setObjectName('sourceWidget:rtsp_url')
         rtsp_url_row_layout = QVBoxLayout(rtsp_url_row_widget)
         rtsp_url_row_layout.setContentsMargins(0, 0, 0, 0)
         self.rtsp_url = QLineEdit()
+        self.rtsp_url.setObjectName('sourceRtspUrl')
         self.rtsp_url.setPlaceholderText('rtsp://camera-address:554/stream')
         self.rtsp_url.setToolTip(
-            'Enter a complete rtsp:// or rtsps:// URL with the camera host and stream path. '
-            'Credentials may be included in the URL but are not saved; percent-encode '
-            'reserved characters.'
+            'Введіть повну адресу RTSP/RTSPS у форматі '
+            'rtsp://user:password@host:554/path. Поле визначає потік камери, '
+            'до якого підключається програма. Облікові дані не зберігаються.'
         )
         rtsp_url_label = QLabel('IP camera stream URL')
+        rtsp_url_label.setObjectName('sourceRtspUrlLabel')
         rtsp_url_label.setToolTip(self.rtsp_url.toolTip())
         rtsp_url_row_layout.addWidget(rtsp_url_label)
         rtsp_url_row_layout.addWidget(self.rtsp_url)
@@ -2282,15 +2302,18 @@ class MainWindow(QMainWindow):
         rtsp_hint.setWordWrap(True)
         rtsp_controls_layout.addWidget(rtsp_hint)
         rtsp_transport_row_widget = QWidget()
+        rtsp_transport_row_widget.setObjectName('sourceWidget:rtsp_transport')
         rtsp_transport_row_layout = QHBoxLayout(rtsp_transport_row_widget)
         rtsp_transport_row_layout.setContentsMargins(0, 0, 0, 0)
         rtsp_transport_label = QLabel('RTSP transport')
+        rtsp_transport_label.setObjectName('sourceRtspTransportLabel')
         rtsp_transport_label.setToolTip(
             'TCP is more reliable on unstable networks; UDP has lower latency but '
             'may drop frames. The selected transport is used strictly; the app '
             'never switches automatically.'
         )
         self.rtsp_transport = QComboBox()
+        self.rtsp_transport.setObjectName('sourceRtspTransport')
         self.rtsp_transport.addItem('TCP', 'tcp')
         self.rtsp_transport.addItem('UDP', 'udp')
         self.rtsp_transport.setCurrentIndex(
@@ -2310,10 +2333,13 @@ class MainWindow(QMainWindow):
         )
         self._add_section(rtsp_controls_layout, 'Джерело та захоплення')
         timeout_row_widget = QWidget()
+        timeout_row_widget.setObjectName('sourceWidget:rtsp_open_timeout_s')
         timeout_row_layout = QHBoxLayout(timeout_row_widget)
         timeout_row_layout.setContentsMargins(0, 0, 0, 0)
         timeout_label = QLabel('RTSP open timeout (s) · NEW')
+        timeout_label.setObjectName('sourceRtspTimeoutLabel')
         self.rtsp_open_timeout = NoWheelDoubleSpinBox()
+        self.rtsp_open_timeout.setObjectName('sourceRtspOpenTimeout')
         self.rtsp_open_timeout.setRange(1.0, 30.0)
         self.rtsp_open_timeout.setSingleStep(0.5)
         self.rtsp_open_timeout.setKeyboardTracking(False)
@@ -2403,6 +2429,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(action_card)
 
         self.background_card, background_layout = self._make_card('BACKGROUND & ALERTS')
+        self.background_card.setObjectName('legacyCard:background')
         background_card = self.background_card
         self._add_section(background_layout, 'RESIZE & CORRUPTION CHECK')
         self.processing_max_dimension = self._add_combo(
@@ -2450,6 +2477,7 @@ class MainWindow(QMainWindow):
         )
         self._add_section(background_layout, 'BACKGROUND BUILDING (CVVideoChange)')
         self.background_frames_control = QWidget()
+        self.background_frames_control.setObjectName('legacyControl:backgroundFrames')
         background_frames_layout = QVBoxLayout(self.background_frames_control)
         background_frames_layout.setContentsMargins(0, 0, 0, 0)
         self.background_frames = self._add_spin(
@@ -2462,6 +2490,7 @@ class MainWindow(QMainWindow):
         background_layout.addWidget(self.background_frames_control)
         self._add_section(background_layout, 'ALERT CONFIRMATION (CVVideoChange)')
         self.signal_frames_control = QWidget()
+        self.signal_frames_control.setObjectName('legacyControl:signalFrames')
         signal_frames_layout = QVBoxLayout(self.signal_frames_control)
         signal_frames_layout.setContentsMargins(0, 0, 0, 0)
         self.signal_frames = self._add_spin(
@@ -2475,6 +2504,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(background_card)
 
         artifact_card, artifact_layout = self._make_card('ARTIFACT FILTER')
+        artifact_card.setObjectName('legacyCard:artifact')
         self._add_section(artifact_layout, 'ABRUPT CHANGE DETECTION')
         self.artifact_sensitivity = self._add_spin(
             artifact_layout,
@@ -2500,6 +2530,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(self.artifact_card)
 
         self.processing_card, processing_layout = self._make_card('PROCESSING')
+        self.processing_card.setObjectName('legacyCard:processing')
         processing_card = self.processing_card
         self._add_section(processing_layout, 'BLOB FILTERING')
         self.min_area = self._add_spin(
@@ -2536,6 +2567,7 @@ class MainWindow(QMainWindow):
             'Select tracking algorithm. Simple uses IoU matching; OC-SORT uses Kalman filter with velocity consistency.',
         )
         self.simple_tracker_widget = QWidget()
+        self.simple_tracker_widget.setObjectName('legacyControl:simpleTracker')
         simple_tracker_layout = QVBoxLayout(self.simple_tracker_widget)
         simple_tracker_layout.setContentsMargins(0, 0, 0, 0)
         simple_tracker_layout.setSpacing(10)
@@ -2594,6 +2626,7 @@ class MainWindow(QMainWindow):
         processing_layout.addWidget(self.simple_tracker_widget)
 
         self.ocsort_tracker_widget = QWidget()
+        self.ocsort_tracker_widget.setObjectName('legacyControl:ocsortTracker')
         ocsort_tracker_layout = QVBoxLayout(self.ocsort_tracker_widget)
         ocsort_tracker_layout.setContentsMargins(0, 0, 0, 0)
         ocsort_tracker_layout.setSpacing(10)
@@ -2698,10 +2731,14 @@ class MainWindow(QMainWindow):
         )
         # Dummy widget for backward compatibility with tests
         self.cvvideochange_processing_controls = QWidget()
+        self.cvvideochange_processing_controls.setObjectName(
+            'legacyControl:cvvideochange'
+        )
         self.cvvideochange_processing_controls.hide()
         sidebar_layout.addWidget(processing_card)
 
         self.mog2_card, mog2_layout = self._make_card('MOG2 PARAMETERS')
+        self.mog2_card.setObjectName('legacyCard:mog2')
         self._add_section(mog2_layout, 'PREPROCESSING')
         self.mog2_preprocessing_blur_size = self._add_spin(
             mog2_layout,
@@ -2818,6 +2855,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(self.mog2_card)
 
         self.gsoc_card, gsoc_layout = self._make_card('GSOC PARAMETERS')
+        self.gsoc_card.setObjectName('legacyCard:gsoc')
         self._add_section(gsoc_layout, 'PREPROCESSING')
         self.gsoc_preprocessing_blur_size = self._add_spin(
             gsoc_layout,
@@ -2954,6 +2992,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(self.gsoc_card)
 
         self.subsense_card, subsense_layout = self._make_card('SuBSENSE PARAMETERS')
+        self.subsense_card.setObjectName('legacyCard:subsense')
         self._add_section(subsense_layout, 'PREPROCESSING')
         # Note: SuBSENSE doesn't use preprocessing blur (works on grayscale directly)
         self._add_section(subsense_layout, 'LBSP DESCRIPTORS')
@@ -3044,6 +3083,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(self.load_parameters_button)
 
         self.output_card, output_layout = self._make_card('VIDEO OUTPUT')
+        self.output_card.setObjectName('card:videoOutput')
         output_row_widget = QWidget()
         output_row = QHBoxLayout(output_row_widget)
         output_row.setContentsMargins(0, 0, 0, 0)
@@ -3328,19 +3368,18 @@ class MainWindow(QMainWindow):
             getattr(self, 'subsense_card', None),
             getattr(self, 'simple_tracker_widget', None),
             getattr(self, 'ocsort_tracker_widget', None),
-            getattr(self, 'rtsp_controls', None),
         )
         for root in containers:
             if root is None:
                 continue
             for child in root.findChildren(QWidget):
-                if child.objectName() == 'copySelectableRow':
+                name = child.objectName()
+                if name.startswith('sourceWidget:'):
+                    source_key = name.split(':', 1)[1]
+                    if source_key in SOURCE_WIDGET_KEYS:
+                        continue
+                if name == 'copySelectableRow' or name.startswith('legacyRow:'):
                     child.hide()
-        for label in self.findChildren(QLabel):
-            if label.text() in ('RTSP transport', 'RTSP open timeout (s) · NEW'):
-                parent = label.parentWidget()
-                if parent is not None:
-                    parent.hide()
 
     def _add_spin(self, layout, label, minimum, maximum, key):
         descriptions = {
@@ -3515,11 +3554,14 @@ class MainWindow(QMainWindow):
             minimum,
             maximum,
         )
+        spin.setObjectName('legacyControl:{}'.format(key))
         spin.setToolTip(tooltip)
         row_widget = QWidget()
+        row_widget.setObjectName('legacyRow:{}'.format(key))
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         text = QLabel(label)
+        text.setObjectName('legacyLabel:{}'.format(key))
         text.setToolTip(tooltip)
         row.addWidget(text)
         row.addStretch(1)
@@ -3583,11 +3625,14 @@ class MainWindow(QMainWindow):
             minimum,
             maximum,
         )
+        spin.setObjectName('legacyControl:{}'.format(key))
         spin.setToolTip(tooltip)
         row_widget = QWidget()
+        row_widget.setObjectName('legacyRow:{}'.format(key))
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         text = QLabel(label)
+        text.setObjectName('legacyLabel:{}'.format(key))
         text.setToolTip(tooltip)
         row.addWidget(text)
         row.addStretch(1)
@@ -3605,11 +3650,13 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         checkbox = QCheckBox(label)
+        checkbox.setObjectName('legacyControl:{}'.format(key))
         checkbox.setChecked(self.settings_values[key])
         checkbox.setToolTip(description)
         checkbox.toggled.connect(
             lambda checked, setting=key: self._setting_changed(setting, checked)
         )
+        row_widget.setObjectName('legacyRow:{}'.format(key))
         row.addWidget(checkbox)
         row.addStretch(1)
         layout.addWidget(row_widget)
@@ -3622,6 +3669,7 @@ class MainWindow(QMainWindow):
 
     def _add_combo(self, layout, label, key, options, description):
         combo = QComboBox()
+        combo.setObjectName('legacyControl:{}'.format(key))
         for option_label, value in options:
             combo.addItem(option_label, value)
         combo.setCurrentIndex(combo.findData(self.settings_values[key]))
@@ -3633,9 +3681,11 @@ class MainWindow(QMainWindow):
             )
         )
         row_widget = QWidget()
+        row_widget.setObjectName('legacyRow:{}'.format(key))
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         text = QLabel(label)
+        text.setObjectName('legacyLabel:{}'.format(key))
         text.setToolTip(description)
         row.addWidget(text)
         row.addStretch(1)
