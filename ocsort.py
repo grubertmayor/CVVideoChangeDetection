@@ -136,6 +136,36 @@ def ciou_batch(bboxes1, bboxes2):
     return (ciou + 1) / 2.0
 
 
+def normalized_center_distance(bboxes1, bboxes2):
+    """Centre distance between two box sets in body lengths.
+
+    Body length is ``max(width, height)`` of the larger box in each pair. This
+    keeps narrow objects on the same scale as wide ones and avoids a fixed
+    pixel gate that fails for small, fast movers.
+    """
+    bboxes2 = np.expand_dims(bboxes2, 0)
+    bboxes1 = np.expand_dims(bboxes1, 1)
+
+    centerx1 = (bboxes1[..., 0] + bboxes1[..., 2]) / 2.0
+    centery1 = (bboxes1[..., 1] + bboxes1[..., 3]) / 2.0
+    centerx2 = (bboxes2[..., 0] + bboxes2[..., 2]) / 2.0
+    centery2 = (bboxes2[..., 1] + bboxes2[..., 3]) / 2.0
+
+    width1 = np.maximum(0.0, bboxes1[..., 2] - bboxes1[..., 0])
+    height1 = np.maximum(0.0, bboxes1[..., 3] - bboxes1[..., 1])
+    width2 = np.maximum(0.0, bboxes2[..., 2] - bboxes2[..., 0])
+    height2 = np.maximum(0.0, bboxes2[..., 3] - bboxes2[..., 1])
+    body = np.maximum(
+        np.maximum(width1, height1),
+        np.maximum(width2, height2),
+    )
+    body = np.maximum(body, 1.0)
+    distance = np.sqrt(
+        (centerx1 - centerx2) ** 2 + (centery1 - centery2) ** 2
+    )
+    return distance / body
+
+
 def ct_dist(bboxes1, bboxes2):
     bboxes2 = np.expand_dims(bboxes2, 0)
     bboxes1 = np.expand_dims(bboxes1, 1)
@@ -252,7 +282,15 @@ def _filter_matches(matched_indices, iou_matrix, iou_threshold, num_dets, num_tr
     return matches, unmatched_dets.astype(int), unmatched_trks.astype(int)
 
 
-def associate(detections, trackers, iou_threshold, velocities, previous_obs, vdc_weight):
+def associate(
+    detections,
+    trackers,
+    iou_threshold,
+    velocities,
+    previous_obs,
+    vdc_weight,
+    center_gate_bodies=0.0,
+):
     if len(trackers) == 0:
         return np.empty((0, 2), dtype=int), np.arange(len(detections)), np.empty((0, 5), dtype=int)
 
@@ -269,6 +307,27 @@ def associate(detections, trackers, iou_threshold, velocities, previous_obs, vdc
     valid_mask[previous_obs[:, 4] < 0] = 0
 
     iou_matrix = iou_batch(detections, trackers)
+    if center_gate_bodies > 0:
+        # Centre-distance fallback for fast or narrow objects: IoU can be zero
+        # even when the detection is only a fraction of a body length away from
+        # its predicted track.  Keep the IoU score where it already qualifies,
+        # and give qualifying fallback pairs a score between the IoU threshold
+        # and 1.0 so the existing Hungarian matcher and filter stay unchanged.
+        distances = normalized_center_distance(detections, trackers)
+        fallback = (
+            (distances <= center_gate_bodies)
+            & (iou_matrix < iou_threshold)
+        )
+        fallback_scores = (
+            iou_threshold
+            + (1.0 - iou_threshold)
+            * (1.0 - distances / center_gate_bodies)
+        )
+        iou_matrix = np.where(
+            fallback,
+            np.maximum(iou_matrix, fallback_scores),
+            iou_matrix,
+        )
     scores = detections[:, -1][:, np.newaxis]
     valid_mask = valid_mask[:, np.newaxis]
 
@@ -456,10 +515,12 @@ class OCSort:
         asso_func: Association function ('iou', 'giou', 'ciou', 'diou', 'ct_dist')
         inertia: Weight for velocity direction consistency
         use_byte: Whether to use BYTE association for low-confidence detections
+        center_gate_bodies: size-normalized centre-distance fallback gate
     """
     def __init__(self, det_thresh=0.8, max_age=30, min_hits=3,
                  iou_threshold=0.3, delta_t=3, asso_func="iou", inertia=0.2,
-                 use_byte=False, motion_confirmer=None):
+                 use_byte=False, motion_confirmer=None,
+                 center_gate_bodies=0.0):
         self.max_age = max_age
         self.min_hits = min_hits
         self.motion_confirmer = motion_confirmer or MotionConfirmer(min_hits=min_hits)
@@ -471,6 +532,7 @@ class OCSort:
         self.asso_func = ASSO_FUNCS[asso_func]
         self.inertia = inertia
         self.use_byte = use_byte
+        self.center_gate_bodies = float(center_gate_bodies)
 
     def update(self, output_results):
         """
@@ -528,7 +590,14 @@ class OCSort:
         """
         if len(dets) > 0 and len(trks) > 0:
             matched, unmatched_dets, unmatched_trks = associate(
-                dets, trks, self.iou_threshold, velocities, k_observations, self.inertia)
+                dets,
+                trks,
+                self.iou_threshold,
+                velocities,
+                k_observations,
+                self.inertia,
+                self.center_gate_bodies,
+            )
         else:
             matched = np.empty((0, 2), dtype=int)
             unmatched_dets = np.arange(len(dets))

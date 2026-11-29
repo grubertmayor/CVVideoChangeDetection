@@ -847,6 +847,17 @@ _SPECS = (
         tracker_reason='Parameter belongs to the OC-SORT implementation.',
     ),
     _spec(
+        'ocsort_center_gate_bodies', 'OC-SORT: центр-гейт (тіла)', 'float', 2.5, 0.0, 10.0, 0.1, 'body',
+        'Запасний гейт асоціації: допустима відстань між центрами детекції та треку '
+        'у довжинах тіла, якщо IoU нижчий за поріг. 0 вимикає запасний гейт.',
+        'Більший гейт: краще утримує вузькі й швидкі об’єкти, вищий ризик переплутування.',
+        'Менший гейт: менше переплутувань, але швидкі об’єкти можуть отримати новий id.',
+        PIPELINE_ORDER[10], group='Advanced', impact='accuracy', new=True, guessed=True,
+        subsection='OC-SORT', algorithm='ocsort',
+        tracker_class=TRACKER_OCSORT,
+        tracker_reason='Centre-distance fallback belongs to the OC-SORT implementation.',
+    ),
+    _spec(
         'ocsort_delta_t', 'OC-SORT: delta t', 'int', 3, 1, 10, 1, 'кадрів',
         'Інтервал для оцінки швидкості в OC-SORT.',
         'Більший інтервал: стабільніша швидкість, повільніша реакція.',

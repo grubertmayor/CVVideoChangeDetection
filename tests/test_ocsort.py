@@ -231,6 +231,60 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
         self.assertGreater(output.shape[0], 0)
         self.assertEqual(tracker.get_confirmed_count(), 3)
 
+    def test_fast_narrow_object_keeps_one_id(self):
+        for width in (10, 20, 40):
+            for speed in (0.1, 0.25, 0.5):
+                with self.subTest(width=width, speed=speed):
+                    tracker = make_ocsort(
+                        min_hits=3,
+                        max_age=10,
+                        iou_threshold=0.3,
+                        center_gate_bodies=2.5,
+                    )
+                    step = max(1, int(round(speed * max(width, 40))))
+                    first_confirmation = None
+                    ids = []
+                    for frame_index in range(1, 9):
+                        x = 20.0 + (frame_index - 1) * step
+                        output = tracker.update(detections(
+                            (x, 50.0, x + width, 90.0)
+                        ))
+                        if output.size:
+                            if first_confirmation is None:
+                                first_confirmation = frame_index
+                            ids.extend(int(value) for value in output[:, 4])
+
+                    self.assertIsNotNone(first_confirmation, 'object never confirmed')
+                    self.assertLessEqual(first_confirmation, 6)
+                    self.assertEqual(set(ids), {ids[0]})
+                    self.assertEqual(len(tracker.trackers), 1)
+
+    def test_two_fast_objects_keep_distinct_ids_without_churn(self):
+        tracker = make_ocsort(
+            min_hits=3,
+            max_age=10,
+            iou_threshold=0.3,
+            center_gate_bodies=2.5,
+        )
+        ids_by_frame = []
+        for frame_index in range(1, 9):
+            dx = (frame_index - 1) * 20.0
+            output = tracker.update(detections(
+                (20.0 + dx, 50.0, 30.0 + dx, 90.0),
+                (180.0 + dx, 50.0, 220.0 + dx, 90.0),
+            ))
+            ids_by_frame.append(
+                set(int(value) for value in output[:, 4]) if output.size else set()
+            )
+
+        confirmed_frames = [frame for frame, ids in enumerate(ids_by_frame, 1) if ids]
+        self.assertTrue(confirmed_frames)
+        self.assertLessEqual(confirmed_frames[0], 6)
+        self.assertEqual(len(set().union(*ids_by_frame)), 2)
+        for frame_ids in ids_by_frame:
+            if frame_ids:
+                self.assertEqual(len(frame_ids), 2)
+
     def test_randomized_updates_never_raise_or_reuse_ids(self):
         for asso_name in ASSO_FUNCS:
             with self.subTest(asso_func=asso_name):

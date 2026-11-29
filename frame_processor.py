@@ -928,6 +928,9 @@ class OCSortTracker:
                 inertia=self.settings.get('ocsort_inertia', 0.2),
                 use_byte=self.settings.get('ocsort_use_byte', False),
                 motion_confirmer=self.motion_confirmer,
+                center_gate_bodies=self.settings.get(
+                    'ocsort_center_gate_bodies', 0.0
+                ),
             )
         except Exception as error:
             self._log_error('initialization', error)
@@ -948,7 +951,7 @@ class OCSortTracker:
         try:
             for key in (
                 'det_thresh', 'min_hits', 'iou_threshold',
-                'delta_t', 'inertia', 'use_byte',
+                'delta_t', 'inertia', 'use_byte', 'center_gate_bodies',
             ):
                 setting = 'ocsort_' + key
                 if setting in settings:

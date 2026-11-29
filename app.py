@@ -3126,6 +3126,11 @@ class MainWindow(QMainWindow):
             'ocsort_iou_threshold': (
                 'IoU threshold for first-round association.'
             ),
+            'ocsort_center_gate_bodies': (
+                'Fallback association gate measured in body lengths. Detections '
+                'within this distance of a predicted track can be matched even '
+                'when IoU is below the threshold. Set to 0 to disable.'
+            ),
             'ocsort_delta_t': (
                 'Time steps for velocity estimation (observation history).'
             ),

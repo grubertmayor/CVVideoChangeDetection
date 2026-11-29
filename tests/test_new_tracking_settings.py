@@ -25,6 +25,7 @@ CURRENT_NEW_SETTINGS = {
     'tracker_size_growth_cv': 0.8,
     'tracker_stillness_bodies': 0.2,
     'tracker_max_age': 15,
+    'ocsort_center_gate_bodies': 2.5,
 }
 NEUTRALIZED_KEYS = (
     'tracker_motion_window',
@@ -54,6 +55,7 @@ OCSORT_KEYS = frozenset({
     'ocsort_asso_func',
     'ocsort_inertia',
     'ocsort_use_byte',
+    'ocsort_center_gate_bodies',
 })
 
 
@@ -122,6 +124,15 @@ class NewTrackingSettingsTests(WatchdogTestCase):
                 self.assertEqual(confirmer.min_size_growth, 1.2)
                 self.assertEqual(confirmer.size_growth_cv, 0.5)
                 self.assertEqual(confirmer.stillness_bodies, 0.3)
+
+    def test_ocsort_center_gate_fallback_is_configurable(self):
+        settings = dict(DEFAULT_SETTINGS, tracker_type='ocsort')
+        tracker = OCSortTracker(settings)
+
+        self.assertEqual(tracker.tracker.center_gate_bodies, 2.5)
+
+        tracker.update_settings(dict(settings, ocsort_center_gate_bodies=0.0))
+        self.assertEqual(tracker.tracker.center_gate_bodies, 0.0)
 
     def test_legacy_heuristic_keys_are_present_but_ignored(self):
         settings = dict(
