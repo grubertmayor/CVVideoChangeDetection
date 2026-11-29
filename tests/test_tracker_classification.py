@@ -11,20 +11,24 @@ from app import MainWindow
 import params
 
 
-COMMON_KEYS = frozenset({'tracker_type', 'tracker_max_age'})
+COMMON_KEYS = frozenset({
+    'tracker_type',
+    'tracker_max_age',
+    'tracker_motion_window',
+    'tracker_min_displacement_bodies',
+    'tracker_path_efficiency',
+    'tracker_direction_consistency',
+    'tracker_min_size_growth',
+    'tracker_size_growth_cv',
+    'tracker_stillness_bodies',
+    'tracker_gating_factor',
+})
 SIMPLE_KEYS = frozenset({
     'tracker_iou_threshold',
     'tracker_ioumin_threshold',
     'tracker_confirm_n',
     'tracker_confirm_m',
-    'tracker_displacement_pct',
     'tracker_center_gate',
-    'tracker_motion_window',
-    'tracker_net_displacement_pct',
-    'tracker_path_efficiency',
-    'tracker_direction_consistency',
-    'tracker_size_change_weight',
-    'tracker_gating_factor',
 })
 OCSORT_KEYS = frozenset({
     'ocsort_det_thresh',

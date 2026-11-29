@@ -10,8 +10,9 @@ from frame_processor import OCSortTracker
 from ocsort import ASSO_FUNCS, KalmanBoxTracker, OCSort
 
 
-def detection():
-    return np.array([[10.0, 10.0, 30.0, 30.0, 0.9]])
+def detection(step=0):
+    x = 10.0 + step * 8.0
+    return np.array([[x, 10.0, x + 20.0, 30.0, 0.9]], dtype=np.float32)
 
 
 def detections(*boxes):
@@ -39,25 +40,25 @@ class OCSortRegressionTests(WatchdogTestCase):
 
     def test_new_track_waits_for_min_hits_before_output(self):
         tracker = OCSort(min_hits=3, max_age=10)
-        dets = detection()
+        dets = detection
 
         # Creation counts as the first hit, so the third consecutive detection
         # is confirmed on the third call.
-        for _ in range(2):
-            output = tracker.update(dets)
+        for step in range(2):
+            output = tracker.update(dets(step))
             self.assertEqual(output.shape, (0, 5))
             self.assertEqual(tracker.get_confirmed_count(), 0)
 
-        output = tracker.update(dets)
+        output = tracker.update(dets(2))
         self.assertEqual(output.shape, (1, 5))
         self.assertEqual(tracker.get_confirmed_count(), 1)
 
     def test_confirmed_track_is_returned_while_coasting(self):
         tracker = OCSort(min_hits=1, max_age=3)
-        dets = detection()
+        dets = detection
 
-        tracker.update(dets)  # track created with its first hit
-        tracker.update(dets)  # confirmed
+        tracker.update(dets(0))  # track created with its first hit
+        tracker.update(dets(1))  # confirmed
 
         output = tracker.update(np.empty((0, 5)))
 
@@ -69,10 +70,10 @@ class OCSortRegressionTests(WatchdogTestCase):
 
     def test_empty_detections_age_and_retire_tracks(self):
         tracker = OCSort(min_hits=1, max_age=2)
-        dets = detection()
+        dets = detection
 
-        tracker.update(dets)  # track created with its first hit
-        self.assertEqual(tracker.update(dets).shape, (1, 5))
+        tracker.update(dets(0))  # track created with its first hit
+        self.assertEqual(tracker.update(dets(1)).shape, (1, 5))
 
         empty = np.empty((0, 5))
         coasting = tracker.update(empty)
@@ -89,10 +90,10 @@ class OCSortRegressionTests(WatchdogTestCase):
 
     def test_track_dies_after_exactly_max_age_frames(self):
         tracker = OCSort(min_hits=1, max_age=3)
-        dets = detection()
+        dets = detection
 
-        tracker.update(dets)  # track created with its first hit
-        tracker.update(dets)  # confirmed
+        tracker.update(dets(0))  # track created with its first hit
+        tracker.update(dets(1))  # confirmed
 
         empty = np.empty((0, 5))
         for _ in range(2):
@@ -105,12 +106,12 @@ class OCSortRegressionTests(WatchdogTestCase):
     def test_reset_keeps_track_ids_unique(self):
         start_count = KalmanBoxTracker.count
         tracker = OCSort(min_hits=1)
-        dets = detection()
+        dets = detection
 
-        tracker.update(dets)
+        tracker.update(dets(0))
         first_id = tracker.trackers[0].id
         tracker.reset()
-        tracker.update(dets)
+        tracker.update(dets(0))
         second_id = tracker.trackers[0].id
 
         self.assertGreater(second_id, first_id)
@@ -120,36 +121,46 @@ class OCSortRegressionTests(WatchdogTestCase):
 class OCSortAssociationRegressionTests(WatchdogTestCase):
     def test_one_detection_continues_while_second_track_is_lost(self):
         tracker = OCSort(min_hits=1, max_age=3, iou_threshold=0.3)
-        both = detections((10, 10, 30, 30), (100, 10, 120, 30))
-        tracker.update(both)
-        initial = tracker.update(both)
+        tracker.motion_confirmer.window = 2
+
+        def both(step):
+            dx = step * 8
+            return detections((10 + dx, 10, 30 + dx, 30), (100 + dx, 10, 120 + dx, 30))
+
+        tracker.update(both(0))
+        initial = tracker.update(both(1))
         initial_ids = [int(value) for value in initial[:, 4]]
         survivor_id = next(
             track_id
             for track_id, box in zip(initial_ids, initial[:, :4])
-            if float(box[0]) < 50
+            if float(box[0]) < 80
         )
         lost_id = next(track_id for track_id in initial_ids if track_id != survivor_id)
 
-        partial = tracker.update(both[:1])
+        partial = tracker.update(both(2)[:1])
 
         self.assertIn(survivor_id, [int(value) for value in partial[:, 4]])
         alive = tracker.get_alive_confirmed_tracks()
         self.assertIn(lost_id, alive)
         self.assertTrue(alive[lost_id]['coasting'])
 
-        for _ in range(3):
-            latest = tracker.update(both[:1])
+        for step in range(3, 6):
+            latest = tracker.update(both(step)[:1])
         self.assertIn(survivor_id, [int(value) for value in latest[:, 4]])
         self.assertNotIn(lost_id, tracker.get_alive_confirmed_tracks())
 
     def test_all_detections_matched_with_unmatched_tracks_does_not_raise(self):
         tracker = OCSort(min_hits=1, max_age=3, iou_threshold=0.3)
-        both = detections((10, 10, 30, 30), (100, 10, 120, 30))
-        tracker.update(both)
-        tracker.update(both)
+        tracker.motion_confirmer.window = 2
 
-        output = tracker.update(both[:1])
+        def both(step):
+            dx = step * 8
+            return detections((10 + dx, 10, 30 + dx, 30), (100 + dx, 10, 120 + dx, 30))
+
+        tracker.update(both(0))
+        tracker.update(both(1))
+
+        output = tracker.update(both(2)[:1])
 
         self.assertEqual(output.shape[0], 2)
         self.assertEqual(tracker.get_confirmed_count(), 2)
@@ -157,7 +168,8 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
     def test_detections_without_tracks_do_not_raise(self):
         tracker = OCSort(min_hits=1, max_age=3)
 
-        output = tracker.update(detections((10, 10, 30, 30)))
+        tracker.update(detections((10, 10, 30, 30)))
+        output = tracker.update(detections((18, 10, 38, 30)))
 
         self.assertEqual(output.shape, (1, 5))
         self.assertEqual(tracker.get_confirmed_count(), 1)
@@ -165,7 +177,7 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
     def test_tracks_without_detections_do_not_raise(self):
         tracker = OCSort(min_hits=1, max_age=3)
         tracker.update(detections((10, 10, 30, 30)))
-        tracker.update(detections((10, 10, 30, 30)))
+        tracker.update(detections((18, 10, 38, 30)))
 
         output = tracker.update(np.empty((0, 5), dtype=np.float32))
 
@@ -181,17 +193,24 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
             iou_threshold=0.3,
             asso_func='ct_dist',
         )
-        same_center = detections(
-            (10, 10, 30, 30),
-            (100, 10, 120, 30),
-            (200, 10, 220, 30),
-        )
-        tracker.update(same_center)
-        tracker.update(same_center)
+        tracker.motion_confirmer.window = 2
+
+        def frame(step, include_third=True):
+            dx = step * 8
+            boxes = [
+                (10 + dx, 10, 30 + dx, 30),
+                (100 + dx, 10, 120 + dx, 30),
+            ]
+            if include_third:
+                boxes.append((200 + dx, 10, 220 + dx, 30))
+            return detections(*boxes)
+
+        tracker.update(frame(0))
+        tracker.update(frame(1))
 
         # The first two detections match their tracks; the third detection is
         # unmatched and sits exactly on the third (unmatched) track center.
-        output = tracker.update(same_center[:2])
+        output = tracker.update(frame(2, include_third=False))
 
         self.assertGreater(output.shape[0], 0)
         self.assertEqual(tracker.get_confirmed_count(), 3)
@@ -247,7 +266,9 @@ class OCSortWrapperFailureTests(WatchdogTestCase):
 
     def test_wrapper_carries_last_confirmed_tracks_after_failure(self):
         wrapper = OCSortTracker(self.settings())
-        first_ids = wrapper.update((10, 10, 30, 30), 1)
+        wrapper.motion_confirmer.window = 2
+        wrapper.update((10, 10, 30, 30), 1)
+        first_ids = wrapper.update((18, 10, 38, 30), 2)
         self.assertEqual(len(first_ids), 1)
         first_id = first_ids[0]
         inner = Mock(wraps=wrapper.tracker)
@@ -256,7 +277,7 @@ class OCSortWrapperFailureTests(WatchdogTestCase):
         wrapper.tracker = inner
 
         with self.assertLogs('frame_processor', level='ERROR'):
-            carried = wrapper.update((10, 10, 30, 30), 2)
+            carried = wrapper.update((26, 10, 46, 30), 3)
 
         self.assertEqual(carried, [first_id])
         self.assertEqual(wrapper.get_alive_confirmed_tracks(), {

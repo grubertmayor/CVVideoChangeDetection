@@ -2928,8 +2928,8 @@ class MainWindow(QMainWindow):
                 'object disappears.'
             ),
             'tracker_displacement_pct': (
-                'Minimum displacement as % of frame diagonal to confirm a real '
-                'moving object, not grass swaying.'
+                'Legacy percent-of-diagonal threshold kept for compatibility only. '
+                'Ignored by the shared MotionConfirmer.'
             ),
             'background_adaptation': (
                 'Background update speed. 0 pauses adaptation; 100 uses the strongest '

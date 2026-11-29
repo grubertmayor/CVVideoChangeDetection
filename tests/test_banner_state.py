@@ -16,7 +16,9 @@ from frame_processor import (
 
 
 MAX_AGE = 6
-BOX = (4, 8, 16, 20)
+BOX = (10, 10, 30, 30)
+BOX2 = (14, 10, 34, 30)
+BOX3 = (18, 10, 38, 30)
 
 
 def _settings(tracker_type, max_age=MAX_AGE):
@@ -33,7 +35,8 @@ def _settings(tracker_type, max_age=MAX_AGE):
         tracker_type=tracker_type,
         tracker_confirm_n=1,
         tracker_confirm_m=5,
-        tracker_displacement_pct=0.0,
+        tracker_motion_window=2,
+        tracker_min_displacement_bodies=0.05,
         ocsort_min_hits=1,
         tracker_max_age=max_age,
         ocsort_max_age=max_age,
@@ -80,14 +83,17 @@ class BannerStateTests(WatchdogTestCase):
                 else:
                     tracker = tracker_class(settings)
                 tracker.set_frame_size(64, 48)
-                tracker.update([BOX], 1)
+                box1 = (10, 10, 30, 30)
+                box2 = (14, 10, 34, 30)
+                tracker.update([box1], 1)
+                tracker.update([box2], 2)
 
                 alive = tracker.get_alive_confirmed_tracks()
                 self.assertEqual(len(alive), 1)
                 track_id = next(iter(alive))
                 self.assertFalse(alive[track_id]['coasting'])
 
-                tracker.update([], 2)
+                tracker.update([], 3)
                 alive = tracker.get_alive_confirmed_tracks()
                 self.assertEqual(sorted(alive), [track_id])
                 self.assertTrue(alive[track_id]['coasting'])
@@ -97,22 +103,23 @@ class BannerStateTests(WatchdogTestCase):
         for tracker_type in ('simple', 'ocsort'):
             for gap in (1, 3):
                 with self.subTest(tracker_type=tracker_type, gap=gap):
-                    masks = [_mask(BOX)] + [_mask(None)] * (MAX_AGE + 1)
+                    moving = (14, 10, 34, 30)
+                    masks = [_mask(BOX), _mask(moving)] + [_mask(None)] * (MAX_AGE + 1)
                     processor, results = self._run(tracker_type, masks)
-                    track_id = results[0]['active_ids'][0]
+                    track_id = results[1]['active_ids'][0]
 
-                    self.assertEqual(len(results[0]['active_ids']), 1)
-                    self.assertTrue(results[0]['alert_confirmed'])
-                    self.assertEqual(len(results[0]['confirmed_boxes']), 1)
+                    self.assertEqual(len(results[1]['active_ids']), 1)
+                    self.assertTrue(results[1]['alert_confirmed'])
+                    self.assertEqual(len(results[1]['confirmed_boxes']), 1)
 
-                    for offset in range(1, gap + 1):
+                    for offset in range(2, 2 + gap):
                         self.assertEqual(results[offset]['active_ids'], [track_id])
                         self.assertTrue(results[offset]['alert_confirmed'])
                         self.assertEqual(results[offset]['confirmed_boxes'], [])
 
-                    self.assertEqual(results[MAX_AGE - 1]['active_ids'], [track_id])
-                    self.assertEqual(results[MAX_AGE]['active_ids'], [])
-                    self.assertFalse(results[MAX_AGE]['alert_confirmed'])
+                    self.assertEqual(results[MAX_AGE]['active_ids'], [track_id])
+                    self.assertEqual(results[MAX_AGE + 1]['active_ids'], [])
+                    self.assertFalse(results[MAX_AGE + 1]['alert_confirmed'])
                     self.assertEqual(
                         processor.tracker.get_alive_confirmed_tracks(), {}
                     )
@@ -120,29 +127,35 @@ class BannerStateTests(WatchdogTestCase):
     def test_same_id_returns_after_detection_gap(self):
         for tracker_type in ('simple', 'ocsort'):
             with self.subTest(tracker_type=tracker_type):
+                moving = (14, 10, 34, 30)
                 masks = [
                     _mask(BOX),
+                    _mask(moving),
                     _mask(None),
                     _mask(None),
                     _mask(None),
-                    _mask(BOX),
+                    _mask((18, 10, 38, 30)),
                 ]
                 _, results = self._run(tracker_type, masks)
-                track_id = results[0]['active_ids'][0]
+                track_id = results[1]['active_ids'][0]
 
-                self.assertEqual(results[3]['active_ids'], [track_id])
                 self.assertEqual(results[4]['active_ids'], [track_id])
-                self.assertEqual(len(results[4]['confirmed_boxes']), 1)
-                self.assertEqual(results[4]['new_tracks'], [])
+                self.assertEqual(results[5]['active_ids'], [track_id])
+                self.assertEqual(len(results[5]['confirmed_boxes']), 1)
+                self.assertEqual(results[5]['new_tracks'], [])
 
     def test_corrupted_frame_carries_previous_active_ids(self):
         settings = _settings('simple')
         processor = FrameProcessor(settings)
         background = np.full((48, 64), 100, dtype=np.uint8)
         processor.set_background([background])
-        processor.blobs.append(Mock(minX=4, minY=8, maxX=16, maxY=20))
+        processor.blobs.append(Mock(minX=10, minY=10, maxX=30, maxY=30))
         processor._update_tracking(
             np.full((48, 64, 3), 50, dtype=np.uint8), 1, Mock()
+        )
+        processor.blobs = [Mock(minX=14, minY=10, maxX=34, maxY=30)]
+        processor._update_tracking(
+            np.full((48, 64, 3), 50, dtype=np.uint8), 2, Mock()
         )
 
         frame = np.full((48, 64, 3), 50, dtype=np.uint8)
@@ -154,8 +167,8 @@ class BannerStateTests(WatchdogTestCase):
         self.assertTrue(result['alert_confirmed'])
 
     def test_warmup_and_model_reset_clear_active_ids(self):
-        processor, results = self._run('simple', [_mask(BOX)])
-        self.assertEqual(results[0]['active_ids'], [1])
+        processor, results = self._run('simple', [_mask(BOX), _mask((14, 10, 34, 30))])
+        self.assertEqual(results[1]['active_ids'], [1])
 
         processor.start_warmup(2)
         self.assertEqual(processor.active_ids, [])

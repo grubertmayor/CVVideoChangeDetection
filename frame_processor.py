@@ -17,6 +17,17 @@ import numpy as np
 from library.Blob import Blob
 from library.DynamicData import DynamicData
 from library.utils import StageTimer, filter_blobs, _get_morph_kernels
+from motion_confirmer import (
+    MotionConfirmer,
+    DEFAULT_DIRECTION_CONSISTENCY,
+    DEFAULT_GATING_FACTOR,
+    DEFAULT_MIN_DISPLACEMENT_BODIES,
+    DEFAULT_MIN_SIZE_GROWTH,
+    DEFAULT_PATH_EFFICIENCY,
+    DEFAULT_SIZE_GROWTH_CV,
+    DEFAULT_STILLNESS_BODIES,
+    DEFAULT_WINDOW,
+)
 from ocsort import ASSO_FUNCS, OCSort
 from roi import RoiMaskCache, normalize_rects
 
@@ -237,6 +248,36 @@ def create_subsense_model(settings):
             os.chdir(previous_directory)
 
 
+def motion_confirmer_from_settings(settings, min_hits=None, frame_size=None):
+    """Build the shared motion gate from the registered tracking settings.
+
+    Legacy percent-of-diagonal keys are intentionally not read: confirmation
+    is now expressed in object body lengths for both trackers.
+    """
+    return MotionConfirmer(
+        min_hits=int(
+            min_hits if min_hits is not None else settings.get(
+                'tracker_confirm_n', 3
+            )
+        ),
+        window=settings.get('tracker_motion_window', DEFAULT_WINDOW),
+        min_displacement_bodies=settings.get(
+            'tracker_min_displacement_bodies', DEFAULT_MIN_DISPLACEMENT_BODIES
+        ),
+        path_efficiency=settings.get('tracker_path_efficiency', DEFAULT_PATH_EFFICIENCY),
+        direction_consistency=settings.get(
+            'tracker_direction_consistency', DEFAULT_DIRECTION_CONSISTENCY
+        ),
+        min_size_growth=settings.get('tracker_min_size_growth', DEFAULT_MIN_SIZE_GROWTH),
+        size_growth_cv=settings.get('tracker_size_growth_cv', DEFAULT_SIZE_GROWTH_CV),
+        stillness_bodies=settings.get(
+            'tracker_stillness_bodies', DEFAULT_STILLNESS_BODIES
+        ),
+        gating_factor=settings.get('tracker_gating_factor', DEFAULT_GATING_FACTOR),
+        frame_size=frame_size,
+    )
+
+
 class SimpleTracker:
     """IoU tracker with velocity-assisted association and motion confirmation."""
 
@@ -250,14 +291,8 @@ class SimpleTracker:
         self.ioumin_threshold = 0.2
         self.confirm_n = 3
         self.confirm_m = 5
-        self.displacement_pct = 10.0
         self.center_gate = 2.5
-        self.motion_window = 3
-        self.net_displacement_pct = 10.0
-        self.path_efficiency = 0.0
-        self.direction_consistency = 0.0
-        self.size_change_weight = 1.0
-        self.gating_factor = 2.0
+        self.motion_confirmer = MotionConfirmer(min_hits=self.confirm_n)
         self._frame_idx = 0
         self._confirmed_tracks = {}
         self._newly_confirmed_ids = []
@@ -268,43 +303,53 @@ class SimpleTracker:
         ioumin_threshold,
         confirm_n,
         confirm_m,
-        displacement_pct,
+        displacement_pct=None,
         max_age=None,
         center_gate=2.5,
         motion_window=None,
+        path_efficiency=None,
+        direction_consistency=None,
+        min_displacement_bodies=None,
+        min_size_growth=None,
+        size_growth_cv=None,
+        stillness_bodies=None,
+        gating_factor=None,
         net_displacement_pct=None,
-        path_efficiency=0.0,
-        direction_consistency=0.0,
-        size_change_weight=1.0,
-        gating_factor=2.0,
+        size_change_weight=None,
     ):
+        """Configure association and the shared motion-confirmation gate.
+
+        ``displacement_pct``, ``net_displacement_pct`` and
+        ``size_change_weight`` are legacy percent-of-diagonal / additive-size
+        arguments.  They are accepted for old callers but deliberately ignored.
+        """
         self.iou_threshold = iou_threshold
         self.ioumin_threshold = ioumin_threshold
         self.confirm_n = max(1, int(confirm_n))
         self.confirm_m = max(self.confirm_n, int(confirm_m))
-        self.displacement_pct = displacement_pct
         self.center_gate = max(0.01, float(center_gate))
-        self.motion_window = max(
-            1, int(motion_window if motion_window is not None else confirm_n)
+        self.motion_confirmer.configure(
+            min_hits=self.confirm_n,
+            window=motion_window,
+            min_displacement_bodies=min_displacement_bodies,
+            path_efficiency=path_efficiency,
+            direction_consistency=direction_consistency,
+            min_size_growth=min_size_growth,
+            size_growth_cv=size_growth_cv,
+            stillness_bodies=stillness_bodies,
+            gating_factor=gating_factor,
         )
-        self.net_displacement_pct = float(
-            net_displacement_pct
-            if net_displacement_pct is not None
-            else displacement_pct
-        )
-        self.path_efficiency = max(0.0, float(path_efficiency))
-        self.direction_consistency = float(direction_consistency)
-        self.size_change_weight = max(0.0, float(size_change_weight))
-        self.gating_factor = max(1.0, float(gating_factor))
         if max_age is not None:
             self.max_age = max(1, int(max_age))
+        history_length = max(self.confirm_m, self.motion_confirmer.window)
         for track in self.tracks:
             for key in ('history', 'positions', 'frames'):
-                track[key] = deque(track[key], maxlen=self.confirm_m)
+                track[key] = deque(track[key], maxlen=history_length)
 
     def set_frame_size(self, width, height):
         self.frame_width = width
         self.frame_height = height
+        self.motion_confirmer.configure(frame_size=(width, height))
 
     def reset(self):
         self.tracks = []
@@ -346,19 +391,14 @@ class SimpleTracker:
         area2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
         return inter / min(area1, area2) if min(area1, area2) > 0 else 0
 
-    def _touches_edge(self, box):
-        margin = 5
-        return (box[0] <= margin or box[1] <= margin or
-                box[2] >= self.frame_width - margin or
-                box[3] >= self.frame_height - margin)
-
     def _new_track(self, box, frame_idx):
+        history_length = max(self.confirm_m, self.motion_confirmer.window)
         track = {
             'id': self.next_id,
             'box': tuple(box),
-            'history': deque(maxlen=self.confirm_m),
-            'positions': deque(maxlen=self.confirm_m),
-            'frames': deque(maxlen=self.confirm_m),
+            'history': deque(maxlen=history_length),
+            'positions': deque(maxlen=history_length),
+            'frames': deque(maxlen=history_length),
             'missed': 0,
             'confirmed': False,
             'start_center': self._center(box),
@@ -432,84 +472,20 @@ class SimpleTracker:
             overlap_score = min(overlap_score, self.iou_threshold / 2.0)
         return overlap_score + (1.0 - center_distance / gate)
 
-    @classmethod
-    def _path_efficiency(cls, positions):
-        valid = [box for box in positions if box is not None]
-        if len(valid) < 2:
-            return 1.0
-        path_length = sum(
-            cls._distance(cls._center(first), cls._center(second))
-            for first, second in zip(valid, valid[1:])
-        )
-        if path_length <= 0:
-            return 1.0
-        net = cls._distance(cls._center(valid[0]), cls._center(valid[-1]))
-        return net / path_length
-
-    @classmethod
-    def _direction_consistency(cls, positions):
-        valid = [box for box in positions if box is not None]
-        vectors = []
-        for first, second in zip(valid, valid[1:]):
-            vector = (
-                cls._center(second)[0] - cls._center(first)[0],
-                cls._center(second)[1] - cls._center(first)[1],
-            )
-            length = cls._distance((0.0, 0.0), vector)
-            if length > 0:
-                vectors.append((vector[0] / length, vector[1] / length))
-        if len(vectors) < 2:
-            return 1.0
-        return min(
-            max(
-                -1.0,
-                min(
-                    1.0,
-                    first[0] * second[0] + first[1] * second[1],
-                ),
-            )
-            for first, second in zip(vectors, vectors[1:])
-        )
-
     def _is_confirmed(self, track):
         if track['confirmed']:
             return True
-        window = min(self.motion_window, self.confirm_m)
-        if len(track['history']) < window or not all(list(track['history'])[-window:]):
-            return False
-
-        positions = list(track['positions'])[-window:]
-        if any(box is None for box in positions):
-            return False
-
-        displacement = self._distance(
-            self._center(positions[-1]),
-            self._center(positions[0]),
-        )
-        diagonal = (self.frame_width ** 2 + self.frame_height ** 2) ** 0.5
-        center_percentage = displacement / diagonal * 100.0 if diagonal > 0 else 0.0
-        first_area = self._area(positions[0])
-        last_area = self._area(positions[-1])
-        size_percentage = (
-            abs(last_area - first_area) / first_area * 100.0
-            if first_area > 0 else 0.0
-        )
-        # An object approaching the camera can keep its centre almost fixed
-        # while its bbox grows, so relative size change is part of the score.
-        percentage = max(
-            center_percentage, size_percentage * self.size_change_weight
-        )
-        if self.path_efficiency > 0 and self._path_efficiency(positions) < self.path_efficiency:
-            return False
-        if (
-            self.direction_consistency > 0
-            and self._direction_consistency(positions) < self.direction_consistency
-        ):
-            return False
-        threshold = self.net_displacement_pct
-        if self._touches_edge(track['box']):
-            threshold /= self.gating_factor
-        return percentage >= threshold
+        # Rebuild a frame-aligned history: missing detections stay as None so
+        # the shared MotionConfirmer can see pauses and gaps correctly.
+        observed = dict(zip(track['frames'], track['positions']))
+        last_frame = track['frames'][-1]
+        boxes = [
+            observed.get(frame_idx)
+            for frame_idx in range(
+                last_frame - self.motion_confirmer.window + 1, last_frame + 1
+            )
+        ]
+        return self.motion_confirmer.is_confirmed(boxes)
 
     def update(self, boxes, frame_idx=None):
         if frame_idx is None:
@@ -595,25 +571,18 @@ class SimpleTracker:
             settings.get('tracker_ioumin_threshold', 0.2),
             settings.get('tracker_confirm_n', 3),
             settings.get('tracker_confirm_m', 5),
-            settings.get('tracker_displacement_pct', 10.0),
             max_age=settings.get(
                 'tracker_max_age', settings.get('ocsort_max_age', 15)
             ),
             center_gate=settings.get('tracker_center_gate', 2.5),
-            motion_window=_legacy_aware_value(
-                settings, 'tracker_motion_window', 'tracker_confirm_n', 3, 3
-            ),
-            net_displacement_pct=_legacy_aware_value(
-                settings,
-                'tracker_net_displacement_pct',
-                'tracker_displacement_pct',
-                10.0,
-                10.0,
-            ),
-            path_efficiency=settings.get('tracker_path_efficiency', 0.0),
-            direction_consistency=settings.get('tracker_direction_consistency', 0.0),
-            size_change_weight=settings.get('tracker_size_change_weight', 1.0),
-            gating_factor=settings.get('tracker_gating_factor', 2.0),
+            motion_window=settings.get('tracker_motion_window'),
+            min_displacement_bodies=settings.get('tracker_min_displacement_bodies'),
+            path_efficiency=settings.get('tracker_path_efficiency'),
+            direction_consistency=settings.get('tracker_direction_consistency'),
+            min_size_growth=settings.get('tracker_min_size_growth'),
+            size_growth_cv=settings.get('tracker_size_growth_cv'),
+            stillness_bodies=settings.get('tracker_stillness_bodies'),
+            gating_factor=settings.get('tracker_gating_factor'),
         )
 
 
@@ -642,6 +611,7 @@ class OCSortTracker:
         self._alive_confirmed_tracks = {}
         self._newly_confirmed_ids = []
         self._previous_ids = set()
+        self.motion_confirmer = None
         self._init_tracker()
 
     @staticmethod
@@ -661,15 +631,20 @@ class OCSortTracker:
 
     def _init_tracker(self):
         try:
+            min_hits = int(self.settings.get('ocsort_min_hits', 3))
+            self.motion_confirmer = motion_confirmer_from_settings(
+                self.settings, min_hits=min_hits
+            )
             self.tracker = OCSort(
                 det_thresh=self.settings.get('ocsort_det_thresh', 0.8),
                 max_age=self._max_age_from_settings(self.settings),
-                min_hits=self.settings.get('ocsort_min_hits', 3),
+                min_hits=min_hits,
                 iou_threshold=self.settings.get('ocsort_iou_threshold', 0.3),
                 delta_t=self.settings.get('ocsort_delta_t', 3),
                 asso_func=self.settings.get('ocsort_asso_func', 'iou'),
                 inertia=self.settings.get('ocsort_inertia', 0.2),
                 use_byte=self.settings.get('ocsort_use_byte', False),
+                motion_confirmer=self.motion_confirmer,
             )
         except Exception as error:
             self._log_error('initialization', error)
@@ -696,6 +671,13 @@ class OCSortTracker:
                 if setting in settings:
                     setattr(self.tracker, key, settings[setting])
             self.tracker.max_age = self._max_age_from_settings(settings)
+            min_hits = int(self.settings.get('ocsort_min_hits', 3))
+            self.motion_confirmer = motion_confirmer_from_settings(
+                self.settings, min_hits=min_hits,
+                frame_size=getattr(self.motion_confirmer, 'frame_size', None),
+            )
+            self.tracker.min_hits = min_hits
+            self.tracker.motion_confirmer = self.motion_confirmer
             if 'ocsort_asso_func' in settings:
                 name = settings['ocsort_asso_func']
                 if name not in ASSO_FUNCS:
@@ -705,7 +687,8 @@ class OCSortTracker:
             self._log_error('settings update', error)
 
     def set_frame_size(self, width, height):
-        pass
+        if self.motion_confirmer is not None:
+            self.motion_confirmer.configure(frame_size=(width, height))
 
     def reset(self):
         if self.tracker:

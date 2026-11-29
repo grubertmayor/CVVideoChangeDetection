@@ -75,19 +75,22 @@ class FrameProcessorTests(WatchdogTestCase):
             min_area=10,
             tracker_confirm_n=1,
             tracker_confirm_m=1,
-            tracker_displacement_pct=0.0,
+            tracker_motion_window=2,
+            tracker_min_displacement_bodies=0.05,
         )
         processor = MOG2FrameProcessor(settings)
         processor.start_detection()
         processor._model = Mock()
         small_region = np.zeros((48, 64), dtype=np.uint8)
         small_region[10:13, 20:23] = 255
-        large_region = np.zeros((48, 64), dtype=np.uint8)
-        large_region[10:15, 20:25] = 255
+        large_region_a = np.zeros((48, 64), dtype=np.uint8)
+        large_region_a[10:15, 20:25] = 255
+        large_region_b = np.zeros((48, 64), dtype=np.uint8)
+        large_region_b[10:15, 22:27] = 255
         processor._model.apply.side_effect = [
             small_region,
-            large_region,
-            large_region,
+            large_region_a,
+            large_region_b,
         ]
         frame = np.full((48, 64, 3), 50, dtype=np.uint8)
 
@@ -100,9 +103,9 @@ class FrameProcessorTests(WatchdogTestCase):
         self.assertFalse(ignored['detected'])
         self.assertFalse(ignored['new_alert'])
         self.assertEqual(first_detection['nblobs'], 1)
-        self.assertTrue(first_detection['new_alert'])
+        self.assertFalse(first_detection['new_alert'])
         self.assertEqual(confirmed['nblobs'], 1)
-        self.assertFalse(confirmed['new_alert'])
+        self.assertTrue(confirmed['new_alert'])
 
     def test_mog2_live_parameter_updates_reach_model(self):
         settings = dict(DEFAULT_MOG2_SETTINGS, signal_frames=2)
@@ -245,19 +248,22 @@ class FrameProcessorTests(WatchdogTestCase):
             warmup_frames=0,
             tracker_confirm_n=1,
             tracker_confirm_m=1,
-            tracker_displacement_pct=0.0,
+            tracker_motion_window=2,
+            tracker_min_displacement_bodies=0.05,
         )
         processor = GSOCFrameProcessor(settings)
         processor.start_detection()
         processor._model = Mock()
         small_region = np.zeros((48, 64), dtype=np.uint8)
         small_region[10:13, 20:23] = 255
-        large_region = np.zeros((48, 64), dtype=np.uint8)
-        large_region[10:15, 20:25] = 255
+        large_region_a = np.zeros((48, 64), dtype=np.uint8)
+        large_region_a[10:15, 20:25] = 255
+        large_region_b = np.zeros((48, 64), dtype=np.uint8)
+        large_region_b[10:15, 22:27] = 255
         processor._model.apply.side_effect = [
             small_region,
-            large_region,
-            large_region,
+            large_region_a,
+            large_region_b,
         ]
         frame = np.full((48, 64, 3), 50, dtype=np.uint8)
 
@@ -267,9 +273,9 @@ class FrameProcessorTests(WatchdogTestCase):
 
         self.assertFalse(ignored['detected'])
         self.assertEqual(first_detection['nblobs'], 1)
-        self.assertTrue(first_detection['new_alert'])
+        self.assertFalse(first_detection['new_alert'])
         self.assertEqual(confirmed['nblobs'], 1)
-        self.assertFalse(confirmed['new_alert'])
+        self.assertTrue(confirmed['new_alert'])
 
 
 if __name__ == '__main__':

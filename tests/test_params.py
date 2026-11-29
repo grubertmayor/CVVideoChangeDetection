@@ -96,6 +96,8 @@ ORIGIN_MASTER_KEYS = {
     'tracker_confirm_m',
     'tracker_confirm_n',
     'tracker_displacement_pct',
+    'tracker_net_displacement_pct',
+    'tracker_size_change_weight',
     'tracker_iou_threshold',
     'tracker_ioumin_threshold',
     'tracker_type',

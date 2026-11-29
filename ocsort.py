@@ -9,6 +9,8 @@ import mkl_compat  # noqa: F401  (must precede numpy import)
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from motion_confirmer import MotionConfirmer
+
 
 def iou_batch(bboxes1, bboxes2):
     """
@@ -456,9 +458,11 @@ class OCSort:
         use_byte: Whether to use BYTE association for low-confidence detections
     """
     def __init__(self, det_thresh=0.8, max_age=30, min_hits=3,
-                 iou_threshold=0.3, delta_t=3, asso_func="iou", inertia=0.2, use_byte=False):
+                 iou_threshold=0.3, delta_t=3, asso_func="iou", inertia=0.2,
+                 use_byte=False, motion_confirmer=None):
         self.max_age = max_age
         self.min_hits = min_hits
+        self.motion_confirmer = motion_confirmer or MotionConfirmer(min_hits=min_hits)
         self.iou_threshold = iou_threshold
         self.trackers = []
         self.frame_count = 0
@@ -580,7 +584,16 @@ class OCSort:
             self.trackers.append(trk)
         ret = []
         for trk in self.trackers:
-            if trk.hit_streak >= self.min_hits:
+            if trk.confirmed or trk.hit_streak < self.min_hits:
+                continue
+            # Frame-aligned history: missing observations stay None so the
+            # shared MotionConfirmer sees gaps and pauses exactly as SimpleTracker does.
+            first_age = trk.age - self.motion_confirmer.window + 1
+            boxes = [
+                trk.observations.get(age)
+                for age in range(first_age, trk.age + 1)
+            ]
+            if self.motion_confirmer.is_confirmed(boxes):
                 trk.confirmed = True
         for index in range(len(self.trackers) - 1, -1, -1):
             trk = self.trackers[index]

@@ -17,8 +17,9 @@ from frame_processor import (
 from ocsort import ASSO_FUNCS, OCSort
 
 
-def detection(x=10.0):
-    return np.array([[x, 10.0, x + 20.0, 30.0, 0.9]])
+def detection(x=10.0, step=0):
+    x = float(x) + step * 8.0
+    return np.array([[x, 10.0, x + 20.0, 30.0, 0.9]], dtype=np.float32)
 
 
 class TrackingRegressionTests(WatchdogTestCase):
@@ -109,13 +110,14 @@ class TrackingRegressionTests(WatchdogTestCase):
             tracker.update([(100, 100, 120, 120)], frame_idx)
 
         self.assertTrue(tracker.tracks)
+        max_len = max(4, tracker.motion_confirmer.window)
         for track in tracker.tracks:
-            self.assertLessEqual(len(track['history']), 4)
+            self.assertLessEqual(len(track['history']), max_len)
 
     def test_ocsort_creation_counts_as_first_hit(self):
         tracker = OCSort(min_hits=4, max_age=10)
 
-        tracker.update(detection())
+        tracker.update(detection(step=0))
 
         self.assertEqual(len(tracker.trackers), 1)
         self.assertEqual(tracker.trackers[0].hits, 1)
@@ -125,8 +127,8 @@ class TrackingRegressionTests(WatchdogTestCase):
         tracker = OCSort(min_hits=3, max_age=10)
         first_confirmation = None
 
-        for frame_idx in range(1, 6):
-            output = tracker.update(detection())
+        for frame_idx in range(1, 8):
+            output = tracker.update(detection(step=frame_idx - 1))
             if output.shape[0]:
                 first_confirmation = frame_idx
                 break

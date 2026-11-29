@@ -69,7 +69,7 @@ BASE_SETTINGS = {
     'tracker_ioumin_threshold': 0.2,
     'tracker_confirm_n': 3,
     'tracker_confirm_m': 5,
-    'tracker_displacement_pct': 10.0,
+    'tracker_min_displacement_bodies': 0.4,
     'tracker_max_age': 15,
     'tracker_type': 'simple',
     'alert_cooldown_s': 0.1,
