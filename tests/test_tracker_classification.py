@@ -16,6 +16,13 @@ SIMPLE_KEYS = frozenset({
     'tracker_confirm_n',
     'tracker_confirm_m',
     'tracker_displacement_pct',
+    'tracker_center_gate',
+    'tracker_motion_window',
+    'tracker_net_displacement_pct',
+    'tracker_path_efficiency',
+    'tracker_direction_consistency',
+    'tracker_size_change_weight',
+    'tracker_gating_factor',
 })
 OCSORT_KEYS = frozenset({
     'ocsort_det_thresh',

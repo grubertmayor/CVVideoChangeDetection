@@ -250,6 +250,13 @@ class SimpleTracker:
         self.confirm_n = 3
         self.confirm_m = 5
         self.displacement_pct = 10.0
+        self.center_gate = 2.5
+        self.motion_window = 3
+        self.net_displacement_pct = 10.0
+        self.path_efficiency = 0.0
+        self.direction_consistency = 0.0
+        self.size_change_weight = 1.0
+        self.gating_factor = 2.0
         self._frame_idx = 0
         self._confirmed_tracks = {}
         self._newly_confirmed_ids = []
@@ -262,12 +269,32 @@ class SimpleTracker:
         confirm_m,
         displacement_pct,
         max_age=None,
+        center_gate=2.5,
+        motion_window=None,
+        net_displacement_pct=None,
+        path_efficiency=0.0,
+        direction_consistency=0.0,
+        size_change_weight=1.0,
+        gating_factor=2.0,
     ):
         self.iou_threshold = iou_threshold
         self.ioumin_threshold = ioumin_threshold
         self.confirm_n = max(1, int(confirm_n))
         self.confirm_m = max(self.confirm_n, int(confirm_m))
         self.displacement_pct = displacement_pct
+        self.center_gate = max(0.01, float(center_gate))
+        self.motion_window = max(
+            1, int(motion_window if motion_window is not None else confirm_n)
+        )
+        self.net_displacement_pct = float(
+            net_displacement_pct
+            if net_displacement_pct is not None
+            else displacement_pct
+        )
+        self.path_efficiency = max(0.0, float(path_efficiency))
+        self.direction_consistency = float(direction_consistency)
+        self.size_change_weight = max(0.0, float(size_change_weight))
+        self.gating_factor = max(1.0, float(gating_factor))
         if max_age is not None:
             self.max_age = max(1, int(max_age))
         for track in self.tracks:
@@ -394,7 +421,7 @@ class SimpleTracker:
         # the centre gate by the frame-number delta so skipped frames never
         # cause an existing track to be replaced by a new identity.
         elapsed = max(1, frame_idx - self._last_valid_position(track)[1])
-        gate = max(2.5 * size, 8.0) * min(elapsed, 30)
+        gate = max(self.center_gate * size, 8.0) * min(elapsed, 30)
         if center_distance > gate:
             return None
         iou = self._iou(predicted, box)
@@ -404,10 +431,49 @@ class SimpleTracker:
             overlap_score = min(overlap_score, self.iou_threshold / 2.0)
         return overlap_score + (1.0 - center_distance / gate)
 
+    @classmethod
+    def _path_efficiency(cls, positions):
+        valid = [box for box in positions if box is not None]
+        if len(valid) < 2:
+            return 1.0
+        path_length = sum(
+            cls._distance(cls._center(first), cls._center(second))
+            for first, second in zip(valid, valid[1:])
+        )
+        if path_length <= 0:
+            return 1.0
+        net = cls._distance(cls._center(valid[0]), cls._center(valid[-1]))
+        return net / path_length
+
+    @classmethod
+    def _direction_consistency(cls, positions):
+        valid = [box for box in positions if box is not None]
+        vectors = []
+        for first, second in zip(valid, valid[1:]):
+            vector = (
+                cls._center(second)[0] - cls._center(first)[0],
+                cls._center(second)[1] - cls._center(first)[1],
+            )
+            length = cls._distance((0.0, 0.0), vector)
+            if length > 0:
+                vectors.append((vector[0] / length, vector[1] / length))
+        if len(vectors) < 2:
+            return 1.0
+        return min(
+            max(
+                -1.0,
+                min(
+                    1.0,
+                    first[0] * second[0] + first[1] * second[1],
+                ),
+            )
+            for first, second in zip(vectors, vectors[1:])
+        )
+
     def _is_confirmed(self, track):
         if track['confirmed']:
             return True
-        window = min(self.confirm_n, self.confirm_m)
+        window = min(self.motion_window, self.confirm_m)
         if len(track['history']) < window or not all(list(track['history'])[-window:]):
             return False
 
@@ -429,10 +495,19 @@ class SimpleTracker:
         )
         # An object approaching the camera can keep its centre almost fixed
         # while its bbox grows, so relative size change is part of the score.
-        percentage = max(center_percentage, size_percentage)
-        threshold = self.displacement_pct
+        percentage = max(
+            center_percentage, size_percentage * self.size_change_weight
+        )
+        if self.path_efficiency > 0 and self._path_efficiency(positions) < self.path_efficiency:
+            return False
+        if (
+            self.direction_consistency > 0
+            and self._direction_consistency(positions) < self.direction_consistency
+        ):
+            return False
+        threshold = self.net_displacement_pct
         if self._touches_edge(track['box']):
-            threshold /= 2.0
+            threshold /= self.gating_factor
         return percentage >= threshold
 
     def update(self, boxes, frame_idx=None):
@@ -523,6 +598,21 @@ class SimpleTracker:
             max_age=settings.get(
                 'tracker_max_age', settings.get('ocsort_max_age', 15)
             ),
+            center_gate=settings.get('tracker_center_gate', 2.5),
+            motion_window=_legacy_aware_value(
+                settings, 'tracker_motion_window', 'tracker_confirm_n', 3, 3
+            ),
+            net_displacement_pct=_legacy_aware_value(
+                settings,
+                'tracker_net_displacement_pct',
+                'tracker_displacement_pct',
+                10.0,
+                10.0,
+            ),
+            path_efficiency=settings.get('tracker_path_efficiency', 0.0),
+            direction_consistency=settings.get('tracker_direction_consistency', 0.0),
+            size_change_weight=settings.get('tracker_size_change_weight', 1.0),
+            gating_factor=settings.get('tracker_gating_factor', 2.0),
         )
 
 
@@ -709,6 +799,26 @@ class OCSortTracker:
         return list(self._newly_confirmed_ids)
 
 
+def _legacy_aware_value(settings, new_key, legacy_key, new_default, legacy_default):
+    """Resolve a newly exposed key without breaking older saved settings.
+
+    Older settings may customize ``legacy_key`` while never having seen
+    ``new_key``.  Keep that customization effective until the new key is set
+    to a non-default value.
+    """
+    new_value = settings.get(new_key)
+    legacy_value = settings.get(legacy_key)
+    if new_value is None:
+        return legacy_value if legacy_value is not None else new_default
+    if (
+        legacy_value is not None
+        and legacy_value != legacy_default
+        and new_value == new_default
+    ):
+        return legacy_value
+    return new_value
+
+
 def create_tracker(settings):
     """Create the tracker selected by the current settings."""
     if settings.get('tracker_type', 'simple') == 'ocsort':
@@ -748,6 +858,7 @@ class BaseProcessor:
         self.warmup_count = 0
         self.warmup_active = False
         self.alert_cooldown_s = float(settings.get('alert_cooldown_s', 0.1))
+        self.alert_dedup_iou = float(settings.get('alert_dedup_iou', 0.3))
         self.alerted_ids = set()
         self.recent_alert_boxes = []
         self.tracker = create_tracker(settings)
@@ -762,6 +873,7 @@ class BaseProcessor:
         self.settings = dict(settings)
         self.alert_confirmation_frames = self.settings['signal_frames']
         self.alert_cooldown_s = float(self.settings.get('alert_cooldown_s', 0.1))
+        self.alert_dedup_iou = float(self.settings.get('alert_dedup_iou', 0.3))
         if not self.detection_enabled and not self.warmup_active:
             self.warmup_target = self._warmup_target_from_settings(settings)
         self.tracker = ensure_tracker(self.tracker, self.settings)
@@ -881,7 +993,7 @@ class BaseProcessor:
                 continue
             box = confirmed_tracks.get(track_id)
             if box is not None and any(
-                _box_iou(box, alerted_box) > 0.3
+                _box_iou(box, alerted_box) > self.alert_dedup_iou
                 for _, alerted_box in self.recent_alert_boxes
             ):
                 continue
