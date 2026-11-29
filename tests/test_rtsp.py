@@ -1,11 +1,14 @@
-import unittest
 import os
+import tempfile
+import unittest
 from unittest.mock import Mock, patch
 
 import cv2
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLabel
 
 import app
-from app import CaptureWorker, EventScreenshotCapture, is_valid_rtsp_url
+from app import CaptureWorker, EventScreenshotCapture, MainWindow, is_valid_rtsp_url
 
 
 # app.py installs this low-latency default at import time with setdefault().
@@ -14,6 +17,14 @@ EXPECTED_DEFAULT_CAPTURE_OPTIONS = (
     'flags=low_delay;max_delay=500000;probesize=32768;analyzeduration=0;'
     'buffer_size=65536;threads=0'
 )
+
+
+def transport_from_options(options):
+    if 'rtsp_transport=udp' in options:
+        return 'udp'
+    if 'rtsp_transport=tcp' in options:
+        return 'tcp'
+    return None
 
 
 class RtspUrlTests(unittest.TestCase):
@@ -75,26 +86,27 @@ class RtspUrlTests(unittest.TestCase):
         self.assertIs(worker._screenshot_capture.writer, screenshot_writer)
 
 
-class RtspTransportFallbackTests(unittest.TestCase):
+class RtspStrictTransportTests(unittest.TestCase):
     def mask_environment(self):
         return patch.dict(
             os.environ,
             {'OPENCV_FFMPEG_CAPTURE_OPTIONS': EXPECTED_DEFAULT_CAPTURE_OPTIONS},
         )
 
-    def test_first_transport_failure_falls_back_to_udp_and_reports_it(self):
-        url = 'rtsp://user:secret@camera.example/live'
-        worker = CaptureWorker('rtsp', url, '', {'rtsp_open_timeout_s': 7.5})
-        statuses = []
-        worker.statusChanged.connect(statuses.append)
-        attempts = []
+    def options_for(self, transport):
+        worker = CaptureWorker(
+            'rtsp',
+            'rtsp://user:secret@camera.example/live',
+            '',
+            {},
+            rtsp_transport=transport,
+        )
+        captured = {}
 
         def fake_capture(source, api, parameters):
-            options = os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS', '')
-            transport = 'udp' if 'rtsp_transport=udp' in options else 'tcp'
-            attempts.append((transport, parameters))
-            if transport == 'tcp':
-                raise cv2.error('method SETUP failed: 461 (Unsupported Transport)')
+            captured['options'] = os.environ.get(
+                'OPENCV_FFMPEG_CAPTURE_OPTIONS', ''
+            )
             capture = Mock()
             capture.isOpened.return_value = True
             return capture
@@ -103,33 +115,102 @@ class RtspTransportFallbackTests(unittest.TestCase):
             'app.cv2.VideoCapture',
             side_effect=fake_capture,
         ):
-            capture = worker._open_rtsp_capture()
+            worker._open_rtsp_capture()
+        return captured['options']
 
-        self.assertIsNotNone(capture)
-        self.assertEqual([transport for transport, _ in attempts], ['tcp', 'udp'])
-        if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
-            parameters = attempts[0][1]
-            index = parameters.index(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC)
-            self.assertEqual(parameters[index + 1], 7500)
-        self.assertTrue(any('UDP' in status for status in statuses), statuses)
-        self.assertEqual(worker.rtsp_transport_cache[url], 'udp')
-        self.assertEqual(worker._active_rtsp_transport, 'udp')
+    def test_selected_udp_uses_only_rtsp_transport_udp(self):
+        options = self.options_for('udp')
 
-    def test_working_transport_is_remembered_for_the_url(self):
-        url = 'rtsp://camera.example/live'
-        cache = {url: 'udp'}
-        worker = CaptureWorker(
-            'rtsp',
-            url,
-            '',
-            {},
-            rtsp_transport_cache=cache,
+        self.assertEqual(options.split(';')[0], 'rtsp_transport=udp')
+        self.assertNotIn('prefer_tcp', options)
+        self.assertNotIn('tcp', options.replace('rtsp_transport=udp', ''))
+        self.assertEqual(transport_from_options(options), 'udp')
+
+    def test_selected_tcp_uses_only_rtsp_transport_tcp(self):
+        options = self.options_for('tcp')
+
+        self.assertEqual(options.split(';')[0], 'rtsp_transport=tcp')
+        self.assertNotIn('prefer_tcp', options)
+        self.assertNotIn('udp', options)
+        self.assertEqual(transport_from_options(options), 'tcp')
+
+    def test_gstreamer_protocol_option_matches_selected_transport(self):
+        self.assertEqual(
+            app.CaptureWorker._rtsp_gstreamer_options('udp'), 'protocols=udp'
         )
+        self.assertEqual(
+            app.CaptureWorker._rtsp_gstreamer_options('tcp'), 'protocols=tcp'
+        )
+
+    def assert_single_failure(self, transport, hint, error_text, note=None):
+        url = 'rtsp://user:secret@camera.example/live'
+        worker = CaptureWorker('rtsp', url, '', {}, rtsp_transport=transport)
+        statuses = []
+        worker.statusChanged.connect(statuses.append)
         attempts = []
 
         def fake_capture(source, api, parameters):
-            options = os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS', '')
-            attempts.append('udp' if 'rtsp_transport=udp' in options else 'tcp')
+            attempts.append(
+                transport_from_options(
+                    os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS', '')
+                )
+            )
+            worker._stop_event.set()
+            raise cv2.error(error_text)
+
+        with self.mask_environment(), patch(
+            'app.cv2.VideoCapture',
+            side_effect=fake_capture,
+        ):
+            with self.assertRaises(RuntimeError) as raised:
+                worker._open_rtsp_capture()
+
+        message = str(raised.exception)
+        self.assertEqual(attempts, [transport])
+        self.assertIn(hint, message)
+        if note is not None:
+            self.assertIn(note, message)
+        self.assertIn(app.mask_rtsp_url(url), message)
+        self.assertNotIn('secret', message)
+        self.assertIn(
+            'RTSP · {} · connection failed'.format(transport.upper()),
+            statuses,
+        )
+
+    def test_udp_failure_never_tries_tcp_and_shows_udp_hint(self):
+        self.assert_single_failure(
+            'udp',
+            'Не вдалося підключитися по UDP. Спробуйте TCP.',
+            'connection refused',
+        )
+
+    def test_tcp_failure_never_tries_udp_and_shows_tcp_hint(self):
+        self.assert_single_failure(
+            'tcp',
+            'Не вдалося підключитися по TCP. Спробуйте UDP.',
+            'connection refused',
+        )
+
+    def test_unsupported_transport_error_adds_camera_support_note(self):
+        self.assert_single_failure(
+            'udp',
+            'Не вдалося підключитися по UDP. Спробуйте TCP.',
+            'method SETUP failed: 461 (Unsupported Transport)',
+            'Камера не підтримує вибраний транспорт.',
+        )
+
+    def test_status_line_reports_the_transport_actually_used(self):
+        worker = CaptureWorker(
+            'rtsp',
+            'rtsp://user:secret@camera.example/live',
+            '',
+            {},
+            rtsp_transport='udp',
+        )
+        statuses = []
+        worker.statusChanged.connect(statuses.append)
+
+        def fake_capture(source, api, parameters):
             capture = Mock()
             capture.isOpened.return_value = True
             return capture
@@ -140,33 +221,20 @@ class RtspTransportFallbackTests(unittest.TestCase):
         ):
             worker._open_rtsp_capture()
 
-        self.assertEqual(attempts, ['udp'])
+        self.assertEqual(worker._active_rtsp_transport, 'udp')
+        self.assertIn('RTSP · UDP · connected', statuses)
+        self.assertNotIn('TCP', ' | '.join(statuses))
+        self.assertNotIn('secret', ' | '.join(statuses))
 
-    def test_failed_transports_raise_clear_error_with_masked_url(self):
-        url = 'rtsp://user:secret@camera.example/live'
-        worker = CaptureWorker('rtsp', url, '', {})
-        attempts = []
-
-        def fake_capture(source, api, parameters):
-            attempts.append(source)
-            capture = Mock()
-            capture.isOpened.return_value = False
-            if len(attempts) == 2:
-                worker._stop_event.set()
-            return capture
-
-        with self.mask_environment(), patch(
-            'app.cv2.VideoCapture',
-            side_effect=fake_capture,
-        ):
-            with self.assertRaises(RuntimeError) as raised:
-                worker._open_rtsp_capture()
-
-        message = str(raised.exception)
-        self.assertIn('Could not open RTSP stream', message)
-        self.assertIn('TCP or UDP', message)
-        self.assertIn(app.mask_rtsp_url(url), message)
-        self.assertNotIn('secret', message)
+    def test_mask_rtsp_url_hides_username_and_password(self):
+        self.assertEqual(
+            app.mask_rtsp_url('rtsp://user:secret@camera.example/live'),
+            'rtsp://***:***@camera.example/live',
+        )
+        self.assertEqual(
+            app.mask_rtsp_url('rtsp://camera.example/live'),
+            'rtsp://camera.example/live',
+        )
 
     def test_open_timeout_is_five_seconds_and_clamped_to_registry_range(self):
         self.assertEqual(app._rtsp_open_timeout_ms({}), 5000)
@@ -179,15 +247,51 @@ class RtspTransportFallbackTests(unittest.TestCase):
             30000,
         )
 
-    def test_mask_rtsp_url_hides_username_and_password(self):
-        self.assertEqual(
-            app.mask_rtsp_url('rtsp://user:secret@camera.example/live'),
-            'rtsp://***:***@camera.example/live',
+
+class RtspTimeoutParameterPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+        cls.settings_directory = tempfile.TemporaryDirectory()
+        QSettings.setPath(
+            QSettings.Format.IniFormat,
+            QSettings.Scope.UserScope,
+            cls.settings_directory.name,
         )
-        self.assertEqual(
-            app.mask_rtsp_url('rtsp://camera.example/live'),
-            'rtsp://camera.example/live',
+
+    @classmethod
+    def tearDownClass(cls):
+        QSettings.setPath(
+            QSettings.Format.IniFormat,
+            QSettings.Scope.UserScope,
+            '',
         )
+        cls.settings_directory.cleanup()
+
+    def setUp(self):
+        self.window = MainWindow(None, None)
+
+    def tearDown(self):
+        self.window.close()
+        QApplication.processEvents()
+
+    def test_timeout_control_follows_parameter_policy(self):
+        field = self.window.rtsp_open_timeout
+
+        self.assertIsInstance(field, QDoubleSpinBox)
+        self.assertEqual(field.minimum(), 1.0)
+        self.assertEqual(field.maximum(), 30.0)
+        self.assertEqual(field.value(), 5.0)
+        self.assertIn('Minimum: 1', field.toolTip())
+        self.assertIn('Maximum: 30', field.toolTip())
+        self.assertIn('rtsp_open_timeout_s', self.window._parameter_controls())
+
+        labels = [label.text() for label in self.window.findChildren(QLabel)]
+        self.assertTrue(
+            any('NEW' in text and 'timeout' in text.lower() for text in labels),
+            labels,
+        )
+        self.assertIn('Джерело та захоплення', labels)
 
 
 if __name__ == '__main__':

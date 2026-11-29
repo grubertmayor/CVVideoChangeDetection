@@ -174,6 +174,33 @@ def mask_rtsp_url(value):
     return text.replace(credentials + '@', masked + '@', 1)
 
 
+def normalize_rtsp_transport(value):
+    """Return the single transport selected by the user."""
+    transport = str(value or 'tcp').lower()
+    return transport if transport in ('tcp', 'udp') else 'tcp'
+
+
+def rtsp_status(transport, state):
+    return 'RTSP · {} · {}'.format(
+        normalize_rtsp_transport(transport).upper(), state
+    )
+
+
+def rtsp_connection_error(transport, error_text='', source=''):
+    transport = normalize_rtsp_transport(transport)
+    hint = (
+        'Не вдалося підключитися по TCP. Спробуйте UDP.'
+        if transport == 'tcp'
+        else 'Не вдалося підключитися по UDP. Спробуйте TCP.'
+    )
+    lowered = str(error_text).lower()
+    if '461' in lowered or 'unsupported transport' in lowered:
+        hint += ' Камера не підтримує вибраний транспорт.'
+    if source:
+        hint += ' URL: {}'.format(mask_rtsp_url(source))
+    return hint
+
+
 def _clamp_rtsp_open_timeout(value):
     try:
         seconds = float(value)
@@ -489,7 +516,6 @@ class CaptureWorker(QThread):
         algorithm='cvvideochange',
         rtsp_transport='tcp',
         ignore_regions=None,
-        rtsp_transport_cache=None,
     ):
         super().__init__()
         self.source_type = source_type
@@ -498,12 +524,8 @@ class CaptureWorker(QThread):
         self.output_path = output_path
         self.output_fps = output_fps
         self.screenshot_writer = screenshot_writer
-        self.rtsp_transport = rtsp_transport
-        self.rtsp_transport_cache = (
-            rtsp_transport_cache if rtsp_transport_cache is not None else {}
-        )
+        self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
         self._active_rtsp_transport = None
-        self._rtsp_seen_urls = set()
         self.ignore_regions = ignore_regions if ignore_regions is not None else []
         self._previous_gray = None
         self._screenshot_capture = (
@@ -711,6 +733,7 @@ class CaptureWorker(QThread):
 
     @staticmethod
     def _rtsp_capture_options(transport):
+        transport = normalize_rtsp_transport(transport)
         return (
             'rtsp_transport={};'
             'fflags=nobuffer+discardcorrupt+fastseek+flush_packets+skip_initial_bytes;'
@@ -722,18 +745,15 @@ class CaptureWorker(QThread):
             'threads=0;'
             'stimeout=5000000;'
             'rw_timeout=5000000;'
-            'rtsp_flags=prefer_tcp+filter_src;'
+            'rtsp_flags=filter_src;'
             'rtp_reorder_queue_size=0;'
             'skip_initial_bytes=1024'
         ).format(transport)
 
-    def _rtsp_transport_order(self):
-        cached = self.rtsp_transport_cache.get(self.source)
-        preferred = (cached or getattr(self, 'rtsp_transport', 'tcp') or 'tcp').lower()
-        if preferred not in ('tcp', 'udp'):
-            preferred = 'tcp'
-        alternate = 'udp' if preferred == 'tcp' else 'tcp'
-        return (preferred, alternate)
+    @staticmethod
+    def _rtsp_gstreamer_options(transport):
+        """GStreamer pipelines use the same user-selected transport only."""
+        return 'protocols={}'.format(normalize_rtsp_transport(transport))
 
     def _open_rtsp_once(self, transport, timeout_ms):
         os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = self._rtsp_capture_options(
@@ -754,53 +774,23 @@ class CaptureWorker(QThread):
         return None
 
     def _open_rtsp_capture(self):
-        first_sweep = self.source not in self._rtsp_seen_urls
-        self._rtsp_seen_urls.add(self.source)
-        timeout_ms = (
-            _rtsp_open_timeout_ms(self._settings_snapshot())
-            if first_sweep
-            else 15000
-        )
-        while not self._stop_event.is_set():
-            transports = self._rtsp_transport_order()
-            for index, transport in enumerate(transports):
-                if self._stop_event.is_set():
-                    break
-                try:
-                    capture = self._open_rtsp_once(transport, timeout_ms)
-                except (cv2.error, OSError):
-                    capture = None
-                if capture is not None:
-                    self._active_rtsp_transport = transport
-                    self.rtsp_transport_cache[self.source] = transport
-                    self.statusChanged.emit(
-                        'RTSP connected via {} · {}'.format(
-                            transport.upper(), mask_rtsp_url(self.source)
-                        )
-                    )
-                    return capture
-                next_transport = (
-                    transports[index + 1] if index + 1 < len(transports) else None
-                )
-                if next_transport is not None:
-                    self.statusChanged.emit(
-                        'RTSP {} failed · trying {}'.format(
-                            transport.upper(), next_transport.upper()
-                        )
-                    )
-                else:
-                    self.statusChanged.emit('RTSP stream lost · retrying in 1s')
-            if self._stop_event.is_set():
-                break
-            time.sleep(1.0)
+        transport = normalize_rtsp_transport(self.rtsp_transport)
+        self._rtsp_transport = transport
+        self._active_rtsp_transport = transport
+        self.statusChanged.emit(rtsp_status(transport, 'connecting'))
+        timeout_ms = _rtsp_open_timeout_ms(self._settings_snapshot())
+        error_text = ''
+        try:
+            capture = self._open_rtsp_once(transport, timeout_ms)
+        except (cv2.error, OSError) as error:
+            error_text = str(error)
+            capture = None
+        if capture is not None:
+            self.statusChanged.emit(rtsp_status(transport, 'connected'))
+            return capture
+        self.statusChanged.emit(rtsp_status(transport, 'connection failed'))
         raise RuntimeError(
-            'Could not open RTSP stream {} with {}. Check the URL, camera '
-            'credentials, network reachability, and RTSP transport support.'.format(
-                mask_rtsp_url(self.source),
-                ' or '.join(
-                    transport.upper() for transport in self._rtsp_transport_order()
-                ),
-            )
+            rtsp_connection_error(transport, error_text, self.source)
         )
 
     def _create_processor(self, settings):
@@ -963,7 +953,9 @@ class CaptureWorker(QThread):
     def _run_live_source(self):
         is_rtsp = self.source_type == 'rtsp'
         self.statusChanged.emit(
-            'Connecting to RTSP stream' if is_rtsp else 'Connecting to camera'
+            rtsp_status(self.rtsp_transport, 'connecting')
+            if is_rtsp
+            else 'Connecting to camera'
         )
         self._capture = (
             self._open_rtsp_capture()
@@ -980,7 +972,7 @@ class CaptureWorker(QThread):
 
         processor = self._create_processor(self._settings_snapshot())
         self.statusChanged.emit(
-            'Live preview · RTSP via {}'.format(self._active_rtsp_transport.upper())
+            rtsp_status(self._active_rtsp_transport, 'connected')
             if is_rtsp and self._active_rtsp_transport
             else 'Live preview'
         )
@@ -1028,7 +1020,10 @@ class CaptureWorker(QThread):
                         self._screenshot_capture.finish()
                     if not signal_lost:
                         self.statusChanged.emit(
-                            'RTSP stream lost · reconnecting'
+                            rtsp_status(
+                                self._active_rtsp_transport or self.rtsp_transport,
+                                'stream lost',
+                            )
                             if is_rtsp
                             else 'Camera signal lost · retrying'
                         )
@@ -1087,9 +1082,7 @@ class CaptureWorker(QThread):
 
                 if signal_lost:
                     self.statusChanged.emit(
-                        'RTSP stream restored via {}'.format(
-                            self._active_rtsp_transport.upper()
-                        )
+                        rtsp_status(self._active_rtsp_transport, 'restored')
                         if is_rtsp and self._active_rtsp_transport
                         else 'RTSP stream restored'
                         if is_rtsp
@@ -1713,7 +1706,6 @@ class MainWindow(QMainWindow):
         )
         self.settings_store = QSettings('CVVideoChangeDetection', 'Frameguard')
         self.settings_values = self._load_settings()
-        self.rtsp_transport_cache = {}
         self.worker = None
         self.worker_source_type = None
         self.last_frame_sequence = 0
@@ -2486,7 +2478,9 @@ class MainWindow(QMainWindow):
         rtsp_transport_row_layout.setContentsMargins(0, 0, 0, 0)
         rtsp_transport_label = QLabel('RTSP transport')
         rtsp_transport_label.setToolTip(
-            'TCP is more reliable on unstable networks; UDP has lower latency but may drop frames.'
+            'TCP is more reliable on unstable networks; UDP has lower latency but '
+            'may drop frames. The selected transport is used strictly; the app '
+            'never switches automatically.'
         )
         self.rtsp_transport = QComboBox()
         self.rtsp_transport.addItem('TCP', 'tcp')
@@ -2505,6 +2499,36 @@ class MainWindow(QMainWindow):
             rtsp_transport_row_widget,
             rtsp_transport_label,
             lambda field=self.rtsp_transport: field.currentText(),
+        )
+        self._add_section(rtsp_controls_layout, 'Джерело та захоплення')
+        timeout_row_widget = QWidget()
+        timeout_row_layout = QHBoxLayout(timeout_row_widget)
+        timeout_row_layout.setContentsMargins(0, 0, 0, 0)
+        timeout_label = QLabel('RTSP open timeout (s) · NEW')
+        self.rtsp_open_timeout = NoWheelDoubleSpinBox()
+        self.rtsp_open_timeout.setRange(1.0, 30.0)
+        self.rtsp_open_timeout.setSingleStep(0.5)
+        self.rtsp_open_timeout.setKeyboardTracking(False)
+        self.rtsp_open_timeout.setValue(
+            self.settings_values['rtsp_open_timeout_s']
+        )
+        timeout_tooltip = (
+            'Timeout for one RTSP connection attempt. The selected transport is '
+            'never changed automatically.\nMinimum: 1\nMaximum: 30'
+        )
+        self.rtsp_open_timeout.setToolTip(timeout_tooltip)
+        timeout_label.setToolTip(timeout_tooltip)
+        self.rtsp_open_timeout.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_open_timeout_s', value)
+        )
+        timeout_row_layout.addWidget(timeout_label)
+        timeout_row_layout.addStretch(1)
+        timeout_row_layout.addWidget(self.rtsp_open_timeout)
+        rtsp_controls_layout.addWidget(timeout_row_widget)
+        self._register_copyable_row(
+            timeout_row_widget,
+            timeout_label,
+            lambda field=self.rtsp_open_timeout: field.value(),
         )
         self.connect_rtsp_button = QPushButton('Connect IP camera')
         self.connect_rtsp_button.setToolTip(
@@ -3706,6 +3730,9 @@ class MainWindow(QMainWindow):
         self.rtsp_transport.setCurrentIndex(
             self.rtsp_transport.findData(self.settings_values['rtsp_transport'])
         )
+        self.rtsp_open_timeout.setValue(
+            self.settings_values['rtsp_open_timeout_s']
+        )
         self.wind_stabilization.setChecked(self.settings_values['wind_stabilization'])
         self.morph_open_size.setValue(self.settings_values['morph_open_size'])
         self.morph_close_size.setValue(self.settings_values['morph_close_size'])
@@ -3741,6 +3768,7 @@ class MainWindow(QMainWindow):
             **self._mog2_numeric_fields(),
             **self._gsoc_fields(),
             'rtsp_transport': self.rtsp_transport,
+            'rtsp_open_timeout_s': self.rtsp_open_timeout,
             'corruption_laplacian_threshold': self.corruption_laplacian_threshold,
             'corruption_gradient_std_threshold': (
                 self.corruption_gradient_std_threshold
@@ -4003,7 +4031,6 @@ class MainWindow(QMainWindow):
             self.selected_algorithm,
             rtsp_transport,
             self.canvas.ignore_regions,
-            self.rtsp_transport_cache,
         )
         self.worker = worker
         worker.statusChanged.connect(
