@@ -1193,7 +1193,12 @@ class CaptureWorker(QThread):
                     overlay_boxes=overlay_boxes,
                 )
                 info = self._frame_info(
-                    result, frame_index, None, smoothed_fps, self.take_metrics()
+                    result,
+                    frame_index,
+                    None,
+                    smoothed_fps,
+                    self.take_metrics(),
+                    (processing_frame.shape[1], processing_frame.shape[0]),
                 )
                 self._publish_frame(display_frame, info)
                 if self._screenshot_capture is not None:
@@ -1318,7 +1323,7 @@ class CaptureWorker(QThread):
 
             # Process a reusable buffer and keep the source frame intact.
             processing_frame = self._processing_frame_for(
-                frame, FAST_PROCESSING_MAX_DIMENSION
+                frame, settings['processing_max_dimension']
             )
             processing_frame = self._stabilize_frame(
                 processing_frame, settings.get('wind_stabilization', False)
@@ -1395,6 +1400,7 @@ class CaptureWorker(QThread):
                     total_frames,
                     smoothed_fps,
                     self.take_metrics(),
+                    (processing_frame.shape[1], processing_frame.shape[0]),
                 ),
             )
             for track_id in result.get('new_tracks', []):
@@ -1419,7 +1425,9 @@ class CaptureWorker(QThread):
             raise ValueError('The source returned a frame with an invalid format.')
 
     @staticmethod
-    def _frame_info(result, frame_index, total_frames, fps, metrics=None):
+    def _frame_info(
+        result, frame_index, total_frames, fps, metrics=None, processing_size=None
+    ):
         if result['calibrating']:
             state = 'WARMING UP {}/{}'.format(
                 result['calibration_count'],
@@ -1441,6 +1449,8 @@ class CaptureWorker(QThread):
         }
         if metrics is not None:
             info['metrics'] = dict(metrics)
+        if processing_size is not None:
+            info['processing_size'] = tuple(int(value) for value in processing_size)
         return info
 
 
@@ -2142,6 +2152,18 @@ class MainWindow(QMainWindow):
         self.status_chip = QLabel('READY')
         self.status_chip.setObjectName('statusChip')
         header.addWidget(self.status_chip)
+        self.processing_size_label = self._metric_value(
+            'Processing: --',
+            'processingSizeLabel',
+            'Active processing resolution after the start-form size limit.',
+            (
+                'Processing: --',
+                'Processing: 320x180',
+                'Processing: 640x360',
+                'Processing: 1920x1080',
+            ),
+        )
+        header.addWidget(self.processing_size_label)
 
         self._metric_caption_labels = []
         metrics = QGridLayout()
@@ -3899,6 +3921,12 @@ class MainWindow(QMainWindow):
         else:
             self.status_chip.setText('PROCESSING')
         self._set_metric_text(self.fps_chip, '{:.1f} FPS'.format(info['fps']))
+        processing_size = info.get('processing_size')
+        if processing_size is not None:
+            self._set_metric_text(
+                self.processing_size_label,
+                'Processing: {}x{}'.format(processing_size[0], processing_size[1]),
+            )
         self.region_count.setText(
             '{} region{}'.format(info['nblobs'], '' if info['nblobs'] == 1 else 's')
         )

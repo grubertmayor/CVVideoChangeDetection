@@ -62,6 +62,15 @@ class FakeCapture:
     def release(self):
         self.released = True
 
+    def get(self, property_id):
+        if property_id == cv2.CAP_PROP_FPS:
+            return 10.0
+        if property_id == cv2.CAP_PROP_FRAME_WIDTH:
+            return 64
+        if property_id == cv2.CAP_PROP_FRAME_HEIGHT:
+            return 48
+        return 0.0
+
 
 class BurstCapture:
     """Sequential fake whose frames are consumed by grab() then retrieve()."""
@@ -349,6 +358,80 @@ class UiWorkflowTests(unittest.TestCase):
             self.window.settings_values['processing_max_dimension'],
             640,
         )
+
+    def test_processing_dimension_has_no_generated_sidebar_control(self):
+        self.assertNotIn('processing_max_dimension', self.window._param_controls)
+        self.assertFalse(self.window.processing_mode_combo.isHidden())
+
+    def test_live_worker_uses_start_form_processing_dimension(self):
+        self.choose_source('camera')
+        self.window.processing_mode_combo.setCurrentIndex(
+            self.window.processing_mode_combo.findData(640)
+        )
+        original = CaptureWorker._prepare_processing_frame
+        capture = FakeCapture(delay=0.001)
+
+        with patch.object(
+            CaptureWorker, '_prepare_processing_frame', side_effect=original
+        ) as prepare, patch('app.cv2.VideoCapture', return_value=capture):
+            self.window._start_camera(0)
+            self.wait_for_worker(
+                self.window.worker, stop_when=lambda latest: True
+            )
+
+        self.assertTrue(
+            any(call.args and call.args[1] == 640 for call in prepare.call_args_list)
+        )
+
+    def test_video_worker_uses_start_form_processing_dimension(self):
+        self.choose_source('video')
+        self.window.processing_mode_combo.setCurrentIndex(
+            self.window.processing_mode_combo.findData(0)
+        )
+        original = CaptureWorker._prepare_processing_frame
+        capture = FakeCapture(delay=0.001)
+        writer = Mock()
+        writer.isOpened.return_value = True
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source = Path(temporary_directory) / 'processing.avi'
+            source.write_bytes(b'video placeholder')
+            with patch.object(
+                CaptureWorker, '_prepare_processing_frame', side_effect=original
+            ) as prepare, patch(
+                'app.cv2.VideoCapture', return_value=capture
+            ), patch('app.cv2.VideoWriter', return_value=writer):
+                self.window._start_video(str(source))
+                self.wait_for_worker(
+                    self.window.worker, stop_when=lambda latest: True
+                )
+
+        self.assertTrue(
+            any(call.args and call.args[1] == 0 for call in prepare.call_args_list)
+        )
+        self.assertFalse(
+            any(call.args and call.args[1] == 320 for call in prepare.call_args_list)
+        )
+
+    def test_processing_size_label_is_read_only_and_shows_active_size(self):
+        label = self.window.processing_size_label
+        self.assertIsInstance(label, QLabel)
+        self.assertFalse(
+            label.textInteractionFlags()
+            & Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.window._apply_frame_info(
+            {
+                'state': 'LIVE PREVIEW',
+                'fps': 10.0,
+                'nblobs': 0,
+                'total_frames': None,
+                'frame_index': 1,
+                'artifact_suspicious': False,
+                'active_ids': [],
+                'processing_size': (640, 360),
+            }
+        )
+        self.assertEqual(label.text(), 'Processing: 640x360')
 
     def test_all_form_labels_allow_mouse_selection(self):
         labels = [
