@@ -16,6 +16,7 @@ from tools.eval_events import (
     Label,
     evaluate_clip,
     format_alert_timeline,
+    format_false_alarm_debug,
     format_summary,
     load_labels,
     main,
@@ -334,6 +335,112 @@ class EvalEventsTests(WatchdogTestCase):
         self.assertIn('MOG2 + simple', output.getvalue())
         self.assertIn('a.mp4', output.getvalue())
         self.assertIn('Per-stage timing', output.getvalue())
+
+    def test_time_to_alert_uses_first_visible_frame_and_motion_start(self):
+        frames = [np.zeros((8, 8, 3), dtype=np.uint8) for _ in range(80)]
+        result = evaluate_clip(
+            FakeProcessor(alert_frames=(75,)),
+            frames,
+            Label('still_first.mp4', first_frame=1, motion_start_frame=61),
+            fps=10,
+            artifact_filter=False,
+        )
+
+        self.assertEqual(result.time_to_alert_frames, 75)
+        self.assertEqual(result.time_to_alert_ms, 7500.0)
+        self.assertEqual(result.time_from_motion_start_frames, 15)
+        self.assertEqual(result.time_from_motion_start_ms, 1500.0)
+
+    def test_summary_counts_events_detections_duplicates_and_negative_minutes(self):
+        results = [
+            ClipResult(
+                name='event.mp4', first_frame=1, motion_start_frame=61,
+                fps=10, frame_count=100, alerts=[(70, 1), (72, 2)],
+            ),
+            ClipResult(
+                name='negative.mp4', first_frame=1, fps=10,
+                frame_count=6000, alerts=[(50, 3)], negative=True,
+            ),
+        ]
+
+        summary = summarize_combination('mog2', 'simple', results)
+
+        self.assertEqual(summary.events, 1)
+        self.assertEqual(summary.detections, 1)
+        self.assertEqual(summary.misses, 0)
+        self.assertEqual(summary.duplicates, 1)
+        self.assertEqual(summary.negative_minutes, 10.0)
+        self.assertEqual(summary.false_alarms, 1)
+        self.assertTrue(summary.false_alarm_rate_meaningful)
+
+        text = format_summary(summary)
+        self.assertIn('events', text)
+        self.assertIn('detections', text)
+        self.assertIn('duplicates', text)
+        self.assertIn('negative min', text)
+        self.assertIn('false alarms/h', text)
+        self.assertNotIn('not statistically meaningful', text)
+
+    def test_summary_suppresses_false_alarm_rate_for_short_negative_data(self):
+        results = [
+            ClipResult(
+                name='negative.mp4', first_frame=1, fps=10,
+                frame_count=600, alerts=[(50, 3)], negative=True,
+            ),
+        ]
+
+        summary = summarize_combination('subsense', 'simple', results)
+        text = format_summary(summary)
+
+        self.assertFalse(summary.false_alarm_rate_meaningful)
+        self.assertEqual(summary.false_alarms, 1)
+        self.assertIn('false alarms=1', text)
+        self.assertIn('not statistically meaningful', text)
+
+    def test_duplicate_alert_details_exclude_the_first_real_alert(self):
+        details = [
+            {'frame': 8, 'id': 1, 'raw_id': 1, 'alerted': True, 'metrics': {}},
+            {'frame': 9, 'id': 2, 'raw_id': 5, 'alerted': True, 'metrics': {}},
+            {'frame': 10, 'id': 3, 'raw_id': 6, 'alerted': False, 'metrics': {}},
+        ]
+        result = ClipResult(
+            name='event.mp4', first_frame=1, fps=10, frame_count=20,
+            alerts=[(8, 1), (9, 2)], alert_details=details,
+        )
+
+        self.assertEqual(result.duplicate_alerts, 1)
+        self.assertEqual(
+            [detail['frame'] for detail in result.duplicate_alert_details],
+            [9],
+        )
+
+    def test_format_false_alarm_debug_reports_confirmation_metrics(self):
+        detail = {
+            'frame': 50,
+            'id': 3,
+            'raw_id': 7,
+            'box': (10, 20, 30, 40),
+            'metrics': {
+                't_stat': 12.345,
+                'net_body': 0.312,
+                'straightness': 0.951,
+                'conditions': {
+                    't_stat': True,
+                    'net_body': True,
+                    'straightness': True,
+                },
+                'reason': 'statistical',
+            },
+        }
+
+        text = format_false_alarm_debug(detail)
+
+        self.assertIn('false alarm frame 50', text)
+        self.assertIn('track 3 (raw 7)', text)
+        self.assertIn('t_stat=12.35', text)
+        self.assertIn('net/body=0.312', text)
+        self.assertIn('straightness=0.951', text)
+        self.assertIn('passing=statistical', text)
 
 
 if __name__ == '__main__':

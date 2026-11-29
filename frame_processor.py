@@ -380,12 +380,27 @@ class StickyIdentityTracker:
         ordered = sorted(frames, key=lambda value: int(value))
         return {frame: frames[frame] for frame in ordered[-limit:]}
 
-    def _is_confirmed(self, frames, frame_index, continuation):
+    def _metrics(self, frames, frame_index):
         window = max(self.confirmer.stat_window_max, self.confirmer.min_hits)
         first = int(frame_index) - window + 1
         indices = list(range(first, int(frame_index) + 1))
         boxes = [frames.get(index) for index in indices]
-        return bool(self.confirmer.is_confirmed(boxes, indices))
+        return self.confirmer.metrics(boxes, indices)
+
+    @staticmethod
+    def _diagnostic_metrics(metrics):
+        return {
+            't_stat': float(metrics.get('t_stat', 0.0)),
+            'net_body': float(metrics.get('net_body', 0.0)),
+            'straightness': float(metrics.get('straightness', 0.0)),
+            'max_step': float(metrics.get('max_step', 0.0)),
+            'conditions': dict(metrics.get('conditions') or {}),
+            'reason': metrics.get('reason', 'insufficient_history'),
+            'points': int(metrics.get('points', 0)),
+        }
+
+    def _is_confirmed(self, frames, frame_index, continuation):
+        return bool(self._metrics(frames, frame_index)['confirmed'])
 
     def observe(
         self, raw_id, box, frames, frame_index, raw_confirmed, coasting=False
@@ -453,14 +468,18 @@ class StickyIdentityTracker:
                 identity['continued_raw_ids'].add(raw_id)
 
         already_confirmed = identity['ever_confirmed']
+        metrics = {}
         if already_confirmed:
             confirmed = True
         elif continuation:
-            confirmed = bool(self._is_confirmed(
-                identity['frames'], frame_index, True
-            ))
+            metrics = self._metrics(identity['frames'], frame_index)
+            confirmed = bool(metrics['confirmed'])
         else:
             confirmed = bool(raw_confirmed)
+            if confirmed:
+                # Raw confirmation already happened in the native tracker;
+                # recompute the shared statistics here only for diagnostics.
+                metrics = self._metrics(identity['frames'], frame_index)
         if confirmed:
             identity['confirmed'] = True
             identity['ever_confirmed'] = True
@@ -484,6 +503,7 @@ class StickyIdentityTracker:
             'new': first_confirmation,
             'coasting': bool(coasting or box is None),
             'reason': reason,
+            'metrics': self._diagnostic_metrics(metrics),
         }
         self._frame_decisions.append(decision)
         self.alert_details.append({
@@ -495,6 +515,7 @@ class StickyIdentityTracker:
             'confirmed': confirmed,
             'new': first_confirmation,
             'active_ids': [],
+            'metrics': decision['metrics'],
         })
         return decision
 

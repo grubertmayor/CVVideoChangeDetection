@@ -50,6 +50,7 @@ from frame_processor import (
     MOG2FrameProcessor,
     SubsenseFrameProcessor,
 )
+from params import PARAM_SPECS
 
 
 BASE_SETTINGS = {
@@ -69,7 +70,6 @@ BASE_SETTINGS = {
     'tracker_ioumin_threshold': 0.2,
     'tracker_confirm_n': 3,
     'tracker_confirm_m': 5,
-    'tracker_min_displacement_bodies': 0.4,
     'tracker_max_age': 15,
     'tracker_type': 'simple',
     'alert_cooldown_s': 0.1,
@@ -78,6 +78,22 @@ BASE_SETTINGS.update(DEFAULT_MOG2_SETTINGS)
 BASE_SETTINGS.update(DEFAULT_GSOC_SETTINGS)
 BASE_SETTINGS.update(DEFAULT_SUBSense_SETTINGS)
 BASE_SETTINGS.update(DEFAULT_OCSORT_SETTINGS)
+for _key in (
+    'tracker_min_displacement_bodies',
+    'tracker_t_stat_min',
+    'tracker_straightness_min',
+    'tracker_stat_window_min',
+    'tracker_stat_window_max',
+    'tracker_sigma_floor_px',
+    'tracker_min_size_growth',
+    'tracker_size_growth_cv',
+    'tracker_stillness_bodies',
+    'tracker_max_age',
+    'alert_dedup_iou',
+    'ocsort_center_gate_bodies',
+):
+    if _key in PARAM_SPECS:
+        BASE_SETTINGS[_key] = PARAM_SPECS[_key].default
 
 
 PROCESSOR_FACTORIES = {
@@ -112,10 +128,15 @@ class Label:
     clip: str
     first_frame: int
     fps: float = None
+    motion_start_frame: int = None
+    negative: bool = False
+    kind: str = ''
 
     def __post_init__(self):
         if self.first_frame < 1:
             raise ValueError('first_object_frame must be >= 1')
+        if self.motion_start_frame is not None and self.motion_start_frame < 1:
+            raise ValueError('motion_start_frame must be >= 1')
 
 
 @dataclass
@@ -127,6 +148,8 @@ class ClipResult:
     alerts: list = field(default_factory=list)
     timings: dict = field(default_factory=dict)
     alert_details: list = field(default_factory=list)
+    motion_start_frame: int = None
+    negative: bool = False
 
     @property
     def valid_alerts(self):
@@ -134,6 +157,8 @@ class ClipResult:
 
     @property
     def false_alarms(self):
+        if self.negative:
+            return len(self.alerts)
         return sum(1 for frame_number, _ in self.alerts if frame_number < self.first_frame)
 
     @property
@@ -153,7 +178,62 @@ class ClipResult:
 
     @property
     def missed(self):
-        return not self.valid_alerts
+        return not self.negative and not self.valid_alerts
+
+    @property
+    def duplicate_alerts(self):
+        if self.negative:
+            return 0
+        return max(0, len(self.valid_alerts) - 1)
+
+    @property
+    def false_alarm_details(self):
+        return [
+            detail for detail in self.alert_details
+            if detail.get('alerted', True)
+            and (
+                self.negative
+                or int(detail.get('frame', 0)) < self.first_frame
+            )
+        ]
+
+    @property
+    def duplicate_alert_details(self):
+        if self.negative:
+            return []
+        details = sorted(
+            (
+                detail for detail in self.alert_details
+                if detail.get('alerted', True)
+                and int(detail.get('frame', 0)) >= self.first_frame
+            ),
+            key=lambda detail: int(detail.get('frame', 0)),
+        )
+        return details[1:]
+
+    @property
+    def time_from_motion_start_frames(self):
+        first = self.first_alert_frame
+        if first is None or self.motion_start_frame is None:
+            return None
+        return first - int(self.motion_start_frame) + 1
+
+    @property
+    def time_from_motion_start_ms(self):
+        frames = self.time_from_motion_start_frames
+        return None if frames is None else frames * 1000.0 / max(self.fps, 1e-9)
+
+    @property
+    def negative_seconds(self):
+        return self.frame_count / max(self.fps, 1e-9) if self.negative else 0.0
+
+    @property
+    def negative_minutes(self):
+        return self.negative_seconds / 60.0
+
+    @property
+    def expected_events(self):
+        return 0 if self.negative else 1
 
     @property
     def false_alarms_per_hour(self):
@@ -173,10 +253,28 @@ class CombinationSummary:
     mean_tta_ms: float = None
     false_alarms_per_hour: float = 0.0
     stage_timings: dict = field(default_factory=dict)
+    events: int = 0
+    detections: int = 0
+    duplicates: int = 0
+    negative_minutes: float = 0.0
+    false_alarm_rate_meaningful: bool = False
+
+    @property
+    def misses(self):
+        """Alias used by the evaluation reports."""
+        return self.missed
 
 
 def _normalise_key(key):
     return str(key).strip().lower().replace(' ', '_')
+
+
+def _as_bool(value):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ('1', 'true', 'yes', 'y', 'on')
 
 
 def _entry_from_mapping(data, zero_based=False):
@@ -197,7 +295,21 @@ def _entry_from_mapping(data, zero_based=False):
     if not clip:
         raise ValueError('label entry is missing clip')
     fps = data.get('fps')
-    return Label(clip, first_frame, None if fps is None else float(fps))
+    motion_start = data.get('motion_start_frame', data.get('motion_start'))
+    if motion_start in ('', None):
+        motion_start = None
+    else:
+        motion_start = int(motion_start)
+        if zero_based:
+            motion_start += 1
+    return Label(
+        clip=clip,
+        first_frame=first_frame,
+        fps=None if fps is None else float(fps),
+        motion_start_frame=motion_start,
+        negative=_as_bool(data.get('negative', False)),
+        kind=str(data.get('kind', '') or ''),
+    )
 
 
 def load_labels(path, zero_based=False):
@@ -382,6 +494,8 @@ def evaluate_clip(
         alerts=alerts,
         timings=timings,
         alert_details=alert_details,
+        motion_start_frame=label.motion_start_frame,
+        negative=label.negative,
     )
 
 
@@ -427,7 +541,12 @@ def run_combination(clips_dir, labels, algorithm, tracker, settings, args):
 
 
 def summarize_combination(algorithm, tracker, results):
-    detected = sum(1 for result in results if not result.missed)
+    events = sum(result.expected_events for result in results)
+    detections = sum(
+        1 for result in results
+        if result.expected_events and not result.missed
+    )
+    duplicates = sum(result.duplicate_alerts for result in results)
     time_to_alert = [
         result.time_to_alert_frames
         for result in results
@@ -443,6 +562,14 @@ def summarize_combination(algorithm, tracker, results):
         result.frame_count / max(result.fps, 1e-9) / 3600.0
         for result in results
     )
+    negative_minutes = sum(result.negative_minutes for result in results)
+    negative_hours = negative_minutes / 60.0
+    if negative_hours > 0.0:
+        rate = false_alarms / negative_hours
+    else:
+        # Legacy behaviour for label files without negative clips: the rate is
+        # still printed, but format_summary marks it statistically meaningless.
+        rate = false_alarms / hours if hours > 0 else 0.0
     stage_timings = {}
     for result in results:
         for stage, values in result.timings.items():
@@ -451,8 +578,8 @@ def summarize_combination(algorithm, tracker, results):
         algorithm=algorithm,
         tracker=tracker,
         results=results,
-        detected=detected,
-        missed=len(results) - detected,
+        detected=detections,
+        missed=events - detections,
         false_alarms=false_alarms,
         mean_tta_frames=(
             sum(time_to_alert) / len(time_to_alert) if time_to_alert else None
@@ -460,12 +587,17 @@ def summarize_combination(algorithm, tracker, results):
         mean_tta_ms=(
             sum(time_to_alert_ms) / len(time_to_alert_ms) if time_to_alert_ms else None
         ),
-        false_alarms_per_hour=false_alarms / hours if hours > 0 else 0.0,
+        false_alarms_per_hour=rate,
         stage_timings={
             stage: sum(values) / len(values)
             for stage, values in stage_timings.items()
             if values
         },
+        events=events,
+        detections=detections,
+        duplicates=duplicates,
+        negative_minutes=negative_minutes,
+        false_alarm_rate_meaningful=negative_minutes >= 10.0,
     )
 
 
@@ -506,28 +638,61 @@ def format_alert_timeline(result):
     return '\n'.join(lines)
 
 
+def format_false_alarm_debug(detail, kind='false alarm'):
+    """Report the confirmation evidence behind one false alarm or duplicate."""
+    metrics = dict(detail.get('metrics') or {})
+    return (
+        '{kind} frame {frame}: track {id} (raw {raw}) box={box} '
+        't_stat={t_stat:.2f} net/body={net_body:.3f} '
+        'straightness={straightness:.3f} passing={reason} conditions={conditions}'.format(
+            kind=kind,
+            frame=int(detail.get('frame', 0)),
+            id=int(detail.get('id', 0)),
+            raw=detail.get('raw_id'),
+            box=detail.get('box'),
+            t_stat=float(metrics.get('t_stat', 0.0)),
+            net_body=float(metrics.get('net_body', 0.0)),
+            straightness=float(metrics.get('straightness', 0.0)),
+            reason=metrics.get('reason', 'unknown'),
+            conditions=metrics.get('conditions', {}),
+        )
+    )
+
+
 def format_summary(summary):
     title = '{} + {}'.format(
         ALGORITHM_LABELS.get(summary.algorithm, summary.algorithm),
         summary.tracker,
     )
     header = (
-        'clip', 'frames', 'fps', 'first obj', 'first alert',
-        'TTA frames', 'TTA ms', 'false alarms', 'false alarms/h', 'missed',
+        'clip', 'frames', 'fps', 'first obj', 'motion start', 'first alert',
+        'TTA frames', 'TTA ms', 'motion TTA', 'events', 'detections',
+        'duplicates', 'negative min', 'false alarms', 'false alarms/h',
+        'missed',
     )
     rows = []
     for result in summary.results:
+        detected = bool(result.expected_events and not result.missed)
         rows.append((
             result.name,
             str(result.frame_count),
             '{:.1f}'.format(result.fps),
             str(result.first_frame),
+            _format_number(result.motion_start_frame, 0),
             str(result.first_alert_frame or '—'),
             _format_number(result.time_to_alert_frames, 0),
             _format_number(result.time_to_alert_ms, 1),
+            _format_number(result.time_from_motion_start_frames, 0),
+            str(result.expected_events),
+            '1' if detected else '0',
+            str(result.duplicate_alerts),
+            '{:.1f}'.format(result.negative_minutes),
             str(result.false_alarms),
-            _format_number(result.false_alarms_per_hour, 1),
-            'yes' if result.missed else 'no',
+            (
+                _format_number(result.false_alarms_per_hour, 1)
+                if summary.false_alarm_rate_meaningful else 'n/a'
+            ),
+            '—' if result.negative else ('yes' if result.missed else 'no'),
         ))
     rows.append((
         'ALL',
@@ -535,10 +700,19 @@ def format_summary(summary):
         '—',
         '—',
         '—',
+        '—',
         _format_number(summary.mean_tta_frames, 1),
         _format_number(summary.mean_tta_ms, 1),
+        '—',
+        str(summary.events),
+        str(summary.detections),
+        str(summary.duplicates),
+        '{:.1f}'.format(summary.negative_minutes),
         str(summary.false_alarms),
-        _format_number(summary.false_alarms_per_hour, 1),
+        (
+            _format_number(summary.false_alarms_per_hour, 1)
+            if summary.false_alarm_rate_meaningful else 'n/a'
+        ),
         str(summary.missed),
     ))
 
@@ -551,6 +725,15 @@ def format_summary(summary):
     lines.append('  '.join('-' * width for width in widths))
     for row in rows:
         lines.append('  '.join(value.ljust(widths[index]) for index, value in enumerate(row)))
+
+    if not summary.false_alarm_rate_meaningful:
+        lines.append(
+            'False-alarm rate not statistically meaningful: negative video '
+            '{:.2f} min < 10 min; raw false alarms={} '
+            '(not statistically meaningful).'.format(
+                summary.negative_minutes, summary.false_alarms,
+            )
+        )
 
     stages = [
         (stage, summary.stage_timings[stage])
@@ -635,6 +818,11 @@ def main(argv=None):
         if algorithm == 'mog2' and tracker == 'ocsort':
             for result in results:
                 print(format_alert_timeline(result))
+        for result in results:
+            for detail in result.false_alarm_details:
+                print(format_false_alarm_debug(detail, 'false alarm'))
+            for detail in result.duplicate_alert_details:
+                print(format_false_alarm_debug(detail, 'duplicate alert'))
     return 0
 
 

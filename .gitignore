@@ -213,6 +213,9 @@ cython_debug/
 # Project specific - screenshots (large binary files)
 screenshots/
 
+# Generated evaluation clips (large binary files)
+eval_clips/
+
 # Python cache
 *.pyc
 *.pyo
