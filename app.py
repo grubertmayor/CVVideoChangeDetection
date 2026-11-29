@@ -2069,6 +2069,7 @@ class MainWindow(QMainWindow):
         is_gsoc = self.selected_algorithm == 'gsoc'
         is_subsense = self.selected_algorithm == 'subsense'
         is_ocsort = self.settings_values.get('tracker_type', 'simple') == 'ocsort'
+        is_simple = not is_ocsort
         self.mog2_card.setVisible(is_mog2)
         self.gsoc_card.setVisible(is_gsoc)
 
@@ -2081,6 +2082,8 @@ class MainWindow(QMainWindow):
                     visible = is_gsoc
                 elif subsection == 'SuBSENSE':
                     visible = is_subsense
+                elif subsection == 'Simple':
+                    visible = is_simple
                 elif subsection == 'OC-SORT':
                     visible = is_ocsort
                 else:
@@ -2941,7 +2944,9 @@ class MainWindow(QMainWindow):
                     wrapper_layout.addWidget(title)
                     layout.addWidget(wrapper)
                     subsection_containers[subsection_key] = wrapper_layout
-                    if spec.algorithm in ('mog2', 'gsoc', 'subsense', 'ocsort'):
+                    if spec.algorithm in (
+                        'mog2', 'gsoc', 'subsense', 'simple', 'ocsort'
+                    ):
                         self._param_algorithm_sections.setdefault(
                             spec.section, {}
                         )[spec.subsection] = wrapper

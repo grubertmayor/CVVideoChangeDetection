@@ -11,6 +11,10 @@ from typing import Any, Tuple
 
 SHOW_NEW_BADGE = True
 
+TRACKER_COMMON = 'COMMON'
+TRACKER_SIMPLE = 'SIMPLE'
+TRACKER_OCSORT = 'OCSORT'
+
 PIPELINE_ORDER = (
     'Джерело та захоплення',
     'Перевірка битих кадрів',
@@ -66,6 +70,8 @@ class ParamSpec:
     guessed: bool = False
     note: str = ''
     ui: bool = True
+    tracker_class: str = ''
+    tracker_reason: str = ''
 
     @property
     def range_text(self):
@@ -130,6 +136,8 @@ def _spec(
     guessed=False,
     note='',
     ui=True,
+    tracker_class='',
+    tracker_reason='',
 ):
     return ParamSpec(
         key=key,
@@ -154,6 +162,8 @@ def _spec(
         guessed=guessed,
         note=note,
         ui=ui,
+        tracker_class=tracker_class,
+        tracker_reason=tracker_reason,
     )
 
 
@@ -596,6 +606,8 @@ _SPECS = (
         'Простий трекер швидший, але гірше утримує об’єкти при перетині.',
         PIPELINE_ORDER[10], impact='both', apply_mode='restarts_model',
         options=('simple', 'ocsort'),
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Selector applies to both tracker implementations.',
     ),
     _spec(
         'tracker_iou_threshold', 'Трекер: IoU', 'float', 0.3, 0.0, 1.0, 0.05, '',
@@ -603,6 +615,9 @@ _SPECS = (
         'Вищий поріг: менше помилкових злиттів, більше втрачених треків.',
         'Нижчий поріг: краще утримує треки, але може переплутати їх.',
         PIPELINE_ORDER[10], impact='accuracy',
+        subsection='Simple', algorithm='simple',
+        tracker_class=TRACKER_SIMPLE,
+        tracker_reason='IoU association threshold of the simple tracker.',
     ),
     _spec(
         'tracker_ioumin_threshold', 'Трекер: мінімальний IoU', 'float', 0.2, 0.0, 1.0, 0.05, '',
@@ -610,6 +625,9 @@ _SPECS = (
         'Вищий поріг: менше хибних підтверджень, більше пропусків.',
         'Нижчий поріг: швидше підтвердження, більше хибних треків.',
         PIPELINE_ORDER[10], impact='accuracy', guessed=True,
+        subsection='Simple', algorithm='simple',
+        tracker_class=TRACKER_SIMPLE,
+        tracker_reason='Confirmation threshold of the simple tracker.',
     ),
     _spec(
         'tracker_confirm_n', 'Трекер: підтвердження N', 'int', 3, 1, 100, 1, 'кадрів',
@@ -617,6 +635,9 @@ _SPECS = (
         'Більше кадрів: менше хибних треків, пізніша тривога.',
         'Менше кадрів: швидша тривога, більше хибних треків.',
         PIPELINE_ORDER[10], impact='accuracy', guessed=True,
+        subsection='Simple', algorithm='simple',
+        tracker_class=TRACKER_SIMPLE,
+        tracker_reason='Track birth window of the simple tracker.',
     ),
     _spec(
         'tracker_confirm_m', 'Трекер: підтвердження M', 'int', 5, 1, 100, 1, 'кадрів',
@@ -624,6 +645,9 @@ _SPECS = (
         'Більше кадрів: стабільніше підтвердження, повільніша реакція.',
         'Менше кадрів: швидша реакція, менш стабільні треки.',
         PIPELINE_ORDER[10], impact='accuracy', guessed=True,
+        subsection='Simple', algorithm='simple',
+        tracker_class=TRACKER_SIMPLE,
+        tracker_reason='Confirmation window of the simple tracker.',
     ),
     _spec(
         'tracker_displacement_pct', 'Трекер: максимальний зсув', 'float', 10.0, 0.0, 100.0, 1.0, '%',
@@ -631,6 +655,9 @@ _SPECS = (
         'Більший зсув: краще для швидких об’єктів, більше переплутувань.',
         'Менший зсув: менше переплутувань, втрата швидких об’єктів.',
         PIPELINE_ORDER[10], impact='accuracy', guessed=True,
+        subsection='Simple', algorithm='simple',
+        tracker_class=TRACKER_SIMPLE,
+        tracker_reason='Motion gate of the simple tracker.',
     ),
     _spec(
         'tracker_max_age', 'Трекер: час життя', 'int', 15, 1, 100, 1, 'кадрів',
@@ -638,6 +665,8 @@ _SPECS = (
         'Більше кадрів: краще переживає короткі втрати, довше тримає хибні треки.',
         'Менше кадрів: швидше зникають хибні треки, можна втратити об’єкт.',
         PIPELINE_ORDER[10], impact='accuracy', new=True, guessed=True,
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Track lifetime is read by both tracker implementations.',
     ),
     _spec(
         'ocsort_det_thresh', 'OC-SORT: поріг детекції', 'float', 0.8, 0.0, 1.0, 0.05, '',
@@ -646,6 +675,8 @@ _SPECS = (
         'Нижчий поріг: чутливіший трекер, більше хибних треків.',
         PIPELINE_ORDER[10], group='Advanced', impact='accuracy',
         subsection='OC-SORT', algorithm='ocsort',
+        tracker_class=TRACKER_OCSORT,
+        tracker_reason='Parameter belongs to the OC-SORT implementation.',
     ),
     _spec(
         'ocsort_min_hits', 'OC-SORT: мінімум хітів', 'int', 3, 1, 10, 1, 'хітів',
@@ -654,6 +685,8 @@ _SPECS = (
         'Менше хитів: швидша тривога, більше хибних треків.',
         PIPELINE_ORDER[10], group='Advanced', impact='accuracy',
         subsection='OC-SORT', algorithm='ocsort',
+        tracker_class=TRACKER_OCSORT,
+        tracker_reason='Parameter belongs to the OC-SORT implementation.',
     ),
     _spec(
         'ocsort_iou_threshold', 'OC-SORT: IoU', 'float', 0.3, 0.0, 1.0, 0.05, '',
@@ -662,6 +695,8 @@ _SPECS = (
         'Нижчий поріг: краще утримує треки, але може переплутати їх.',
         PIPELINE_ORDER[10], group='Advanced', impact='accuracy',
         subsection='OC-SORT', algorithm='ocsort',
+        tracker_class=TRACKER_OCSORT,
+        tracker_reason='Parameter belongs to the OC-SORT implementation.',
     ),
     _spec(
         'ocsort_delta_t', 'OC-SORT: delta t', 'int', 3, 1, 10, 1, 'кадрів',
@@ -670,6 +705,8 @@ _SPECS = (
         'Менший інтервал: швидша реакція, більше шуму в швидкості.',
         PIPELINE_ORDER[10], group='Advanced', impact='accuracy', guessed=True,
         subsection='OC-SORT', algorithm='ocsort',
+        tracker_class=TRACKER_OCSORT,
+        tracker_reason='Parameter belongs to the OC-SORT implementation.',
     ),
     _spec(
         'ocsort_asso_func', 'OC-SORT: функція асоціації', 'choice', 'iou', 0, 4, 1, '',
@@ -678,6 +715,8 @@ _SPECS = (
         'IoU найшвидший, але гірше поводиться при перекриттях.',
         PIPELINE_ORDER[10], group='Advanced', impact='both',
         subsection='OC-SORT', algorithm='ocsort',
+        tracker_class=TRACKER_OCSORT,
+        tracker_reason='Parameter belongs to the OC-SORT implementation.',
         options=('iou', 'giou', 'ciou', 'diou', 'ct_dist'),
     ),
     _spec(
@@ -687,6 +726,8 @@ _SPECS = (
         'Менша інерція: краще слідує поворотам, більше переплутувань.',
         PIPELINE_ORDER[10], group='Advanced', impact='accuracy', guessed=True,
         subsection='OC-SORT', algorithm='ocsort',
+        tracker_class=TRACKER_OCSORT,
+        tracker_reason='Parameter belongs to the OC-SORT implementation.',
     ),
     _spec(
         'ocsort_use_byte', 'OC-SORT: BYTE', 'bool', False, 0, 1, 1, '',
@@ -695,6 +736,8 @@ _SPECS = (
         'Швидше й менше хибних треків, але легше втратити об’єкт.',
         PIPELINE_ORDER[10], group='Advanced', impact='both',
         subsection='OC-SORT', algorithm='ocsort',
+        tracker_class=TRACKER_OCSORT,
+        tracker_reason='Parameter belongs to the OC-SORT implementation.',
     ),
     # 12. Тривога та вивід
     _spec(
@@ -707,6 +750,35 @@ _SPECS = (
 )
 
 PARAM_SPECS = OrderedDict((spec.key, spec) for spec in _SPECS)
+
+
+def tracker_classification():
+    """Return ``(key, class, reason)`` rows for every classified tracker key."""
+    return [
+        (key, spec.tracker_class, spec.tracker_reason)
+        for key, spec in PARAM_SPECS.items()
+        if spec.tracker_class
+    ]
+
+
+def visible_tracker_keys(tracker_type):
+    """Keys shown for ``tracker_type``: common plus that tracker's own keys."""
+    selected = TRACKER_OCSORT if tracker_type == 'ocsort' else TRACKER_SIMPLE
+    return frozenset(
+        key
+        for key, spec in PARAM_SPECS.items()
+        if spec.tracker_class in (TRACKER_COMMON, selected)
+    )
+
+
+def print_tracker_classification():
+    """Print the tracker applicability table and return its rows."""
+    rows = tracker_classification()
+    print('key | class | reason')
+    for key, tracker_class, reason in rows:
+        print('{} | {} | {}'.format(key, tracker_class, reason))
+    return rows
+
 
 # Internal values are kept for backward compatibility but are implementation
 # details, not user controls.

@@ -153,6 +153,7 @@ HIDDEN_BY_DESIGN = {
     'paramSubsection:MOG2': 'Only the selected algorithm subsection is shown.',
     'paramSubsection:GSOC': 'Only the selected algorithm subsection is shown.',
     'paramSubsection:SuBSENSE': 'Only the selected algorithm subsection is shown.',
+    'paramSubsection:Simple': 'F: only the selected tracker subsection is shown.',
     'paramSubsection:OC-SORT': 'F: only the selected tracker subsection is shown.',
     'mutedLabel': 'Placeholder labels are hidden once their state is set.',
 }
