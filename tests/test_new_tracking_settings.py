@@ -12,112 +12,147 @@ from frame_processor import (
 import params
 
 
-NEW_SETTINGS = {
+CURRENT_NEW_SETTINGS = {
     'tracker_center_gate': 2.5,
     'alert_dedup_iou': 0.3,
-    'tracker_motion_window': 6,
-    'tracker_min_displacement_bodies': 0.4,
-    'tracker_path_efficiency': 0.6,
-    'tracker_direction_consistency': 0.3,
+    'tracker_min_displacement_bodies': 0.25,
+    'tracker_t_stat_min': 5.0,
+    'tracker_straightness_min': 0.7,
+    'tracker_stat_window_min': 4,
+    'tracker_stat_window_max': 24,
+    'tracker_sigma_floor_px': 0.4,
     'tracker_min_size_growth': 1.5,
     'tracker_size_growth_cv': 0.8,
     'tracker_stillness_bodies': 0.2,
-    'tracker_gating_factor': 2.0,
+    'tracker_max_age': 15,
 }
+NEUTRALIZED_KEYS = (
+    'tracker_motion_window',
+    'tracker_path_efficiency',
+    'tracker_direction_consistency',
+    'tracker_gating_factor',
+    'tracker_displacement_pct',
+    'tracker_net_displacement_pct',
+    'tracker_size_change_weight',
+)
+COMMON_KEYS = frozenset(
+    key for key in CURRENT_NEW_SETTINGS
+    if key.startswith('tracker_') and key != 'tracker_center_gate'
+)
+SIMPLE_KEYS = frozenset({
+    'tracker_iou_threshold',
+    'tracker_ioumin_threshold',
+    'tracker_confirm_n',
+    'tracker_confirm_m',
+    'tracker_center_gate',
+})
+OCSORT_KEYS = frozenset({
+    'ocsort_det_thresh',
+    'ocsort_min_hits',
+    'ocsort_iou_threshold',
+    'ocsort_delta_t',
+    'ocsort_asso_func',
+    'ocsort_inertia',
+    'ocsort_use_byte',
+})
+
 
 class NewTrackingSettingsTests(WatchdogTestCase):
-    def test_all_new_settings_are_registered_with_current_defaults(self):
-        for key, default in NEW_SETTINGS.items():
+    def test_all_current_settings_are_registered_with_expected_defaults(self):
+        for key, default in CURRENT_NEW_SETTINGS.items():
             with self.subTest(key=key):
                 spec = params.PARAM_SPECS[key]
+                self.assertTrue(spec.ui)
                 self.assertTrue(spec.new)
+                self.assertTrue(spec.what)
                 self.assertEqual(spec.default, default)
                 self.assertEqual(DEFAULT_SETTINGS[key], default)
-                self.assertTrue(spec.what)
 
     def test_tracking_keys_are_classified_and_visible(self):
+        classification = dict(
+            (key, tracker_class)
+            for key, tracker_class, _ in params.tracker_classification()
+        )
         for tracker_type in ('simple', 'ocsort'):
             visible = params.visible_tracker_keys(tracker_type)
-            for key in NEW_SETTINGS:
-                if not key.startswith('tracker_'):
-                    continue
-                with self.subTest(tracker=tracker_type, key=key):
-                    classification = dict(
-                        (item, tracker_class)
-                        for item, tracker_class, _ in params.tracker_classification()
-                    )
-                    if key == 'tracker_center_gate':
-                        self.assertEqual(classification[key], params.TRACKER_SIMPLE)
-                        if tracker_type == 'simple':
-                            self.assertIn(key, visible)
-                        else:
-                            self.assertNotIn(key, visible)
-                        continue
+            with self.subTest(tracker=tracker_type):
+                for key in COMMON_KEYS:
                     self.assertEqual(classification[key], params.TRACKER_COMMON)
                     self.assertIn(key, visible)
-    def test_simple_tracker_reads_new_settings(self):
-        settings = dict(DEFAULT_SETTINGS)
-        settings.update(
-            tracker_center_gate=0.1,
-            tracker_motion_window=7,
-            tracker_min_displacement_bodies=0.2,
-            tracker_path_efficiency=0.4,
-            tracker_direction_consistency=0.5,
+                for key in SIMPLE_KEYS:
+                    if key == 'tracker_center_gate':
+                        self.assertEqual(classification[key], params.TRACKER_SIMPLE)
+                    if tracker_type == 'simple' or key in COMMON_KEYS:
+                        self.assertIn(key, visible)
+                    else:
+                        self.assertNotIn(key, visible)
+                for key in OCSORT_KEYS:
+                    self.assertEqual(classification[key], params.TRACKER_OCSORT)
+                    if tracker_type == 'ocsort':
+                        self.assertIn(key, visible)
+                    else:
+                        self.assertNotIn(key, visible)
+                for key in NEUTRALIZED_KEYS:
+                    self.assertNotIn(key, visible)
+
+    def test_both_trackers_read_the_shared_statistical_settings(self):
+        overrides = dict(
+            tracker_min_displacement_bodies=0.3,
+            tracker_t_stat_min=7.0,
+            tracker_straightness_min=0.85,
+            tracker_stat_window_min=5,
+            tracker_stat_window_max=30,
+            tracker_sigma_floor_px=0.8,
             tracker_min_size_growth=1.2,
             tracker_size_growth_cv=0.5,
             tracker_stillness_bodies=0.3,
-            tracker_gating_factor=4.0,
         )
-        tracker = SimpleTracker()
-        tracker.update_settings(settings)
+        simple = SimpleTracker()
+        simple.update_settings(dict(DEFAULT_SETTINGS, **overrides))
+        ocsort = OCSortTracker(dict(DEFAULT_SETTINGS, tracker_type='ocsort', **overrides))
 
-        self.assertEqual(tracker.center_gate, 0.1)
-        confirmer = tracker.motion_confirmer
-        self.assertEqual(confirmer.window, 7)
-        self.assertEqual(confirmer.min_displacement_bodies, 0.2)
-        self.assertEqual(confirmer.path_efficiency, 0.4)
-        self.assertEqual(confirmer.direction_consistency, 0.5)
-        self.assertEqual(confirmer.min_size_growth, 1.2)
-        self.assertEqual(confirmer.size_growth_cv, 0.5)
-        self.assertEqual(confirmer.stillness_bodies, 0.3)
-        self.assertEqual(confirmer.gating_factor, 4.0)
+        for confirmer in (simple.motion_confirmer, ocsort.motion_confirmer):
+            with self.subTest(confirmer=confirmer):
+                self.assertEqual(confirmer.min_displacement_bodies, 0.3)
+                self.assertEqual(confirmer.t_min, 7.0)
+                self.assertEqual(confirmer.straightness_min, 0.85)
+                self.assertEqual(confirmer.stat_window_min_base, 5)
+                self.assertEqual(confirmer.stat_window_max_base, 30)
+                self.assertEqual(confirmer.sigma_floor_px, 0.8)
+                self.assertEqual(confirmer.min_size_growth, 1.2)
+                self.assertEqual(confirmer.size_growth_cv, 0.5)
+                self.assertEqual(confirmer.stillness_bodies, 0.3)
 
-    def test_ocsort_tracker_reads_shared_motion_settings(self):
-        settings = dict(DEFAULT_SETTINGS, tracker_type='ocsort')
-        settings.update(
-            tracker_motion_window=7,
-            tracker_min_displacement_bodies=0.2,
-            tracker_path_efficiency=0.4,
-            tracker_direction_consistency=0.5,
-            tracker_min_size_growth=1.2,
-            tracker_size_growth_cv=0.5,
-            tracker_stillness_bodies=0.3,
-            tracker_gating_factor=4.0,
-        )
-        tracker = OCSortTracker(settings)
-        confirmer = tracker.motion_confirmer
-        self.assertEqual(confirmer.window, 7)
-        self.assertEqual(confirmer.min_displacement_bodies, 0.2)
-        self.assertEqual(confirmer.path_efficiency, 0.4)
-        self.assertEqual(confirmer.direction_consistency, 0.5)
-        self.assertEqual(confirmer.min_size_growth, 1.2)
-        self.assertEqual(confirmer.size_growth_cv, 0.5)
-        self.assertEqual(confirmer.stillness_bodies, 0.3)
-        self.assertEqual(confirmer.gating_factor, 4.0)
-
-    def test_legacy_percent_of_diagonal_keys_are_ignored(self):
+    def test_legacy_heuristic_keys_are_present_but_ignored(self):
         settings = dict(
             DEFAULT_SETTINGS,
+            tracker_motion_window=2,
+            tracker_path_efficiency=0.0,
+            tracker_direction_consistency=-1.0,
+            tracker_gating_factor=9.0,
             tracker_displacement_pct=0.0,
             tracker_net_displacement_pct=0.0,
+            tracker_size_change_weight=0.0,
         )
         tracker = SimpleTracker()
         tracker.update_settings(settings)
 
-        self.assertEqual(
-            tracker.motion_confirmer.min_displacement_bodies,
-            DEFAULT_SETTINGS['tracker_min_displacement_bodies'],
-        )
+        confirmer = tracker.motion_confirmer
+        self.assertEqual(confirmer.stat_window_min_base, DEFAULT_SETTINGS[
+            'tracker_stat_window_min'
+        ])
+        self.assertEqual(confirmer.stat_window_max_base, DEFAULT_SETTINGS[
+            'tracker_stat_window_max'
+        ])
+        self.assertEqual(confirmer.t_min, DEFAULT_SETTINGS['tracker_t_stat_min'])
+        self.assertEqual(confirmer.straightness_min, DEFAULT_SETTINGS[
+            'tracker_straightness_min'
+        ])
+        for key in NEUTRALIZED_KEYS:
+            with self.subTest(key=key):
+                spec = params.PARAM_SPECS[key]
+                self.assertFalse(spec.ui)
+                self.assertIn('не впливає', spec.tooltip.lower())
 
     def test_default_center_gate_keeps_existing_match_behavior(self):
         settings = dict(DEFAULT_SETTINGS)

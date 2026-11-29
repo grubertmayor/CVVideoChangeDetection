@@ -75,7 +75,11 @@ class FrameProcessorTests(WatchdogTestCase):
             min_area=10,
             tracker_confirm_n=1,
             tracker_confirm_m=1,
-            tracker_motion_window=2,
+            tracker_stat_window_min=2,
+            tracker_stat_window_max=2,
+            tracker_t_stat_min=0.0,
+            tracker_straightness_min=0.0,
+            tracker_sigma_floor_px=0.0,
             tracker_min_displacement_bodies=0.05,
         )
         processor = MOG2FrameProcessor(settings)
@@ -248,7 +252,11 @@ class FrameProcessorTests(WatchdogTestCase):
             warmup_frames=0,
             tracker_confirm_n=1,
             tracker_confirm_m=1,
-            tracker_motion_window=2,
+            tracker_stat_window_min=2,
+            tracker_stat_window_max=2,
+            tracker_t_stat_min=0.0,
+            tracker_straightness_min=0.0,
+            tracker_sigma_floor_px=0.0,
             tracker_min_displacement_bodies=0.05,
         )
         processor = GSOCFrameProcessor(settings)

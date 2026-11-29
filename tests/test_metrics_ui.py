@@ -7,6 +7,7 @@ from PySide6.QtGui import QFontDatabase, QFontMetrics
 from PySide6.QtWidgets import QApplication, QSizePolicy
 
 from app import MainWindow
+from motion_confirmer import minimum_confirmed_speed_bodies_per_second
 
 
 class MetricIndicatorLayoutTests(WatchdogTestCase):
@@ -177,6 +178,30 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
                 )
                 self.assertLessEqual(text_width, value.width(), value.text())
                 self.assertLessEqual(value.geometry().right(), self.window.width())
+
+
+    def test_minimum_confirmed_speed_is_a_read_only_diagnostic(self):
+        label = self.window.min_move_label
+        self.assertEqual(label.objectName(), 'motionMinSpeedLabel')
+        self.assertIn('read-only', label.toolTip().lower())
+
+        info = {
+            'state': 'LIVE PREVIEW',
+            'fps': 25.0,
+            'source_fps': 30.0,
+            'nblobs': 0,
+            'total_frames': 0,
+            'frame_index': 1,
+            'alert_confirmed': False,
+            'artifact_suspicious': False,
+            'active_ids': [],
+        }
+        self.window._apply_frame_info(info)
+        expected = minimum_confirmed_speed_bodies_per_second(
+            self.window.settings_values, fps=30.0
+        )
+        self.assertIn('{:.3f}'.format(expected), label.text())
+        self.assertIn('body/s', label.text())
 
 
 if __name__ == '__main__':

@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -76,6 +77,10 @@ from frame_processor import (
     MOG2FrameProcessor,
     OCSortTracker,
     SubsenseFrameProcessor,
+)
+from motion_confirmer import (
+    REFERENCE_FPS,
+    minimum_confirmed_speed_bodies_per_second,
 )
 from params import (
     INTERNAL_KEYS,
@@ -551,6 +556,8 @@ class CaptureWorker(QThread):
         self._commands = queue.Queue()
         self._stop_event = threading.Event()
         self._capture = None
+        self._capture_timestamps = deque(maxlen=30)
+        self._timestamp_fps = REFERENCE_FPS
         self._writer = None
         self._paused = False
 
@@ -649,6 +656,57 @@ class CaptureWorker(QThread):
     def _settings_snapshot(self):
         with self._settings_lock:
             return dict(self._settings)
+
+    @staticmethod
+    def _valid_source_fps(value):
+        try:
+            fps = float(value)
+        except (TypeError, ValueError):
+            return None
+        return fps if 1.0 <= fps <= 240.0 else None
+
+    def _record_capture_timestamp(self, captured_at):
+        """Estimate source FPS from capture times when metadata is missing."""
+        timestamp = float(captured_at)
+        if timestamp <= 0.0:
+            return
+        self._capture_timestamps.append(timestamp)
+        if len(self._capture_timestamps) < 8:
+            return
+        ordered = sorted(self._capture_timestamps)
+        intervals = [
+            later - earlier
+            for earlier, later in zip(ordered, ordered[1:])
+            if later > earlier
+        ]
+        if not intervals:
+            return
+        median = intervals[len(intervals) // 2]
+        estimated = self._valid_source_fps(1.0 / median)
+        if estimated is not None:
+            self._timestamp_fps = round(estimated, 3)
+
+    def _capture_property(self, property_id, default=None):
+        """Read an OpenCV capture property, tolerating lightweight test fakes."""
+        getter = getattr(self._capture, 'get', None)
+        if getter is None:
+            return default
+        try:
+            value = getter(property_id)
+        except (cv2.error, TypeError, ValueError, AttributeError):
+            return default
+        return default if value is None else value
+
+    def _capture_fps(self):
+        """Return the capture/video FPS used to scale motion confirmation."""
+        metadata = self._capture_property(cv2.CAP_PROP_FPS)
+        valid = self._valid_source_fps(metadata)
+        return round(valid, 3) if valid is not None else self._timestamp_fps
+
+    def _processor_settings(self, settings):
+        worker_settings = dict(settings)
+        worker_settings['_capture_fps'] = self._capture_fps()
+        return worker_settings
 
     def _publish_frame(self, frame, info):
         with self._frame_lock:
@@ -790,6 +848,7 @@ class CaptureWorker(QThread):
         )
 
     def _create_processor(self, settings):
+        settings = self._processor_settings(settings)
         if self.algorithm == 'mog2':
             processor = MOG2FrameProcessor(settings)
         elif self.algorithm == 'gsoc':
@@ -972,6 +1031,7 @@ class CaptureWorker(QThread):
                 last_generation = frame_details['generation']
                 failure_count = frame_details['failure_count']
                 read_error = frame_details['error']
+                self._record_capture_timestamp(frame_details['captured_at'])
                 now = time.perf_counter()
                 if not ret:
                     frames_since_good += 1
@@ -1061,11 +1121,18 @@ class CaptureWorker(QThread):
                     processing_frame, settings.get('wind_stabilization', False)
                 )
 
-                # Only update processor settings when the settings revision changed
-                if settings_version != last_settings_version:
-                    processor.update_settings(
-                        self._processing_settings(settings, frame, processing_frame)
+                # Update on user edits and once the source FPS is known from
+                # capture metadata or measured frame timestamps.
+                capture_fps = self._capture_fps()
+                fps_changed = capture_fps != processor.settings.get(
+                    '_capture_fps', REFERENCE_FPS
+                )
+                if settings_version != last_settings_version or fps_changed:
+                    processor_settings = self._processing_settings(
+                        settings, frame, processing_frame
                     )
+                    processor_settings['_capture_fps'] = capture_fps
+                    processor.update_settings(processor_settings)
                     last_settings_version = settings_version
 
                 # Corruption check on processing resolution (after resize)
@@ -1174,6 +1241,7 @@ class CaptureWorker(QThread):
                     smoothed_fps,
                     self.take_metrics(),
                     (processing_frame.shape[1], processing_frame.shape[0]),
+                    source_fps=self._capture_fps(),
                 )
                 self._publish_frame(display_frame, info)
                 if self._screenshot_capture is not None:
@@ -1294,6 +1362,10 @@ class CaptureWorker(QThread):
             if not ret:
                 break
             self._validate_frame(frame)
+            position_ms = self._capture_property(cv2.CAP_PROP_POS_MSEC, 0.0)
+            self._record_capture_timestamp(
+                position_ms / 1000.0 if position_ms > 0 else captured_at
+            )
             settings_version, settings = self.settings_revision()
 
             # Process a reusable buffer and keep the source frame intact.
@@ -1304,11 +1376,18 @@ class CaptureWorker(QThread):
                 processing_frame, settings.get('wind_stabilization', False)
             )
 
-            # Only update processor settings when the settings revision changed
-            if settings_version != last_settings_version:
-                processor.update_settings(
-                    self._processing_settings(settings, frame, processing_frame)
+            # Keep the confirmation window scaled to the video FPS even when
+            # the user changes unrelated settings mid-run.
+            capture_fps = self._capture_fps()
+            fps_changed = capture_fps != processor.settings.get(
+                '_capture_fps', REFERENCE_FPS
+            )
+            if settings_version != last_settings_version or fps_changed:
+                processor_settings = self._processing_settings(
+                    settings, frame, processing_frame
                 )
+                processor_settings['_capture_fps'] = capture_fps
+                processor.update_settings(processor_settings)
                 last_settings_version = settings_version
 
             _t0 = time.perf_counter()
@@ -1375,6 +1454,7 @@ class CaptureWorker(QThread):
                     smoothed_fps,
                     self.take_metrics(),
                     (processing_frame.shape[1], processing_frame.shape[0]),
+                    source_fps=self._capture_fps(),
                 ),
             )
             for track_id in result.get('new_tracks', []):
@@ -1400,7 +1480,13 @@ class CaptureWorker(QThread):
 
     @staticmethod
     def _frame_info(
-        result, frame_index, total_frames, fps, metrics=None, processing_size=None
+        result,
+        frame_index,
+        total_frames,
+        fps,
+        metrics=None,
+        processing_size=None,
+        source_fps=None,
     ):
         if result['calibrating']:
             state = 'WARMING UP {}/{}'.format(
@@ -1415,6 +1501,9 @@ class CaptureWorker(QThread):
             'frame_index': frame_index,
             'total_frames': total_frames,
             'fps': fps,
+            'source_fps': (
+                REFERENCE_FPS if source_fps is None else float(source_fps)
+            ),
             'nblobs': result['nblobs'],
             'state': state,
             'alert_confirmed': result['alert_confirmed'],
@@ -2298,6 +2387,13 @@ class MainWindow(QMainWindow):
                 'track=999.99, blur=999.99, morph=999.99 +99',
             ),
         )
+        self.min_move_label = self._metric_value(
+            '-- body/s',
+            'motionMinSpeedLabel',
+            'Read-only diagnostic: slowest centre translation that can confirm '
+            'a moving object, in body lengths per second at the source FPS.',
+            ('-- body/s', '0.999 body/s'),
+        )
 
         metric_pairs = (
             ('capture', self.fps_chip, 'Source frame rate.'),
@@ -2307,6 +2403,7 @@ class MainWindow(QMainWindow):
             ('alert lag', self.latency_label, 'Capture to alert latency.'),
             ('drops', self.dropped_frames_label, 'Dropped preview frames.'),
             ('stages', self.stage_timing_label, 'Per-stage timings.'),
+            ('min move', self.min_move_label, 'Slowest confirmable translation.'),
         )
         for column, (caption, value, tooltip) in enumerate(metric_pairs):
             caption_label = self._metric_caption(
@@ -3840,6 +3937,12 @@ class MainWindow(QMainWindow):
         else:
             self.status_chip.setText('PROCESSING')
         self._set_metric_text(self.fps_chip, '{:.1f} FPS'.format(info['fps']))
+        min_speed = minimum_confirmed_speed_bodies_per_second(
+            self._settings_snapshot(), info.get('source_fps', REFERENCE_FPS)
+        )
+        self._set_metric_text(
+            self.min_move_label, '{:.3f} body/s'.format(min_speed)
+        )
         processing_size = info.get('processing_size')
         if processing_size is not None:
             self._set_metric_text(

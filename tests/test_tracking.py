@@ -37,12 +37,21 @@ class TrackingRegressionTests(WatchdogTestCase):
     def test_moving_box_is_confirmed_within_four_frames(self):
         tracker = SimpleTracker()
         tracker.set_frame_size(640, 480)
-        tracker.configure(0.3, 0.2, 3, 5, 10.0)
+        tracker.configure(
+            0.3, 0.2, 3, 5,
+            max_age=10,
+            min_displacement_bodies=0.05,
+            t_stat_min=0.0,
+            straightness_min=0.0,
+            stat_window_min=2,
+            stat_window_max=2,
+            sigma_floor_px=0.0,
+        )
 
         first_confirmation = None
         confirmed_ids = []
         for frame_idx in range(1, 7):
-            x = 100 + (frame_idx - 1) * 40
+            x = 100 + (frame_idx - 1) * 8
             confirmed_ids = tracker.update([(x, 100, x + 20, 120)], frame_idx)
             if confirmed_ids:
                 first_confirmation = frame_idx
@@ -123,7 +132,7 @@ class TrackingRegressionTests(WatchdogTestCase):
         self.assertEqual(tracker.trackers[0].hits, 1)
         self.assertEqual(tracker.trackers[0].hit_streak, 1)
 
-    def test_ocsort_confirms_on_nth_consecutive_detection(self):
+    def test_ocsort_confirms_after_statistical_window_minimum(self):
         tracker = OCSort(min_hits=3, max_age=10)
         first_confirmation = None
 
@@ -133,8 +142,9 @@ class TrackingRegressionTests(WatchdogTestCase):
                 first_confirmation = frame_idx
                 break
 
-        self.assertEqual(first_confirmation, 3)
-        self.assertLessEqual(first_confirmation, 4)
+        # The shared gate requires max(min_hits, Lmin=4) observations, so the
+        # old hit-count-only confirmation on frame 3 is intentionally later.
+        self.assertEqual(first_confirmation, 4)
 
     def test_ocsort_wrapper_calls_tracker_on_empty_detections(self):
         wrapper = OCSortTracker(self.settings(tracker_type='ocsort'))

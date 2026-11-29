@@ -22,6 +22,25 @@ def detections(*boxes):
     ).reshape(-1, 5)
 
 
+def permissive(tracker):
+    """Restore hit-count-only timing for direct OCSort regression tests."""
+    tracker.motion_confirmer.configure(
+        min_hits=tracker.min_hits,
+        stat_window_min=2,
+        stat_window_max=2,
+        t_stat_min=0.0,
+        min_displacement_bodies=0.0,
+        straightness_min=0.0,
+        sigma_floor_px=0.0,
+    )
+    return tracker
+
+
+def make_ocsort(**kwargs):
+    """Build OCSort with the statistical gate disabled for association tests."""
+    return permissive(OCSort(**kwargs))
+
+
 class OCSortRegressionTests(WatchdogTestCase):
     def test_none_update_does_not_register_hit_or_reset_age(self):
         tracker = KalmanBoxTracker(np.array([10.0, 10.0, 30.0, 30.0]))
@@ -39,7 +58,7 @@ class OCSortRegressionTests(WatchdogTestCase):
         self.assertEqual(len(tracker.history), history_length)
 
     def test_new_track_waits_for_min_hits_before_output(self):
-        tracker = OCSort(min_hits=3, max_age=10)
+        tracker = make_ocsort(min_hits=3, max_age=10)
         dets = detection
 
         # Creation counts as the first hit, so the third consecutive detection
@@ -54,7 +73,7 @@ class OCSortRegressionTests(WatchdogTestCase):
         self.assertEqual(tracker.get_confirmed_count(), 1)
 
     def test_confirmed_track_is_returned_while_coasting(self):
-        tracker = OCSort(min_hits=1, max_age=3)
+        tracker = make_ocsort(min_hits=1, max_age=3)
         dets = detection
 
         tracker.update(dets(0))  # track created with its first hit
@@ -69,7 +88,7 @@ class OCSortRegressionTests(WatchdogTestCase):
         self.assertTrue(next(iter(alive.values()))['coasting'])
 
     def test_empty_detections_age_and_retire_tracks(self):
-        tracker = OCSort(min_hits=1, max_age=2)
+        tracker = make_ocsort(min_hits=1, max_age=2)
         dets = detection
 
         tracker.update(dets(0))  # track created with its first hit
@@ -89,7 +108,7 @@ class OCSortRegressionTests(WatchdogTestCase):
         self.assertEqual(tracker.get_alive_confirmed_tracks(), {})
 
     def test_track_dies_after_exactly_max_age_frames(self):
-        tracker = OCSort(min_hits=1, max_age=3)
+        tracker = make_ocsort(min_hits=1, max_age=3)
         dets = detection
 
         tracker.update(dets(0))  # track created with its first hit
@@ -105,7 +124,7 @@ class OCSortRegressionTests(WatchdogTestCase):
 
     def test_reset_keeps_track_ids_unique(self):
         start_count = KalmanBoxTracker.count
-        tracker = OCSort(min_hits=1)
+        tracker = make_ocsort(min_hits=1)
         dets = detection
 
         tracker.update(dets(0))
@@ -120,8 +139,7 @@ class OCSortRegressionTests(WatchdogTestCase):
 
 class OCSortAssociationRegressionTests(WatchdogTestCase):
     def test_one_detection_continues_while_second_track_is_lost(self):
-        tracker = OCSort(min_hits=1, max_age=3, iou_threshold=0.3)
-        tracker.motion_confirmer.window = 2
+        tracker = make_ocsort(min_hits=1, max_age=3, iou_threshold=0.3)
 
         def both(step):
             dx = step * 8
@@ -150,8 +168,7 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
         self.assertNotIn(lost_id, tracker.get_alive_confirmed_tracks())
 
     def test_all_detections_matched_with_unmatched_tracks_does_not_raise(self):
-        tracker = OCSort(min_hits=1, max_age=3, iou_threshold=0.3)
-        tracker.motion_confirmer.window = 2
+        tracker = make_ocsort(min_hits=1, max_age=3, iou_threshold=0.3)
 
         def both(step):
             dx = step * 8
@@ -166,7 +183,7 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
         self.assertEqual(tracker.get_confirmed_count(), 2)
 
     def test_detections_without_tracks_do_not_raise(self):
-        tracker = OCSort(min_hits=1, max_age=3)
+        tracker = make_ocsort(min_hits=1, max_age=3)
 
         tracker.update(detections((10, 10, 30, 30)))
         output = tracker.update(detections((18, 10, 38, 30)))
@@ -175,7 +192,7 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
         self.assertEqual(tracker.get_confirmed_count(), 1)
 
     def test_tracks_without_detections_do_not_raise(self):
-        tracker = OCSort(min_hits=1, max_age=3)
+        tracker = make_ocsort(min_hits=1, max_age=3)
         tracker.update(detections((10, 10, 30, 30)))
         tracker.update(detections((18, 10, 38, 30)))
 
@@ -187,13 +204,12 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
         self.assertTrue(next(iter(alive.values()))['coasting'])
 
     def test_ct_dist_handles_zero_distance_association_matrix(self):
-        tracker = OCSort(
+        tracker = make_ocsort(
             min_hits=1,
             max_age=3,
             iou_threshold=0.3,
             asso_func='ct_dist',
         )
-        tracker.motion_confirmer.window = 2
 
         def frame(step, include_third=True):
             dx = step * 8
@@ -218,7 +234,7 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
     def test_randomized_updates_never_raise_or_reuse_ids(self):
         for asso_name in ASSO_FUNCS:
             with self.subTest(asso_func=asso_name):
-                tracker = OCSort(
+                tracker = make_ocsort(
                     min_hits=2,
                     max_age=4,
                     iou_threshold=0.3,
@@ -262,11 +278,16 @@ class OCSortWrapperFailureTests(WatchdogTestCase):
             DEFAULT_SETTINGS,
             tracker_type='ocsort',
             ocsort_min_hits=1,
+            tracker_stat_window_min=2,
+            tracker_stat_window_max=2,
+            tracker_t_stat_min=0.0,
+            tracker_straightness_min=0.0,
+            tracker_sigma_floor_px=0.0,
+            tracker_min_displacement_bodies=0.0,
         )
 
     def test_wrapper_carries_last_confirmed_tracks_after_failure(self):
         wrapper = OCSortTracker(self.settings())
-        wrapper.motion_confirmer.window = 2
         wrapper.update((10, 10, 30, 30), 1)
         first_ids = wrapper.update((18, 10, 38, 30), 2)
         self.assertEqual(len(first_ids), 1)

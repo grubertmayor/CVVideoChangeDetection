@@ -14,14 +14,15 @@ import params
 COMMON_KEYS = frozenset({
     'tracker_type',
     'tracker_max_age',
-    'tracker_motion_window',
     'tracker_min_displacement_bodies',
-    'tracker_path_efficiency',
-    'tracker_direction_consistency',
+    'tracker_t_stat_min',
+    'tracker_straightness_min',
+    'tracker_stat_window_min',
+    'tracker_stat_window_max',
+    'tracker_sigma_floor_px',
     'tracker_min_size_growth',
     'tracker_size_growth_cv',
     'tracker_stillness_bodies',
-    'tracker_gating_factor',
 })
 SIMPLE_KEYS = frozenset({
     'tracker_iou_threshold',

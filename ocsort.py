@@ -587,13 +587,12 @@ class OCSort:
             if trk.confirmed or trk.hit_streak < self.min_hits:
                 continue
             # Frame-aligned history: missing observations stay None so the
-            # shared MotionConfirmer sees gaps and pauses exactly as SimpleTracker does.
-            first_age = trk.age - self.motion_confirmer.window + 1
-            boxes = [
-                trk.observations.get(age)
-                for age in range(first_age, trk.age + 1)
-            ]
-            if self.motion_confirmer.is_confirmed(boxes):
+            # shared statistical gate sees gaps and pauses exactly as
+            # SimpleTracker does.  Ages are the tracker's frame indices.
+            first_age = trk.age - self.motion_confirmer.stat_window_max + 1
+            ages = list(range(first_age, trk.age + 1))
+            boxes = [trk.observations.get(age) for age in ages]
+            if self.motion_confirmer.is_confirmed(boxes, ages):
                 trk.confirmed = True
         for index in range(len(self.trackers) - 1, -1, -1):
             trk = self.trackers[index]
