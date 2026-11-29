@@ -65,6 +65,7 @@ class ParamSpec:
     options: Tuple[Any, ...] = field(default_factory=tuple)
     guessed: bool = False
     note: str = ''
+    ui: bool = True
 
     @property
     def range_text(self):
@@ -128,6 +129,7 @@ def _spec(
     options=(),
     guessed=False,
     note='',
+    ui=True,
 ):
     return ParamSpec(
         key=key,
@@ -151,6 +153,7 @@ def _spec(
         options=tuple(options),
         guessed=guessed,
         note=note,
+        ui=ui,
     )
 
 
@@ -193,7 +196,7 @@ _SPECS = (
         'Обмежує сторону кадру перед детекцією; 0 означає повну роздільну здатність.',
         'Більший кадр точніший, але повільніший.',
         'Менший кадр швидший, але дрібні об’єкти пропускаються.',
-        PIPELINE_ORDER[2], impact='both', options=(0, 320, 640),
+        PIPELINE_ORDER[2], impact='both', options=(0, 320, 640), ui=False,
     ),
     # 5. Стабілізація та захист від засвітлення
     _spec(
@@ -219,7 +222,7 @@ _SPECS = (
         'Фон точніший і менше хибних тривог, але довший warm-up.',
         'Швидший старт, але фон менш стабільний.',
         PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
-        subsection='Спільний warm-up',
+        subsection='Спільний warm-up', ui=False,
     ),
     _spec(
         'signal_frames', 'Кадрів сигналів', 'int', 10, 1, 100000, 1, 'кадрів',
@@ -227,7 +230,7 @@ _SPECS = (
         'Стабільніша оцінка, але повільніша реакція.',
         'Швидша реакція, але більше хибних спрацьовувань.',
         PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
-        subsection='Спільний warm-up', guessed=True,
+        subsection='Спільний warm-up', guessed=True, ui=False,
     ),
     # 7. MOG2
     _spec(
@@ -495,7 +498,7 @@ _SPECS = (
         'Більше значення раніше прискорювало адаптацію.',
         'Менше значення раніше уповільнювало адаптацію.',
         PIPELINE_ORDER[6], impact='accuracy', guessed=True,
-        subsection='Legacy',
+        subsection='Legacy', ui=False,
     ),
     # 8. Морфологія
     _spec(
@@ -518,7 +521,7 @@ _SPECS = (
         'Більше пригнічує шум, але може втратити дрібні об’єкти.',
         'Менше зберігає деталі, але збільшує шум.',
         PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
-        subsection='SuBSENSE', algorithm='subsense',
+        subsection='SuBSENSE', algorithm='subsense', ui=False,
     ),
     _spec(
         'subsense_morph_close_size', 'SuBSENSE: закриття', 'int', 7, 0, 50, 1, 'px',
@@ -526,7 +529,7 @@ _SPECS = (
         'Більше зливає об’єкти, але закриває дірки.',
         'Менше зберігає окремі об’єкти, але залишає дірки.',
         PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
-        subsection='SuBSENSE', algorithm='subsense',
+        subsection='SuBSENSE', algorithm='subsense', ui=False,
     ),
     # 9. Фільтри блобів
     _spec(
@@ -556,21 +559,21 @@ _SPECS = (
         'Поріг різниці для перетворення в бінарну маску.',
         'Вищий поріг: менше хибних тривог, більше пропусків.',
         'Нижчий поріг: чутливіший детектор, більше шуму.',
-        PIPELINE_ORDER[9], impact='accuracy',
+        PIPELINE_ORDER[9], impact='accuracy', ui=False,
     ),
     _spec(
         'artifact_sensitivity', 'Чутливість до артефактів', 'int', 50, 0, 100, 1, '%',
         'Наскільки суворо перевіряються підозрілі кадри.',
         'Більша чутливість: менше хибних тривог, більше пропусків.',
         'Менша чутливість: рідше пропускаємо об’єкти, але більше хибних тривог.',
-        PIPELINE_ORDER[9], impact='both', guessed=True,
+        PIPELINE_ORDER[9], impact='both', guessed=True, ui=False,
     ),
     _spec(
         'artifact_stable_frames', 'Стабільних кадрів артефакту', 'int', 3, 1, 100000, 1, 'кадрів',
         'Скільки кадрів потрібно, щоб підозра стала підтвердженою.',
         'Більше кадрів: менше хибних тривог, повільніша реакція.',
         'Менше кадрів: швидша реакція, більше хибних тривог.',
-        PIPELINE_ORDER[9], impact='both', guessed=True,
+        PIPELINE_ORDER[9], impact='both', guessed=True, ui=False,
     ),
     # 11. Трекінг
     _spec(

@@ -24,6 +24,11 @@ from app import DEFAULT_SETTINGS, MainWindow
 from params import INTERNAL_KEYS, PARAM_SPECS, PIPELINE_ORDER, sanitize_settings
 
 
+VISIBLE_SPECS = {
+    key: spec for key, spec in PARAM_SPECS.items() if spec.ui
+}
+
+
 # Fixture: keys present in origin/master:app.py and frame_processor.py.
 # This test intentionally does not invoke git.
 ORIGIN_MASTER_KEYS = {
@@ -245,14 +250,14 @@ class ParamUiTests(unittest.TestCase):
         expected_sections = [
             section
             for section in PIPELINE_ORDER
-            if any(spec.section == section for spec in PARAM_SPECS.values())
+            if any(spec.section == section for spec in VISIBLE_SPECS.values())
         ]
         self.assertEqual([label.text() for label in headings], expected_sections)
 
         for section in PIPELINE_ORDER:
             keys = [
                 key
-                for key, spec in PARAM_SPECS.items()
+                for key, spec in VISIBLE_SPECS.items()
                 if spec.section == section
             ]
             if not keys:
@@ -264,7 +269,7 @@ class ParamUiTests(unittest.TestCase):
 
         for section in PIPELINE_ORDER:
             section_keys = [
-                key for key, spec in PARAM_SPECS.items() if spec.section == section
+                key for key, spec in VISIBLE_SPECS.items() if spec.section == section
             ]
             positions = []
             for key in section_keys:
@@ -283,9 +288,9 @@ class ParamUiTests(unittest.TestCase):
     def test_every_spec_has_a_control_label_and_tooltips(self):
         controls = self.window._parameter_controls()
         labels = self.window._parameter_labels()
-        self.assertEqual(set(controls), set(PARAM_SPECS))
-        self.assertEqual(set(labels), set(PARAM_SPECS))
-        for key, spec in PARAM_SPECS.items():
+        self.assertEqual(set(controls), set(VISIBLE_SPECS))
+        self.assertEqual(set(labels), set(VISIBLE_SPECS))
+        for key, spec in VISIBLE_SPECS.items():
             with self.subTest(key=key):
                 control = controls[key]
                 label = labels[key]
@@ -338,7 +343,7 @@ class ParamUiTests(unittest.TestCase):
     def test_tooltip_is_shown_on_hover(self):
         controls = self.window._parameter_controls()
         labels = self.window._parameter_labels()
-        for key in list(PARAM_SPECS)[:3]:
+        for key in list(VISIBLE_SPECS)[:3]:
             for widget in (labels[key], controls[key]):
                 with self.subTest(key=key, widget=type(widget).__name__):
                     QToolTip.hideText()
@@ -396,10 +401,10 @@ class ParamUiTests(unittest.TestCase):
         expected_sections = [
             section
             for section in PIPELINE_ORDER
-            if any(spec.section == section for spec in PARAM_SPECS.values())
+            if any(spec.section == section for spec in VISIBLE_SPECS.values())
         ]
         self.assertEqual(len(buttons), len(expected_sections))
-        key = next(iter(PARAM_SPECS))
+        key = next(iter(VISIBLE_SPECS))
         control = self.window._parameter_controls()[key]
         if isinstance(control, QCheckBox):
             control.setChecked(not PARAM_SPECS[key].default)

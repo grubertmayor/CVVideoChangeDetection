@@ -2045,18 +2045,9 @@ class MainWindow(QMainWindow):
         is_mog2 = self.selected_algorithm == 'mog2'
         is_gsoc = self.selected_algorithm == 'gsoc'
         is_subsense = self.selected_algorithm == 'subsense'
-        is_online_subtractor = is_mog2 or is_gsoc or is_subsense
-        self.background_frames_control.setVisible(False)  # Only for CVVideoChange
-        self.signal_frames_control.setVisible(False)  # Only for CVVideoChange
-        self.artifact_card.setVisible(not is_online_subtractor)
+        is_ocsort = self.settings_values.get('tracker_type', 'simple') == 'ocsort'
         self.mog2_card.setVisible(is_mog2)
         self.gsoc_card.setVisible(is_gsoc)
-        self.subsense_card.setVisible(is_subsense)
-
-        # Tracker type visibility
-        is_ocsort = self.settings_values.get('tracker_type', 'simple') == 'ocsort'
-        self.simple_tracker_widget.setVisible(not is_ocsort)
-        self.ocsort_tracker_widget.setVisible(is_ocsort)
 
         # Registry subsections follow the selected algorithm.
         for sections in getattr(self, '_param_algorithm_sections', {}).values():
@@ -2398,9 +2389,6 @@ class MainWindow(QMainWindow):
         self.stop_detection_button = QPushButton('Disable detection')
         self.stop_detection_button.clicked.connect(self._disable_detection)
         action_layout.addWidget(self.stop_detection_button)
-        self.merge_button = QPushButton('Add detected regions to background')
-        self.merge_button.clicked.connect(lambda: self._send_command('merge'))
-        action_layout.addWidget(self.merge_button)
         self.pause_button = QPushButton('Pause video processing')
         self.pause_button.clicked.connect(self._toggle_pause)
         action_layout.addWidget(self.pause_button)
@@ -2427,315 +2415,6 @@ class MainWindow(QMainWindow):
         self.stop_source_button.clicked.connect(self._stop_source)
         action_layout.addWidget(self.stop_source_button)
         sidebar_layout.addWidget(action_card)
-
-        self.background_card, background_layout = self._make_card('BACKGROUND & ALERTS')
-        self.background_card.setObjectName('legacyCard:background')
-        background_card = self.background_card
-        self._add_section(background_layout, 'RESIZE & CORRUPTION CHECK')
-        self.processing_max_dimension = self._add_combo(
-            background_layout,
-            'Processing detail',
-            'processing_max_dimension',
-            (
-                ('Full', 0),
-                ('Fast (640px)', 640),
-                ('Fast (320px)', 320),
-            ),
-            'Resize frames before processing. Smaller = faster, less detail.',
-        )
-        self.corruption_laplacian_threshold = self._add_double(
-            background_layout,
-            'Laplacian sharpness threshold',
-            0.0,
-            200.0,
-            'corruption_laplacian_threshold',
-            step=1.0,
-            description=(
-                'Minimum Laplacian variance for a frame to be considered valid. '
-                'Lower values reject fewer frames but may let corrupted frames through.'
-            ),
-        )
-        self.corruption_gradient_std_threshold = self._add_double(
-            background_layout,
-            'Gradient std threshold',
-            0.0,
-            50.0,
-            'corruption_gradient_std_threshold',
-            step=0.5,
-            description=(
-                'Minimum standard deviation of pixel intensities. Lower values '
-                'are more permissive; higher values reject flat/gradient-loss frames.'
-            ),
-        )
-        self._add_section(background_layout, 'STABILIZATION')
-        self.wind_stabilization = self._add_check(
-            background_layout,
-            'Wind stabilization',
-            'wind_stabilization',
-            'Aligns each frame to the previous one using phase correlation. '
-            'Use when the camera shakes on a pole or mast and static objects glow as motion.',
-        )
-        self._add_section(background_layout, 'BACKGROUND BUILDING (CVVideoChange)')
-        self.background_frames_control = QWidget()
-        self.background_frames_control.setObjectName('legacyControl:backgroundFrames')
-        background_frames_layout = QVBoxLayout(self.background_frames_control)
-        background_frames_layout.setContentsMargins(0, 0, 0, 0)
-        self.background_frames = self._add_spin(
-            background_frames_layout,
-            'Background frames',
-            1,
-            100000,
-            'background_frames',
-        )
-        background_layout.addWidget(self.background_frames_control)
-        self._add_section(background_layout, 'ALERT CONFIRMATION (CVVideoChange)')
-        self.signal_frames_control = QWidget()
-        self.signal_frames_control.setObjectName('legacyControl:signalFrames')
-        signal_frames_layout = QVBoxLayout(self.signal_frames_control)
-        signal_frames_layout.setContentsMargins(0, 0, 0, 0)
-        self.signal_frames = self._add_spin(
-            signal_frames_layout,
-            'Signal frames (CVVideoChange only)',
-            1,
-            100000,
-            'signal_frames',
-        )
-        background_layout.addWidget(self.signal_frames_control)
-        sidebar_layout.addWidget(background_card)
-
-        artifact_card, artifact_layout = self._make_card('ARTIFACT FILTER')
-        artifact_card.setObjectName('legacyCard:artifact')
-        self._add_section(artifact_layout, 'ABRUPT CHANGE DETECTION')
-        self.artifact_sensitivity = self._add_spin(
-            artifact_layout,
-            'Sensitivity',
-            0,
-            100,
-            'artifact_sensitivity',
-        )
-        self.artifact_stable_frames = self._add_spin(
-            artifact_layout,
-            'Stable frames',
-            1,
-            100000,
-            'artifact_stable_frames',
-        )
-        artifact_hint = QLabel(
-            'Abrupt frames are still analyzed, but are excluded from background updates.'
-        )
-        artifact_hint.setObjectName('hintLabel')
-        artifact_hint.setWordWrap(True)
-        artifact_layout.addWidget(artifact_hint)
-        self.artifact_card = artifact_card
-        sidebar_layout.addWidget(self.artifact_card)
-
-        self.processing_card, processing_layout = self._make_card('PROCESSING')
-        self.processing_card.setObjectName('legacyCard:processing')
-        processing_card = self.processing_card
-        self._add_section(processing_layout, 'BLOB FILTERING')
-        self.min_area = self._add_spin(
-            processing_layout,
-            'Minimum region area',
-            0, 1000, 'min_area',
-        )
-        self.max_area = self._add_spin(
-            processing_layout,
-            'Maximum region area (% of frame)',
-            0, 100, 'max_area',
-        )
-        self.fill_ratio = self._add_double(
-            processing_layout,
-            'Minimum fill ratio',
-            0.0,
-            1.0,
-            'fill_ratio',
-            step=0.05,
-            description=(
-                'Minimum contour area / bounding-rect area. Lower values reject '
-                'thin or sparse shapes. 0 disables the filter.'
-            ),
-        )
-        self._add_section(processing_layout, 'TRACKING')
-        self.tracker_type = self._add_combo(
-            processing_layout,
-            'Tracker type',
-            'tracker_type',
-            (
-                ('Simple (IoU-based)', 'simple'),
-                ('OC-SORT (Kalman + velocity)', 'ocsort'),
-            ),
-            'Select tracking algorithm. Simple uses IoU matching; OC-SORT uses Kalman filter with velocity consistency.',
-        )
-        self.simple_tracker_widget = QWidget()
-        self.simple_tracker_widget.setObjectName('legacyControl:simpleTracker')
-        simple_tracker_layout = QVBoxLayout(self.simple_tracker_widget)
-        simple_tracker_layout.setContentsMargins(0, 0, 0, 0)
-        simple_tracker_layout.setSpacing(10)
-        self._add_section(simple_tracker_layout, 'SIMPLE TRACKER (IoU-based)')
-        self.tracker_iou_threshold = self._add_double(
-            simple_tracker_layout,
-            'Tracker IoU threshold',
-            0.0,
-            1.0,
-            'tracker_iou_threshold',
-            step=0.05,
-            description=(
-                'Minimum IoU overlap to match a blob to an existing track '
-                'inside the frame. Higher values require stricter matching.'
-            ),
-        )
-        self.tracker_ioumin_threshold = self._add_double(
-            simple_tracker_layout,
-            'Tracker IoMin threshold',
-            0.0,
-            1.0,
-            'tracker_ioumin_threshold',
-            step=0.05,
-            description=(
-                'Minimum IoMin overlap to match a blob to an existing track '
-                'at the frame edge. Lower values are more permissive for '
-                'objects appearing on the border.'
-            ),
-        )
-        self.tracker_confirm_n = self._add_spin(
-            simple_tracker_layout,
-            'Tracker confirm N',
-            1,
-            100,
-            'tracker_confirm_n',
-        )
-        self.tracker_confirm_m = self._add_spin(
-            simple_tracker_layout,
-            'Tracker confirm M',
-            1,
-            100,
-            'tracker_confirm_m',
-        )
-        self.tracker_displacement_pct = self._add_double(
-            simple_tracker_layout,
-            'Tracker displacement %',
-            0.0,
-            100.0,
-            'tracker_displacement_pct',
-            step=1.0,
-            description=(
-                'Minimum displacement (as % of frame diagonal) for a track to '
-                'be considered a real moving object, not grass swaying.'
-            ),
-        )
-        processing_layout.addWidget(self.simple_tracker_widget)
-
-        self.ocsort_tracker_widget = QWidget()
-        self.ocsort_tracker_widget.setObjectName('legacyControl:ocsortTracker')
-        ocsort_tracker_layout = QVBoxLayout(self.ocsort_tracker_widget)
-        ocsort_tracker_layout.setContentsMargins(0, 0, 0, 0)
-        ocsort_tracker_layout.setSpacing(10)
-        self._add_section(ocsort_tracker_layout, 'OC-SORT TRACKER (Kalman + velocity)')
-        self.ocsort_det_thresh = self._add_double(
-            ocsort_tracker_layout,
-            'Detection threshold (det_thresh)',
-            0.0,
-            1.0,
-            'ocsort_det_thresh',
-            step=0.05,
-            description=(
-                'Detection confidence threshold. Blobs with fixed_score > det_thresh '
-                'are passed to the tracker. Default 0.8.'
-            ),
-        )
-        self.ocsort_fixed_score = self._add_double(
-            ocsort_tracker_layout,
-            'Fixed score for blobs',
-            0.0,
-            1.0,
-            'ocsort_fixed_score',
-            step=0.05,
-            description=(
-                'Fixed confidence score assigned to each blob after filtering. '
-                'Blobs pass to tracker if fixed_score > det_thresh. Default 1.0.'
-            ),
-        )
-        self.tracker_max_age = self._add_spin(
-            ocsort_tracker_layout,
-            'Track memory (frames)',
-            1,
-            100,
-            'tracker_max_age',
-        )
-        self.ocsort_min_hits = self._add_spin(
-            ocsort_tracker_layout,
-            'Min hits',
-            1,
-            10,
-            'ocsort_min_hits',
-        )
-        self.ocsort_iou_threshold = self._add_double(
-            ocsort_tracker_layout,
-            'IoU threshold',
-            0.0,
-            1.0,
-            'ocsort_iou_threshold',
-            step=0.05,
-            description='IoU threshold for first-round association.',
-        )
-        self.ocsort_delta_t = self._add_spin(
-            ocsort_tracker_layout,
-            'Delta T',
-            1,
-            10,
-            'ocsort_delta_t',
-        )
-        self.ocsort_asso_func = self._add_combo(
-            ocsort_tracker_layout,
-            'Association function',
-            'ocsort_asso_func',
-            (
-                ('IoU', 'iou'),
-                ('GIoU', 'giou'),
-                ('CIoU', 'ciou'),
-                ('DIoU', 'diou'),
-                ('Center dist', 'ct_dist'),
-            ),
-            'IoU metric for association.',
-        )
-        self.ocsort_inertia = self._add_double(
-            ocsort_tracker_layout,
-            'Inertia weight',
-            0.0,
-            1.0,
-            'ocsort_inertia',
-            step=0.05,
-            description='Weight for velocity direction consistency (0=disable).',
-        )
-        self.ocsort_use_byte = self._add_check(
-            ocsort_tracker_layout,
-            'Use BYTE association',
-            'ocsort_use_byte',
-            'Enable second-round association for low-confidence detections (BYTE).',
-        )
-        processing_layout.addWidget(self.ocsort_tracker_widget)
-        self._add_section(processing_layout, 'SHARED SETTINGS')
-        self.threshold = self._add_spin(
-            processing_layout,
-            'Change threshold',
-            0,
-            255,
-            'threshold',
-        )
-        self.background_adaptation = self._add_spin(
-            processing_layout,
-            'Background adaptation %',
-            0,
-            100,
-            'background_adaptation',
-        )
-        # Dummy widget for backward compatibility with tests
-        self.cvvideochange_processing_controls = QWidget()
-        self.cvvideochange_processing_controls.setObjectName(
-            'legacyControl:cvvideochange'
-        )
-        self.cvvideochange_processing_controls.hide()
-        sidebar_layout.addWidget(processing_card)
 
         self.mog2_card, mog2_layout = self._make_card('MOG2 PARAMETERS')
         self.mog2_card.setObjectName('legacyCard:mog2')
@@ -2991,75 +2670,6 @@ class MainWindow(QMainWindow):
         )
         sidebar_layout.addWidget(self.gsoc_card)
 
-        self.subsense_card, subsense_layout = self._make_card('SuBSENSE PARAMETERS')
-        self.subsense_card.setObjectName('legacyCard:subsense')
-        self._add_section(subsense_layout, 'PREPROCESSING')
-        # Note: SuBSENSE doesn't use preprocessing blur (works on grayscale directly)
-        self._add_section(subsense_layout, 'LBSP DESCRIPTORS')
-        self.subsense_rel_lbsp_threshold = self._add_double(
-            subsense_layout,
-            'LBSP relative threshold',
-            0.0,
-            1.0,
-            'subsense_rel_lbsp_threshold',
-            step=0.001,
-            description='Relative similarity threshold for LBSP descriptor matching.',
-        )
-        self.subsense_desc_dist_threshold_offset = self._add_spin(
-            subsense_layout,
-            'Descriptor distance threshold offset',
-            0,
-            20,
-            'subsense_desc_dist_threshold_offset',
-        )
-        self._add_section(subsense_layout, 'COLOR DISTANCE')
-        self.subsense_min_color_dist_threshold = self._add_spin(
-            subsense_layout,
-            'Min color distance threshold',
-            1,
-            255,
-            'subsense_min_color_dist_threshold',
-        )
-        self._add_section(subsense_layout, 'BACKGROUND MODEL')
-        self.subsense_bg_samples = self._add_spin(
-            subsense_layout,
-            'Background samples per pixel',
-            1,
-            200,
-            'subsense_bg_samples',
-        )
-        self.subsense_required_bg_samples = self._add_spin(
-            subsense_layout,
-            'Required BG samples',
-            1,
-            50,
-            'subsense_required_bg_samples',
-        )
-        self.subsense_samples_for_moving_avgs = self._add_spin(
-            subsense_layout,
-            'Samples for moving averages',
-            10,
-            500,
-            'subsense_samples_for_moving_avgs',
-        )
-        self._add_section(subsense_layout, 'MORPHOLOGY')
-        self.subsense_morph_open_size = self._add_spin(
-            subsense_layout,
-            'Morph open kernel (0=disable)',
-            0,
-            30,
-            'subsense_morph_open_size',
-        )
-        self.subsense_morph_close_size = self._add_spin(
-            subsense_layout,
-            'Morph close kernel (0=disable)',
-            0,
-            50,
-            'subsense_morph_close_size',
-        )
-        # Note: pybgs SuBSENSE doesn't expose params at runtime; changes require model reset
-        sidebar_layout.addWidget(self.subsense_card)
-
         self.reset_parameters_button = QPushButton('Reset parameters to defaults')
         self.reset_parameters_button.setToolTip(
             'Restore shared and algorithm parameters. The input source, RTSP URL, '
@@ -3259,7 +2869,10 @@ class MainWindow(QMainWindow):
         subsection_containers = {}
         current_section = None
 
-        for key, spec in PARAM_SPECS.items():
+        visible_specs = [
+            (key, spec) for key, spec in PARAM_SPECS.items() if spec.ui
+        ]
+        for key, spec in visible_specs:
             if spec.section != current_section:
                 heading = QLabel(spec.section)
                 heading.setObjectName('paramSectionHeading')
@@ -3360,14 +2973,8 @@ class MainWindow(QMainWindow):
 
     def _hide_legacy_parameter_rows(self):
         containers = (
-            getattr(self, 'background_card', None),
-            getattr(self, 'artifact_card', None),
-            getattr(self, 'processing_card', None),
             getattr(self, 'mog2_card', None),
             getattr(self, 'gsoc_card', None),
-            getattr(self, 'subsense_card', None),
-            getattr(self, 'simple_tracker_widget', None),
-            getattr(self, 'ocsort_tracker_widget', None),
         )
         for root in containers:
             if root is None:
@@ -3736,11 +3343,6 @@ class MainWindow(QMainWindow):
     def _restore_controls(self):
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])
-        if hasattr(self, 'ocsort_fixed_score'):
-            self._set_control_value(
-                self.ocsort_fixed_score,
-                self.settings_values['ocsort_fixed_score'],
-            )
 
     def _parameter_controls(self):
         return dict(self._param_controls)
@@ -3752,11 +3354,6 @@ class MainWindow(QMainWindow):
         self.settings_values.update(DEFAULT_SETTINGS)
         for key, field in self._param_controls.items():
             self._set_control_value(field, DEFAULT_SETTINGS[key])
-        if hasattr(self, 'ocsort_fixed_score'):
-            self._set_control_value(
-                self.ocsort_fixed_score,
-                DEFAULT_SETTINGS['ocsort_fixed_score'],
-            )
         for key, value in DEFAULT_SETTINGS.items():
             self.settings_store.setValue(key, value)
         if self.worker is not None and self.worker.isRunning():
@@ -3765,7 +3362,9 @@ class MainWindow(QMainWindow):
 
     def _reset_section(self, section):
         keys = [
-            key for key, spec in PARAM_SPECS.items() if spec.section == section
+            key
+            for key, spec in PARAM_SPECS.items()
+            if spec.section == section and spec.ui
         ]
         defaults = {key: DEFAULT_SETTINGS[key] for key in keys}
         self.settings_values.update(defaults)
@@ -3895,8 +3494,6 @@ class MainWindow(QMainWindow):
             'subsense_bg_samples': self.subsense_bg_samples,
             'subsense_required_bg_samples': self.subsense_required_bg_samples,
             'subsense_samples_for_moving_avgs': self.subsense_samples_for_moving_avgs,
-            'subsense_morph_open_size': self.subsense_morph_open_size,
-            'subsense_morph_close_size': self.subsense_morph_close_size,
         }
 
     def _choose_video(self):
@@ -4065,7 +3662,6 @@ class MainWindow(QMainWindow):
         if self.start_detection_button.text() == 'Cancel calibration':
             self._send_command('cancel_calibration')
             self.start_detection_button.setText('Enable detection')
-            self.background_frames.setEnabled(True)
         else:
             self._send_command('start_detection')
             self.start_detection_button.setText('Cancel calibration')
@@ -4133,20 +3729,9 @@ class MainWindow(QMainWindow):
         is_mog2 = running and self.selected_algorithm == 'mog2'
         is_gsoc = running and self.selected_algorithm == 'gsoc'
         is_subsense = running and self.selected_algorithm == 'subsense'
-        is_cvvideochange = running and self.selected_algorithm == 'cvvideochange'
-        is_online_subtractor = is_mog2 or is_gsoc or is_subsense
         self.start_detection_button.setEnabled(is_camera)
         self.stop_detection_button.setEnabled(is_camera)
-        self.merge_button.setEnabled(is_camera and not is_online_subtractor)
         self.pause_button.setEnabled(is_video)
-        is_live_source = running and self.worker_source_type in ('camera', 'rtsp')
-        self.background_frames.setEnabled(
-            not is_online_subtractor
-            and (not running or is_live_source)
-        )
-        self.signal_frames_control.setEnabled(not is_video and is_cvvideochange)
-        for field in (self.artifact_sensitivity, self.artifact_stable_frames):
-            field.setEnabled(not is_video)
         for field in (
             *self._mog2_numeric_fields().values(),
             self.mog2_detect_shadows,
@@ -4294,16 +3879,10 @@ class MainWindow(QMainWindow):
             self.start_detection_button.setEnabled(True)
         elif info['state'] == 'DETECTION ACTIVE':
             self.status_chip.setText('DETECTING')
-            self.background_frames.setEnabled(
-                self.selected_algorithm not in ('mog2', 'gsoc')
-            )
             self.start_detection_button.setText('Detection active')
             self.start_detection_button.setEnabled(False)
         elif self.worker_source_type in ('camera', 'rtsp'):
             self.status_chip.setText('LIVE')
-            self.background_frames.setEnabled(
-                self.selected_algorithm not in ('mog2', 'gsoc')
-            )
             if self.start_detection_button.text() not in (
                 'Cancel calibration',
                 'Detection active',
@@ -4537,7 +4116,6 @@ def parse_arguments(argv):
     )
     parser.add_argument('-o', '--output', default='output', help='annotated AVI output path')
     parser.add_argument('-f', '--fps', type=float, help='output video frame rate')
-    parser.add_argument('-b', '--bg-init', type=int, help='background initialization frames')
     parser.add_argument('-nl', '--no-loop', action='store_true', help='process a video once')
     return parser.parse_args(argv)
 
@@ -4546,8 +4124,6 @@ def main(argv=None):
     args = parse_arguments(sys.argv[1:] if argv is None else argv)
     if args.input and args.webcam is not None:
         raise SystemExit('Choose either a video file or a webcam, not both.')
-    if args.bg_init is not None and args.bg_init <= 0:
-        raise SystemExit('Background initialization frame count must be positive.')
     if args.fps is not None and args.fps <= 0:
         raise SystemExit('Output frame rate must be greater than zero.')
 
@@ -4562,8 +4138,6 @@ def main(argv=None):
             'Could not create the screenshots session folder: {}'.format(exc)
         ) from exc
     window = MainWindow(args, session_dir)
-    if args.bg_init is not None:
-        window.background_frames.setValue(args.bg_init)
     window.show()
     return app.exec()
 

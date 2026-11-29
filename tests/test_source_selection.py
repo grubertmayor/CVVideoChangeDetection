@@ -57,13 +57,7 @@ class SourceSelectionTests(unittest.TestCase):
     def test_numeric_fields_explain_usage_and_include_value_bounds(self):
         fields = (
             (self.window.camera_index, 0, 32),
-            (self.window.background_frames, 1, 100000),
-            (self.window.signal_frames, 1, 100000),
-            (self.window.artifact_sensitivity, 0, 100),
-            (self.window.artifact_stable_frames, 1, 100000),
-            (self.window.threshold, 0, 255),
             (self.window.min_area, 0, 1000),
-            (self.window.background_adaptation, 0, 100),
         )
         for field, minimum, maximum in fields:
             with self.subTest(field=field.objectName() or type(field).__name__):
@@ -80,11 +74,7 @@ class SourceSelectionTests(unittest.TestCase):
         )
         self.window._confirm_selection()
 
-        self.assertTrue(self.window.artifact_card.isHidden())
-        self.assertTrue(self.window.background_frames_control.isHidden())
-        self.assertTrue(self.window.cvvideochange_processing_controls.isHidden())
         self.assertFalse(self.window.mog2_card.isHidden())
-        self.assertFalse(self.window.signal_frames.isHidden())
         self.assertFalse(self.window.min_area.isHidden())
         self.assertTrue(self.window.mog2_detect_shadows.toolTip())
 
@@ -139,12 +129,8 @@ class SourceSelectionTests(unittest.TestCase):
         )
         self.window._confirm_selection()
 
-        self.assertTrue(self.window.background_frames_control.isHidden())
-        self.assertTrue(self.window.artifact_card.isHidden())
-        self.assertTrue(self.window.cvvideochange_processing_controls.isHidden())
         self.assertTrue(self.window.mog2_card.isHidden())
         self.assertFalse(self.window.gsoc_card.isHidden())
-        self.assertFalse(self.window.signal_frames.isHidden())
         self.assertFalse(self.window.min_area.isHidden())
         self.assertIn('Lucas-Kanade', self.window.gsoc_motion_compensation.toolTip())
         self.assertEqual(self.window.gsoc_noise_removal_background.value(), 0.0004)

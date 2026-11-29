@@ -368,11 +368,10 @@ class UiWorkflowTests(unittest.TestCase):
         self.window.show()
         QApplication.processEvents()
 
-        # Pin the current label text even though the CVVideoChange-only rows
-        # are hidden when an online subtractor is selected.
+        # Pin a stable source label that remains available after selection.
         self.assertTrue(
             any(
-                label.text() == 'Signal frames (CVVideoChange only)'
+                label.text() == 'Camera index'
                 for label in self.window.findChildren(QLabel)
             )
         )
@@ -442,9 +441,8 @@ class UiWorkflowTests(unittest.TestCase):
         # The algorithm combo only lists online subtractors; this test covers
         # the CVVideoChange calibration path.
         self.window.selected_algorithm = 'cvvideochange'
-        background_field = self.window.background_frames
-        original_value = background_field.value()
-        background_field.setValue(2)
+        original_value = self.window.settings_values['background_frames']
+        self.window._setting_changed('background_frames', 2)
         capture = FakeCapture()
 
         try:
@@ -463,7 +461,7 @@ class UiWorkflowTests(unittest.TestCase):
             self.assertTrue(capture.released)
             self.wait_for_status('STOPPED')
         finally:
-            background_field.setValue(original_value)
+            self.window._setting_changed('background_frames', original_value)
 
     def test_mog2_runs_with_webcam_and_rtsp_sources(self):
         self.window.algorithm_combo.setCurrentIndex(
@@ -553,12 +551,11 @@ class UiWorkflowTests(unittest.TestCase):
                 self.assertTrue(capture.released)
                 self.wait_for_status('STOPPED')
 
-    def test_enter_applies_new_background_count_during_live_detection(self):
+    def test_background_count_change_is_applied_during_live_detection(self):
         self.choose_source('camera')
         self.window.selected_algorithm = 'cvvideochange'
-        background_field = self.window.background_frames
-        original_value = background_field.value()
-        background_field.setValue(2)
+        original_value = self.window.settings_values['background_frames']
+        self.window._setting_changed('background_frames', 2)
         capture = FakeCapture(delay=0.01)
         worker = None
         try:
@@ -576,9 +573,7 @@ class UiWorkflowTests(unittest.TestCase):
                 )
                 frame_index_before_change = worker.take_latest_frame()['info']['frame_index']
 
-                background_field.lineEdit().selectAll()
-                QTest.keyClicks(background_field.lineEdit(), '3')
-                QTest.keyClick(background_field.lineEdit(), Qt.Key.Key_Return)
+                self.window._setting_changed('background_frames', 3)
 
                 self.assertEqual(worker._settings_snapshot()['background_frames'], 3)
                 calibration = self.wait_for_frame(
@@ -602,7 +597,7 @@ class UiWorkflowTests(unittest.TestCase):
             if worker is not None and worker.isRunning():
                 worker.request('stop')
                 worker.wait(5000)
-            background_field.setValue(original_value)
+            self.window._setting_changed('background_frames', original_value)
 
     def test_invalid_rtsp_url_is_rejected_and_valid_url_is_retained_after_start(self):
         self.choose_source('rtsp')
@@ -647,7 +642,7 @@ class UiWorkflowTests(unittest.TestCase):
         )
 
     def test_reset_button_restores_parameter_defaults(self):
-        self.window.threshold.setValue(87)
+        self.window.min_area.setValue(87)
         self.window.gsoc_samples.setValue(31)
         self.window.mog2_learning_rate.setValue(0.25)
         self.window.mog2_detect_shadows.setChecked(False)
@@ -740,8 +735,8 @@ class UiWorkflowTests(unittest.TestCase):
                 writer.write(frame)
             writer.release()
 
-            old_background_frames = self.window.background_frames.value()
-            self.window.background_frames.setValue(4)
+            old_background_frames = self.window.settings_values['background_frames']
+            self.window._setting_changed('background_frames', 4)
             self.window._start_video(str(source))
             worker = self.window.worker
             loop = QEventLoop()
@@ -766,7 +761,7 @@ class UiWorkflowTests(unittest.TestCase):
                 if worker.isRunning():
                     worker.request('stop')
                     worker.wait(5000)
-                self.window.background_frames.setValue(old_background_frames)
+                self.window._setting_changed('background_frames', old_background_frames)
 
             output = Path(self.window.output_path.text())
             self.assertFalse(worker.isRunning())
@@ -804,7 +799,8 @@ class UiWorkflowTests(unittest.TestCase):
                 writer.write(frame)
             writer.release()
 
-            self.window.background_frames.setValue(1)
+            old_background_frames = self.window.settings_values['background_frames']
+            self.window._setting_changed('background_frames', 1)
             input_capture = cv2.VideoCapture(str(source))
             counted_capture = Mock(wraps=input_capture)
             # Keep the patch alive until the worker has finished; otherwise
@@ -829,6 +825,7 @@ class UiWorkflowTests(unittest.TestCase):
             capture = cv2.VideoCapture(str(output))
             self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), len(frames))
             capture.release()
+            self.window._setting_changed('background_frames', old_background_frames)
 
     def test_gsoc_video_selection_processes_all_frames_and_writes_avi(self):
         self.window.source_type_combo.setCurrentIndex(
@@ -918,14 +915,12 @@ class UiWorkflowTests(unittest.TestCase):
             self.window.start_detection_button.text(),
             'Cancel calibration',
         )
-        self.assertTrue(self.window.background_frames.isEnabled())
         self.window._start_or_cancel_detection()
         self.assertEqual(worker.request.call_args.args, ('cancel_calibration',))
         self.assertEqual(
             self.window.start_detection_button.text(),
             'Enable detection',
         )
-        self.assertTrue(self.window.background_frames.isEnabled())
 
         self.window.worker_source_type = 'video'
         self.window._toggle_pause()
@@ -940,17 +935,8 @@ class UiWorkflowTests(unittest.TestCase):
             'Pause video processing',
         )
 
-    def test_background_frame_count_is_editable_for_live_sources(self):
-        self.window.worker_source_type = 'camera'
-        self.window._set_running_controls(True)
-        self.assertTrue(self.window.background_frames.isEnabled())
-
-        self.window.worker_source_type = 'video'
-        self.window._set_running_controls(True)
-        self.assertFalse(self.window.background_frames.isEnabled())
-
     def test_spinbox_wheel_is_ignored(self):
-        for spin in (self.window.camera_index, self.window.threshold):
+        for spin in (self.window.camera_index, self.window.min_area):
             with self.subTest(field=type(spin).__name__):
                 initial_value = spin.value()
                 event = Mock()
@@ -964,7 +950,7 @@ class UiWorkflowTests(unittest.TestCase):
         self.choose_source('camera')
         self.window.show()
         QApplication.processEvents()
-        spin = self.window.threshold
+        spin = self.window.min_area
         original_value = spin.value()
         new_value = (
             original_value + 1
@@ -980,16 +966,16 @@ class UiWorkflowTests(unittest.TestCase):
         spin.lineEdit().selectAll()
 
         QTest.keyClicks(spin.lineEdit(), str(new_value))
-        self.assertEqual(self.window.settings_values['threshold'], original_value)
+        self.assertEqual(self.window.settings_values['min_area'], original_value)
         worker.update_settings.assert_not_called()
 
         QTest.keyClick(spin.lineEdit(), Qt.Key.Key_Return)
 
         self.assertEqual(spin.value(), new_value)
-        self.assertEqual(self.window.settings_values['threshold'], new_value)
+        self.assertEqual(self.window.settings_values['min_area'], new_value)
         worker.update_settings.assert_called_once()
         self.assertEqual(
-            worker.update_settings.call_args.args[0]['threshold'],
+            worker.update_settings.call_args.args[0]['min_area'],
             new_value,
         )
         spin.setValue(original_value)
