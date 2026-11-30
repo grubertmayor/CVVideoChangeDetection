@@ -63,26 +63,14 @@ def extract_blobs(mask, min_distance=8, min_area=None, contours=None):
     # Only the dilated labels are needed for connectivity; its statistics are
     # deliberately unused so no dilated geometry can leak into the result.
     component_count, labels = cv2.connectedComponents(connectivity, 8)
-    original_count, _, original_stats, _ = cv2.connectedComponentsWithStats(
-        mask, 8
-    )
-    if original_count <= 1:
+    points = cv2.findNonZero(mask)
+    if points is None:
         return []
-
-    # The top-left pixel reported by connectedComponentsWithStats is always
-    # part of its component, so it is a safe representative for mapping the
-    # original fragments onto the dilated connectivity labels.
-    original_ids = np.arange(1, original_count)
-    left = original_stats[original_ids, cv2.CC_STAT_LEFT]
-    top = original_stats[original_ids, cv2.CC_STAT_TOP]
-    right = left + original_stats[original_ids, cv2.CC_STAT_WIDTH]
-    bottom = top + original_stats[original_ids, cv2.CC_STAT_HEIGHT]
-    groups = labels[top, left]
-    areas = np.bincount(
-        groups,
-        weights=original_stats[original_ids, cv2.CC_STAT_AREA],
-        minlength=component_count,
-    ).astype(np.int32)
+    points = points[:, 0, :]
+    x = points[:, 0]
+    y = points[:, 1]
+    groups = labels[y, x]
+    areas = np.bincount(groups, minlength=component_count).astype(np.int32)
 
     active = np.nonzero(areas)[0]
     if min_area is not None and active.size:
@@ -98,15 +86,17 @@ def extract_blobs(mask, min_distance=8, min_area=None, contours=None):
     ordered_groups = groups[order]
     starts = np.r_[0, np.nonzero(np.diff(ordered_groups))[0] + 1]
     keys = ordered_groups[starts]
-    min_x[keys] = np.minimum.reduceat(left[order], starts)
-    max_x[keys] = np.maximum.reduceat(right[order], starts)
-    min_y[keys] = np.minimum.reduceat(top[order], starts)
-    max_y[keys] = np.maximum.reduceat(bottom[order], starts)
+    min_x[keys] = np.minimum.reduceat(x[order], starts)
+    max_x[keys] = np.maximum.reduceat(x[order], starts)
+    min_y[keys] = np.minimum.reduceat(y[order], starts)
+    max_y[keys] = np.maximum.reduceat(y[order], starts)
 
+    # Reduceat returns inclusive pixel coordinates; the Blob box convention is
+    # exclusive on the right and bottom edges.
     x0 = min_x[active]
-    x1 = max_x[active]
+    x1 = max_x[active] + 1
     y0 = min_y[active]
-    y1 = max_y[active]
+    y1 = max_y[active] + 1
     blob_areas = areas[active]
     widths = x1 - x0
     heights = y1 - y0
