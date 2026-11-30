@@ -16,12 +16,40 @@ from tools.eval_events import (
     Label,
     evaluate_clip,
     format_alert_timeline,
+    format_blob_debug,
+    format_blob_distributions,
     format_false_alarm_debug,
     format_summary,
     load_labels,
     main,
     summarize_combination,
 )
+
+
+def blob_alert_detail(
+    frame, area, fill, frame_pixels=57600, box=(10, 20, 30, 28), speed=0.25
+):
+    return {
+        'frame': frame,
+        'id': 1,
+        'raw_id': 1,
+        'box': box,
+        'alerted': True,
+        'area_px': area,
+        'area_pct_frame': 100.0 * area / frame_pixels,
+        'frame_pixels': frame_pixels,
+        'bbox_width': box[2] - box[0],
+        'bbox_height': box[3] - box[1],
+        'fill_ratio': fill,
+        'metrics': {
+            't_stat': 12.345,
+            'net_body': 0.312,
+            'straightness': 0.951,
+            'speed_body_frame': speed,
+            'conditions': {},
+            'reason': 'statistical',
+        },
+    }
 
 
 class FakeProcessor:
@@ -441,6 +469,81 @@ class EvalEventsTests(WatchdogTestCase):
         self.assertIn('net/body=0.312', text)
         self.assertIn('straightness=0.951', text)
         self.assertIn('passing=statistical', text)
+
+    def test_format_blob_debug_reports_area_bbox_fill_and_speed(self):
+        detail = blob_alert_detail(50, 120, 0.6)
+
+        text = format_blob_debug(detail, 'false alarm')
+
+        self.assertIn('false alarm frame 50', text)
+        self.assertIn('area=120px (0.21% frame)', text)
+        self.assertIn('bbox=20x8', text)
+        self.assertIn('fill=0.600', text)
+        self.assertIn('speed=0.250body/frame', text)
+
+    def test_true_event_details_select_first_alert_after_first_frame(self):
+        details = [
+            blob_alert_detail(9, 10, 0.2),
+            blob_alert_detail(12, 20, 0.4),
+            blob_alert_detail(14, 30, 0.5),
+        ]
+        result = ClipResult(
+            name='event.mp4', first_frame=10, fps=10, frame_count=20,
+            alerts=[(9, 1), (12, 1), (14, 2)], alert_details=details,
+        )
+
+        self.assertEqual(
+            [detail['frame'] for detail in result.true_event_details], [12]
+        )
+        self.assertEqual(
+            [detail['frame'] for detail in result.false_alarm_details], [9]
+        )
+        self.assertEqual(
+            [detail['frame'] for detail in result.duplicate_alert_details], [14]
+        )
+
+    def test_format_true_event_debug_uses_same_blob_metrics(self):
+        detail = blob_alert_detail(12, 200, 0.75, speed=0.4)
+
+        text = format_blob_debug(detail, 'true event')
+
+        self.assertIn('true event frame 12', text)
+        self.assertIn('area=200px (0.35% frame)', text)
+        self.assertIn('bbox=20x8', text)
+        self.assertIn('fill=0.750', text)
+        self.assertIn('speed=0.400body/frame', text)
+
+    def test_blob_distribution_table_reports_area_and_fill_quantiles(self):
+        false_details = [
+            blob_alert_detail(9, area, fill, frame_pixels=1000)
+            for area, fill in zip(
+                (10, 20, 30, 40, 50), (0.1, 0.2, 0.3, 0.4, 0.5)
+            )
+        ]
+        false_result = ClipResult(
+            name='noise.mp4', first_frame=10, fps=10, frame_count=100,
+            alerts=[(9, 1)], alert_details=false_details, negative=True,
+        )
+        true_detail = blob_alert_detail(12, 60, 0.6, frame_pixels=1000)
+        true_result = ClipResult(
+            name='event.mp4', first_frame=10, fps=10, frame_count=100,
+            alerts=[(12, 1)], alert_details=[true_detail],
+        )
+        summaries = [
+            summarize_combination('mog2', 'simple', [false_result, true_result]),
+        ]
+
+        text = format_blob_distributions(summaries)
+
+        self.assertIn('Blob metric distributions', text)
+        self.assertIn('MOG2', text)
+        self.assertIn('false alarm', text)
+        self.assertIn('true event', text)
+        self.assertIn('14.0', text)
+        self.assertIn('30.0', text)
+        self.assertIn('46.0', text)
+        self.assertIn('0.140', text)
+        self.assertIn('0.460', text)
 
 
 if __name__ == '__main__':

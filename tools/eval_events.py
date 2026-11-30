@@ -212,6 +212,21 @@ class ClipResult:
         return details[1:]
 
     @property
+    def true_event_details(self):
+        """Return the first alert that represents the labelled true event."""
+        if self.negative:
+            return []
+        details = sorted(
+            (
+                detail for detail in self.alert_details
+                if detail.get('alerted', True)
+                and int(detail.get('frame', 0)) >= self.first_frame
+            ),
+            key=lambda detail: int(detail.get('frame', 0)),
+        )
+        return details[:1]
+
+    @property
     def time_from_motion_start_frames(self):
         first = self.first_alert_frame
         if first is None or self.motion_start_frame is None:
@@ -605,6 +620,131 @@ def _format_number(value, digits=1):
     return '—' if value is None else '{:.{}f}'.format(value, digits)
 
 
+def _percentile(values, fraction):
+    """Linearly interpolated percentile for a non-empty list of numbers."""
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    position = (len(ordered) - 1) * fraction
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    weight = position - lower
+    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+
+
+def format_blob_debug(detail, kind='false alarm'):
+    """Report blob pixels, frame share, box density and track speed."""
+    metrics = dict(detail.get('metrics') or {})
+    box = detail.get('box') or (None, None, None, None)
+    width = detail.get('bbox_width')
+    height = detail.get('bbox_height')
+    if width is None and box[0] is not None and box[2] is not None:
+        width = float(box[2]) - float(box[0])
+    if height is None and box[1] is not None and box[3] is not None:
+        height = float(box[3]) - float(box[1])
+
+    area = detail.get('area_px')
+    area_pct = detail.get('area_pct_frame')
+    frame_pixels = detail.get('frame_pixels')
+    if area_pct is None and area is not None and frame_pixels:
+        area_pct = 100.0 * float(area) / float(frame_pixels)
+
+    speed = metrics.get('speed_body_frame')
+    if speed is None and metrics.get('speed') is not None and metrics.get('body'):
+        speed = float(metrics['speed']) / float(metrics['body'])
+
+    return (
+        '{kind} frame {frame}: track {id} (raw {raw}) box={box} '
+        'area={area}px ({area_pct}% frame) bbox={width}x{height} '
+        'fill={fill} speed={speed}body/frame '
+        't_stat={t_stat:.2f} net/body={net_body:.3f} '
+        'straightness={straightness:.3f} passing={reason} '
+        'conditions={conditions}'.format(
+            kind=kind,
+            frame=int(detail.get('frame', 0)),
+            id=int(detail.get('id', 0)),
+            raw=detail.get('raw_id'),
+            box=detail.get('box'),
+            area=_format_number(area, 0),
+            area_pct=_format_number(area_pct, 2),
+            width=_format_number(width, 0),
+            height=_format_number(height, 0),
+            fill=_format_number(detail.get('fill_ratio'), 3),
+            speed=_format_number(speed, 3),
+            t_stat=float(metrics.get('t_stat', 0.0)),
+            net_body=float(metrics.get('net_body', 0.0)),
+            straightness=float(metrics.get('straightness', 0.0)),
+            reason=metrics.get('reason', 'unknown'),
+            conditions=metrics.get('conditions', {}),
+        )
+    )
+
+
+def format_true_event_debug(detail):
+    """Report the same blob diagnostics for the labelled true event."""
+    return format_blob_debug(detail, 'true event')
+
+
+def format_blob_distributions(summaries):
+    """Print min/p10/median/p90/max of blob area and fill ratio by algorithm."""
+    grouped = {}
+    for summary in summaries:
+        for result in summary.results:
+            pairs = (
+                ('false alarm', result.false_alarm_details),
+                ('true event', result.true_event_details),
+            )
+            for kind, details in pairs:
+                for detail in details:
+                    area = detail.get('area_px')
+                    fill = detail.get('fill_ratio')
+                    if area is None or fill is None:
+                        continue
+                    grouped.setdefault((summary.algorithm, kind), []).append(
+                        (float(area), float(fill))
+                    )
+
+    if not grouped:
+        return ''
+
+    quantiles = (0.0, 0.1, 0.5, 0.9, 1.0)
+    header = (
+        'algorithm', 'event', 'n',
+        'area min', 'area p10', 'area median', 'area p90', 'area max',
+        'fill min', 'fill p10', 'fill median', 'fill p90', 'fill max',
+    )
+    rows = []
+    for (algorithm, kind), values in sorted(grouped.items()):
+        areas = [area for area, _ in values]
+        fills = [fill for _, fill in values]
+        rows.append((
+            ALGORITHM_LABELS.get(algorithm, algorithm),
+            kind,
+            str(len(values)),
+            *(_format_number(_percentile(areas, fraction), 1)
+              for fraction in quantiles),
+            *(_format_number(_percentile(fills, fraction), 3)
+              for fraction in quantiles),
+        ))
+
+    widths = [
+        max(len(header[index]), *(len(row[index]) for row in rows))
+        for index in range(len(header))
+    ]
+    lines = [
+        '--- Blob metric distributions (processing pixels; synthetic clips) ---',
+        '  '.join(
+            value.ljust(widths[index]) for index, value in enumerate(header)
+        ),
+        '  '.join('-' * width for width in widths),
+    ]
+    lines.extend(
+        '  '.join(value.ljust(widths[index]) for index, value in enumerate(row))
+        for row in rows
+    )
+    return '\n'.join(lines)
+
+
 def format_alert_timeline(result):
     """Print every alert with identity, box, active ids and its reason."""
     lines = ['--- Alert timeline: {} ---'.format(result.name)]
@@ -640,23 +780,7 @@ def format_alert_timeline(result):
 
 def format_false_alarm_debug(detail, kind='false alarm'):
     """Report the confirmation evidence behind one false alarm or duplicate."""
-    metrics = dict(detail.get('metrics') or {})
-    return (
-        '{kind} frame {frame}: track {id} (raw {raw}) box={box} '
-        't_stat={t_stat:.2f} net/body={net_body:.3f} '
-        'straightness={straightness:.3f} passing={reason} conditions={conditions}'.format(
-            kind=kind,
-            frame=int(detail.get('frame', 0)),
-            id=int(detail.get('id', 0)),
-            raw=detail.get('raw_id'),
-            box=detail.get('box'),
-            t_stat=float(metrics.get('t_stat', 0.0)),
-            net_body=float(metrics.get('net_body', 0.0)),
-            straightness=float(metrics.get('straightness', 0.0)),
-            reason=metrics.get('reason', 'unknown'),
-            conditions=metrics.get('conditions', {}),
-        )
-    )
+    return format_blob_debug(detail, kind)
 
 
 def format_summary(summary):
@@ -810,19 +934,28 @@ def main(argv=None):
         for value in args.trackers.split(',')
         if value.strip()
     ]
+    summaries = []
     for algorithm, tracker in itertools.product(algorithms, trackers):
         results = run_combination(
             args.clips_dir, labels, algorithm, tracker, settings, args
         )
-        print(format_summary(summarize_combination(algorithm, tracker, results)))
+        summary = summarize_combination(algorithm, tracker, results)
+        summaries.append(summary)
+        print(format_summary(summary))
         if algorithm == 'mog2' and tracker == 'ocsort':
             for result in results:
                 print(format_alert_timeline(result))
         for result in results:
             for detail in result.false_alarm_details:
                 print(format_false_alarm_debug(detail, 'false alarm'))
+            for detail in result.true_event_details:
+                print(format_true_event_debug(detail))
             for detail in result.duplicate_alert_details:
                 print(format_false_alarm_debug(detail, 'duplicate alert'))
+
+    distributions = format_blob_distributions(summaries)
+    if distributions:
+        print(distributions)
     return 0
 
 
