@@ -310,6 +310,10 @@ class StickyIdentityTracker:
     """
 
     MATCH_BODIES = 1.5
+    # A raw-id handover is only trusted for a short tracker gap.  Longer gaps
+    # are treated as a new physical object so a delayed second object cannot
+    # inherit the first object's alert identity.
+    HANDOVER_GAP_FRAMES = 10
 
     def __init__(self, max_age=15, confirmer=None):
         self.max_age = max(1, int(max_age))
@@ -419,6 +423,11 @@ class StickyIdentityTracker:
                 if frame_index - candidate['last_frame'] > self.max_age:
                     continue
                 if (
+                    frame_index - candidate['last_box_frame']
+                    > self.HANDOVER_GAP_FRAMES
+                ):
+                    continue
+                if (
                     candidate['last_frame'] == frame_index
                     and candidate['had_box_this_frame']
                 ):
@@ -442,6 +451,7 @@ class StickyIdentityTracker:
                 'frames': {},
                 'box': None,
                 'last_frame': frame_index,
+                'last_box_frame': frame_index,
                 'confirmed': False,
                 'ever_confirmed': False,
                 'continued_raw_ids': set(),
@@ -461,6 +471,7 @@ class StickyIdentityTracker:
         if identity['had_box_this_frame']:
             merged[frame_index] = tuple(box)
             identity['box'] = tuple(box)
+            identity['last_box_frame'] = frame_index
         identity['frames'] = self._retain_frames(merged)
         if raw_id is not None:
             self._raw_to_id[raw_id] = canonical_id
@@ -1475,7 +1486,11 @@ class BaseProcessor:
                 continue
             considered_ids.add(track_id)
             box = confirmed_tracks[track_id]
-            if box is not None and any(
+            # Sticky identities have already resolved merge/split continuity.
+            # IoU de-dup is only a legacy fallback for trackers without native
+            # states; applying it here would suppress a second real object
+            # that enters the same place at the same time.
+            if detail is None and box is not None and any(
                 _box_iou(box, alerted_box) > self.alert_dedup_iou
                 for _, alerted_box in self.recent_alert_boxes
             ):

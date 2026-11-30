@@ -1,8 +1,12 @@
 import unittest
+from unittest.mock import Mock
+
+import numpy as np
 
 from tests import WatchdogTestCase
 
-from frame_processor import StickyIdentityTracker
+from app import DEFAULT_SETTINGS
+from frame_processor import BaseProcessor, StickyIdentityTracker
 from motion_confirmer import MotionConfirmer
 
 
@@ -104,6 +108,137 @@ class StickyIdentityTrackerTests(WatchdogTestCase):
         )
         self.assertEqual(later['id'], 2)
         self.assertTrue(later['new'])
+
+    def test_second_object_in_same_area_after_gap_still_alerts(self):
+        """A delayed object B must not be absorbed into A's alert identity."""
+        box = (100.0, 100.0, 120.0, 120.0)
+        for max_age in (15, 120):
+            for gap_frames in (15, 30, 90):  # 0.5 s, 1 s, 3 s at 30 fps
+                for coasting in (False, True):
+                    with self.subTest(
+                        max_age=max_age, gap_frames=gap_frames,
+                        coasting=coasting,
+                    ):
+                        tracker = StickyIdentityTracker(
+                            max_age=max_age, confirmer=permissive_confirmer()
+                        )
+                        first = None
+                        for frame_index in range(1, 6):
+                            decision = tracker.observe(
+                                1, box, {frame_index: box}, frame_index,
+                                frame_index == 5,
+                            )
+                            tracker.finish_frame(frame_index)
+                            if frame_index == 5:
+                                first = decision
+                        self.assertTrue(first['confirmed'])
+                        self.assertTrue(first['new'])
+
+                        if coasting:
+                            for frame_index in range(6, 5 + gap_frames):
+                                tracker.observe(
+                                    1, None, {}, frame_index, False,
+                                    coasting=True,
+                                )
+                                tracker.finish_frame(frame_index)
+
+                        b_frame = 5 + gap_frames
+                        second = tracker.observe(
+                            2, box, {b_frame: box}, b_frame, True
+                        )
+                        tracker.finish_frame(b_frame)
+                        self.assertNotEqual(second['id'], first['id'])
+                        self.assertTrue(second['confirmed'])
+                        self.assertTrue(
+                            second['new'], 'missed the second real object'
+                        )
+
+    def test_two_crossing_objects_produce_two_alerts(self):
+        tracker = StickyIdentityTracker(
+            max_age=15, confirmer=permissive_confirmer()
+        )
+        alerts = []
+        for frame_index in range(1, 12):
+            box_a = (
+                40.0 + 10.0 * (frame_index - 1), 100.0,
+                60.0 + 10.0 * (frame_index - 1), 120.0,
+            )
+            box_b = (
+                140.0 - 10.0 * (frame_index - 1), 100.0,
+                160.0 - 10.0 * (frame_index - 1), 120.0,
+            )
+            for raw_id, box in ((1, box_a), (2, box_b)):
+                decision = tracker.observe(
+                    raw_id, box, {frame_index: box}, frame_index, True
+                )
+                if decision['new'] and decision['confirmed']:
+                    alerts.append((frame_index, decision['id'], raw_id))
+            tracker.finish_frame(frame_index)
+
+        self.assertEqual(len(alerts), 2)
+        self.assertEqual(len({item[1] for item in alerts}), 2)
+
+    def test_crossing_objects_survive_a_raw_id_swap(self):
+        tracker = StickyIdentityTracker(
+            max_age=15, confirmer=permissive_confirmer()
+        )
+        alerts = []
+        for frame_index in range(1, 12):
+            box_a = (
+                40.0 + 10.0 * (frame_index - 1), 100.0,
+                60.0 + 10.0 * (frame_index - 1), 120.0,
+            )
+            box_b = (
+                140.0 - 10.0 * (frame_index - 1), 100.0,
+                160.0 - 10.0 * (frame_index - 1), 120.0,
+            )
+            raw_a, raw_b = (1, 2) if frame_index <= 5 else (2, 1)
+            for raw_id, box in ((raw_a, box_a), (raw_b, box_b)):
+                decision = tracker.observe(
+                    raw_id, box, {frame_index: box}, frame_index, True
+                )
+                if decision['new'] and decision['confirmed']:
+                    alerts.append((frame_index, decision['id'], raw_id))
+            tracker.finish_frame(frame_index)
+
+        self.assertEqual(len(alerts), 2)
+        self.assertEqual(len({item[1] for item in alerts}), 2)
+
+    def test_two_objects_entering_same_frame_get_two_sticky_identities(self):
+        tracker = StickyIdentityTracker(
+            max_age=15, confirmer=permissive_confirmer()
+        )
+        box = (100.0, 100.0, 120.0, 120.0)
+        first = tracker.observe(1, box, {1: box}, 1, True)
+        second = tracker.observe(2, box, {1: box}, 1, True)
+        tracker.finish_frame(1)
+
+        self.assertTrue(first['new'])
+        self.assertTrue(second['new'])
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertEqual(tracker.active_ids, sorted(
+            (first['id'], second['id'])
+        ))
+
+    def test_processor_does_not_iou_dedup_two_distinct_alerts(self):
+        processor = BaseProcessor(dict(DEFAULT_SETTINGS))
+        box = (100.0, 100.0, 120.0, 120.0)
+        tracker = Mock()
+        tracker.motion_confirmer = permissive_confirmer()
+        tracker.get_track_states.return_value = [
+            {
+                'id': raw_id, 'box': box, 'frames': {1: box},
+                'confirmed': True, 'coasting': False,
+            }
+            for raw_id in (1, 2)
+        ]
+        tracker.get_confirmed_count.return_value = 2
+        processor.tracker = tracker
+
+        result = processor._update_tracking(
+            np.zeros((180, 320, 3), dtype=np.uint8), 1, Mock()
+        )
+        self.assertEqual(result[4], [1, 2])
 
 
 if __name__ == '__main__':
