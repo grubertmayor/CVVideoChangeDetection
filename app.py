@@ -3001,16 +3001,18 @@ class MainWindow(QMainWindow):
                 'changes; higher values require stronger differences.'
             ),
             'min_area': (
-                'Minimum detected region area in pixels. Smaller regions are ignored.'
+                'Minimum detected region area in source pixels at the original '
+                'frame size. When processing uses a smaller frame, the threshold '
+                'is scaled to processing pixels by the frame-area ratio.'
             ),
             'max_area': (
-                'Maximum detected region area as a percentage of the frame area. '
-                'Larger regions are ignored (e.g. shadow of a cloud, global '
-                'illumination change). 0 disables.'
+                'Maximum mask area in processing pixels, expressed as a '
+                'percentage of the frame area. Larger regions are ignored '
+                '(e.g. cloud shadow or global illumination change). 0 disables.'
             ),
             'fill_ratio': (
-                'Minimum contour area divided by bounding-rect area. Lower values '
-                'reject thin or sparse shapes. 0 disables the filter.'
+                'Minimum mask pixels / bbox area, measured in processing pixels. '
+                'Higher values reject thin or sparse shapes. 0 disables the filter.'
             ),
             'tracker_confirm_n': (
                 'Number of frames (out of M) a track must be matched to confirm.'

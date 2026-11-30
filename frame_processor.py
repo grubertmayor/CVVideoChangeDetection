@@ -14,7 +14,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from library.Blob import Blob
+from library.Blob import extract_blobs
 from library.DynamicData import DynamicData
 from library.utils import StageTimer, filter_blobs, _get_morph_kernels
 from motion_confirmer import (
@@ -63,39 +63,6 @@ def draw_boxes(frame, boxes, color=(100, 255, 100), thickness=1):
             thickness,
         )
     return frame
-
-
-def extract_blobs(mask, min_distance=8, min_area=None):
-    """Extract and merge blobs from a raw single-channel OpenCV mask."""
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    blobs = []
-    for contour in contours:
-        area = cv2.contourArea(contour)
-        if area > 0 and (min_area is None or area >= min_area):
-            blobs.append(Blob([contour]))
-
-    index = 0
-    while index < len(blobs):
-        first = blobs[index]
-        other_index = index + 1
-        while other_index < len(blobs):
-            second = blobs[other_index]
-            should_join = (
-                min_distance == 0 and first.overlap(second)
-            ) or (
-                min_distance > 0 and first.minimalDistance(second, min_distance)
-            )
-            if should_join:
-                blobs[index] = first.join(second)
-                blobs.pop(other_index)
-                index -= 1
-                break
-            other_index += 1
-        index += 1
-
-    for index, blob in enumerate(blobs):
-        blob.id = index
-    return blobs
 
 
 DEFAULT_MOG2_SETTINGS = {
@@ -397,11 +364,16 @@ class StickyIdentityTracker:
 
     @staticmethod
     def _diagnostic_metrics(metrics):
+        body = float(metrics.get('body', 0.0))
+        speed = float(metrics.get('speed', 0.0))
         return {
             't_stat': float(metrics.get('t_stat', 0.0)),
             'net_body': float(metrics.get('net_body', 0.0)),
             'straightness': float(metrics.get('straightness', 0.0)),
             'max_step': float(metrics.get('max_step', 0.0)),
+            'speed': speed,
+            'body': body,
+            'speed_body_frame': speed / body if body > 0.0 else 0.0,
             'conditions': dict(metrics.get('conditions') or {}),
             'reason': metrics.get('reason', 'insufficient_history'),
             'points': int(metrics.get('points', 0)),
@@ -1357,6 +1329,52 @@ class BaseProcessor:
         for index, blob in enumerate(self.blobs):
             blob.id = index
 
+    def _attach_blob_diagnostics(self, bgr_frame):
+        """Add source-mask metrics to newly confirmed alert details."""
+        frame_pixels = max(
+            1, int(bgr_frame.shape[0]) * int(bgr_frame.shape[1])
+        )
+        for detail in self.alert_details:
+            if not detail.get('new', True) or not detail.get('confirmed', True):
+                continue
+            detail['frame_pixels'] = frame_pixels
+            box = detail.get('box')
+            blob = None
+            matched_box = None
+            if box is not None and self.blobs:
+                best_iou = 0.0
+                for candidate in self.blobs:
+                    candidate_box = (
+                        candidate.minX, candidate.minY,
+                        candidate.maxX, candidate.maxY,
+                    )
+                    score = _box_iou(box, candidate_box)
+                    if score > best_iou:
+                        best_iou = score
+                        blob = candidate
+                        matched_box = candidate_box
+                if best_iou < 0.5:
+                    blob = None
+                    matched_box = None
+            if blob is None:
+                continue
+
+            numeric = (int, float, np.integer, np.floating)
+            width = int(matched_box[2]) - int(matched_box[0])
+            height = int(matched_box[3]) - int(matched_box[1])
+            box_area = width * height
+            blob_area = getattr(blob, 'area', None)
+            if not isinstance(blob_area, numeric):
+                blob_area = box_area
+            blob_fill = getattr(blob, 'fill', None)
+            if not isinstance(blob_fill, numeric):
+                blob_fill = blob_area / float(box_area) if box_area > 0 else 0.0
+            detail['area_px'] = int(blob_area)
+            detail['area_pct_frame'] = 100.0 * float(blob_area) / frame_pixels
+            detail['bbox_width'] = width
+            detail['bbox_height'] = height
+            detail['fill_ratio'] = float(blob_fill)
+
     def _sticky_max_age(self):
         if isinstance(self.tracker, SimpleTracker):
             return self.tracker.max_age
@@ -1520,6 +1538,7 @@ class BaseProcessor:
             if box is not None:
                 self.recent_alert_boxes.append((now, box))
 
+        self._attach_blob_diagnostics(bgr_frame)
         self.alert_confirmed = bool(self.active_ids)
         timer.lap('track')
         return (

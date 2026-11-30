@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 
-from library.Blob import Blob
+from library.Blob import extract_blobs
 
 np.seterr(divide='ignore', invalid='ignore')
 
@@ -207,28 +207,15 @@ class Image:
         return Image(img)
 
     def extractBlobs(self, minDistance=0, minArea=None, contours=None):
-        if contours is None: contours = self.contours()
-        blobs = []
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            if area > 0 and (minArea is None or area >= minArea):
-                blobs.append(Blob([contour]))
-        if minDistance >= 0 and len(blobs) > 0:
-            i = 0
-            while i < len(blobs):
-                b1 = blobs[i]
-                j = i+1
-                while j < len(blobs):
-                    b2 = blobs[j]
-                    if (minDistance == 0 and b1.overlap(b2,)) or (minDistance > 0 and b1.minimalDistance(b2, minDistance)):
-                        blobs[i] = b1.join(b2)
-                        blobs.pop(j)
-                        i -= 1
-                        break
-                    j += 1
-                i += 1
-        for i in range(len(blobs)): blobs[i].id = i
-        return blobs
+        mask = self.asByte().data
+        if contours is None:
+            contours = self.contours()
+        return extract_blobs(
+            mask,
+            min_distance=minDistance,
+            min_area=minArea,
+            contours=contours,
+        )
 
     def convexHull(self, minArea=None, color=(255,255,255), contours=None):
         img = self.copy()

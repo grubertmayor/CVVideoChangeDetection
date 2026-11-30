@@ -40,19 +40,18 @@ def _get_morph_kernels(open_size, close_size):
 
 
 def filter_blobs(blobs, max_area, fill_ratio):
-    """Filter blobs by maximum area and fill ratio."""
+    """Filter blobs by original-pixel area and mask-to-box fill ratio."""
     if max_area <= 0 and fill_ratio <= 0:
         return blobs
     filtered = []
     for blob in blobs:
-        area = blob.width * blob.height
+        box_area = blob.width * blob.height
+        area = getattr(blob, 'area', box_area)
         if max_area > 0 and area > max_area:
             continue
         if fill_ratio > 0:
-            rect_area = blob.width * blob.height
-            if rect_area > 0:
-                blob_area = getattr(blob, 'area', area)
-                if blob_area / rect_area < fill_ratio:
-                    continue
+            fill = getattr(blob, 'fill', area / box_area if box_area > 0 else 0.0)
+            if fill < fill_ratio:
+                continue
         filtered.append(blob)
     return filtered
