@@ -802,6 +802,15 @@ _SPECS = (
         tracker_reason='Shared center-stillness limit for growth-only confirmation.',
     ),
     _spec(
+        'tracker_max_step_bodies', 'Трекер: макс. крок (тіла)', 'float', 0.6, 0.3, 2.0, 0.05, 'body',
+        'Максимальний зсув центру між сусідніми спостереженнями, у довжинах тіла за кадр.',
+        'Більше: швидші об’єкти зберігають підтвердження, але легше злити окремі блоби в один трек.',
+        'Менше: менше хибних злиттів, але швидкі об’єкти можуть не підтвердитися.',
+        PIPELINE_ORDER[10], impact='accuracy', new=True, guessed=True,
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Shared implausible-jump guard for both trackers.',
+    ),
+    _spec(
         'tracker_gating_factor', 'Трекер: гейт-коефіцієнт (legacy)', 'float', 2.0, 1.0, 10.0, 0.1, 'x',
         'Застаріле послаблення порогу біля краю; не впливає на статистичне підтвердження.',
         'Не впливає: край кадру більше не змінює поріг.',

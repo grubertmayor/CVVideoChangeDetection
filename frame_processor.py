@@ -19,6 +19,7 @@ from library.DynamicData import DynamicData
 from library.utils import StageTimer, filter_blobs, _get_morph_kernels
 from motion_confirmer import (
     MotionConfirmer,
+    DEFAULT_MAX_STEP_BODIES,
     DEFAULT_MIN_DISPLACEMENT_BODIES,
     DEFAULT_MIN_SIZE_GROWTH,
     DEFAULT_SIGMA_FLOOR_PX,
@@ -293,6 +294,9 @@ def motion_confirmer_from_settings(
         ),
         stillness_bodies=settings.get(
             'tracker_stillness_bodies', DEFAULT_STILLNESS_BODIES
+        ),
+        max_step_bodies=settings.get(
+            'tracker_max_step_bodies', DEFAULT_MAX_STEP_BODIES
         ),
     )
 
@@ -601,6 +605,7 @@ class SimpleTracker:
         stat_window_min=None,
         stat_window_max=None,
         sigma_floor_px=None,
+        max_step_bodies=None,
         fps=None,
     ):
         """Configure association and the shared statistical motion gate.
@@ -624,6 +629,7 @@ class SimpleTracker:
             stat_window_min=stat_window_min,
             stat_window_max=stat_window_max,
             sigma_floor_px=sigma_floor_px,
+            max_step_bodies=max_step_bodies,
             fps=fps,
         )
         if max_age is not None:
@@ -895,6 +901,7 @@ class SimpleTracker:
             stat_window_min=settings.get('tracker_stat_window_min'),
             stat_window_max=settings.get('tracker_stat_window_max'),
             sigma_floor_px=settings.get('tracker_sigma_floor_px'),
+            max_step_bodies=settings.get('tracker_max_step_bodies'),
             fps=settings.get('_capture_fps'),
         )
 

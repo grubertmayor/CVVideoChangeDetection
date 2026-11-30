@@ -23,6 +23,7 @@ COMMON_KEYS = frozenset({
     'tracker_min_size_growth',
     'tracker_size_growth_cv',
     'tracker_stillness_bodies',
+    'tracker_max_step_bodies',
 })
 SIMPLE_KEYS = frozenset({
     'tracker_iou_threshold',

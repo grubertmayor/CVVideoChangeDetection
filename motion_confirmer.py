@@ -8,10 +8,11 @@ least squares and require all three of:
 * the net centre displacement is at least ``d_min`` object bodies;
 * the path is straight enough, ``net / path >= straight_min``.
 
-A fixed internal guard also rejects implausible per-frame jumps greater than
-``MAX_STEP_BODIES``; it is not a user setting because it only excludes detached
-leaves being re-associated as one body.  It is included in the diagnostic
-conditions and in the trade-off report.
+A registered guard also rejects implausible per-frame jumps greater than
+``tracker_max_step_bodies`` (default ``DEFAULT_MAX_STEP_BODIES``).  Raising it
+lets faster movers confirm but makes detached-blob re-association more likely;
+lowering it suppresses those merges at the cost of missed fast movers.  It is
+included in the diagnostic conditions and in the trade-off report.
 
 A separate, explicitly reported exception keeps the old "approaching object"
 behaviour: monotonically growing boxes with an almost fixed centre may confirm

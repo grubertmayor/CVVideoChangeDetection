@@ -24,6 +24,7 @@ CURRENT_NEW_SETTINGS = {
     'tracker_min_size_growth': 1.5,
     'tracker_size_growth_cv': 0.8,
     'tracker_stillness_bodies': 0.2,
+    'tracker_max_step_bodies': 0.6,
     'tracker_max_age': 15,
     'ocsort_center_gate_bodies': 2.5,
 }
@@ -108,6 +109,7 @@ class NewTrackingSettingsTests(WatchdogTestCase):
             tracker_min_size_growth=1.2,
             tracker_size_growth_cv=0.5,
             tracker_stillness_bodies=0.3,
+            tracker_max_step_bodies=1.25,
         )
         simple = SimpleTracker()
         simple.update_settings(dict(DEFAULT_SETTINGS, **overrides))
@@ -124,6 +126,7 @@ class NewTrackingSettingsTests(WatchdogTestCase):
                 self.assertEqual(confirmer.min_size_growth, 1.2)
                 self.assertEqual(confirmer.size_growth_cv, 0.5)
                 self.assertEqual(confirmer.stillness_bodies, 0.3)
+                self.assertEqual(confirmer.max_step_bodies, 1.25)
 
     def test_ocsort_center_gate_fallback_is_configurable(self):
         settings = dict(DEFAULT_SETTINGS, tracker_type='ocsort')
