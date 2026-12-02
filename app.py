@@ -4135,7 +4135,8 @@ class MainWindow(QMainWindow):
                     overlay_age=age,
                     corrupted=(
                         overlay.get('corrupted', False)
-                        and display['sequence']
+                        and 0
+                        <= display['sequence']
                         - int(overlay.get('corrupted_sequence', display['sequence']))
                         <= 1
                     ),

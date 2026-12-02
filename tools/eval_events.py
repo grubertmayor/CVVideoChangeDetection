@@ -134,6 +134,8 @@ class Label:
     motion_start_frame: int = None
     negative: bool = False
     kind: str = ''
+    # Frames with injected corruption (P0.9); the filter should reject them.
+    corrupted_frames: tuple = ()
 
     def __post_init__(self):
         if self.first_frame < 1:
@@ -328,7 +330,25 @@ def _entry_from_mapping(data, zero_based=False):
         motion_start_frame=motion_start,
         negative=_as_bool(data.get('negative', False)),
         kind=str(data.get('kind', '') or ''),
+        corrupted_frames=tuple(
+            frame + (1 if zero_based else 0)
+            for frame in _frame_list(data.get('corrupted_frames'))
+        ),
     )
+
+
+def _frame_list(value):
+    """Frame numbers from a JSON list/int or a CSV cell like '50,80' or '[50 80]'."""
+    if value in (None, ''):
+        return []
+    if isinstance(value, (int, float)):
+        return [int(value)]
+    if isinstance(value, str):
+        cleaned = value.strip().strip('[]()')
+        for separator in (',', ';'):
+            cleaned = cleaned.replace(separator, ' ')
+        return [int(part) for part in cleaned.split()]
+    return [int(frame) for frame in value]
 
 
 def load_labels(path, zero_based=False):

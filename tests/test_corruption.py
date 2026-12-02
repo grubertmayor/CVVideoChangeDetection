@@ -88,8 +88,10 @@ class FilterTests(WatchdogTestCase):
                     result = corruption_filter.process(lit.astype(np.uint8))
                     self.assertTrue(result.accepted, result.reason)
 
-    def test_clean_generated_eval_clips_have_no_rejections(self):
-        from tools.make_eval_clips import build_specs, iter_spec_frames
+    def test_generated_eval_clips_reject_exactly_the_injected_frames(self):
+        """Clean clips: 0 rejections; P0.9 clips: exactly the labelled ones."""
+        from tools.make_eval_clips import build_specs, corrupted_frame_numbers
+        from tools.make_eval_clips import iter_spec_frames
 
         for spec in build_specs():
             with self.subTest(clip=spec['name']):
@@ -99,7 +101,10 @@ class FilterTests(WatchdogTestCase):
                     for number, frame in enumerate(iter_spec_frames(spec), start=1)
                     if not corruption_filter.process(frame).accepted
                 ]
-                self.assertEqual(rejected, [])
+                expected = corrupted_frame_numbers(
+                    spec.get('corruptions', ()), spec['frames']
+                )
+                self.assertEqual(rejected, expected)
 
     def test_safety_valve_accepts_the_frame_after_m_rejections_exactly_once(self):
         corruption_filter = warmed_filter(corruption_valve_frames=25)

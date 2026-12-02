@@ -29,7 +29,22 @@ NEGATIVE_KINDS = frozenset({
     'brightness_drift',
     'exposure_step',
     'ir_switch',
+    'static',
 })
+
+# Corrupted-frame injections (P0.9): (first frame, frame count, kind).  A
+# black, a gray and a green decoder frame, a lower-half macroblock smear for
+# 1 and 3 frames and a 10-frame smear burst.
+CORRUPTION_SCHEDULE_SCENE = (
+    (50, 1, 'black'), (80, 1, 'gray'), (110, 1, 'green'),
+    (140, 1, 'smear'), (170, 3, 'smear'), (200, 10, 'smear'),
+)
+# For clips with an object entering at frame 15-20: the first injection lands
+# before the first alert, the rest while the object is tracked.
+CORRUPTION_SCHEDULE_OBJECT = (
+    (25, 1, 'black'), (50, 1, 'gray'), (65, 1, 'green'),
+    (80, 1, 'smear'), (95, 3, 'smear'), (110, 10, 'smear'),
+)
 
 
 def _spec(name, kind, fps, frames, size, negative=False, first_frame=1,
@@ -48,6 +63,67 @@ def _spec(name, kind, fps, frames, size, negative=False, first_frame=1,
     }
     entry.update(details)
     return entry
+
+
+def corrupted_frame_numbers(schedule, frames):
+    return [
+        start + offset
+        for start, count, _ in schedule
+        for offset in range(count)
+        if start + offset <= frames
+    ]
+
+
+def inject_corruption(frame, kind):
+    """Overwrite ``frame`` in place with a decoder-style corruption."""
+    half = frame.shape[0] // 2
+    if kind == 'black':
+        frame[:] = 0
+    elif kind == 'gray':
+        frame[:] = 128
+    elif kind == 'green':
+        frame[:] = (0, 135, 0)  # all-zero YUV decoded as BGR
+    elif kind == 'smear':
+        frame[half:] = frame[half - 1]  # lower half: last good row streaked
+    else:
+        raise ValueError('unknown corruption kind: {}'.format(kind))
+
+
+def _corruption_specs():
+    """P0.9 clips: injected corruption on scenes and on positive clips."""
+    scene = CORRUPTION_SCHEDULE_SCENE
+    objects = CORRUPTION_SCHEDULE_OBJECT
+    return [
+        _spec(
+            'corrupt_static.avi', 'static', 25.0, 300, (320, 180),
+            negative=True, corruptions=scene,
+        ),
+        _spec(
+            'corrupt_shadows.avi', 'shadows', 25.0, 300, (320, 180),
+            negative=True, corruptions=scene,
+        ),
+        # A real lights-on step: must be accepted and left to the exposure
+        # guard (no injected frames).
+        _spec(
+            'lights_on.avi', 'exposure_step', 25.0, 300, (320, 180),
+            negative=True, step_frame=150, gain=1.8,
+        ),
+        _spec(
+            'person_corrupt.avi', 'silhouette_walker', 25.0, 300,
+            (320, 180), first_frame=20, motion_start_frame=20,
+            body=(20, 60), speed=2.5, bob=0, corruptions=objects,
+        ),
+        _spec(
+            'vehicle_corrupt.avi', 'vehicle_shape', 25.0, 150,
+            (320, 180), first_frame=15, motion_start_frame=15,
+            body=(100, 35), speed=2.0, bob=0, corruptions=objects,
+        ),
+        _spec(
+            'small_corrupt.avi', 'small_mover', 25.0, 300,
+            (320, 180), first_frame=20, motion_start_frame=20,
+            body=(7, 17), speed=0.7, bob=0, corruptions=objects,
+        ),
+    ]
 
 
 def build_specs():
@@ -168,7 +244,7 @@ def build_specs():
             brightness=1.0,
         ),
     ]
-    return specs + negative_specs
+    return specs + negative_specs + _corruption_specs()
 
 
 def negative_minutes(specs):
@@ -190,6 +266,9 @@ def build_labels(specs):
             motion_start_frame=spec['motion_start_frame'],
             negative=spec['negative'],
             kind=spec['kind'],
+            corrupted_frames=tuple(
+                corrupted_frame_numbers(spec.get('corruptions', ()), spec['frames'])
+            ),
         )
         for spec in specs
     ]
@@ -205,6 +284,9 @@ def labels_payload(specs):
             'fps': spec['fps'],
             'negative': spec['negative'],
             'kind': spec['kind'],
+            'corrupted_frames': corrupted_frame_numbers(
+                spec.get('corruptions', ()), spec['frames']
+            ),
         }
         for spec in specs
     ]
@@ -372,6 +454,9 @@ def iter_spec_frames(spec):
         else:
             _draw_mover(frame, spec, frame_number, rng)
         _apply_exposure(frame, spec, frame_number)
+        for start, count, kind in spec.get('corruptions', ()):
+            if start <= frame_number < start + count:
+                inject_corruption(frame, kind)
         yield frame
 
 
