@@ -31,6 +31,7 @@ from motion_confirmer import (
     DEFAULT_T_MIN,
     REFERENCE_FPS,
 )
+from params import model_restart_keys
 from ocsort import ASSO_FUNCS, OCSort
 from exposure_guard import (
     ABSORBED,
@@ -1252,6 +1253,13 @@ class BaseProcessor:
         self.tracker = ensure_tracker(self.tracker, self.settings)
         self.tracker.update_settings(self.settings)
 
+    def _restart_settings_changed(self, previous, algorithm):
+        """True when a registry ``restarts_model`` key of ``algorithm`` changed."""
+        return any(
+            previous.get(key) != self.settings.get(key)
+            for key in model_restart_keys(algorithm)
+        )
+
     def start_warmup(self, frames=None):
         """Feed the model without producing tracks or alerts for ``frames`` frames."""
         if frames is not None:
@@ -1902,9 +1910,11 @@ class MOG2FrameProcessor(BaseProcessor):
         previous = self.settings
         super().update_settings(settings)
         if self._model is not None:
+            if self._restart_settings_changed(previous, 'mog2'):
+                self._reset_model()
+                return
             self._model.setVarThreshold(self.settings['mog2_var_threshold'])
             self._model.setBackgroundRatio(self.settings['mog2_background_ratio'])
-            self._model.setNMixtures(self.settings['mog2_mixtures'])
             self._model.setVarThresholdGen(self.settings['mog2_var_threshold_gen'])
             self._model.setVarInit(self.settings['mog2_var_init'])
             self._model.setVarMin(self.settings['mog2_var_min'])
@@ -1912,16 +1922,6 @@ class MOG2FrameProcessor(BaseProcessor):
             self._model.setComplexityReductionThreshold(self.settings['mog2_complexity_reduction'])
             self._model.setShadowValue(self.settings['mog2_shadow_value'])
             self._model.setShadowThreshold(self.settings['mog2_shadow_threshold'])
-            if previous.get('mog2_detect_shadows') != self.settings['mog2_detect_shadows']:
-                self._reset_model()
-            if previous.get('mog2_history') != self.settings['mog2_history']:
-                self._reset_model()
-            if previous.get('mog2_mixtures') != self.settings['mog2_mixtures']:
-                self._reset_model()
-            if previous.get('mog2_shadow_value') != self.settings['mog2_shadow_value']:
-                self._reset_model()
-            if previous.get('mog2_shadow_threshold') != self.settings['mog2_shadow_threshold']:
-                self._reset_model()
 
     def start_detection(self):
         self.calibration_active = False
@@ -2057,29 +2057,8 @@ class GSOCFrameProcessor(BaseProcessor):
     def update_settings(self, settings):
         previous = self.settings
         super().update_settings(settings)
-        if self._model is not None:
-            if previous.get('gsoc_motion_compensation') != self.settings['gsoc_motion_compensation']:
-                self._reset_model()
-            if previous.get('gsoc_samples') != self.settings['gsoc_samples']:
-                self._reset_model()
-            if previous.get('gsoc_replace_rate') != self.settings['gsoc_replace_rate']:
-                self._reset_model()
-            if previous.get('gsoc_propagation_rate') != self.settings['gsoc_propagation_rate']:
-                self._reset_model()
-            if previous.get('gsoc_hits_threshold') != self.settings['gsoc_hits_threshold']:
-                self._reset_model()
-            if previous.get('gsoc_alpha') != self.settings['gsoc_alpha']:
-                self._reset_model()
-            if previous.get('gsoc_beta') != self.settings['gsoc_beta']:
-                self._reset_model()
-            if previous.get('gsoc_blinking_suppression_decay') != self.settings['gsoc_blinking_suppression_decay']:
-                self._reset_model()
-            if previous.get('gsoc_blinking_suppression_multiplier') != self.settings['gsoc_blinking_suppression_multiplier']:
-                self._reset_model()
-            if previous.get('gsoc_noise_removal_background') != self.settings['gsoc_noise_removal_background']:
-                self._reset_model()
-            if previous.get('gsoc_noise_removal_foreground') != self.settings['gsoc_noise_removal_foreground']:
-                self._reset_model()
+        if self._model is not None and self._restart_settings_changed(previous, 'gsoc'):
+            self._reset_model()
 
     def start_detection(self):
         self.detection_enabled = True
@@ -2202,13 +2181,10 @@ class SubsenseFrameProcessor(BaseProcessor):
     def update_settings(self, settings):
         previous = self.settings
         super().update_settings(settings)
-        # pybgs reads its parameters from config/SuBSENSE.xml at construction time.
-        # Numeric LBSP settings are written to that XML before each model reset;
-        # they are not live-updatable on an already-created model.
-        if self._model is not None:
-            for key in ('morph_open_size', 'morph_close_size', 'max_area', 'fill_ratio'):
-                if previous.get(key) != self.settings[key]:
-                    pass  # Post-processing params don't require model reset
+        # pybgs reads its parameters from config/SuBSENSE.xml at construction
+        # time, so a changed XML-backed key needs a new model.
+        if self._model is not None and self._restart_settings_changed(previous, 'subsense'):
+            self._reset_model()
 
     def start_detection(self):
         self.detection_enabled = True

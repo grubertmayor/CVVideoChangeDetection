@@ -90,6 +90,7 @@ from params import (
     default_settings,
     migrate_morphology_settings,
     migrate_warmup_settings,
+    model_restart_keys,
     sanitize_settings,
 )
 from roi import RoiState, normalize_rects, _clamp
@@ -143,6 +144,12 @@ class BoxBlob:
 
 # The registry is the single source of truth for defaults and limits.
 DEFAULT_SETTINGS = default_settings()
+
+# Changes to registry 'restarts_model' keys reach a running worker only after
+# this long without another such change, so one burst of edits costs one
+# model reset (and one warm-up) instead of one per keystroke or arrow click.
+MODEL_APPLY_DELAY_MS = 500
+MODEL_PENDING_STATUS = 'Зміни параметрів моделі буде застосовано…'
 
 # Output of CaptureWorker._stabilized_detection_frame.  ``frame`` is None when
 # the frame was corrupted (``corruption_reason`` then says why).
@@ -748,6 +755,20 @@ class CaptureWorker(QThread):
                 'info': info,
             }
 
+    def _sync_model_restart_settings(self, processor):
+        """Give the processor the latest 'restarts_model' values right away.
+
+        Commands are drained before settings are applied, so without this
+        start_detection would build the model from the old values and the
+        next settings update would rebuild it (a second warm-up).
+        """
+        latest = self._settings_snapshot()
+        keys = [key for key in model_restart_keys(self.algorithm) if key in latest]
+        if any(processor.settings.get(key) != latest[key] for key in keys):
+            processor.update_settings(
+                dict(processor.settings, **{key: latest[key] for key in keys})
+            )
+
     def _drain_commands(self, processor):
         while True:
             try:
@@ -759,6 +780,7 @@ class CaptureWorker(QThread):
                 processor.set_roi_zones(command[1])
             elif command == 'start_detection':
                 if self.algorithm in ('mog2', 'gsoc', 'subsense'):
+                    self._sync_model_restart_settings(processor)
                     processor.start_detection()
                     self.statusChanged.emit('Детекція активна')
                 else:
@@ -2016,6 +2038,14 @@ class MainWindow(QMainWindow):
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self._refresh_frame)
         self.refresh_timer.start(16)
+        # Debounced 'restarts_model' changes: key -> latest value not yet sent.
+        self._pending_model_settings = {}
+        self._worker_settings = {}
+        self._status_before_pending = ''
+        self._model_apply_timer = QTimer(self)
+        self._model_apply_timer.setSingleShot(True)
+        self._model_apply_timer.setInterval(MODEL_APPLY_DELAY_MS)
+        self._model_apply_timer.timeout.connect(self._apply_pending_model_settings)
         if initial_args and initial_args.webcam is not None:
             QTimer.singleShot(0, lambda: self._start_camera(initial_args.webcam))
         elif initial_args and initial_args.input:
@@ -3484,8 +3514,7 @@ class MainWindow(QMainWindow):
         self._restore_controls()
         for key, value in DEFAULT_SETTINGS.items():
             self.settings_store.setValue(key, value)
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.update_settings(self.settings_values)
+        self._apply_pending_model_settings()
         self._update_algorithm_controls()
 
     def _reset_section(self, section):
@@ -3501,8 +3530,7 @@ class MainWindow(QMainWindow):
                 self._set_control_value(field, defaults[key])
         for key, value in defaults.items():
             self.settings_store.setValue(key, value)
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.update_settings(self.settings_values)
+        self._apply_pending_model_settings()
         if 'tracker_type' in defaults:
             self._update_algorithm_controls()
         self._set_status('Параметри розділу «{}» скинуто.'.format(section))
@@ -3511,9 +3539,53 @@ class MainWindow(QMainWindow):
         self.settings_values[key] = value
         self.settings_store.setValue(key, value)
         if self.worker is not None and self.worker.isRunning():
-            self.worker.update_settings(self.settings_values)
+            algorithm = getattr(self.worker, 'algorithm', None)
+            if key in model_restart_keys(algorithm):
+                if not self._pending_model_settings:
+                    self._status_before_pending = self.event_label.text()
+                self._pending_model_settings[key] = value
+                self._model_apply_timer.start()  # restarts the window
+                self._set_status(MODEL_PENDING_STATUS)
+            self._push_worker_settings()
         if key == 'tracker_type':
             self._update_algorithm_controls()
+
+    def _attach_worker_settings(self, settings):
+        """Record the settings a new worker starts with; drop stale pending."""
+        self._discard_pending_model_settings()
+        self._worker_settings = dict(settings)
+
+    def _push_worker_settings(self):
+        """Send current settings, holding pending 'restarts_model' keys back."""
+        if self.worker is None or not self.worker.isRunning():
+            return
+        settings = dict(self.settings_values)
+        for key in self._pending_model_settings:
+            if key in self._worker_settings:
+                settings[key] = self._worker_settings[key]
+        self._worker_settings = settings
+        self.worker.update_settings(settings)
+
+    def _apply_pending_model_settings(self):
+        """Send every setting now; the worker resets its model at most once."""
+        self._end_pending_model_settings()
+        self._push_worker_settings()
+
+    def _discard_pending_model_settings(self):
+        """Stopping or closing: the source ends with its current model.
+
+        Pending values are already in settings_values and the settings store,
+        so the next start uses them.
+        """
+        self._end_pending_model_settings()
+
+    def _end_pending_model_settings(self):
+        self._model_apply_timer.stop()
+        self._pending_model_settings.clear()
+        # Give the status line back to the source state it showed before.
+        if self.event_label.text() == MODEL_PENDING_STATUS:
+            self.event_label.setText(self._status_before_pending)
+            self.live_status.setText(self._status_before_pending)
 
     def _save_parameters(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -3568,8 +3640,7 @@ class MainWindow(QMainWindow):
         for key, value in settings.items():
             self.settings_store.setValue(key, value)
         self._restore_controls()
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.update_settings(self.settings_values)
+        self._apply_pending_model_settings()
         self._set_status('Parameters loaded from {}'.format(path))
 
     def _settings_snapshot(self):
@@ -3720,17 +3791,19 @@ class MainWindow(QMainWindow):
         self._last_info_sequence = 0
         self._display_fps = 0.0
         self._last_display_refresh = None
+        worker_settings = self._settings_snapshot()
         worker = CaptureWorker(
             source_type,
             source,
             output_path,
-            self._settings_snapshot(),
+            worker_settings,
             output_fps,
             self.screenshot_writer,
             self.selected_algorithm,
             rtsp_transport,
             self.canvas.roi_state.committed,
         )
+        self._attach_worker_settings(worker_settings)
         self.worker = worker
         worker.statusChanged.connect(
             lambda message, source_worker=worker: (
@@ -3787,6 +3860,8 @@ class MainWindow(QMainWindow):
         ):
             return
         if self.selected_algorithm in ('mog2', 'gsoc', 'subsense'):
+            # Pending model changes go first so the model is built once.
+            self._apply_pending_model_settings()
             self._send_command('start_detection')
             self.start_detection_button.setText('Detection active')
             self.start_detection_button.setEnabled(False)
@@ -3873,6 +3948,7 @@ class MainWindow(QMainWindow):
         self.roi_status_label.setText(message)
 
     def _stop_source(self):
+        self._discard_pending_model_settings()
         if self.worker is not None and self.worker.isRunning():
             self.worker.request('stop')
             self.status_chip.setText('STOPPING')
@@ -3880,6 +3956,7 @@ class MainWindow(QMainWindow):
     def _worker_finished(self, finished_worker=None):
         if finished_worker is not None and finished_worker is not self.worker:
             return
+        self._discard_pending_model_settings()
         event_text = self.event_label.text().lower()
         if self._last_error is not None:
             self.status_chip.setText('ERROR')
@@ -3931,6 +4008,8 @@ class MainWindow(QMainWindow):
         self.event_label.setText(message)
         self.live_status.setText(message)
         lowered = message.lower()
+        if message == MODEL_PENDING_STATUS:
+            return  # parameter feedback; the source state is unchanged
         if 'втрачено' in lowered:
             self.status_chip.setText('SIGNAL LOST')
         elif 'завершено' in lowered:
@@ -4295,6 +4374,7 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event):
+        self._discard_pending_model_settings()
         self._stop_alarm()
         self.settings_store.sync()
         if self.worker is not None and self.worker.isRunning():

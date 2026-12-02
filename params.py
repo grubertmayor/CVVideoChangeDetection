@@ -390,7 +390,7 @@ _SPECS = (
         'Сильніше пригнічує шум і хибні тривоги, але розмиває дрібні об’єкти.',
         'Менше розмиття: різкіші контури, але більше хибних тривог.',
         PIPELINE_ORDER[5], group='Advanced', impact='both',
-        apply_mode='restarts_model', guessed=True,
+        guessed=True,
     ),
     # 7. Алгоритм фону — спільний warm-up
     _spec(
@@ -399,7 +399,7 @@ _SPECS = (
         'перепідключення.',
         'Стабільніший фон і менше хибних тривог, але пізніша перша тривога.',
         'Швидша перша тривога, але фон менш стабільний на початку.',
-        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        PIPELINE_ORDER[6], impact='accuracy',
         subsection='Спільний warm-up', new=True,
     ),
     _spec(
@@ -407,7 +407,7 @@ _SPECS = (
         'Застаріле джерело значення спільного warm-up.',
         'Більше значення раніше подовжувало навчання фону.',
         'Менше значення раніше прискорювало старт.',
-        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        PIPELINE_ORDER[6], impact='accuracy',
         ui=False,
     ),
     _spec(
@@ -415,7 +415,7 @@ _SPECS = (
         'Скільки кадрів використовується для оцінки стабільності сигналу.',
         'Стабільніша оцінка, але повільніша реакція.',
         'Швидша реакція, але більше хибних спрацьовувань.',
-        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        PIPELINE_ORDER[6], impact='accuracy',
         guessed=True, ui=False,
     ),
     # 7. MOG2
@@ -441,7 +441,7 @@ _SPECS = (
         'Більше компонент стає фоном: менше хибних тривог, більше пропусків.',
         'Менше фону: чутливіший детектор, більше хибних тривог.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
-        apply_mode='restarts_model', subsection='MOG2', algorithm='mog2',
+        subsection='MOG2', algorithm='mog2',
     ),
     _spec(
         'mog2_var_threshold', 'MOG2: поріг дисперсії', 'float', 16.0, 0.1, 1000.0, 0.1, '',
@@ -498,6 +498,7 @@ _SPECS = (
         'Швидше, але тіні можуть стати хибними об’єктами.',
         PIPELINE_ORDER[6], group='Advanced', impact='both',
         subsection='MOG2', algorithm='mog2',
+        apply_mode='restarts_model',
     ),
     _spec(
         'mog2_shadow_value', 'MOG2: значення тіні', 'int', 127, 0, 255, 1, '',
@@ -548,6 +549,7 @@ _SPECS = (
         'Повільніше оновлює: стабільніший фон, гірша адаптація.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
         subsection='GSOC', algorithm='gsoc',
+        apply_mode='restarts_model',
     ),
     _spec(
         'gsoc_propagation_rate', 'GSOC: швидкість поширення', 'float', 0.01, 0.0, 1.0, 0.1, '',
@@ -556,6 +558,7 @@ _SPECS = (
         'Повільніше: менше хибних тривог, повільніша адаптація.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
         subsection='GSOC', algorithm='gsoc',
+        apply_mode='restarts_model',
     ),
     _spec(
         'gsoc_hits_threshold', 'GSOC: поріг хітів', 'int', 32, 1, 10000, 1, 'хітів',
@@ -564,6 +567,7 @@ _SPECS = (
         'Менше хитів: швидше навчання, більше хибних тривог.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy',
         subsection='GSOC', algorithm='gsoc',
+        apply_mode='restarts_model',
     ),
     _spec(
         'gsoc_alpha', 'GSOC: alpha', 'float', 0.01, 0.0, 1.0, 0.1, '',
@@ -572,6 +576,7 @@ _SPECS = (
         'Стабільніший фон, але повільніша адаптація.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='GSOC', algorithm='gsoc',
+        apply_mode='restarts_model',
     ),
     _spec(
         'gsoc_beta', 'GSOC: beta', 'float', 0.0022, 0.0, 1.0, 0.1, '',
@@ -580,6 +585,7 @@ _SPECS = (
         'Менше пригнічення: чутливіший детектор, більше шуму.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='GSOC', algorithm='gsoc',
+        apply_mode='restarts_model',
     ),
     _spec(
         'gsoc_blinking_suppression_decay', 'GSOC: затухання мерехтіння', 'float', 0.1, 0.0, 1.0, 0.1, '',
@@ -588,6 +594,7 @@ _SPECS = (
         'Повільніше забуває: менше хибних тривог, можна пропустити об’єкт.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='GSOC', algorithm='gsoc',
+        apply_mode='restarts_model',
     ),
     _spec(
         'gsoc_blinking_suppression_multiplier', 'GSOC: множник мерехтіння', 'float', 0.1, 0.0, 1.0, 0.1, '',
@@ -596,6 +603,7 @@ _SPECS = (
         'Слабше пригнічення: чутливіший детектор.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='GSOC', algorithm='gsoc',
+        apply_mode='restarts_model',
     ),
     _spec(
         'gsoc_noise_removal_background', 'GSOC: шум фону', 'float', 0.0004, 0.0, 1.0, 0.0001, '',
@@ -604,6 +612,7 @@ _SPECS = (
         'Менше видаляється: більше хибних тривог.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='GSOC', algorithm='gsoc',
+        apply_mode='restarts_model',
     ),
     _spec(
         'gsoc_noise_removal_foreground', 'GSOC: шум переднього плану', 'float', 0.0008, 0.0, 1.0, 0.0001, '',
@@ -612,6 +621,7 @@ _SPECS = (
         'Менше видаляється: чутливіший детектор, більше шуму.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='GSOC', algorithm='gsoc',
+        apply_mode='restarts_model',
     ),
     _spec(
         'gsoc_learning_rate', 'GSOC: швидкість навчання', 'float', -1.0, -1.0, 1.0, 0.01, '',
@@ -626,7 +636,7 @@ _SPECS = (
         'Застаріле джерело значення спільного warm-up для GSOC.',
         'Більше значення раніше подовжувало прогрівання GSOC.',
         'Менше значення раніше прискорювало старт GSOC.',
-        PIPELINE_ORDER[6], impact='accuracy', apply_mode='restarts_model',
+        PIPELINE_ORDER[6], impact='accuracy',
         ui=False,
     ),
     # 7. SuBSENSE
@@ -637,6 +647,7 @@ _SPECS = (
         'М’якший поріг: чутливіший детектор, більше шуму.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='SuBSENSE', algorithm='subsense',
+        apply_mode='restarts_model',
     ),
     _spec(
         'subsense_desc_dist_threshold_offset', 'SuBSENSE: зсув дескриптора', 'int', 3, 0, 20, 1, '',
@@ -645,6 +656,7 @@ _SPECS = (
         'Менший зсув: чутливіший детектор.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='SuBSENSE', algorithm='subsense',
+        apply_mode='restarts_model',
     ),
     _spec(
         'subsense_min_color_dist_threshold', 'SuBSENSE: колірна відстань', 'int', 30, 1, 255, 1, '',
@@ -653,6 +665,7 @@ _SPECS = (
         'Менша відстань: швидша адаптація, більше шуму.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='SuBSENSE', algorithm='subsense',
+        apply_mode='restarts_model',
     ),
     _spec(
         'subsense_bg_samples', 'SuBSENSE: зразки фону', 'int', 20, 1, 200, 1, 'зразків',
@@ -677,6 +690,7 @@ _SPECS = (
         'Швидша реакція, але більше шуму.',
         PIPELINE_ORDER[6], group='Advanced', impact='accuracy', guessed=True,
         subsection='SuBSENSE', algorithm='subsense',
+        apply_mode='restarts_model',
     ),
     _spec(
         'background_adaptation', 'Адаптація фону (legacy)', 'int', 100, 0, 100, 1, '%',
@@ -805,7 +819,7 @@ _SPECS = (
         'Вибір простого трекера або OC-SORT.',
         'OC-SORT краще утримує траєкторії, але дорожчий.',
         'Простий трекер швидший, але гірше утримує об’єкти при перетині.',
-        PIPELINE_ORDER[10], impact='both', apply_mode='restarts_model',
+        PIPELINE_ORDER[10], impact='both',
         options=('simple', 'ocsort'),
         tracker_class=TRACKER_COMMON,
         tracker_reason='Selector applies to both tracker implementations.',
@@ -1122,6 +1136,15 @@ _SPECS = (
 )
 
 PARAM_SPECS = OrderedDict((spec.key, spec) for spec in _SPECS)
+
+
+def model_restart_keys(algorithm):
+    """Keys whose change recreates the ``algorithm`` background model."""
+    return {
+        key
+        for key, spec in PARAM_SPECS.items()
+        if spec.apply_mode == 'restarts_model' and spec.algorithm in (algorithm, 'all')
+    }
 
 
 def tracker_classification():
