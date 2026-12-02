@@ -240,3 +240,6 @@ env/
 # OS files
 Thumbs.db
 .DS_Store
+# Optimization datasets (videos stay local; only the manifest is committed)
+datasets/*
+!datasets/MANIFEST.json
