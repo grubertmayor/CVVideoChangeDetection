@@ -65,3 +65,55 @@ class MakeEvalClipsTests(WatchdogTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RealisticShapeClipTests(unittest.TestCase):
+    """The added true-event clips must have the advertised blob geometry."""
+
+    @staticmethod
+    def _largest_blob_stats(spec, frames_to_check=30, merge_distance=4):
+        import cv2
+        import numpy as np
+        from library.Blob import extract_blobs
+        from tools.make_eval_clips import iter_spec_frames
+
+        fills, areas = [], []
+        start = spec['first_frame'] + 5
+        for index, frame in enumerate(iter_spec_frames(spec), start=1):
+            if index < start:
+                continue
+            if index >= start + frames_to_check:
+                break
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            mask = ((gray > 150) * 255).astype(np.uint8)
+            blobs = extract_blobs(mask, min_distance=merge_distance, min_area=1)
+            largest = max(blobs, key=lambda blob: blob.area)
+            fills.append(largest.fill)
+            areas.append(largest.area)
+        return sorted(fills)[len(fills) // 2], sorted(areas)[len(areas) // 2]
+
+    def _spec(self, name):
+        from tools.make_eval_clips import build_specs
+        return next(spec for spec in build_specs() if spec['name'] == name)
+
+    def test_silhouette_walkers_have_person_like_fill_ratio(self):
+        for name in ('silhouette_walk_15fps.avi', 'silhouette_walk_25fps.avi'):
+            with self.subTest(name=name):
+                fill, _ = self._largest_blob_stats(self._spec(name))
+                self.assertGreaterEqual(fill, 0.45)
+                self.assertLessEqual(fill, 0.65)
+
+    def test_small_movers_have_requested_areas(self):
+        for name, target in (
+            ('small_mover_60px.avi', 60),
+            ('small_mover_120px.avi', 120),
+            ('small_mover_250px.avi', 250),
+        ):
+            with self.subTest(name=name):
+                _, area = self._largest_blob_stats(self._spec(name))
+                self.assertLessEqual(abs(area - target), target * 0.1)
+
+    def test_vehicle_shape_fill_ratio_is_about_point_eight(self):
+        fill, _ = self._largest_blob_stats(self._spec('vehicle_shape_25fps.avi'))
+        self.assertGreaterEqual(fill, 0.75)
+        self.assertLessEqual(fill, 0.85)

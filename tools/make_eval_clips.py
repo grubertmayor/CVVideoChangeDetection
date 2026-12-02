@@ -81,6 +81,40 @@ def build_specs():
             (320, 180), first_frame=61, motion_start_frame=61,
             body=(40, 40), speed=12.0, bob=0,
         ),
+        # Realistic shapes: a person silhouette (head, torso, scissoring legs;
+        # fill ratio about 0.5-0.6) at walking speed, small/distant movers
+        # whose blob area is about 60, 120 and 250 processing pixels, and a
+        # vehicle outline with a fill ratio of about 0.8.
+        _spec(
+            'silhouette_walk_15fps.avi', 'silhouette_walker', 15.0, 180,
+            (320, 180), first_frame=20, motion_start_frame=20,
+            body=(20, 60), speed=3.6, bob=0,
+        ),
+        _spec(
+            'silhouette_walk_25fps.avi', 'silhouette_walker', 25.0, 300,
+            (320, 180), first_frame=20, motion_start_frame=20,
+            body=(20, 60), speed=2.5, bob=0,
+        ),
+        _spec(
+            'small_mover_60px.avi', 'small_mover', 25.0, 300,
+            (320, 180), first_frame=20, motion_start_frame=20,
+            body=(5, 12), speed=0.5, bob=0,
+        ),
+        _spec(
+            'small_mover_120px.avi', 'small_mover', 25.0, 300,
+            (320, 180), first_frame=20, motion_start_frame=20,
+            body=(7, 17), speed=0.7, bob=0,
+        ),
+        _spec(
+            'small_mover_250px.avi', 'small_mover', 25.0, 300,
+            (320, 180), first_frame=20, motion_start_frame=20,
+            body=(10, 25), speed=1.0, bob=0,
+        ),
+        _spec(
+            'vehicle_shape_25fps.avi', 'vehicle_shape', 25.0, 150,
+            (320, 180), first_frame=15, motion_start_frame=15,
+            body=(100, 35), speed=8.0, bob=0,
+        ),
     ]
     negative_specs = [
         _spec('rigid_sway.avi', 'rigid_sway', 10.0, 1200, (160, 90), negative=True),
@@ -166,11 +200,17 @@ def _draw_mover(frame, spec, frame_number, rng):
             x, y, w, h = 100, 70, body_width, body_height
     else:
         step = frame_number - motion_start
-        x = int(40 + step * spec['speed'])
+        x = int(round(40 + step * spec['speed']))
         y = 70 + (step % 4 if spec.get('bob') else 0)
         w, h = body_width, body_height
     x = max(0, min(width - w, x))
     y = max(0, min(height - h, y))
+    if spec['kind'] == 'silhouette_walker':
+        _draw_silhouette(frame, x, y, w, h, frame_number)
+        return
+    if spec['kind'] == 'vehicle_shape':
+        _draw_vehicle(frame, x, y, w, h)
+        return
     frame[y:y + h, x:x + w] = 220
     if spec['kind'] == 'person_walker':
         # A small alternating lower segment keeps the walker person-like while
@@ -178,6 +218,41 @@ def _draw_mover(frame, spec, frame_number, rng):
         leg_x = x + w // 4 + (3 if step % 2 else 0)
         leg_y = min(height - 4, y + h - 3)
         frame[leg_y:leg_y + 3, leg_x:leg_x + w // 2] = 200
+
+
+def _draw_silhouette(frame, x, y, w, h, frame_number):
+    """Person-like silhouette inside a w x h box (fill ratio ~0.5-0.6)."""
+    value = 220
+    head_r = max(2, w // 4)
+    cx = x + w // 2
+    cv2.circle(frame, (cx, y + head_r), head_r, (value, value, value), -1)
+    torso_top = y + 2 * head_r
+    torso_h = int(h * 0.42)
+    torso_w = max(4, int(w * 0.7))
+    tx = cx - torso_w // 2
+    frame[torso_top:torso_top + torso_h, tx:tx + torso_w] = value
+    # Legs scissor with a 4-frame cycle; arms are thin strips at the sides.
+    leg_top = torso_top + torso_h
+    leg_h = y + h - leg_top
+    leg_w = max(2, w // 4)
+    swing = (-1, 0, 1, 0)[frame_number % 4] * max(1, w // 5)
+    left = max(x, cx - leg_w - 1 + swing)
+    right = min(x + w - leg_w, cx + 1 - swing)
+    frame[leg_top:leg_top + leg_h, left:left + leg_w] = value
+    frame[leg_top:leg_top + leg_h, right:right + leg_w] = value
+    arm_w = max(1, w // 10)
+    frame[torso_top:torso_top + torso_h - 2, x:x + arm_w] = value
+    frame[torso_top:torso_top + torso_h - 2, x + w - arm_w:x + w] = value
+
+
+def _draw_vehicle(frame, x, y, w, h):
+    """Vehicle outline: full lower body plus a narrower cabin (fill ~0.8)."""
+    value = 220
+    body_h = int(h * 0.57)
+    frame[y + h - body_h:y + h, x:x + w] = value
+    cabin_w = int(w * 0.6)
+    cabin_x = x + (w - cabin_w) // 2
+    frame[y:y + h - body_h, cabin_x:cabin_x + cabin_w] = value
 
 
 def _draw_negative(frame, spec, frame_number, rng, base):
