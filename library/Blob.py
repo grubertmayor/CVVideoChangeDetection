@@ -66,7 +66,8 @@ def extract_blobs(mask, min_distance=8, min_area=None, contours=None):
     points = cv2.findNonZero(mask)
     if points is None:
         return []
-    points = points[:, 0, :]
+    # OpenCV 4 returns Nx1x2, OpenCV 5 returns Nx2.
+    points = points.reshape(-1, 2)
     x = points[:, 0]
     y = points[:, 1]
     groups = labels[y, x]
