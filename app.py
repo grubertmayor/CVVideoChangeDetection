@@ -563,6 +563,7 @@ class CaptureWorker(QThread):
             'boxes': [],
             'sequence': 0,
             'captured_at': 0.0,
+            'corrupted': False,
         }
         self._commands = queue.Queue()
         self._stop_event = threading.Event()
@@ -652,6 +653,7 @@ class CaptureWorker(QThread):
                 'boxes': [tuple(box) for box in boxes],
                 'sequence': int(capture_info.get('sequence', 0)),
                 'captured_at': float(capture_info.get('captured_at', 0.0)),
+                'corrupted': False,
             }
         with self._metrics_lock:
             self._metrics['processing_fps'] = float(processing_fps)
@@ -894,6 +896,10 @@ class CaptureWorker(QThread):
             return None
         with self._metrics_lock:
             self._metrics['corrupted_frames'] += 1
+        with self._overlay_lock:
+            # Keep the last boxes (and their sequence/age); the display is
+            # never held, it only shows a corrupted-frame marker.
+            self._overlay['corrupted'] = True
         return check.reason
 
     def _stabilized_detection_frame(self, processing_frame, settings, processor):
@@ -925,10 +931,11 @@ class CaptureWorker(QThread):
             'total_frames': total_frames,
             'fps': fps,
             'nblobs': 0,
-            'state': 'CORRUPTED FRAME',
+            'state': 'Битий кадр · пропущено',
             'alert_confirmed': bool(processor.active_ids),
-            'artifact_suspicious': True,
-            'active_ids': list(processor.active_ids),
+            'artifact_suspicious': False,
+            'corrupted': True,
+            'active_ids': sorted(int(track_id) for track_id in processor.active_ids),
             'metrics': self.take_metrics(),
         }
 
@@ -1197,8 +1204,12 @@ class CaptureWorker(QThread):
                 stabilized_frame = detection.frame
                 stabilization_shift = detection.shift
                 if detection.corruption_reason is not None:
-                    if self._screenshot_capture is not None:
-                        self._screenshot_capture.finish()
+                    # Screenshot capture is left as is: a skipped frame must
+                    # not end an event's screenshot series.
+                    with self._overlay_lock:
+                        self._overlay['corrupted_sequence'] = int(
+                            frame_details.get('sequence', 0)
+                        )
                     self._publish_frame(
                         frame,
                         self._corrupted_frame_info(
@@ -1589,6 +1600,15 @@ class CaptureWorker(QThread):
         return info
 
 
+def _compact_count(count):
+    """At most 4 characters: 0-9999, then 10k-999k, then 1M+."""
+    if count < 10000:
+        return str(count)
+    if count < 1000000:
+        return '{}k'.format(count // 1000)
+    return '{}M'.format(min(count // 1000000, 999))
+
+
 class VideoCanvas(QWidget):
     def __init__(self):
         super().__init__()
@@ -1599,6 +1619,7 @@ class VideoCanvas(QWidget):
         self._image = QImage()
         self._overlay_boxes = []
         self._overlay_age = 0
+        self.corrupted_indicator = False
         self.draw_mode = False
         self.roi_state = RoiState()
         self.show_regions = True
@@ -1688,10 +1709,11 @@ class VideoCanvas(QWidget):
         target = self._image_geometry()
         return target is not None and target.contains(position)
 
-    def set_frame(self, frame, overlay_boxes=None, overlay_age=0):
+    def set_frame(self, frame, overlay_boxes=None, overlay_age=0, corrupted=False):
         self._frame_reference = frame
         self._overlay_boxes = [tuple(box) for box in (overlay_boxes or [])]
         self._overlay_age = int(overlay_age)
+        self.corrupted_indicator = bool(corrupted)
         self._empty_label.hide()
         height, width = frame.shape[:2]
         self._image = QImage(
@@ -1746,6 +1768,16 @@ class VideoCanvas(QWidget):
                     )
 
         self._paint_roi_overlay(painter)
+        if self.corrupted_indicator:
+            self._paint_corrupted_marker(painter, target)
+
+    @staticmethod
+    def _paint_corrupted_marker(painter, target):
+        """Small marker in the image corner: the processor skipped this frame."""
+        badge = QRect(target.left() + 8, target.top() + 8, 132, 22)
+        painter.fillRect(badge, QColor(200, 30, 30))
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, 'БИТИЙ КАДР')
 
     def _rect_to_canvas(self, rect_norm):
         x1, y1, x2, y2 = rect_norm
@@ -2268,6 +2300,7 @@ class MainWindow(QMainWindow):
         self._set_metric_text(self.processing_fps_label, '-- FPS')
         self._set_metric_text(self.latency_label, '-- ms')
         self._set_metric_text(self.dropped_frames_label, '--')
+        self._set_metric_text(self.corrupted_frames_label, '--')
         self._set_metric_text(self.display_latency_label, '-- ms')
         self._set_metric_text(self.stage_timing_label, '—')
         self._display_fps = 0.0
@@ -2450,6 +2483,12 @@ class MainWindow(QMainWindow):
             'Preview frames skipped to keep the display current.',
             ('--', '>9999'),
         )
+        self.corrupted_frames_label = self._metric_value(
+            '--',
+            'metricLabel',
+            'Кадри, пропущені фільтром битих кадрів (не дійшли до моделі фону).',
+            ('--', '9999', '999k', '999M'),
+        )
         self.stage_timing_label = self._metric_value(
             '—',
             'mutedLabel',
@@ -2474,6 +2513,7 @@ class MainWindow(QMainWindow):
             ('display lag', self.display_latency_label, 'Capture to preview latency.'),
             ('alert lag', self.latency_label, 'Capture to alert latency.'),
             ('drops', self.dropped_frames_label, 'Dropped preview frames.'),
+            ('биті', self.corrupted_frames_label, 'Пропущені биті кадри.'),
             ('stages', self.stage_timing_label, 'Per-stage timings.'),
             ('min move', self.min_move_label, 'Slowest confirmable translation.'),
         )
@@ -3882,7 +3922,13 @@ class MainWindow(QMainWindow):
             self.status_chip.setText('STOPPED')
         elif 'paused' in message.lower():
             self.status_chip.setText('PAUSED')
-        elif 'processing' in message.lower() or 'active' in message.lower():
+        elif 'погіршено' in message.lower():
+            self.status_chip.setText('SIGNAL DEGRADED')
+        elif (
+            'processing' in message.lower()
+            or 'active' in message.lower()
+            or message.startswith(('Биті кадри', 'Сигнал відновлено'))
+        ):
             self.status_chip.setText('RUNNING')
         elif 'background' in message.lower():
             self.status_chip.setText('CALIBRATING')
@@ -3981,6 +4027,10 @@ class MainWindow(QMainWindow):
             '{}'.format(int(metrics.get('dropped_frames', 0))),
         )
         self._set_metric_text(
+            self.corrupted_frames_label,
+            _compact_count(int(metrics.get('corrupted_frames', 0))),
+        )
+        self._set_metric_text(
             self.processing_fps_label,
             '{:.1f} FPS'.format(float(metrics.get('processing_fps', 0.0))),
         )
@@ -4028,9 +4078,11 @@ class MainWindow(QMainWindow):
                 self.processing_size_label,
                 'Processing: {}x{}'.format(processing_size[0], processing_size[1]),
             )
-        self.region_count.setText(
-            '{} region{}'.format(info['nblobs'], '' if info['nblobs'] == 1 else 's')
-        )
+        if not info.get('corrupted'):
+            # A skipped frame has no blobs of its own; keep the last count.
+            self.region_count.setText(
+                '{} region{}'.format(info['nblobs'], '' if info['nblobs'] == 1 else 's')
+            )
         if info['total_frames']:
             self.frame_label.setText(
                 'Frame {:,} / {:,}'.format(info['frame_index'], info['total_frames'])
@@ -4081,6 +4133,12 @@ class MainWindow(QMainWindow):
                     display['frame'],
                     overlay_boxes=overlay.get('boxes', []),
                     overlay_age=age,
+                    corrupted=(
+                        overlay.get('corrupted', False)
+                        and display['sequence']
+                        - int(overlay.get('corrupted_sequence', display['sequence']))
+                        <= 1
+                    ),
                 )
                 self._update_display_fps()
                 self._set_latency_labels(display, worker.take_metrics())
@@ -4090,7 +4148,9 @@ class MainWindow(QMainWindow):
             return
         self.last_frame_sequence = latest['sequence']
         if self.worker_source_type not in ('camera', 'rtsp'):
-            self.canvas.set_frame(latest['frame'])
+            self.canvas.set_frame(
+                latest['frame'], corrupted=latest['info'].get('corrupted', False)
+            )
             self._update_display_fps()
         self._apply_frame_info(latest['info'])
 

@@ -68,6 +68,10 @@ CHANGE_MIN_LEVELS = 1.5
 CHANGE_FACTOR = 2.0
 BAND_ROWS = 8
 BAND_COLLAPSE = 0.25       # band lost its texture: < 25% of its usual share
+# A frame rejected only for global texture loss (Laplacian/gradient) may be a
+# real, defocused object filling the view: after this many such frames in a
+# row the next one is accepted, so a real arrival is delayed by <= 2 frames.
+TEXTURE_ONLY_MAX_RUN = 2
 _EPS = 1e-3
 
 # Events (state changes) reported by ``process``.
@@ -96,6 +100,7 @@ class CorruptionFilter:
         self._previous = None
         self._run = 0
         self._rejecting = False  # inside a run of rejected frames
+        self._texture_run = 0    # consecutive texture-only rejections
         self._degraded = False   # the safety valve took a new normal
         self._normal = None      # (baseline, previous, accepted) before it
 
@@ -144,7 +149,14 @@ class CorruptionFilter:
             return CorruptionResult(True, None, RECOVERED, metrics)
 
         reason = self._suspicion(gray, metrics)
+        if reason is not None and metrics.get('texture_only'):
+            self._texture_run += 1
+            if self._texture_run > TEXTURE_ONLY_MAX_RUN:
+                reason = None  # likely a real large defocused object
+        else:
+            self._texture_run = 0
         if reason is None:
+            self._texture_run = 0
             event = RECOVERED if self._rejecting and not self._degraded else None
             self._rejecting = False
             self._run = 0
@@ -162,6 +174,7 @@ class CorruptionFilter:
                 event = DEGRADED
             self._baseline = None
             self._accepted = 0
+            self._previous = None  # motion baseline restarts from this frame
             self._rejecting = False
             self._run = 0
             self._accept(gray, metrics)
@@ -208,12 +221,13 @@ class CorruptionFilter:
         gradient = metrics['grad_n'] / max(base['grad_n'], _EPS)
         smear = _smear_share(metrics['bands'], base['bands'])
         metrics.update(laplacian_ratio=laplacian, gradient_ratio=gradient, smear=smear)
+        if smear > settings['corruption_smear_share']:
+            return 'macroblock smear ({:.0%} of rows)'.format(smear)
+        metrics['texture_only'] = True
         if laplacian < settings['corruption_laplacian_ratio']:
             return 'sharpness lost (laplacian {:.2f} of normal)'.format(laplacian)
         if gradient < settings['corruption_gradient_ratio']:
             return 'edges lost (gradient {:.2f} of normal)'.format(gradient)
-        if smear > settings['corruption_smear_share']:
-            return 'macroblock smear ({:.0%} of rows)'.format(smear)
         return None
 
     def _accept(self, gray, metrics):

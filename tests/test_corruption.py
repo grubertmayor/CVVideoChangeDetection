@@ -160,6 +160,19 @@ class FilterTests(WatchdogTestCase):
         frame = next(scene_frames(1, size=(120, 160)))
         self.assertTrue(corruption_filter.process(frame).accepted)
 
+    def test_defocused_object_filling_the_view_is_delayed_at_most_two_frames(self):
+        corruption_filter = warmed_filter()
+        accepted = []
+        for frame in scene_frames(6, seed=16):
+            blurred = cv2.GaussianBlur(frame, (0, 0), 8)
+            accepted.append(corruption_filter.process(blurred).accepted)
+        self.assertEqual(accepted, [False, False, True, True, True, True])
+
+    def test_smear_runs_are_not_capped_like_texture_only_rejections(self):
+        corruption_filter = warmed_filter()
+        frames = [corrupt(f, 'smear') for f in scene_frames(10, seed=17)]
+        self.assertFalse(any(corruption_filter.process(f).accepted for f in frames))
+
     def test_disabled_filter_accepts_everything(self):
         corruption_filter = CorruptionFilter({'corruption_filter_enabled': False})
         black = np.zeros((180, 320, 3), dtype=np.uint8)

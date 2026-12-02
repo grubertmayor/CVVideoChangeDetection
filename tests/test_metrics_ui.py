@@ -35,6 +35,7 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
             self.window.display_latency_label,
             self.window.latency_label,
             self.window.dropped_frames_label,
+            self.window.corrupted_frames_label,
             self.window.stage_timing_label,
         ]
 
@@ -63,6 +64,7 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
             '0.0 ms',
             '0.0 ms',
             '0',
+            '0',
             '—',
         ]
         largest = [
@@ -72,6 +74,7 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
             '99999 ms',
             '99999 ms',
             '>9999',
+            '9999',
             'track=999.99, blur=999.99, morph=999.99',
         ]
 
@@ -143,6 +146,7 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
                 'processing_fps': 29.7,
                 'alert_latency_ms': 18.0,
                 'dropped_frames': 3,
+                'corrupted_frames': 12,
                 'stage_timings': {
                     'track': 3.0,
                     'blur': 1.0,
@@ -161,6 +165,7 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
             '42 ms',
             '18 ms',
             '3',
+            '12',
             'track=3.00',
         )
         for label, part in zip(self.labels(), expected_parts):
