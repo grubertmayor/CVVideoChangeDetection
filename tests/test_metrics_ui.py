@@ -191,7 +191,7 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
         self.assertIn('read-only', label.toolTip().lower())
 
         info = {
-            'state': 'LIVE PREVIEW',
+            'state': 'ПЕРЕГЛЯД НАЖИВО',
             'fps': 25.0,
             'source_fps': 30.0,
             'nblobs': 0,

@@ -195,7 +195,7 @@ class UiWorkflowTests(WatchdogTestCase):
                 'total_frames': None,
                 'fps': 30.0,
                 'nblobs': 0,
-                'state': 'DETECTION ACTIVE',
+                'state': 'ДЕТЕКЦІЯ АКТИВНА',
                 'alert_confirmed': bool(active_ids),
                 'artifact_suspicious': False,
                 'active_ids': active_ids,
@@ -434,7 +434,7 @@ class UiWorkflowTests(WatchdogTestCase):
         )
         self.window._apply_frame_info(
             {
-                'state': 'LIVE PREVIEW',
+                'state': 'ПЕРЕГЛЯД НАЖИВО',
                 'fps': 10.0,
                 'nblobs': 0,
                 'total_frames': None,
@@ -548,12 +548,12 @@ class UiWorkflowTests(WatchdogTestCase):
                 self.window._start_or_cancel_detection()
                 latest = self.wait_for_worker(
                     worker,
-                    lambda frame: frame['info']['state'] == 'DETECTION ACTIVE',
+                    lambda frame: frame['info']['state'] == 'ДЕТЕКЦІЯ АКТИВНА',
                     ready_event=capture.first_frame_read,
                 )
 
             self.assertIsNotNone(latest)
-            self.assertEqual(latest['info']['state'], 'DETECTION ACTIVE')
+            self.assertEqual(latest['info']['state'], 'ДЕТЕКЦІЯ АКТИВНА')
             self.assertTrue(capture.released)
             self.wait_for_status('STOPPED')
         finally:
@@ -593,13 +593,13 @@ class UiWorkflowTests(WatchdogTestCase):
                     latest = self.wait_for_worker(
                         worker,
                         lambda frame: (
-                            frame['info']['state'] == 'DETECTION ACTIVE'
+                            frame['info']['state'] == 'ДЕТЕКЦІЯ АКТИВНА'
                         ),
                         ready_event=capture.first_frame_read,
                     )
 
                 self.assertIsNotNone(latest)
-                self.assertEqual(latest['info']['state'], 'DETECTION ACTIVE')
+                self.assertEqual(latest['info']['state'], 'ДЕТЕКЦІЯ АКТИВНА')
                 self.assertTrue(capture.released)
                 self.wait_for_status('STOPPED')
 
@@ -637,13 +637,13 @@ class UiWorkflowTests(WatchdogTestCase):
                     latest = self.wait_for_worker(
                         worker,
                         lambda frame: (
-                            frame['info']['state'] == 'DETECTION ACTIVE'
+                            frame['info']['state'] == 'ДЕТЕКЦІЯ АКТИВНА'
                         ),
                         ready_event=capture.first_frame_read,
                     )
 
                 self.assertIsNotNone(latest)
-                self.assertEqual(latest['info']['state'], 'DETECTION ACTIVE')
+                self.assertEqual(latest['info']['state'], 'ДЕТЕКЦІЯ АКТИВНА')
                 self.assertTrue(capture.released)
                 self.wait_for_status('STOPPED')
 
@@ -665,7 +665,7 @@ class UiWorkflowTests(WatchdogTestCase):
                 )
                 self.wait_for_frame(
                     worker,
-                    lambda frame: frame['info']['state'] == 'DETECTION ACTIVE',
+                    lambda frame: frame['info']['state'] == 'ДЕТЕКЦІЯ АКТИВНА',
                 )
                 frame_index_before_change = worker.take_latest_frame()['info']['frame_index']
 
@@ -674,17 +674,17 @@ class UiWorkflowTests(WatchdogTestCase):
                 self.assertEqual(worker._settings_snapshot()['background_frames'], 3)
                 calibration = self.wait_for_frame(
                     worker,
-                    lambda frame: frame['info']['state'].startswith('WARMING UP'),
+                    lambda frame: frame['info']['state'].startswith('ПРОГРІВАННЯ'),
                 )
                 self.assertTrue(calibration['info']['state'].endswith('/3'))
                 completed = self.wait_for_frame(
                     worker,
                     lambda frame: (
-                        frame['info']['state'] == 'DETECTION ACTIVE'
+                        frame['info']['state'] == 'ДЕТЕКЦІЯ АКТИВНА'
                         and frame['info']['frame_index'] > frame_index_before_change
                     ),
                 )
-                self.assertEqual(completed['info']['state'], 'DETECTION ACTIVE')
+                self.assertEqual(completed['info']['state'], 'ДЕТЕКЦІЯ АКТИВНА')
                 self.assertIs(self.window.worker, worker)
 
                 worker.request('stop')
@@ -1094,7 +1094,7 @@ class UiWorkflowTests(WatchdogTestCase):
         )
 
         self.window._last_error = None
-        self.window.event_label.setText('Stopped')
+        self.window.event_label.setText('Зупинено')
         self.window._worker_finished(worker)
         self.assertEqual(self.window.status_chip.text(), 'STOPPED')
 

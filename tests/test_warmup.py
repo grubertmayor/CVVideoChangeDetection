@@ -126,7 +126,7 @@ class WarmupTests(WatchdogTestCase):
 
         info = CaptureWorker._frame_info(result, 2, 0, 0.0)
 
-        self.assertEqual(info['state'], 'WARMING UP 2/3')
+        self.assertEqual(info['state'], 'ПРОГРІВАННЯ 2/3')
 
     def test_default_shared_warmup_target_is_thirty_frames(self):
         settings = dict(DEFAULT_SETTINGS)

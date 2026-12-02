@@ -175,7 +175,7 @@ class RtspStrictTransportTests(WatchdogTestCase):
         self.assertIn(app.mask_rtsp_url(url), message)
         self.assertNotIn('secret', message)
         self.assertIn(
-            'RTSP · {} · connection failed'.format(transport.upper()),
+            'RTSP · {} · не вдалося підключитися'.format(transport.upper()),
             statuses,
         )
 
@@ -224,7 +224,7 @@ class RtspStrictTransportTests(WatchdogTestCase):
             worker._open_rtsp_capture()
 
         self.assertEqual(worker._active_rtsp_transport, 'udp')
-        self.assertIn('RTSP · UDP · connected', statuses)
+        self.assertIn('RTSP · UDP · підключено', statuses)
         self.assertNotIn('TCP', ' | '.join(statuses))
         self.assertNotIn('secret', ' | '.join(statuses))
 

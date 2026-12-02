@@ -185,9 +185,25 @@ def normalize_rtsp_transport(value):
     return transport if transport in ('tcp', 'udp') else 'tcp'
 
 
+# Operator-facing frame states (CaptureWorker._frame_info).
+STATE_WARMING_UP = 'ПРОГРІВАННЯ'
+STATE_DETECTING = 'ДЕТЕКЦІЯ АКТИВНА'
+STATE_PREVIEW = 'ПЕРЕГЛЯД НАЖИВО'
+
+# rtsp_status accepts these internal keys (and any ready Ukrainian text).
+RTSP_STATE_TEXT = {
+    'connecting': 'підключення',
+    'connected': 'підключено',
+    'connection failed': 'не вдалося підключитися',
+    'stream lost': 'потік втрачено',
+    'restored': 'потік відновлено',
+}
+
+
 def rtsp_status(transport, state):
     return 'RTSP · {} · {}'.format(
-        normalize_rtsp_transport(transport).upper(), state
+        normalize_rtsp_transport(transport).upper(),
+        RTSP_STATE_TEXT.get(state, state),
     )
 
 
@@ -744,25 +760,25 @@ class CaptureWorker(QThread):
             elif command == 'start_detection':
                 if self.algorithm in ('mog2', 'gsoc', 'subsense'):
                     processor.start_detection()
-                    self.statusChanged.emit('Detection active')
+                    self.statusChanged.emit('Детекція активна')
                 else:
                     settings = self._settings_snapshot()
                     processor.start_calibration(settings['background_frames'])
-                    self.statusChanged.emit('Calibrating background')
+                    self.statusChanged.emit('Навчання фону')
             elif command == 'cancel_calibration':
                 processor.cancel_calibration()
                 processor.detection_enabled = False
-                self.statusChanged.emit('Background setup cancelled')
+                self.statusChanged.emit('Навчання фону скасовано')
             elif command == 'disable_detection':
                 processor.cancel_calibration()
                 processor.detection_enabled = False
                 processor.reset_alerts()
-                self.statusChanged.emit('Detection disabled')
+                self.statusChanged.emit('Детекцію вимкнено')
             elif command == 'merge':
                 processor.merge_requested = True
             elif command == 'pause':
                 self._paused = not self._paused
-                self.statusChanged.emit('Paused' if self._paused else 'Processing')
+                self.statusChanged.emit('Пауза' if self._paused else 'Обробка')
 
     def run(self):
         gc.disable()
@@ -783,9 +799,9 @@ class CaptureWorker(QThread):
                 self._writer.release()
             if self._stop_event.is_set():
                 if self.source_type == 'video':
-                    self.statusChanged.emit('Stopped · partial video saved')
+                    self.statusChanged.emit('Зупинено · частину відео збережено')
                 else:
-                    self.statusChanged.emit('Stopped')
+                    self.statusChanged.emit('Зупинено')
 
     @staticmethod
     def _rtsp_capture_options(transport):
@@ -833,7 +849,7 @@ class CaptureWorker(QThread):
         transport = normalize_rtsp_transport(self.rtsp_transport)
         self._rtsp_transport = transport
         self._active_rtsp_transport = transport
-        self.statusChanged.emit(rtsp_status(transport, 'connecting'))
+        self.statusChanged.emit(rtsp_status(transport, 'підключення'))
         timeout_ms = _rtsp_open_timeout_ms(self._settings_snapshot())
         error_text = ''
         try:
@@ -842,9 +858,9 @@ class CaptureWorker(QThread):
             error_text = str(error)
             capture = None
         if capture is not None:
-            self.statusChanged.emit(rtsp_status(transport, 'connected'))
+            self.statusChanged.emit(rtsp_status(transport, 'підключено'))
             return capture
-        self.statusChanged.emit(rtsp_status(transport, 'connection failed'))
+        self.statusChanged.emit(rtsp_status(transport, 'не вдалося підключитися'))
         raise RuntimeError(
             rtsp_connection_error(transport, error_text, self.source)
         )
@@ -1036,9 +1052,9 @@ class CaptureWorker(QThread):
     def _run_live_source(self):
         is_rtsp = self.source_type == 'rtsp'
         self.statusChanged.emit(
-            rtsp_status(self.rtsp_transport, 'connecting')
+            rtsp_status(self.rtsp_transport, 'підключення')
             if is_rtsp
-            else 'Connecting to camera'
+            else 'Підключення до камери'
         )
         self._capture = (
             self._open_rtsp_capture()
@@ -1055,9 +1071,9 @@ class CaptureWorker(QThread):
 
         processor = self._create_processor(self._settings_snapshot())
         self.statusChanged.emit(
-            rtsp_status(self._active_rtsp_transport, 'connected')
+            rtsp_status(self._active_rtsp_transport, 'підключено')
             if is_rtsp and self._active_rtsp_transport
-            else 'Live preview'
+            else 'Перегляд наживо'
         )
         frame_index = 0
         last_frame_time = time.perf_counter()
@@ -1106,10 +1122,10 @@ class CaptureWorker(QThread):
                         self.statusChanged.emit(
                             rtsp_status(
                                 self._active_rtsp_transport or self.rtsp_transport,
-                                'stream lost',
+                                'потік втрачено',
                             )
                             if is_rtsp
-                            else 'Camera signal lost · retrying'
+                            else 'Сигнал камери втрачено · повторна спроба'
                         )
                         signal_lost = True
                     # Keep the previous tracker state (and banner ids) while the
@@ -1166,11 +1182,11 @@ class CaptureWorker(QThread):
 
                 if signal_lost:
                     self.statusChanged.emit(
-                        rtsp_status(self._active_rtsp_transport, 'restored')
+                        rtsp_status(self._active_rtsp_transport, 'потік відновлено')
                         if is_rtsp and self._active_rtsp_transport
-                        else 'RTSP stream restored'
+                        else 'RTSP-потік відновлено'
                         if is_rtsp
-                        else 'Camera signal restored'
+                        else 'Сигнал камери відновлено'
                     )
                     signal_lost = False
 
@@ -1304,7 +1320,7 @@ class CaptureWorker(QThread):
             self._reader = None
 
     def _run_video(self):
-        self.statusChanged.emit('Opening video')
+        self.statusChanged.emit('Відкриття відео')
         self._reader = None
         self._capture = cv2.VideoCapture(str(self.source))
         if not self._capture.isOpened():
@@ -1328,7 +1344,7 @@ class CaptureWorker(QThread):
             samples = []
             frames_read = 0
             self.statusChanged.emit(
-                'Building background · 0/{}'.format(target_count)
+                'Навчання фону · 0/{}'.format(target_count)
             )
 
             while frames_read < target_count and not self._stop_event.is_set():
@@ -1362,7 +1378,7 @@ class CaptureWorker(QThread):
                 frames_read += 1
                 if frames_read % 10 == 0 or frames_read == target_count:
                     self.statusChanged.emit(
-                        'Building background · {}/{}'.format(
+                        'Навчання фону · {}/{}'.format(
                             frames_read,
                             target_count,
                         )
@@ -1396,7 +1412,7 @@ class CaptureWorker(QThread):
         if not self._writer.isOpened():
             raise RuntimeError('Could not create output video: {}'.format(output_path))
 
-        self.statusChanged.emit('Processing video')
+        self.statusChanged.emit('Обробка відео')
         frame_index = 0
         last_frame_time = time.perf_counter()
         smoothed_fps = 0.0
@@ -1538,7 +1554,7 @@ class CaptureWorker(QThread):
         if frame_index == 0 and not self._stop_event.is_set():
             raise RuntimeError('The selected video contains no readable frames.')
         if not self._stop_event.is_set():
-            self.statusChanged.emit('Finished · saved {}'.format(output_path))
+            self.statusChanged.emit('Завершено · збережено {}'.format(output_path))
 
     @staticmethod
     def _validate_frame(frame):
@@ -1570,16 +1586,16 @@ class CaptureWorker(QThread):
                 result['calibration_target'],
             )
         elif result['calibrating']:
-            state = 'WARMING UP {}/{}'.format(
+            state = STATE_WARMING_UP + ' {}/{}'.format(
                 result['calibration_count'],
                 result['calibration_target'],
             )
         elif result['detection_enabled'] and result.get('exposure_guard_suspended'):
-            state = 'DETECTION ACTIVE · Мерехтіння освітлення · захист призупинено'
+            state = STATE_DETECTING + ' · Мерехтіння освітлення · захист призупинено'
         elif result['detection_enabled']:
-            state = 'DETECTION ACTIVE'
+            state = STATE_DETECTING
         else:
-            state = 'LIVE PREVIEW'
+            state = STATE_PREVIEW
         info = {
             'frame_index': frame_index,
             'total_frames': total_frames,
@@ -3867,9 +3883,9 @@ class MainWindow(QMainWindow):
         event_text = self.event_label.text().lower()
         if self._last_error is not None:
             self.status_chip.setText('ERROR')
-        elif 'finished' in event_text:
+        elif 'завершено' in event_text:
             self.status_chip.setText('COMPLETE')
-        elif 'stopped' in event_text:
+        elif 'зупинено' in event_text:
             self.status_chip.setText('STOPPED')
         else:
             self.status_chip.setText('READY')
@@ -3914,23 +3930,26 @@ class MainWindow(QMainWindow):
     def _set_status(self, message):
         self.event_label.setText(message)
         self.live_status.setText(message)
-        if 'lost' in message.lower():
+        lowered = message.lower()
+        if 'втрачено' in lowered:
             self.status_chip.setText('SIGNAL LOST')
-        elif 'finished' in message.lower():
+        elif 'завершено' in lowered:
             self.status_chip.setText('COMPLETE')
-        elif 'stopped' in message.lower():
+        elif 'зупинено' in lowered:
             self.status_chip.setText('STOPPED')
-        elif 'paused' in message.lower():
+        elif lowered.startswith('пауза'):
             self.status_chip.setText('PAUSED')
-        elif 'погіршено' in message.lower():
+        elif 'погіршено' in lowered:
             self.status_chip.setText('SIGNAL DEGRADED')
         elif (
-            'processing' in message.lower()
-            or 'active' in message.lower()
+            lowered.startswith('обробка')
+            or 'активна' in lowered
             or message.startswith(('Биті кадри', 'Сигнал відновлено'))
         ):
             self.status_chip.setText('RUNNING')
-        elif 'background' in message.lower():
+        elif 'скасовано' in lowered:
+            self.status_chip.setText('CONNECTED')
+        elif 'навчання фону' in lowered:
             self.status_chip.setText('CALIBRATING')
         else:
             self.status_chip.setText('CONNECTED')
@@ -4047,11 +4066,11 @@ class MainWindow(QMainWindow):
 
     def _apply_frame_info(self, info):
         self.live_status.setText(info['state'])
-        if info['state'].startswith('WARMING UP'):
+        if info['state'].startswith(STATE_WARMING_UP):
             self.status_chip.setText('CALIBRATING')
             self.start_detection_button.setText('Cancel calibration')
             self.start_detection_button.setEnabled(True)
-        elif info['state'] == 'DETECTION ACTIVE':
+        elif info['state'] == STATE_DETECTING:
             self.status_chip.setText('DETECTING')
             self.start_detection_button.setText('Detection active')
             self.start_detection_button.setEnabled(False)
@@ -4113,7 +4132,7 @@ class MainWindow(QMainWindow):
             self.alert_banner.style().unpolish(self.alert_banner)
             self.alert_banner.style().polish(self.alert_banner)
         if info['artifact_suspicious']:
-            self.event_label.setText('Abrupt frame · background update held')
+            self.event_label.setText('Різкий кадр · оновлення фону затримано')
 
     def _refresh_frame(self):
         worker = self.worker

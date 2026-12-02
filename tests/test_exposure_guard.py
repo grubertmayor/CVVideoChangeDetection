@@ -197,7 +197,7 @@ class StatusTextTests(WatchdogTestCase):
             dict(base, calibrating=False, exposure_guard_suspended=True), 1, None, 25.0
         )
         self.assertEqual(guard['state'], 'Зміна експозиції · прогрівання 3/30')
-        self.assertEqual(normal['state'], 'WARMING UP 3/30')
+        self.assertEqual(normal['state'], 'ПРОГРІВАННЯ 3/30')
         self.assertIn('Мерехтіння освітлення · захист призупинено', paused['state'])
 
 

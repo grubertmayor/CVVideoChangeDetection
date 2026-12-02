@@ -127,6 +127,8 @@ class MetricsPanelTests(WatchdogTestCase):
                 ('Биті кадри · пропускаю (uniform frame)', 'RUNNING'),
                 ('Сигнал відновлено', 'RUNNING'),
                 ('Сигнал погіршено · прийнято як нову норму', 'SIGNAL DEGRADED'),
+                ('Навчання фону · 3/100', 'CALIBRATING'),
+                ('Навчання фону скасовано', 'CONNECTED'),
             ):
                 window._set_status(message)
                 self.assertEqual(window.status_chip.text(), chip, message)
