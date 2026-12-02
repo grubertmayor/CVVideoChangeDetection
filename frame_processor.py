@@ -32,6 +32,13 @@ from motion_confirmer import (
     REFERENCE_FPS,
 )
 from ocsort import ASSO_FUNCS, OCSort
+from exposure_guard import (
+    ABSORBED,
+    JUMP,
+    WARMUP_REASON_EXPOSURE,
+    ExposureGuard,
+    cell_means,
+)
 from roi import RoiMaskCache, normalize_rects
 
 _LOGGER = logging.getLogger(__name__)
@@ -1181,6 +1188,9 @@ class BaseProcessor:
         self.roi_zones = []
         self.roi_mask_cache = RoiMaskCache()
         self.scene_resets = 0
+        self.exposure_guard = ExposureGuard(settings)
+        # WARMUP_REASON_EXPOSURE while a guard-triggered warm-up runs.
+        self.warmup_reason = None
 
     def set_roi_zones(self, zones):
         """Replace committed ignore zones without touching model or warm-up."""
@@ -1238,6 +1248,7 @@ class BaseProcessor:
         self.alert_dedup_iou = float(self.settings.get('alert_dedup_iou', 0.3))
         if not self.detection_enabled and not self.warmup_active:
             self.warmup_target = self._warmup_target_from_settings(settings)
+        self.exposure_guard.update_settings(self.settings)
         self.tracker = ensure_tracker(self.tracker, self.settings)
         self.tracker.update_settings(self.settings)
 
@@ -1258,26 +1269,60 @@ class BaseProcessor:
         if self.detection_enabled:
             self.start_warmup()
 
-    def reset_for_scene_change(self):
+    def reset_for_scene_change(self, warmup_frames=None):
         """Relearn the background after a global scene change.
 
         Used when the whole image changes at once (camera bumped/re-aimed,
         exposure jump).  The background model is recreated and warm-up starts
-        again, so no tracks or alerts survive.  Returns True when a reset was
-        performed (detection active), False otherwise.
+        again, so no tracks or alerts survive.  ``warmup_frames`` overrides the
+        warm-up length for this one warm-up only.  Returns True when a reset
+        was performed (detection active), False otherwise.
         """
         if not self.detection_enabled:
             return False
-        self._relearn_background()
+        self._relearn_background(warmup_frames)
         self.scene_resets += 1
         return True
 
-    def _relearn_background(self):
+    def _guard_exposure(self, bgr_frame):
+        """Feed the exposure guard; relearn the background on a jump."""
+        warming = self.warmup_active or self.calibration_active
+        if self.warmup_reason is not None and not warming:
+            self.warmup_reason = None
+        if not self.exposure_guard.enabled:
+            return
+        guard_warmup = self.warmup_reason == WARMUP_REASON_EXPOSURE and warming
+        if not self.detection_enabled and not guard_warmup:
+            # No model to protect; forget the level so a later start does not
+            # compare against stale brightness.
+            self.exposure_guard.forget_level()
+            return
+        keep = None
+        if self.roi_zones:
+            keep = (self._roi_mask(bgr_frame) == 0).astype(np.uint8)
+        event = self.exposure_guard.observe(
+            cell_means(bgr_frame, keep), in_guard_warmup=guard_warmup
+        )
+        if event == ABSORBED:
+            self._exposure_changed_during_relearn()
+        elif event == JUMP and self.reset_for_scene_change(
+            self.exposure_guard.warmup_frames
+        ):
+            self.warmup_reason = WARMUP_REASON_EXPOSURE
+
+    def _relearn_background(self, warmup_frames=None):
         reset_model = getattr(self, '_reset_model', None)
         if reset_model is not None:
             reset_model()  # recreates the model and restarts warm-up
         else:
             self.start_warmup()
+        if warmup_frames is not None and self.warmup_active:
+            # One-off length; _consume_warmup_frame restores the setting.
+            self.warmup_target = max(0, int(warmup_frames))
+            self.calibration_target = self.warmup_target
+
+    def _exposure_changed_during_relearn(self):
+        """Hook for a further jump while the background is being relearned."""
 
     def _consume_warmup_frame(self):
         if not self.warmup_active:
@@ -1287,6 +1332,9 @@ class BaseProcessor:
         if self.warmup_count >= self.warmup_target:
             self.warmup_active = False
             self.calibration_active = False
+            # A guard warm-up may be shorter; the next warm-up uses the
+            # configured length again.
+            self.warmup_target = self._warmup_target_from_settings(self.settings)
             self.reset_alerts()
         return True
 
@@ -1599,6 +1647,12 @@ class BaseProcessor:
             'confirmed_boxes': list(confirmed_boxes or []),
             'new_tracks': list(new_tracks or []),
             'active_ids': list(self.active_ids),
+            'warmup_reason': (
+                self.warmup_reason
+                if self.warmup_active or self.calibration_active
+                else None
+            ),
+            'exposure_guard_suspended': self.exposure_guard.suspended,
         }
         if timings is not None:
             result['timings'] = timings
@@ -1628,10 +1682,15 @@ class FrameProcessor(BaseProcessor):
         self.background_ready = True
         self.reset_alerts()
 
-    def _relearn_background(self):
+    def _relearn_background(self, warmup_frames=None):
         # The static background is useless after a global change: rebuild it
         # from the next ``background_frames`` frames (process_frame does this
-        # while calibration_active is set).
+        # while calibration_active is set).  The guard warm-up length does not
+        # apply: a shorter average would give a noisier static background.
+        self.start_calibration(self.settings['background_frames'])
+
+    def _exposure_changed_during_relearn(self):
+        # Never average frames from both sides of a second jump.
         self.start_calibration(self.settings['background_frames'])
 
     def request_merge(self):
@@ -1698,6 +1757,7 @@ class FrameProcessor(BaseProcessor):
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         self._validate_frame(bgr_frame)
+        self._guard_exposure(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
@@ -1872,6 +1932,7 @@ class MOG2FrameProcessor(BaseProcessor):
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         self._validate_frame(bgr_frame)
+        self._guard_exposure(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
@@ -2028,6 +2089,7 @@ class GSOCFrameProcessor(BaseProcessor):
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         self._validate_frame(bgr_frame)
+        self._guard_exposure(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
@@ -2170,6 +2232,7 @@ class SubsenseFrameProcessor(BaseProcessor):
 
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
         self._validate_frame(bgr_frame)
+        self._guard_exposure(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
         output = bgr_frame
         new_alert = False

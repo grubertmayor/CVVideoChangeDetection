@@ -27,6 +27,8 @@ NEGATIVE_KINDS = frozenset({
     'jitter',
     'shadows',
     'brightness_drift',
+    'exposure_step',
+    'ir_switch',
 })
 
 
@@ -115,6 +117,18 @@ def build_specs():
             (320, 180), first_frame=15, motion_start_frame=15,
             body=(100, 35), speed=8.0, bob=0,
         ),
+        # Exposure guard (P0.6): a +50% brightness step 13 frames (0.52 s at
+        # 25 fps) before / after the walker enters.
+        _spec(
+            'person_step_before.avi', 'silhouette_exposure_step', 25.0, 300,
+            (320, 180), first_frame=60, motion_start_frame=60,
+            body=(20, 60), speed=2.5, bob=0, step_frame=47, gain=1.5,
+        ),
+        _spec(
+            'person_step_after.avi', 'silhouette_exposure_step', 25.0, 300,
+            (320, 180), first_frame=60, motion_start_frame=60,
+            body=(20, 60), speed=2.5, bob=0, step_frame=73, gain=1.5,
+        ),
     ]
     negative_specs = [
         _spec('rigid_sway.avi', 'rigid_sway', 10.0, 1200, (160, 90), negative=True),
@@ -124,6 +138,34 @@ def build_specs():
         _spec(
             'brightness_drift.avi', 'brightness_drift', 10.0, 1200,
             (160, 90), negative=True,
+        ),
+        # Exposure guard (P0.6): abrupt global changes on a static scene.
+        _spec(
+            'exposure_step_up25.avi', 'exposure_step', 25.0, 300, (320, 180),
+            negative=True, step_frame=150, gain=1.25,
+        ),
+        _spec(
+            'exposure_step_down25.avi', 'exposure_step', 25.0, 300, (320, 180),
+            negative=True, step_frame=150, gain=0.75,
+        ),
+        _spec(
+            'exposure_step_up50.avi', 'exposure_step', 25.0, 300, (320, 180),
+            negative=True, step_frame=150, gain=1.5,
+        ),
+        _spec(
+            'exposure_step_down50.avi', 'exposure_step', 25.0, 300, (320, 180),
+            negative=True, step_frame=150, gain=0.5,
+        ),
+        # IR day/night switch: colour becomes grayscale, contrast x1.6, and
+        # (first clip) the IR illuminator makes the image 40% brighter.
+        _spec(
+            'ir_switch.avi', 'ir_switch', 25.0, 300, (320, 180), negative=True,
+            step_frame=150, color=True, contrast=1.6, brightness=1.4,
+        ),
+        _spec(
+            'ir_switch_same_mean.avi', 'ir_switch', 25.0, 300, (320, 180),
+            negative=True, step_frame=150, color=True, contrast=1.6,
+            brightness=1.0,
         ),
     ]
     return specs + negative_specs
@@ -179,8 +221,35 @@ def _background(rng, size):
 
 def _noisy_frame(base, rng):
     noise = rng.integers(-2, 3, size=base.shape).astype(np.int16)
-    gray = np.clip(base.astype(np.int16) + noise, 0, 255).astype(np.uint8)
-    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    image = np.clip(base.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    if image.ndim == 3:
+        return image
+    return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+
+
+def _color_background(rng, size):
+    """Colour texture: distinct channel levels so an IR switch is visible."""
+    height, width = size[1], size[0]
+    channels = [
+        rng.integers(low, high, size=(height, width), dtype=np.uint8)
+        for low, high in ((30, 60), (60, 100), (90, 140))
+    ]
+    return np.dstack(channels)
+
+
+def _apply_exposure(frame, spec, frame_number):
+    """Global exposure change from ``step_frame`` on (whole frame, objects too)."""
+    step = spec.get('step_frame')
+    if step is None or frame_number < step:
+        return
+    if spec['kind'] == 'ir_switch':
+        luminance = frame.astype(np.float32).mean(axis=2)
+        mean = float(luminance.mean())
+        infrared = (luminance - mean) * spec['contrast'] + mean * spec['brightness']
+        gray = np.clip(infrared, 0, 255).astype(np.uint8)
+        frame[:] = gray[:, :, None]
+        return
+    frame[:] = np.clip(frame.astype(np.float32) * spec['gain'], 0, 255).astype(np.uint8)
 
 
 def _draw_mover(frame, spec, frame_number, rng):
@@ -205,7 +274,7 @@ def _draw_mover(frame, spec, frame_number, rng):
         w, h = body_width, body_height
     x = max(0, min(width - w, x))
     y = max(0, min(height - h, y))
-    if spec['kind'] == 'silhouette_walker':
+    if spec['kind'] in ('silhouette_walker', 'silhouette_exposure_step'):
         _draw_silhouette(frame, x, y, w, h, frame_number)
         return
     if spec['kind'] == 'vehicle_shape':
@@ -292,13 +361,17 @@ def _draw_negative(frame, spec, frame_number, rng, base):
 def iter_spec_frames(spec):
     """Yield BGR frames for one clip spec."""
     rng = np.random.default_rng(_seed_for(spec['name']))
-    base = _background(rng, spec['size'])
+    if spec.get('color'):
+        base = _color_background(rng, spec['size'])
+    else:
+        base = _background(rng, spec['size'])
     for frame_number in range(1, spec['frames'] + 1):
         frame = _noisy_frame(base, rng)
         if spec['negative']:
             _draw_negative(frame, spec, frame_number, rng, base)
         else:
             _draw_mover(frame, spec, frame_number, rng)
+        _apply_exposure(frame, spec, frame_number)
         yield frame
 
 

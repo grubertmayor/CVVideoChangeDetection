@@ -93,6 +93,7 @@ from params import (
     sanitize_settings,
 )
 from roi import RoiState, normalize_rects, _clamp
+from exposure_guard import WARMUP_REASON_EXPOSURE
 from stabilizer import FrameStabilizer
 
 
@@ -1560,11 +1561,21 @@ class CaptureWorker(QThread):
         processing_size=None,
         source_fps=None,
     ):
-        if result['calibrating']:
+        if (
+            result['calibrating']
+            and result.get('warmup_reason') == WARMUP_REASON_EXPOSURE
+        ):
+            state = 'Зміна експозиції · прогрівання {}/{}'.format(
+                result['calibration_count'],
+                result['calibration_target'],
+            )
+        elif result['calibrating']:
             state = 'WARMING UP {}/{}'.format(
                 result['calibration_count'],
                 result['calibration_target'],
             )
+        elif result['detection_enabled'] and result.get('exposure_guard_suspended'):
+            state = 'DETECTION ACTIVE · Мерехтіння освітлення · захист призупинено'
         elif result['detection_enabled']:
             state = 'DETECTION ACTIVE'
         else:

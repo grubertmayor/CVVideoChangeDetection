@@ -414,6 +414,31 @@ def prepare_processing_frame(frame, max_dimension):
     return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
 
 
+def clip_processing(settings, width, height):
+    """Return (clip settings, resize target) for a clip of width x height.
+
+    ``min_area`` is in source pixels; it is scaled to processing pixels when
+    the clip is downscaled.  The resize target is 0 when no resize happens.
+    """
+    max_dimension = settings.get('processing_max_dimension', 0)
+    if width <= 0 or height <= 0 or max_dimension <= 0:
+        return settings, 0
+    if max(width, height) <= max_dimension:
+        return settings, 0
+    scale = max_dimension / max(width, height)
+    processed_width = max(1, round(width * scale))
+    processed_height = max(1, round(height * scale))
+    clip_settings = dict(settings)
+    clip_settings['min_area'] = max(
+        1,
+        round(
+            settings['min_area'] * processed_width * processed_height
+            / (width * height)
+        ),
+    )
+    return clip_settings, max_dimension
+
+
 def make_clip_transform(settings, max_dimension, processor, stabilize=False):
     """Per-clip frame transform: downscale, then (optionally) stabilize.
 
@@ -549,25 +574,7 @@ def run_combination(clips_dir, labels, algorithm, tracker, settings, args):
     for label in labels:
         path = Path(clips_dir) / label.clip
         fps, width, height = clip_metadata(path, label.fps or args.fps)
-        max_dimension = settings.get('processing_max_dimension', 0)
-        resize_to = 0
-        clip_settings = settings
-        if width > 0 and height > 0 and max_dimension > 0:
-            if max(width, height) > max_dimension:
-                scale = max_dimension / max(width, height)
-                processed_width = max(1, round(width * scale))
-                processed_height = max(1, round(height * scale))
-                clip_settings = dict(settings)
-                clip_settings['min_area'] = max(
-                    1,
-                    round(
-                        settings['min_area']
-                        * processed_width
-                        * processed_height
-                        / (width * height)
-                    ),
-                )
-                resize_to = max_dimension
+        clip_settings, resize_to = clip_processing(settings, width, height)
         processor = create_processor(algorithm, tracker, clip_settings)
         transform = make_clip_transform(
             clip_settings,
