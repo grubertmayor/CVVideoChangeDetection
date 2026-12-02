@@ -30,10 +30,14 @@ class EvalStabilizeTests(WatchdogTestCase):
         ]
         self.assertLess(np.mean(residuals), 1.0)
 
-    def test_transform_is_none_without_resize_or_stabilization(self):
-        settings = dict(BASE_SETTINGS)
+    def test_transform_is_none_without_resize_stabilization_or_filter(self):
+        settings = dict(BASE_SETTINGS, corruption_filter_enabled=False)
         processor = MOG2FrameProcessor(settings)
         self.assertIsNone(make_clip_transform(settings, 0, processor, stabilize=False))
+        # The corrupted-frame filter is on by default (P0.9), so frames go
+        # through a transform even without resize or stabilization.
+        settings['corruption_filter_enabled'] = True
+        self.assertIsNotNone(make_clip_transform(settings, 0, processor))
 
 
 if __name__ == '__main__':

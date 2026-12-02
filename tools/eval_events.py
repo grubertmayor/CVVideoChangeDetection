@@ -50,6 +50,7 @@ from frame_processor import (
     MOG2FrameProcessor,
     SubsenseFrameProcessor,
 )
+from corruption import CorruptionFilter
 from params import PARAM_SPECS
 from stabilizer import FrameStabilizer
 
@@ -152,6 +153,7 @@ class ClipResult:
     alert_details: list = field(default_factory=list)
     motion_start_frame: int = None
     negative: bool = False
+    rejected_frames: list = field(default_factory=list)
 
     @property
     def valid_alerts(self):
@@ -440,13 +442,16 @@ def clip_processing(settings, width, height):
 
 
 def make_clip_transform(settings, max_dimension, processor, stabilize=False):
-    """Per-clip frame transform: downscale, then (optionally) stabilize.
+    """Per-clip frame transform: downscale, corrupted-frame filter, stabilize.
 
-    Uses the same FrameStabilizer as the app.  When the stabilizer re-takes its
-    reference the processor relearns its background, as in CaptureWorker.
-    Returns None when the frame passes through unchanged.
+    Same order and modules as CaptureWorker (the exposure guard and model run
+    inside ``processor``).  When the stabilizer re-takes its reference the
+    processor relearns its background.  The transform returns None for a
+    frame the filter rejects.  Returns None when every frame passes through
+    unchanged.
     """
-    if not stabilize and max_dimension <= 0:
+    corruption_filter = CorruptionFilter(settings)
+    if not stabilize and max_dimension <= 0 and not corruption_filter.enabled:
         return None
     stabilizer = (
         FrameStabilizer(dict(settings, wind_stabilization=True))
@@ -457,6 +462,8 @@ def make_clip_transform(settings, max_dimension, processor, stabilize=False):
     def transform(frame):
         if max_dimension > 0:
             frame = prepare_processing_frame(frame, max_dimension)
+        if not corruption_filter.process(frame).accepted:
+            return None
         if stabilizer is not None:
             result = stabilizer.process(frame, processor.roi_zones)
             if result.rereferenced:
@@ -521,10 +528,16 @@ def evaluate_clip(
     alert_details = []
     timings = {}
     frame_count = 0
+    rejected_frames = []
     for frame_number, frame in enumerate(frames, start=1):
         if max_frames is not None and frame_count >= max_frames:
             break
         processing_frame = transform(frame) if transform is not None else frame
+        if processing_frame is None:
+            # Rejected by the corrupted-frame filter: never reaches the model.
+            rejected_frames.append(frame_number)
+            frame_count += 1
+            continue
         result = processor.process_frame(
             processing_frame,
             use_artifact_filter=artifact_filter,
@@ -566,6 +579,7 @@ def evaluate_clip(
         alert_details=alert_details,
         motion_start_frame=label.motion_start_frame,
         negative=label.negative,
+        rejected_frames=rejected_frames,
     )
 
 

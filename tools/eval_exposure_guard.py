@@ -47,6 +47,11 @@ def run_clip(path, label, algorithm, tracker, settings, guard_on):
     for number, frame in enumerate(iter_frames(path), start=1):
         if transform is not None:
             frame = transform(frame)
+        if frame is None:
+            # Rejected by the corrupted-frame filter: the model never sees it.
+            frames.append({'new': [], 'boxes': 0, 'guard_warmup': False,
+                           'rejected': True})
+            continue
         result = processor.process_frame(frame, frame_idx=number)
         frames.append({
             'new': list(result.get('new_tracks') or []),

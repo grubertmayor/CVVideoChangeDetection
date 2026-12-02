@@ -24,8 +24,6 @@ def worker_settings(**overrides):
         DEFAULT_SETTINGS,
         wind_stabilization=True,
         processing_max_dimension=320,
-        corruption_laplacian_threshold=0.0,
-        corruption_gradient_std_threshold=0.0,
     )
     settings.update(overrides)
     return settings
@@ -37,7 +35,7 @@ def make_worker(settings):
 
 class OrderTests(WatchdogTestCase):
     def test_corrupted_frame_never_reaches_the_stabilizer(self):
-        settings = worker_settings(corruption_gradient_std_threshold=5.0)
+        settings = worker_settings()
         worker = make_worker(settings)
         processor = MOG2FrameProcessor(settings)
         good = view(textured_scene(), 0, 0)
@@ -164,7 +162,6 @@ class VideoLoopTests(WatchdogTestCase):
                 writer.release()
                 output = Path(folder) / 'out.avi'
                 settings = worker_settings(
-                    corruption_gradient_std_threshold=5.0,
                     background_frames=5,
                     warmup_frames=3,
                 )
@@ -177,9 +174,12 @@ class VideoLoopTests(WatchdogTestCase):
                 worker.run()
                 self.assertEqual(errors, [])
                 self.assertIsNotNone(worker.stabilizer.reference)
+                # Two separate uniform frames: one state change each way.
                 self.assertEqual(
-                    sum('Corrupted frame skipped' in status for status in statuses), 2
+                    sum(status.startswith('Биті кадри · пропускаю') for status in statuses), 2
                 )
+                self.assertEqual(statuses.count('Сигнал відновлено'), 2)
+                self.assertEqual(worker.take_metrics()['corrupted_frames'], 2)
                 capture = cv2.VideoCapture(str(output))
                 self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), len(frames))
                 capture.release()

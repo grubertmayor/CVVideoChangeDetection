@@ -94,6 +94,7 @@ from params import (
 )
 from roi import RoiState, normalize_rects, _clamp
 from exposure_guard import WARMUP_REASON_EXPOSURE
+from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
 from stabilizer import FrameStabilizer
 
 
@@ -532,6 +533,7 @@ class CaptureWorker(QThread):
         self._active_rtsp_transport = None
         self.roi_zones = normalize_rects(roi_zones)
         self.stabilizer = FrameStabilizer(settings)
+        self.corruption_filter = CorruptionFilter(settings)
         self._screenshot_capture = (
             EventScreenshotCapture(screenshot_writer)
             if source_type in ('camera', 'rtsp') and screenshot_writer is not None
@@ -548,6 +550,7 @@ class CaptureWorker(QThread):
         self._metrics = {
             'processing_fps': 0.0,
             'dropped_frames': 0,
+            'corrupted_frames': 0,
             'alert_latency_ms': 0.0,
             'stage_timings': {},
             'capture_sequence': 0,
@@ -727,17 +730,6 @@ class CaptureWorker(QThread):
                 'info': info,
             }
 
-    @staticmethod
-    def _is_frame_corrupted(frame, laplacian_threshold, gradient_std_threshold):
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        gradient_std = float(np.std(gray))
-        if laplacian_var < laplacian_threshold:
-            return True, 'low sharpness (laplacian {:.1f})'.format(laplacian_var)
-        if gradient_std < gradient_std_threshold:
-            return True, 'gradient loss (std {:.1f})'.format(gradient_std)
-        return False, None
-
     def _drain_commands(self, processor):
         while True:
             try:
@@ -886,16 +878,23 @@ class CaptureWorker(QThread):
         return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
 
     def _corruption_reason(self, processing_frame, settings):
-        laplacian_threshold = settings.get('corruption_laplacian_threshold', 0.0)
-        gradient_std_threshold = settings.get(
-            'corruption_gradient_std_threshold', 0.0
-        )
-        if laplacian_threshold <= 0 and gradient_std_threshold <= 0:
+        """Run the corrupted-frame filter; None when the frame is accepted.
+
+        Status is emitted only when the filter state changes, never per frame.
+        """
+        self.corruption_filter.update_settings(settings)
+        check = self.corruption_filter.process(processing_frame)
+        if check.event == CORRUPTED:
+            self.statusChanged.emit('Биті кадри · пропускаю ({})'.format(check.reason))
+        elif check.event == RECOVERED:
+            self.statusChanged.emit('Сигнал відновлено')
+        elif check.event == DEGRADED:
+            self.statusChanged.emit('Сигнал погіршено · прийнято як нову норму')
+        if check.accepted:
             return None
-        corrupted, reason = self._is_frame_corrupted(
-            processing_frame, laplacian_threshold, gradient_std_threshold
-        )
-        return reason if corrupted else None
+        with self._metrics_lock:
+            self._metrics['corrupted_frames'] += 1
+        return check.reason
 
     def _stabilized_detection_frame(self, processing_frame, settings, processor):
         """Corrupted-frame check first, then stabilization.
@@ -1200,11 +1199,6 @@ class CaptureWorker(QThread):
                 if detection.corruption_reason is not None:
                     if self._screenshot_capture is not None:
                         self._screenshot_capture.finish()
-                    self.statusChanged.emit(
-                        'Corrupted frame skipped · {}'.format(
-                            detection.corruption_reason
-                        )
-                    )
                     self._publish_frame(
                         frame,
                         self._corrupted_frame_info(
@@ -1444,11 +1438,6 @@ class CaptureWorker(QThread):
             stabilized_frame = detection.frame
             stabilization_shift = detection.shift
             if detection.corruption_reason is not None:
-                self.statusChanged.emit(
-                    'Corrupted frame skipped · {}'.format(
-                        detection.corruption_reason
-                    )
-                )
                 display_frame = self._display_frame_for(frame)
                 self._writer.write(display_frame)
                 self._publish_frame(
