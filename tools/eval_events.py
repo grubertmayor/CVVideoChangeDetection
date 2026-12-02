@@ -91,6 +91,7 @@ for _key in (
     'tracker_max_age',
     'alert_dedup_iou',
     'ocsort_center_gate_bodies',
+    'blob_merge_distance',
 ):
     if _key in PARAM_SPECS:
         BASE_SETTINGS[_key] = PARAM_SPECS[_key].default
