@@ -15,13 +15,17 @@ import argparse
 import sys
 from pathlib import Path
 
+import cv2
+
 from tools.eval_events import (
     clip_metadata,
     clip_processing,
+    configure_determinism,
     create_processor,
     iter_frames,
     load_labels,
     make_clip_transform,
+    mode_header,
     settings_from_args,
 )
 from tools.eval_exposure_guard import summarize
@@ -144,15 +148,25 @@ def main(argv=None):
         '--zero-based-labels', action='store_true',
         help='label frame numbers start at 0',
     )
+    parser.add_argument(
+        '--deterministic', action=argparse.BooleanOptionalAction, default=True,
+        help='single-threaded OpenCV and reseeded rand() (default ON)',
+    )
     args = parser.parse_args(argv)
     labels = load_labels(args.labels, zero_based=args.zero_based_labels)
     if args.clips:
         wanted = set(_split(args.clips))
         labels = [label for label in labels if label.clip.lower() in wanted]
-    rows = compare(
-        args.clips_dir, labels, _split(args.algorithms), _split(args.trackers),
-        settings_from_args(args),
-    )
+    threads = cv2.getNumThreads()
+    configure_determinism(args.deterministic)
+    try:
+        print(mode_header(args.deterministic))
+        rows = compare(
+            args.clips_dir, labels, _split(args.algorithms), _split(args.trackers),
+            settings_from_args(args),
+        )
+    finally:
+        configure_determinism(False, threads=threads)
     print('\n'.join(format_rows(rows)))
     return 0
 

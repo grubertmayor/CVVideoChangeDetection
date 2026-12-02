@@ -32,8 +32,11 @@ import mkl_compat  # noqa: F401  (must precede numpy import)
 
 import argparse
 import csv
+import ctypes
+import ctypes.util
 import itertools
 import json
+import logging
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,6 +56,51 @@ from frame_processor import (
 from corruption import CorruptionFilter
 from params import PARAM_SPECS
 from stabilizer import FrameStabilizer
+
+
+LOGGER = logging.getLogger(__name__)
+
+# Deterministic evaluation (default ON in main): OpenCV runs single-threaded
+# (GSOC masks differ between multithreaded runs), and the C runtime rand(),
+# which pybgs SuBSENSE samples from, is reseeded before each processor is
+# created, so SuBSENSE runs repeat within one process too.  The live app
+# never calls this.
+DETERMINISTIC_SEED = 1
+_deterministic = False
+_c_runtime = None
+_c_runtime_failed = False
+
+
+def _c_rand_runtime():
+    global _c_runtime, _c_runtime_failed
+    if _c_runtime is None and not _c_runtime_failed:
+        name = 'ucrtbase' if sys.platform == 'win32' else ctypes.util.find_library('c')
+        try:
+            _c_runtime = ctypes.CDLL(name)
+        except (OSError, TypeError) as error:
+            _c_runtime_failed = True
+            LOGGER.error('C runtime %s not loaded, rand() not reseeded: %s', name, error)
+    return _c_runtime
+
+
+def configure_determinism(enabled, threads=None):
+    """Switch deterministic evaluation on or off.
+
+    ON sets one OpenCV thread.  OFF restores ``threads`` when given (the
+    count saved before switching ON); otherwise the thread count is kept.
+    """
+    global _deterministic
+    _deterministic = bool(enabled)
+    if _deterministic:
+        cv2.setNumThreads(1)
+    elif threads is not None:
+        cv2.setNumThreads(int(threads))
+
+
+def _reseed_c_rand():
+    runtime = _c_rand_runtime()
+    if runtime is not None:
+        runtime.srand(DETERMINISTIC_SEED)
 
 
 BASE_SETTINGS = {
@@ -418,6 +466,8 @@ def create_processor(algorithm, tracker, settings):
     if algorithm not in PROCESSOR_FACTORIES:
         raise ValueError('unknown algorithm: {}'.format(algorithm))
     processor_settings = dict(settings, tracker_type=tracker)
+    if _deterministic:
+        _reseed_c_rand()
     processor = PROCESSOR_FACTORIES[algorithm](processor_settings)
     if algorithm == 'cvvideochange':
         processor.start_calibration(processor_settings['background_frames'])
@@ -997,7 +1047,22 @@ def build_parser():
         default=None,
         help='process at most this many frames per clip',
     )
+    parser.add_argument(
+        '--deterministic',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='single-threaded OpenCV and reseeded rand() so GSOC and SuBSENSE '
+        'repeat exactly (default ON; --no-deterministic uses all threads)',
+    )
     return parser
+
+
+def mode_header(deterministic):
+    if deterministic:
+        return 'mode: deterministic (OpenCV threads=1, rand() seed {})'.format(
+            DETERMINISTIC_SEED
+        )
+    return 'mode: multithreaded (OpenCV threads={})'.format(cv2.getNumThreads())
 
 
 def main(argv=None):
@@ -1014,6 +1079,17 @@ def main(argv=None):
         for value in args.trackers.split(',')
         if value.strip()
     ]
+    threads = cv2.getNumThreads()
+    configure_determinism(args.deterministic)
+    try:
+        print(mode_header(args.deterministic))
+        _run_report(args, labels, settings, algorithms, trackers)
+    finally:
+        configure_determinism(False, threads=threads)
+    return 0
+
+
+def _run_report(args, labels, settings, algorithms, trackers):
     summaries = []
     for algorithm, tracker in itertools.product(algorithms, trackers):
         results = run_combination(
@@ -1036,7 +1112,6 @@ def main(argv=None):
     distributions = format_blob_distributions(summaries)
     if distributions:
         print(distributions)
-    return 0
 
 
 if __name__ == '__main__':
