@@ -8,7 +8,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import deque, namedtuple
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -93,6 +93,7 @@ from params import (
     sanitize_settings,
 )
 from roi import RoiState, normalize_rects, _clamp
+from stabilizer import FrameStabilizer
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
@@ -140,6 +141,12 @@ class BoxBlob:
 
 # The registry is the single source of truth for defaults and limits.
 DEFAULT_SETTINGS = default_settings()
+
+# Output of CaptureWorker._stabilized_detection_frame.  ``frame`` is None when
+# the frame was corrupted (``corruption_reason`` then says why).
+DetectionFrame = namedtuple(
+    'DetectionFrame', ('frame', 'shift', 'corruption_reason', 'rereferenced')
+)
 
 
 def is_valid_rtsp_url(value):
@@ -523,7 +530,7 @@ class CaptureWorker(QThread):
         self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
         self._active_rtsp_transport = None
         self.roi_zones = normalize_rects(roi_zones)
-        self._previous_gray = None
+        self.stabilizer = FrameStabilizer(settings)
         self._screenshot_capture = (
             EventScreenshotCapture(screenshot_writer)
             if source_type in ('camera', 'rtsp') and screenshot_writer is not None
@@ -877,34 +884,83 @@ class CaptureWorker(QThread):
         )
         return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
 
-    def _stabilize_frame(self, frame, enabled):
-        if not enabled:
-            self._previous_gray = None
-            return frame
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        gray = np.float32(gray)
-        if self._previous_gray is None or self._previous_gray.shape != gray.shape:
-            self._previous_gray = gray
-            return frame
-        try:
-            (dx, dy), response = cv2.phaseCorrelate(self._previous_gray, gray)
-        except cv2.error:
-            self._previous_gray = gray
-            return frame
-        self._previous_gray = gray
-        max_shift = 10.0
-        if (
-            response > 0.1
-            and abs(dx) <= max_shift
-            and abs(dy) <= max_shift
-            and (abs(dx) >= 1.0 or abs(dy) >= 1.0)
-        ):
-            h, w = frame.shape[:2]
-            M = np.float32([[1, 0, -dx], [0, 1, -dy]])
-            frame = cv2.warpAffine(
-                frame, M, (w, h), borderMode=cv2.BORDER_REPLICATE
+    def _corruption_reason(self, processing_frame, settings):
+        laplacian_threshold = settings.get('corruption_laplacian_threshold', 0.0)
+        gradient_std_threshold = settings.get(
+            'corruption_gradient_std_threshold', 0.0
+        )
+        if laplacian_threshold <= 0 and gradient_std_threshold <= 0:
+            return None
+        corrupted, reason = self._is_frame_corrupted(
+            processing_frame, laplacian_threshold, gradient_std_threshold
+        )
+        return reason if corrupted else None
+
+    def _stabilized_detection_frame(self, processing_frame, settings, processor):
+        """Corrupted-frame check first, then stabilization.
+
+        Returns a ``DetectionFrame``.  A corrupted frame never reaches the
+        stabilizer, so it cannot move or update the reference.  When the
+        stabilizer re-takes its reference (camera bumped or re-aimed) the
+        processor relearns its background and warms up again.
+
+        ROI zones are applied by the processor to the stabilized frame, i.e.
+        in reference (scene) coordinates, so a zone stays on the scene region
+        it was drawn over while the camera shakes.
+        """
+        reason = self._corruption_reason(processing_frame, settings)
+        if reason is not None:
+            return DetectionFrame(None, (0.0, 0.0), reason, False)
+        self.stabilizer.update_settings(settings)
+        result = self.stabilizer.process(processing_frame, processor.roi_zones)
+        if result.rereferenced and processor.reset_for_scene_change():
+            self.statusChanged.emit(
+                'Камеру зміщено · новий еталон стабілізації, прогрівання'
             )
-        return frame
+        return DetectionFrame(result.frame, result.shift, None, result.rereferenced)
+
+    def _corrupted_frame_info(self, processor, frame_index, total_frames, fps):
+        return {
+            'frame_index': frame_index,
+            'total_frames': total_frames,
+            'fps': fps,
+            'nblobs': 0,
+            'state': 'CORRUPTED FRAME',
+            'alert_confirmed': bool(processor.active_ids),
+            'artifact_suspicious': True,
+            'active_ids': list(processor.active_ids),
+            'metrics': self.take_metrics(),
+        }
+
+    def _overlay_boxes_for(self, boxes, source_frame, processing_frame, shift):
+        """Map processing-frame boxes onto the raw source frame.
+
+        Detection runs on the stabilized (reference-aligned) frame while the
+        raw frame is displayed, so each box is moved back by the applied
+        ``shift`` before scaling to source pixels.
+        """
+        dx, dy = shift
+        proc_h, proc_w = processing_frame.shape[:2]
+        orig_h, orig_w = source_frame.shape[:2]
+        if dx or dy:
+            # Shift and scale in floating point, round once in source pixels.
+            scale_x = orig_w / proc_w
+            scale_y = orig_h / proc_h
+            return [
+                (
+                    int(round((box[0] + dx) * scale_x)),
+                    int(round((box[1] + dy) * scale_y)),
+                    int(round((box[2] + dx) * scale_x)),
+                    int(round((box[3] + dy) * scale_y)),
+                )
+                for box in boxes
+            ]
+        scaled_blobs = self._scale_blobs(
+            self._boxes_as_blobs(boxes), orig_w, orig_h, proc_w, proc_h
+        )
+        return [
+            (blob.minX, blob.minY, blob.maxX, blob.maxY) for blob in scaled_blobs
+        ]
 
     @staticmethod
     def _processing_settings(settings, source_frame, processing_frame):
@@ -1117,9 +1173,6 @@ class CaptureWorker(QThread):
                     frame,
                     settings['processing_max_dimension'],
                 )
-                processing_frame = self._stabilize_frame(
-                    processing_frame, settings.get('wind_stabilization', False)
-                )
 
                 # Update on user edits and once the source FPS is known from
                 # capture metadata or measured frame timestamps.
@@ -1135,56 +1188,47 @@ class CaptureWorker(QThread):
                     processor.update_settings(processor_settings)
                     last_settings_version = settings_version
 
-                # Corruption check on processing resolution (after resize)
-                laplacian_threshold = settings.get(
-                    'corruption_laplacian_threshold', 0.0
+                # Corruption check on processing resolution (after resize),
+                # then stabilization: a corrupted frame never reaches the
+                # stabilizer or its reference.
+                detection = self._stabilized_detection_frame(
+                    processing_frame, settings, processor
                 )
-                gradient_std_threshold = settings.get(
-                    'corruption_gradient_std_threshold', 0.0
-                )
-                if laplacian_threshold > 0 or gradient_std_threshold > 0:
-                    corrupted, corruption_reason = self._is_frame_corrupted(
-                        processing_frame,
-                        laplacian_threshold,
-                        gradient_std_threshold,
+                stabilized_frame = detection.frame
+                stabilization_shift = detection.shift
+                if detection.corruption_reason is not None:
+                    if self._screenshot_capture is not None:
+                        self._screenshot_capture.finish()
+                    self.statusChanged.emit(
+                        'Corrupted frame skipped · {}'.format(
+                            detection.corruption_reason
+                        )
                     )
-                    if corrupted:
-                        if self._screenshot_capture is not None:
-                            self._screenshot_capture.finish()
-                        self.statusChanged.emit(
-                            'Corrupted frame skipped · {}'.format(corruption_reason)
-                        )
-                        output = frame
-                        info = {
-                            'frame_index': frame_index,
-                            'total_frames': None,
-                            'fps': smoothed_fps,
-                            'nblobs': 0,
-                            'state': 'CORRUPTED FRAME',
-                            'alert_confirmed': bool(processor.active_ids),
-                            'artifact_suspicious': True,
-                            'active_ids': list(processor.active_ids),
-                            'metrics': self.take_metrics(),
-                        }
-                        self._publish_frame(output, info)
-                        frame_index += 1
-                        now = time.perf_counter()
-                        elapsed = max(now - last_frame_time, 1e-6)
-                        instantaneous_fps = 1.0 / elapsed
-                        smoothed_fps = (
-                            instantaneous_fps
-                            if smoothed_fps == 0
-                            else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
-                        )
-                        last_frame_time = now
-                        continue
+                    self._publish_frame(
+                        frame,
+                        self._corrupted_frame_info(
+                            processor, frame_index, None, smoothed_fps
+                        ),
+                    )
+                    frame_index += 1
+                    now = time.perf_counter()
+                    elapsed = max(now - last_frame_time, 1e-6)
+                    instantaneous_fps = 1.0 / elapsed
+                    smoothed_fps = (
+                        instantaneous_fps
+                        if smoothed_fps == 0
+                        else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
+                    )
+                    last_frame_time = now
+                    continue
 
                 _t0 = time.perf_counter()
                 result = processor.process_frame(
-                    processing_frame,
+                    stabilized_frame,
                     use_artifact_filter=True,
                     frame_idx=frame_index,
                 )
+                result['stabilization_shift'] = stabilization_shift
                 _t1 = time.perf_counter()
                 if frame_index % 5 == 0 and 'timings' in result:
                     self._log_perf(
@@ -1196,20 +1240,14 @@ class CaptureWorker(QThread):
                 # Keep the display frame clean: confirmed boxes are QPainter
                 # overlays on VideoCanvas, never painted into the frame buffer.
                 display_frame = self._display_frame_for(frame)
-                # Scale blobs from processing resolution to original
-                proc_h, proc_w = processing_frame.shape[:2]
-                orig_h, orig_w = frame.shape[:2]
-                scaled_blobs = self._scale_blobs(
-                    self._boxes_as_blobs(result.get('confirmed_boxes', [])),
-                    orig_w,
-                    orig_h,
-                    proc_w,
-                    proc_h,
+                # Boxes come from the stabilized frame; map them back onto the
+                # raw display frame (undo the shift, then scale).
+                overlay_boxes = self._overlay_boxes_for(
+                    result.get('confirmed_boxes', []),
+                    frame,
+                    stabilized_frame,
+                    stabilization_shift,
                 )
-                overlay_boxes = [
-                    (blob.minX, blob.minY, blob.maxX, blob.maxY)
-                    for blob in scaled_blobs
-                ]
                 frame_index += 1
                 if frame_index % 500 == 0:
                     gc.collect()
@@ -1296,9 +1334,19 @@ class CaptureWorker(QThread):
                     frame,
                     settings['processing_max_dimension'],
                 )
-                processing_frame = self._stabilize_frame(
-                    processing_frame, settings.get('wind_stabilization', False)
+                detection = self._stabilized_detection_frame(
+                    processing_frame, settings, processor
                 )
+                if detection.corruption_reason is not None:
+                    # Corrupted frames never enter the background average.
+                    continue
+                if detection.rereferenced:
+                    # Camera moved: frames before the move must not be mixed
+                    # into the background, so restart the average.
+                    frame_sum = None
+                    samples = []
+                    frames_read = 0
+                processing_frame = detection.frame
                 gray = cv2.cvtColor(processing_frame, cv2.COLOR_BGR2GRAY)
                 if frame_sum is None:
                     frame_sum = np.zeros(gray.shape, dtype=np.float32)
@@ -1372,9 +1420,6 @@ class CaptureWorker(QThread):
             processing_frame = self._processing_frame_for(
                 frame, settings['processing_max_dimension']
             )
-            processing_frame = self._stabilize_frame(
-                processing_frame, settings.get('wind_stabilization', False)
-            )
 
             # Keep the confirmation window scaled to the video FPS even when
             # the user changes unrelated settings mid-run.
@@ -1390,8 +1435,41 @@ class CaptureWorker(QThread):
                 processor.update_settings(processor_settings)
                 last_settings_version = settings_version
 
+            # Same order as live mode: corrupted-frame check, then
+            # stabilization.
+            detection = self._stabilized_detection_frame(
+                processing_frame, settings, processor
+            )
+            stabilized_frame = detection.frame
+            stabilization_shift = detection.shift
+            if detection.corruption_reason is not None:
+                self.statusChanged.emit(
+                    'Corrupted frame skipped · {}'.format(
+                        detection.corruption_reason
+                    )
+                )
+                display_frame = self._display_frame_for(frame)
+                self._writer.write(display_frame)
+                self._publish_frame(
+                    display_frame,
+                    self._corrupted_frame_info(
+                        processor, frame_index, total_frames, smoothed_fps
+                    ),
+                )
+                frame_index += 1
+                now = time.perf_counter()
+                instantaneous_fps = 1.0 / max(now - last_frame_time, 1e-6)
+                smoothed_fps = (
+                    instantaneous_fps
+                    if smoothed_fps == 0
+                    else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
+                )
+                last_frame_time = now
+                continue
+
             _t0 = time.perf_counter()
-            result = processor.process_frame(processing_frame, frame_idx=frame_index)
+            result = processor.process_frame(stabilized_frame, frame_idx=frame_index)
+            result['stabilization_shift'] = stabilization_shift
             _t1 = time.perf_counter()
             if frame_index % 5 == 0 and 'timings' in result:
                 self._log_perf(
@@ -1403,20 +1481,14 @@ class CaptureWorker(QThread):
             # Keep the display frame clean: confirmed boxes are QPainter
             # overlays on VideoCanvas, never painted into the frame buffer.
             display_frame = self._display_frame_for(frame)
-            # Scale blobs from processing resolution to original
-            proc_h, proc_w = processing_frame.shape[:2]
-            orig_h, orig_w = frame.shape[:2]
-            scaled_blobs = self._scale_blobs(
-                self._boxes_as_blobs(result.get('confirmed_boxes', [])),
-                orig_w,
-                orig_h,
-                proc_w,
-                proc_h,
+            # Boxes come from the stabilized frame; map them back onto the
+            # raw display frame (undo the shift, then scale).
+            overlay_boxes = self._overlay_boxes_for(
+                result.get('confirmed_boxes', []),
+                frame,
+                stabilized_frame,
+                stabilization_shift,
             )
-            overlay_boxes = [
-                (blob.minX, blob.minY, blob.maxX, blob.maxY)
-                for blob in scaled_blobs
-            ]
             self._writer.write(display_frame)
             frame_index += 1
             if frame_index % 500 == 0:

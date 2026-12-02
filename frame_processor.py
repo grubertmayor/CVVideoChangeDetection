@@ -1180,6 +1180,7 @@ class BaseProcessor:
         self.data = DynamicData().noVisual()
         self.roi_zones = []
         self.roi_mask_cache = RoiMaskCache()
+        self.scene_resets = 0
 
     def set_roi_zones(self, zones):
         """Replace committed ignore zones without touching model or warm-up."""
@@ -1255,6 +1256,27 @@ class BaseProcessor:
     def restart_warmup(self):
         """Restart warm-up only when detection is currently active."""
         if self.detection_enabled:
+            self.start_warmup()
+
+    def reset_for_scene_change(self):
+        """Relearn the background after a global scene change.
+
+        Used when the whole image changes at once (camera bumped/re-aimed,
+        exposure jump).  The background model is recreated and warm-up starts
+        again, so no tracks or alerts survive.  Returns True when a reset was
+        performed (detection active), False otherwise.
+        """
+        if not self.detection_enabled:
+            return False
+        self._relearn_background()
+        self.scene_resets += 1
+        return True
+
+    def _relearn_background(self):
+        reset_model = getattr(self, '_reset_model', None)
+        if reset_model is not None:
+            reset_model()  # recreates the model and restarts warm-up
+        else:
             self.start_warmup()
 
     def _consume_warmup_frame(self):
@@ -1605,6 +1627,12 @@ class FrameProcessor(BaseProcessor):
         self.detection_enabled = True
         self.background_ready = True
         self.reset_alerts()
+
+    def _relearn_background(self):
+        # The static background is useless after a global change: rebuild it
+        # from the next ``background_frames`` frames (process_frame does this
+        # while calibration_active is set).
+        self.start_calibration(self.settings['background_frames'])
 
     def request_merge(self):
         if self.background_ready and not self.detection_enabled:

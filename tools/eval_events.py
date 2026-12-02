@@ -51,6 +51,7 @@ from frame_processor import (
     SubsenseFrameProcessor,
 )
 from params import PARAM_SPECS
+from stabilizer import FrameStabilizer
 
 
 BASE_SETTINGS = {
@@ -413,6 +414,34 @@ def prepare_processing_frame(frame, max_dimension):
     return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
 
 
+def make_clip_transform(settings, max_dimension, processor, stabilize=False):
+    """Per-clip frame transform: downscale, then (optionally) stabilize.
+
+    Uses the same FrameStabilizer as the app.  When the stabilizer re-takes its
+    reference the processor relearns its background, as in CaptureWorker.
+    Returns None when the frame passes through unchanged.
+    """
+    if not stabilize and max_dimension <= 0:
+        return None
+    stabilizer = (
+        FrameStabilizer(dict(settings, wind_stabilization=True))
+        if stabilize
+        else None
+    )
+
+    def transform(frame):
+        if max_dimension > 0:
+            frame = prepare_processing_frame(frame, max_dimension)
+        if stabilizer is not None:
+            result = stabilizer.process(frame, processor.roi_zones)
+            if result.rereferenced:
+                processor.reset_for_scene_change()
+            frame = result.frame
+        return frame
+
+    return transform
+
+
 def processing_settings(settings, source_frame, processing_frame):
     if settings.get('processing_max_dimension', 0) <= 0:
         return settings
@@ -521,7 +550,7 @@ def run_combination(clips_dir, labels, algorithm, tracker, settings, args):
         path = Path(clips_dir) / label.clip
         fps, width, height = clip_metadata(path, label.fps or args.fps)
         max_dimension = settings.get('processing_max_dimension', 0)
-        transform = None
+        resize_to = 0
         clip_settings = settings
         if width > 0 and height > 0 and max_dimension > 0:
             if max(width, height) > max_dimension:
@@ -538,10 +567,14 @@ def run_combination(clips_dir, labels, algorithm, tracker, settings, args):
                         / (width * height)
                     ),
                 )
-                transform = lambda frame: prepare_processing_frame(
-                    frame, max_dimension
-                )
+                resize_to = max_dimension
         processor = create_processor(algorithm, tracker, clip_settings)
+        transform = make_clip_transform(
+            clip_settings,
+            resize_to,
+            processor,
+            stabilize=getattr(args, 'stabilize', False),
+        )
         results.append(
             evaluate_clip(
                 processor,
@@ -911,6 +944,11 @@ def build_parser():
         '--no-artifact-filter',
         action='store_true',
         help='disable abrupt-frame filtering during evaluation',
+    )
+    parser.add_argument(
+        '--stabilize',
+        action='store_true',
+        help='align frames to a reference with the app stabilizer before detection',
     )
     parser.add_argument(
         '--max-frames',
