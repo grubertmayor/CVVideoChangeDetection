@@ -8,6 +8,8 @@ Pipeline: capture -> corrupt-frame filter -> downscale (320/640, start form) -> 
 -> blur -> subtractor (MOG2 / GSOC / SuBSENSE / legacy) -> morphology -> blob merge + filters -> tracker (simple / OC-SORT)
 -> motion confirmation -> alert (banner, sound, screenshots).
 
+Communicate with the user (questions, reports) in Ukrainian; code, comments and commit messages stay in English.
+
 ## Environment
 
 - Run everything (app, tests, evals) with `bgslibrary\.pixi\envs\default\python.exe` (Python 3.12, pybgs, OpenCV 4.13).
