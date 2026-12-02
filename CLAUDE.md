@@ -10,6 +10,14 @@ Pipeline: capture -> corrupt-frame filter -> downscale (320/640, start form) -> 
 
 Communicate with the user (questions, reports) in Ukrainian; code, comments and commit messages stay in English.
 
+## Priorities
+
+- Algorithm priority: SuBSENSE, then GSOC, then MOG2. Report SuBSENSE and GSOC results first; choose and justify defaults
+  for them first.
+- Primary mode: live RTSP. Webcam and video files are secondary: they must keep working (no regressions), but do not
+  optimize or tune for them.
+- The legacy algorithm (FrameProcessor, 'cvvideochange') is scheduled for removal: do not extend it.
+
 ## Environment
 
 - Run everything (app, tests, evals) with `bgslibrary\.pixi\envs\default\python.exe` (Python 3.12, pybgs, OpenCV 4.13).
