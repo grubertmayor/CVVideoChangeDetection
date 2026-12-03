@@ -1,0 +1,315 @@
+{
+ "algorithm": "gsoc",
+ "fixed": {
+  "processing_max_dimension": 320,
+  "gsoc_samples": 20,
+  "subsense_bg_samples": 20,
+  "gsoc_motion_compensation": 0,
+  "blob_merge_distance": 16,
+  "alert_cooldown_s": 0.1
+ },
+ "fixed_reason": {
+  "processing_max_dimension": "expensive: fixed at 320",
+  "gsoc_samples": "expensive",
+  "subsense_bg_samples": "expensive",
+  "gsoc_motion_compensation": "expensive",
+  "blob_merge_distance": "product decision (default 16)",
+  "alert_cooldown_s": "product decision (default 0.1)"
+ },
+ "unused_keys": [
+  "tracker_motion_window",
+  "tracker_path_efficiency",
+  "tracker_direction_consistency",
+  "tracker_gating_factor",
+  "tracker_net_displacement_pct",
+  "tracker_size_change_weight",
+  "tracker_displacement_pct"
+ ],
+ "outer": {
+  "preprocessing_blur_size": {
+   "type": "choice",
+   "values": [
+    0,
+    3,
+    5,
+    7
+   ]
+  },
+  "gsoc_replace_rate": {
+   "type": "float",
+   "low": 0.001,
+   "high": 0.01,
+   "step": 1.5,
+   "log": true
+  },
+  "gsoc_propagation_rate": {
+   "type": "float",
+   "low": 0.003,
+   "high": 0.03,
+   "step": 1.5,
+   "log": true
+  },
+  "gsoc_hits_threshold": {
+   "type": "int",
+   "low": 8,
+   "high": 64,
+   "step": 8
+  },
+  "gsoc_alpha": {
+   "type": "float",
+   "low": 0.003,
+   "high": 0.03,
+   "step": 1.5,
+   "log": true
+  },
+  "gsoc_beta": {
+   "type": "float",
+   "low": 0.0007,
+   "high": 0.007,
+   "step": 1.5,
+   "log": true
+  },
+  "gsoc_blinking_suppression_decay": {
+   "type": "float",
+   "low": 0.03,
+   "high": 0.3,
+   "step": 1.5,
+   "log": true
+  },
+  "gsoc_blinking_suppression_multiplier": {
+   "type": "float",
+   "low": 0.03,
+   "high": 0.3,
+   "step": 1.5,
+   "log": true
+  },
+  "gsoc_noise_removal_background": {
+   "type": "float",
+   "low": 0.0001,
+   "high": 0.0016,
+   "step": 1.5,
+   "log": true
+  },
+  "gsoc_noise_removal_foreground": {
+   "type": "float",
+   "low": 0.0002,
+   "high": 0.0032,
+   "step": 1.5,
+   "log": true
+  },
+  "gsoc_learning_rate": {
+   "type": "choice",
+   "values": [
+    -1.0,
+    0.002,
+    0.005,
+    0.01,
+    0.02
+   ]
+  }
+ },
+ "inner": {
+  "min_area": {
+   "type": "int",
+   "low": 4,
+   "high": 60,
+   "step": 2
+  },
+  "fill_ratio": {
+   "type": "float",
+   "low": 0.0,
+   "high": 0.4,
+   "step": 0.05,
+   "log": false
+  },
+  "tracker_min_displacement_bodies": {
+   "type": "float",
+   "low": 0.05,
+   "high": 1.0,
+   "step": 0.05,
+   "log": false
+  },
+  "tracker_t_stat_min": {
+   "type": "float",
+   "low": 1.0,
+   "high": 10.0,
+   "step": 0.5,
+   "log": false
+  },
+  "tracker_straightness_min": {
+   "type": "float",
+   "low": 0.3,
+   "high": 0.95,
+   "step": 0.05,
+   "log": false
+  },
+  "tracker_stat_window_min": {
+   "type": "int",
+   "low": 2,
+   "high": 8,
+   "step": 1
+  },
+  "tracker_stat_window_max": {
+   "type": "int",
+   "low": 8,
+   "high": 48,
+   "step": 4
+  },
+  "tracker_sigma_floor_px": {
+   "type": "float",
+   "low": 0.1,
+   "high": 1.5,
+   "step": 0.1,
+   "log": false
+  },
+  "tracker_min_size_growth": {
+   "type": "float",
+   "low": 1.1,
+   "high": 2.5,
+   "step": 0.05,
+   "log": false
+  },
+  "tracker_size_growth_cv": {
+   "type": "float",
+   "low": 0.2,
+   "high": 2.0,
+   "step": 0.1,
+   "log": false
+  },
+  "tracker_stillness_bodies": {
+   "type": "float",
+   "low": 0.05,
+   "high": 0.6,
+   "step": 0.05,
+   "log": false
+  },
+  "tracker_max_step_bodies": {
+   "type": "float",
+   "low": 0.3,
+   "high": 1.5,
+   "step": 0.05,
+   "log": false
+  },
+  "tracker_max_age": {
+   "type": "int",
+   "low": 5,
+   "high": 45,
+   "step": 5
+  },
+  "alert_dedup_iou": {
+   "type": "float",
+   "low": 0.1,
+   "high": 0.6,
+   "step": 0.05,
+   "log": false
+  },
+  "morph_open_size": {
+   "type": "int",
+   "low": 0,
+   "high": 7,
+   "step": 1
+  },
+  "morph_close_size": {
+   "type": "int",
+   "low": 0,
+   "high": 15,
+   "step": 1
+  }
+ },
+ "inner_tracker": {
+  "simple": {
+   "tracker_iou_threshold": {
+    "type": "float",
+    "low": 0.1,
+    "high": 0.6,
+    "step": 0.05,
+    "log": false
+   },
+   "tracker_ioumin_threshold": {
+    "type": "float",
+    "low": 0.05,
+    "high": 0.4,
+    "step": 0.05,
+    "log": false
+   },
+   "tracker_confirm_n": {
+    "type": "int",
+    "low": 1,
+    "high": 6,
+    "step": 1
+   },
+   "tracker_confirm_m": {
+    "type": "int",
+    "low": 2,
+    "high": 10,
+    "step": 1
+   },
+   "tracker_center_gate": {
+    "type": "float",
+    "low": 0.5,
+    "high": 5.0,
+    "step": 0.25,
+    "log": false
+   }
+  },
+  "ocsort": {
+   "ocsort_det_thresh": {
+    "type": "float",
+    "low": 0.3,
+    "high": 0.95,
+    "step": 0.05,
+    "log": false
+   },
+   "ocsort_min_hits": {
+    "type": "int",
+    "low": 1,
+    "high": 6,
+    "step": 1
+   },
+   "ocsort_iou_threshold": {
+    "type": "float",
+    "low": 0.1,
+    "high": 0.6,
+    "step": 0.05,
+    "log": false
+   },
+   "ocsort_center_gate_bodies": {
+    "type": "float",
+    "low": 0.5,
+    "high": 5.0,
+    "step": 0.25,
+    "log": false
+   },
+   "ocsort_delta_t": {
+    "type": "int",
+    "low": 1,
+    "high": 6,
+    "step": 1
+   },
+   "ocsort_asso_func": {
+    "type": "choice",
+    "values": [
+     "iou",
+     "giou",
+     "ciou",
+     "diou",
+     "ct_dist"
+    ]
+   },
+   "ocsort_inertia": {
+    "type": "float",
+    "low": 0.0,
+    "high": 0.6,
+    "step": 0.05,
+    "log": false
+   },
+   "ocsort_use_byte": {
+    "type": "choice",
+    "values": [
+     false,
+     true
+    ]
+   }
+  }
+ }
+}
