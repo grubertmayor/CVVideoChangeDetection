@@ -1,0 +1,58 @@
+"""tools.opt.stage_rule: stage-1 lexicographic rule with tolerances."""
+
+import unittest
+
+from tests import WatchdogTestCase
+
+from tools.opt.stage_rule import Candidate, rank, select_best
+
+
+def cand(name, req=50, desired=4, large=10.0, coverage=0.8, small=100.0, p95=20.0, total=100, minutes=10.0):
+    return Candidate(name, {
+        'required_detected': req, 'required_total': total, 'desired_weighted': desired,
+        'desired_weighted_max': 20, 'large_per_min': large, 'coverage': coverage,
+        'small_per_min': small, 'minutes': minutes,
+    }, p95)
+
+
+class RuleTests(WatchdogTestCase):
+    def test_required_detection_decides_beyond_one_object(self):
+        self.assertEqual(select_best([cand('a', req=50), cand('b', req=48, desired=10)]).name, 'a')
+
+    def test_one_object_is_a_tie_and_falls_to_desired(self):
+        self.assertEqual(select_best([cand('a', req=50, desired=2), cand('b', req=49, desired=6)]).name, 'b')
+
+    def test_one_percent_recall_is_a_tie(self):
+        # total 300: 3 objects = 1 %
+        best = select_best([cand('a', req=200, total=300, large=9.0), cand('b', req=197, total=300, large=5.0)])
+        self.assertEqual(best.name, 'b')
+
+    def test_then_large_noise_coverage_small_noise_and_speed(self):
+        self.assertEqual(select_best([cand('a', large=10.0), cand('b', large=8.0)]).name, 'b')
+        # large within 1 component over 10 minutes (0.1/min): tie -> coverage
+        self.assertEqual(select_best([cand('a', large=10.05, coverage=0.9), cand('b', large=10.0)]).name, 'a')
+        self.assertEqual(select_best([cand('a', small=150.0), cand('b', small=100.0)]).name, 'b')
+        self.assertEqual(select_best([cand('a', p95=21.0), cand('b', p95=12.0)]).name, 'b')
+
+    def test_a_slower_candidate_wins_only_when_strictly_better_in_detection(self):
+        fast = cand('fast', p95=20.0, req=50, large=12.0)
+        slow_quiet = cand('slow_quiet', p95=28.0, req=50, large=2.0)
+        self.assertEqual(select_best([fast, slow_quiet]).name, 'fast')
+        slow_better = cand('slow_better', p95=28.0, req=53)
+        self.assertEqual(select_best([fast, slow_quiet, slow_better]).name, 'slow_better')
+        slow_desired = cand('slow_desired', p95=28.0, req=50, desired=9)
+        self.assertEqual(select_best([fast, slow_desired]).name, 'slow_desired')
+
+    def test_over_40_ms_never_wins_and_unknown_cost_counts_as_fast(self):
+        self.assertEqual(select_best([cand('a', req=90, p95=41.0), cand('b', req=10)]).name, 'b')
+        self.assertIsNone(select_best([cand('a', p95=45.0)]))
+        self.assertEqual(select_best([cand('a', req=60, p95=None), cand('b', req=50)]).name, 'a')
+
+    def test_rank_returns_the_top_k_in_order(self):
+        names = [c.name for c in rank([cand('a', req=40), cand('b', req=60), cand('c', req=50),
+                                       cand('d', p95=50.0)], 3)]
+        self.assertEqual(names, ['b', 'c', 'a'])
+
+
+if __name__ == '__main__':
+    unittest.main()
