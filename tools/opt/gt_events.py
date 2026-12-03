@@ -39,7 +39,9 @@ PERSON_ASPECT = 1.3             # height / width
 VEHICLE_ASPECT = 1.2            # width / height
 VEHICLE_MIN_AREA_SHARE = 0.003  # a compact blob this large is a vehicle head-on
 EVENT_MIN_SECONDS = 0.5         # shorter instances are GT fragments, not objects
-EVENT_MIN_HEIGHT = 8            # px of the masks given
+EVENT_MIN_HEIGHT = 8            # px (processing pixels in analyze())
+TYPICAL_VEHICLE_SPEED = 12.0    # m/s, for the FPS outlier check only
+CAR_LENGTH_M = 4.5
 NEGATIVE_MIN_SECONDS = 10.0
 NEGATIVE_MARGIN_SECONDS = 2.0   # after any object, before frames count as negative
 
@@ -227,40 +229,115 @@ def _kind(history, frame_area):
     return 'unknown'
 
 
-def derive_events(masks, fps, roi=None, first_frame=1, last_frame=None,
-                  min_seconds=EVENT_MIN_SECONDS, min_height=EVENT_MIN_HEIGHT):
-    """New moving objects as label events (frame numbers 1-based).
+def _scaled(box, scale):
+    return [int(round(value * scale)) for value in box]
 
-    ``min_height`` is in the pixels of ``masks``; callers working at another
-    resolution scale it.
-    """
-    if not masks:
-        return []
-    last = len(masks) if last_frame is None else min(last_frame, len(masks))
-    instances = _track(masks, _roi(masks[0], roi), first_frame, last)
-    frame_area = masks[0].shape[0] * masks[0].shape[1]
+
+def _speed(history):
+    """Median centre travel per frame (px of the masks) and the main axis."""
+    steps = []
+    for (f0, _, _, c0), (f1, _, _, c1) in zip(history, history[1:]):
+        steps.append(np.hypot(c1[0] - c0[0], c1[1] - c0[1]) / max(1, f1 - f0))
+    (x0, y0), (x1, y1) = history[0][3], history[-1][3]
+    return (float(np.median(steps)) if steps else 0.0), abs(x1 - x0) > abs(y1 - y0)
+
+
+def _events(instances, fps, frame_area, min_seconds, min_height, scale):
     min_frames = max(2, int(round(min_seconds * fps)))
     events = []
     for inst in instances:
         history = inst['history']
         if inst['initial'] or inst['split'] or inst['last'] - inst['first'] + 1 < min_frames:
             continue
-        if max(_heights(history)) < min_height or not _moves(history):
+        if max(_heights(history)) * scale < min_height or not _moves(history):
             continue
         kind = _kind(history, frame_area)
-        first_box = history[0][1]
+        speed, horizontal = _speed(history)
+        widest = max(history, key=lambda item: item[2])[1]
         events.append({
+            'object_id': inst['id'],
             'first_object_frame': inst['first'],
             'motion_start_frame': _motion_start(history),
             'last_frame': inst['last'],
             'kind': kind,
             'tier': 'required' if kind in ('person', 'vehicle') else 'other',
-            'first_box': [int(v) for v in first_box],
-            'max_height': int(max(_heights(history))),
+            'first_box': _scaled(history[0][1], scale),
+            'max_height': int(round(max(_heights(history)) * scale)),
+            'speed_px': round(speed * scale, 3),
+            'length_px': int(round((widest[2] - widest[0]) * scale)),
+            'horizontal': bool(horizontal),
             'fps': float(fps),
         })
     events.sort(key=lambda event: (event['first_object_frame'], event['first_box']))
     return events
+
+
+def _instances(masks, roi, first_frame, last_frame):
+    last = len(masks) if last_frame is None else min(last_frame, len(masks))
+    instances = _track(masks, _roi(masks[0], roi), first_frame, last)
+    for number, inst in enumerate(instances, start=1):
+        inst['id'] = number
+    return instances, last
+
+
+def derive_events(masks, fps, roi=None, first_frame=1, last_frame=None,
+                  min_seconds=EVENT_MIN_SECONDS, min_height=EVENT_MIN_HEIGHT):
+    """New moving objects as label events (frame numbers 1-based).
+
+    ``min_height`` is in the pixels of ``masks``; callers working at another
+    resolution use analyze() with ``scale``.
+    """
+    if not len(masks):
+        return []
+    instances, _ = _instances(masks, roi, first_frame, last_frame)
+    frame_area = masks[0].shape[0] * masks[0].shape[1]
+    return _events(instances, fps, frame_area, min_seconds, min_height, 1.0)
+
+
+def analyze(masks, fps, roi=None, first_frame=1, last_frame=None, scale=1.0,
+            min_seconds=EVENT_MIN_SECONDS, min_height=EVENT_MIN_HEIGHT, with_dontcare=True):
+    """Events plus per-frame ground truth for alert attribution.
+
+    Boxes are scaled by ``scale`` (masks -> processing pixels); ``min_height``
+    is in processing pixels.  Returns {'events', 'objects', 'dontcare'}:
+    objects = {frame: [[x1, y1, x2, y2, object_id], ...]} for EVERY GT
+    instance (events, initial objects, split pieces and short fragments).
+    """
+    if not len(masks):
+        return {'events': [], 'objects': {}, 'dontcare': {}}
+    instances, last = _instances(masks, roi, first_frame, last_frame)
+    frame_area = masks[0].shape[0] * masks[0].shape[1]
+    objects = {}
+    for inst in instances:
+        for frame, box, _, _ in inst['history']:
+            objects.setdefault(frame, []).append(_scaled(box, scale) + [inst['id']])
+    dontcare = {} if not with_dontcare else {
+        frame: [_scaled(box, scale) for box in boxes]
+        for frame, boxes in unknown_boxes(masks, roi, first_frame, last).items()
+    }
+    return {
+        'events': _events(instances, fps, frame_area, min_seconds, min_height, scale),
+        'objects': objects,
+        'dontcare': dontcare,
+    }
+
+
+def estimate_fps(events, speed_mps=TYPICAL_VEHICLE_SPEED, length_m=CAR_LENGTH_M,
+                 min_vehicles=3):
+    """Frame rate implied by lateral vehicles of known length, or None.
+
+    fps = speed (m/s) * px per metre / px per frame.  Only for finding
+    outliers: real speeds vary, so the estimate is rough.
+    """
+    estimates = [
+        speed_mps * (event['length_px'] / length_m) / event['speed_px']
+        for event in events
+        if event['kind'] == 'vehicle' and event.get('horizontal')
+        and event['speed_px'] > 0 and event['length_px'] > 0
+    ]
+    if len(estimates) < min_vehicles:
+        return None
+    return float(np.median(estimates))
 
 
 def unknown_boxes(masks, roi=None, first_frame=1, last_frame=None):
@@ -269,7 +346,7 @@ def unknown_boxes(masks, roi=None, first_frame=1, last_frame=None):
     These are don't-care zones: an alert overlapping one is neither a hit
     nor a false alarm.
     """
-    if not masks:
+    if not len(masks):
         return {}
     last = len(masks) if last_frame is None else min(last_frame, len(masks))
     region = _roi(masks[0], roi)
@@ -293,7 +370,7 @@ def negative_segments(masks, fps, roi=None, first_frame=1, last_frame=None,
     unknown_boxes).  Small 170 patches are frequent in CDnet (e.g. overpass),
     so excluding their frames would leave almost no negatives.
     """
-    if not masks:
+    if not len(masks):
         return []
     last = len(masks) if last_frame is None else min(last_frame, len(masks))
     region = _roi(masks[0], roi)
