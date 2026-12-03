@@ -9,6 +9,7 @@ rates are statistically meaningful.
 import mkl_compat  # noqa: F401  (must precede numpy import)
 
 import argparse
+import copy
 import json
 from pathlib import Path
 
@@ -440,8 +441,25 @@ def _draw_negative(frame, spec, frame_number, rng, base):
         frame[:] = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
 
-def iter_spec_frames(spec):
-    """Yield BGR frames for one clip spec."""
+# Negatives whose drawn shape is real motion (not a background effect): the
+# shape is a don't-care area in exported masks.
+SHAPE_NEGATIVES = ('rigid_sway', 'foliage', 'jitter')
+
+
+def _drawn_mask(draw, frame, rng):
+    """Pixels ``draw(canvas, rng)`` paints on a black canvas, using a copy of
+    rng so the real frame consumes the same random numbers."""
+    canvas = np.zeros_like(frame)
+    draw(canvas, copy.deepcopy(rng))
+    return canvas.any(axis=2) if canvas.ndim == 3 else canvas > 0
+
+
+def iter_spec_frames(spec, masks=None):
+    """Yield BGR frames for one clip spec.
+
+    masks, if given, receives one (object mask, don't-care mask) pair of
+    bool arrays per frame: the pixels of the mover, and the moving shape of
+    a SHAPE_NEGATIVES clip."""
     rng = np.random.default_rng(_seed_for(spec['name']))
     if spec.get('color'):
         base = _color_background(rng, spec['size'])
@@ -449,6 +467,15 @@ def iter_spec_frames(spec):
         base = _background(rng, spec['size'])
     for frame_number in range(1, spec['frames'] + 1):
         frame = _noisy_frame(base, rng)
+        if masks is not None:
+            empty = np.zeros(frame.shape[:2], bool)
+            if spec['negative']:
+                shape = empty if spec['kind'] not in SHAPE_NEGATIVES else _drawn_mask(
+                    lambda canvas, r: _draw_negative(canvas, spec, frame_number, r, base), frame, rng)
+                masks.append((empty, shape))
+            else:
+                masks.append((_drawn_mask(
+                    lambda canvas, r: _draw_mover(canvas, spec, frame_number, r), frame, rng), empty))
         if spec['negative']:
             _draw_negative(frame, spec, frame_number, rng, base)
         else:

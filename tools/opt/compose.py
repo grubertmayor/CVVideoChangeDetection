@@ -388,19 +388,26 @@ class NightNoise:
 
 # ---------------------------------------------------------------- labels
 
-def render_iter(background, tracks, boxes, blur=True):
+def render_iter(background, tracks, boxes, blur=True, drawn_sink=None):
     """Yield background frames with tracks drawn; fill ``boxes`` on the way.
 
     boxes must be a list with one dict per track; boxes[t][frame] (1-based)
-    = [x1, y1, x2, y2] of the pixels drawn for that track."""
+    = [x1, y1, x2, y2] of the pixels drawn for that track.  drawn_sink, if
+    given, is called per frame with (frame number, [(track index, drawn
+    mask)]) in draw order, including tracks below MIN_VISIBLE_PX."""
     for index, base in enumerate(background):
         frame = base.copy()
+        drawn_list = []
         for number, track in enumerate(tracks):
             drawn = track.render(frame, index, blur=blur)
+            if drawn is not None and drawn.any():
+                drawn_list.append((number, drawn))
             if drawn is None or int(drawn.sum()) < MIN_VISIBLE_PX:
                 continue
             ys, xs = np.nonzero(drawn)
             boxes[number][index + 1] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+        if drawn_sink is not None:
+            drawn_sink(index + 1, drawn_list)
         yield frame
 
 
