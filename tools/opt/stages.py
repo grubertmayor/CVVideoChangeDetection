@@ -1,0 +1,103 @@
+"""Stage-wise optimization: stage definitions and the stage-1 pipeline.
+
+A stage = the keys it searches, the keys it fixes (the previous stage's
+result file: its top-3 candidates are the beam passed on), the modules it
+disables, its metric and its selection rule.  Results:
+tools/opt/results/<stage>_<algorithm>_<preset>.json.
+
+Stages (only stage 1 exists so far): 1) background model + blur;
+2) morphology; 3) blob merge and filters; 4) tracker and motion
+confirmation; 5) short joint refinement.
+
+Stage 1 evaluates the RAW foreground mask: corruption filter, exposure
+guard, stabilizer and ROI off, morphology 0/0, and blob extraction replaced
+by a capture of the mask (so blob merge, filters and the tracker see
+nothing).  MOG2 shadows (127) are thresholded to background by the
+processor as in the app.
+"""
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+from params import default_settings
+from tools.eval_events import create_processor
+from tools.opt.spaces import load_space
+from tools.opt.stage_rule import rank
+
+RESULTS = Path(__file__).resolve().parent / 'results'
+
+
+@dataclass(frozen=True)
+class Stage:
+    name: str
+    previous: Optional[str]
+    searched: Callable[[str], dict]      # algorithm -> {key: dimension}
+    disabled: dict                       # settings that switch other modules off
+    metric: str
+    description: str
+    select: Callable = rank              # (candidates, k) -> top k under the stage's rule
+
+
+def _stage1_space(algorithm):
+    """Model keys and blur: the Phase 0 outer space (expensive keys are fixed there)."""
+    return dict(load_space(algorithm)['outer'])
+
+
+STAGE1 = Stage(
+    name='stage1', previous=None, searched=_stage1_space,
+    disabled={
+        'corruption_filter_enabled': False, 'exposure_guard_enabled': False, 'wind_stabilization': False,
+        'morph_open_size': 0, 'morph_close_size': 0,
+        'subsense_morph_open_size': 0, 'subsense_morph_close_size': 0,
+    },
+    metric='mask', description='background model + blur, raw foreground mask',
+)
+
+
+def result_path(stage_name, algorithm, preset, folder=RESULTS):
+    return Path(folder) / '{}_{}_{}.json'.format(stage_name, algorithm, preset)
+
+
+def beam(stage, algorithm, preset, folder=RESULTS):
+    """Parameter sets fixed by the previous stage (its top candidates)."""
+    if stage.previous is None:
+        return [{}]
+    path = result_path(stage.previous, algorithm, preset, folder)
+    if not path.is_file():
+        raise FileNotFoundError('{} needs {}'.format(stage.name, path))
+    result = json.loads(path.read_text(encoding='utf-8'))
+    return [dict(candidate['params']) for candidate in result['candidates']]
+
+
+def stage_settings(stage, algorithm, params, fixed=None):
+    """App defaults + the space's fixed keys + previous-stage keys + params,
+    with the stage's disabled modules switched off."""
+    settings = dict(default_settings())
+    settings.update(load_space(algorithm)['fixed'])
+    settings.update(fixed or {})
+    settings.update(params)
+    settings.update(stage.disabled)
+    return settings
+
+
+def mask_frames(frames, algorithm, settings):
+    """Yield (frame number, raw foreground mask or None during warm-up,
+    model + blur ms) through the app processor with blob extraction captured."""
+    processor = create_processor(algorithm, 'simple', settings)
+    processor.set_roi_zones([])          # stage 1: no ROI
+    captured = []
+
+    def capture(mask, timer):
+        captured.append(mask.copy())
+        processor.blobs[:] = []
+        timer.lap('blobs')
+
+    processor._extract_blobs = capture
+    for number, frame in enumerate(frames, start=1):
+        captured.clear()
+        result = processor.process_frame(frame, use_artifact_filter=False, frame_idx=number)
+        timings = result.get('timings') or {}
+        model_ms = float(timings.get('blur', 0.0)) + float(timings.get('apply', 0.0))
+        yield number, (captured[0] if captured else None), model_ms
