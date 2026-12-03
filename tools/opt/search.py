@@ -42,6 +42,7 @@ from tools.opt.spaces import load_space, neighbours, sample
 LOG = logging.getLogger('search')
 PROBE_FRAMES = 300            # per probe clip
 PROBE_CLIPS = 2
+WARMUP_FRAMES = 60          # discarded run before each timing probe
 RANDOM_SHARE = 0.6            # [ПРИПУЩЕННЯ] share of each budget spent on random samples
 
 
@@ -99,6 +100,14 @@ def _direct_clip(task):
 
 
 def _init_worker(deterministic):
+    # pybgs SuBSENSE reads its parameters from <app data>/config/SuBSENSE.xml;
+    # the app guards that file with a thread lock only, so every pool
+    # process gets its own directory.
+    import os
+    import tempfile
+    folder = Path(tempfile.gettempdir()) / 'cvvcd_opt_worker_{}'.format(os.getpid())
+    folder.mkdir(parents=True, exist_ok=True)
+    os.environ['FRAMEGUARD_APP_DATA_DIR'] = str(folder)
     from tools.eval_events import configure_determinism
     configure_determinism(deterministic)
 
@@ -113,21 +122,31 @@ def _map(function, tasks, workers, deterministic=True):
 
 # ------------------------------------------------------------------ probe
 
-def timing_probe(rows, clips_root, algorithm, tracker, settings, clips=PROBE_CLIPS, frames=PROBE_FRAMES):
-    """Isolated per-frame p95 (ms) on the first frames of a few clips.
+def timing_profile(rows, clips_root, algorithm, tracker, settings, clips=PROBE_CLIPS, frames=PROBE_FRAMES):
+    """Isolated per-frame p95 (ms) over the first frames of `clips` clips
+    (None: all), overall and per clip.
 
     Runs with OpenCV's default thread count (timing runs are not
     deterministic-mode runs)."""
     previous = cv2.getNumThreads()
     cv2.setNumThreads(-1)
-    times = []
+    times, by_clip = [], {}
     try:
+        if rows:      # warm-up: the first run after start pays caches and clocks
+            run_clip(rows[0], clips_root, algorithm, tracker, settings, max_frames=WARMUP_FRAMES)
         for row in rows[:clips]:
             run = run_clip(row, clips_root, algorithm, tracker, settings, max_frames=frames)
-            times.extend(run.frame_ms[min(30, len(run.frame_ms) // 4):])     # skip start-up
+            kept = run.frame_ms[min(30, len(run.frame_ms) // 4):]     # skip start-up
+            times.extend(kept)
+            by_clip[row['clip']] = float(np.percentile(kept, 95)) if kept else float('nan')
     finally:
         cv2.setNumThreads(previous)
-    return float(np.percentile(times, 95)) if times else float('nan')
+    return (float(np.percentile(times, 95)) if times else float('nan')), by_clip
+
+
+def timing_probe(rows, clips_root, algorithm, tracker, settings, clips=PROBE_CLIPS, frames=PROBE_FRAMES):
+    """Isolated per-frame p95 (ms) on the first frames of a few clips."""
+    return timing_profile(rows, clips_root, algorithm, tracker, settings, clips, frames)[0]
 
 
 # ------------------------------------------------------------------ search

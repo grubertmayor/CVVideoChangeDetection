@@ -52,6 +52,23 @@ class SearchTests(WatchdogTestCase):
         self.assertTrue(np.array_equal(loaded[0], masks[0]))
         self.assertIsNone(loaded[1])
 
+    def test_each_pool_process_gets_its_own_subsense_config_directory(self):
+        import os
+        from unittest import mock
+        from tools.opt.search import _init_worker
+        import cv2
+        threads = cv2.getNumThreads()
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                _init_worker(True)
+                folder = os.environ['FRAMEGUARD_APP_DATA_DIR']
+                self.assertIn(str(os.getpid()), folder)
+                self.assertTrue(Path(folder).is_dir())
+        finally:
+            from tools.eval_events import configure_determinism
+            configure_determinism(False)
+            cv2.setNumThreads(threads)
+
     def test_budget_is_seeded(self):
         dims = load_space('mog2')['outer']
         a = Budget(dims, 10, 7, {k: 0 for k in dims})
