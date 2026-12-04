@@ -43,7 +43,7 @@ class BlobMergeDefaultTests(WatchdogTestCase):
         self.assertIn('0 = без злиття', tooltip)
 
     def test_min_area_tooltip_states_merged_pixel_count_and_scaling(self):
-        tooltip = params.PARAM_SPECS['min_area'].tooltip
+        tooltip = params.PARAM_SPECS['min_area_px'].tooltip
         self.assertIn('злитого блоба', tooltip)
         self.assertIn('кількість пікселів маски', tooltip)
         self.assertIn('1920x1080', tooltip)

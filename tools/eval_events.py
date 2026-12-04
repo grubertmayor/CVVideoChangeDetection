@@ -54,7 +54,7 @@ from frame_processor import (
     SubsenseFrameProcessor,
 )
 from corruption import CorruptionFilter
-from params import PARAM_SPECS
+from params import PARAM_SPECS, migrate_min_area_settings
 from stabilizer import FrameStabilizer
 
 
@@ -109,7 +109,7 @@ BASE_SETTINGS = {
     'artifact_sensitivity': 50,
     'artifact_stable_frames': 3,
     'threshold': 40,
-    'min_area': 10,
+    'min_area_px': 10,
     'background_adaptation': 100,
     'processing_max_dimension': 320,
     'rtsp_transport': 'tcp',
@@ -451,12 +451,14 @@ def settings_from_args(args):
             overrides = json.load(stream)
         if not isinstance(overrides, dict):
             raise ValueError('settings file must contain a JSON object')
-        settings.update(overrides)
+        settings.update(migrate_min_area_settings(overrides))
+    command_line = {}
     for override in getattr(args, 'set', None) or []:
         if '=' not in override:
             raise ValueError('expected key=value, got {!r}'.format(override))
         key, value = override.split('=', 1)
-        settings[key.strip()] = _parse_override(value)
+        command_line[key.strip()] = _parse_override(value)
+    settings.update(migrate_min_area_settings(command_line))
     return settings
 
 
@@ -489,26 +491,16 @@ def prepare_processing_frame(frame, max_dimension):
 def clip_processing(settings, width, height):
     """Return (clip settings, resize target) for a clip of width x height.
 
-    ``min_area`` is in source pixels; it is scaled to processing pixels when
-    the clip is downscaled.  The resize target is 0 when no resize happens.
+    Size settings (``min_area_px`` included) are in processing pixels, so the
+    settings are used as they are.  The resize target is 0 when no resize
+    happens.
     """
     max_dimension = settings.get('processing_max_dimension', 0)
     if width <= 0 or height <= 0 or max_dimension <= 0:
         return settings, 0
     if max(width, height) <= max_dimension:
         return settings, 0
-    scale = max_dimension / max(width, height)
-    processed_width = max(1, round(width * scale))
-    processed_height = max(1, round(height * scale))
-    clip_settings = dict(settings)
-    clip_settings['min_area'] = max(
-        1,
-        round(
-            settings['min_area'] * processed_width * processed_height
-            / (width * height)
-        ),
-    )
-    return clip_settings, max_dimension
+    return dict(settings), max_dimension
 
 
 def make_clip_transform(settings, max_dimension, processor, stabilize=False):
@@ -542,21 +534,6 @@ def make_clip_transform(settings, max_dimension, processor, stabilize=False):
         return frame
 
     return transform
-
-
-def processing_settings(settings, source_frame, processing_frame):
-    if settings.get('processing_max_dimension', 0) <= 0:
-        return settings
-    if source_frame.shape[:2] == processing_frame.shape[:2]:
-        return settings
-    source_area = source_frame.shape[0] * source_frame.shape[1]
-    processing_area = processing_frame.shape[0] * processing_frame.shape[1]
-    updated = dict(settings)
-    updated['min_area'] = max(
-        1,
-        round(settings['min_area'] * processing_area / source_area),
-    )
-    return updated
 
 
 def iter_frames(path):

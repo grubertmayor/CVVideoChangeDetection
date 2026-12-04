@@ -192,6 +192,11 @@ def _rates(summary):
 SOURCE_PX_1080P = 36       # 1920x1080 processed at 320x180: one processing pixel = 36 source pixels
 
 
+def _area(entry):
+    """min_area of a result entry (processing pixels; older results used the key min_area)."""
+    return entry.get('min_area_px', entry.get('min_area'))
+
+
 def stage3_report(results):
     lines = ['min_area in processing pixels (320 px clips); x{} = source pixels of a 1920x1080 camera'.format(
         SOURCE_PX_1080P), ROW_HEAD.format('dist area (1080p src) fill  p95 ms  blob p95 ms  VALIDATION merge / split')]
@@ -205,13 +210,13 @@ def stage3_report(results):
                                                                                    c['morph_close_size'])))
             lines.append(ROW.format(r['algorithm'], r['preset'], name, 'after', *metric_cells(c['validation'])[:6],
                                     '{:<4} {:<4} ({:>5}) {:<4}  {:>6}  {:>11}  {}'.format(
-                                        c['blob_merge_distance'], c['min_area'], SOURCE_PX_1080P * c['min_area'],
+                                        c['blob_merge_distance'], _area(c), SOURCE_PX_1080P * _area(c),
                                         c['fill_ratio'], _num(c['p95_ms']),
                                         _num(c['blob_ms']['p95'], 3), _rates(c['validation']))))
             worst = c['worst_neighbour']
             neighbours.append('{:<9} {:<6} #{} {:<26} d{} a{} f{} -> worst of {}: d{} a{} f{}  {}'.format(
-                r['algorithm'], r['preset'], index, c['combo'], c['blob_merge_distance'], c['min_area'],
-                c['fill_ratio'], worst['neighbours'], worst['blob_merge_distance'], worst['min_area'],
+                r['algorithm'], r['preset'], index, c['combo'], c['blob_merge_distance'], _area(c),
+                c['fill_ratio'], worst['neighbours'], worst['blob_merge_distance'], _area(worst),
                 worst['fill_ratio'], ' '.join(metric_cells(worst['tune'])[:5])))
             target = ''
             if budget['preferred'] < budget['hard']:
@@ -220,7 +225,7 @@ def stage3_report(results):
             edges = '  GRID EDGE: ' + ', '.join(c['grid_edges']) if c['grid_edges'] else ''
             carried.append('{:<9} {:<6} {:<26} d{:<2} a{:<2} f{:<3} via {:<6} p95 {:>5} ms  limit {:.0f}  '
                            'remaining {:>5} ms{}{}'.format(
-                               r['algorithm'], r['preset'], c['combo'], c['blob_merge_distance'], c['min_area'],
+                               r['algorithm'], r['preset'], c['combo'], c['blob_merge_distance'], _area(c),
                                c['fill_ratio'], c['carried'], _num(c['p95_ms']), budget['hard'],
                                _num(c['remaining_ms']), target, edges))
         for item in r['merge_check']:

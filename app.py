@@ -88,6 +88,8 @@ from params import (
     PIPELINE_ORDER,
     SHOW_NEW_BADGE,
     default_settings,
+    LEGACY_MIN_AREA_KEY,
+    migrate_min_area_settings,
     migrate_morphology_settings,
     migrate_warmup_settings,
     model_restart_keys,
@@ -1009,19 +1011,12 @@ class CaptureWorker(QThread):
 
     @staticmethod
     def _processing_settings(settings, source_frame, processing_frame):
-        min_area = settings['min_area']
-        if min_area <= 0:
-            return settings
-        if source_frame.shape[:2] == processing_frame.shape[:2]:
-            return settings
-        processing_settings = dict(settings)
-        source_area = source_frame.shape[0] * source_frame.shape[1]
-        processing_area = processing_frame.shape[0] * processing_frame.shape[1]
-        processing_settings['min_area'] = max(
-            1,
-            round(min_area * processing_area / source_area),
-        )
-        return processing_settings
+        """A copy of ``settings`` for the processor.
+
+        Every size setting is already in processing pixels (``min_area_px``
+        included), so nothing is rescaled for the source size.
+        """
+        return dict(settings)
 
     @staticmethod
     def _reusable_buffer(buffer, frame):
@@ -2226,8 +2221,16 @@ class MainWindow(QMainWindow):
             stored['tracker_max_age'] = self.settings_store.value(
                 'ocsort_max_age', DEFAULT_SETTINGS['tracker_max_age']
             )
+        if self.settings_store.contains(LEGACY_MIN_AREA_KEY):
+            stored[LEGACY_MIN_AREA_KEY] = self.settings_store.value(LEGACY_MIN_AREA_KEY)
         stored = migrate_warmup_settings(stored)
         stored = migrate_morphology_settings(stored)
+        stored = migrate_min_area_settings(stored)
+        if self.settings_store.contains(LEGACY_MIN_AREA_KEY):
+            # Converted once: store the new key and drop the old one.
+            self.settings_store.setValue('min_area_px', stored.get(
+                'min_area_px', DEFAULT_SETTINGS['min_area_px']))
+            self.settings_store.remove(LEGACY_MIN_AREA_KEY)
         settings = dict(DEFAULT_SETTINGS)
         settings.update(stored)
         settings = self._sanitize_settings(settings)
@@ -3145,6 +3148,7 @@ class MainWindow(QMainWindow):
         aliases = {
             'mog2_preprocessing_blur_size': 'preprocessing_blur_size',
             'gsoc_preprocessing_blur_size': 'preprocessing_blur_size',
+            'min_area': 'min_area_px',
         }
         for attribute, key in aliases.items():
             setattr(self, attribute, self._param_controls[key])
@@ -3173,10 +3177,9 @@ class MainWindow(QMainWindow):
                 'Pixel-difference threshold from 0 to 255. Lower values detect subtler '
                 'changes; higher values require stronger differences.'
             ),
-            'min_area': (
-                'Minimum detected region area in source pixels at the original '
-                'frame size. When processing uses a smaller frame, the threshold '
-                'is scaled to processing pixels by the frame-area ratio.'
+            'min_area_px': (
+                'Minimum detected region area in pixels of the processing frame '
+                '(after downscaling); it is not rescaled for the source size.'
             ),
             'max_area': (
                 'Maximum mask area in processing pixels, expressed as a '
@@ -3646,8 +3649,11 @@ class MainWindow(QMainWindow):
             for key in DEFAULT_SETTINGS
             if key in loaded
         }
+        if LEGACY_MIN_AREA_KEY in loaded:
+            stored[LEGACY_MIN_AREA_KEY] = loaded[LEGACY_MIN_AREA_KEY]
         stored = migrate_warmup_settings(stored)
         stored = migrate_morphology_settings(stored)
+        stored = migrate_min_area_settings(stored)
         settings = dict(DEFAULT_SETTINGS)
         settings.update(stored)
         settings = self._sanitize_settings(settings)

@@ -21,7 +21,7 @@ class SharedWarmupTests(WatchdogTestCase):
         settings = dict(DEFAULT_SETTINGS)
         settings.update(
             signal_frames=2,
-            min_area=10,
+            min_area_px=10,
             tracker_confirm_n=1,
             tracker_confirm_m=1,
             tracker_displacement_pct=0.0,

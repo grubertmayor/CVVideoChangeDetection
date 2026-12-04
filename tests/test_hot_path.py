@@ -24,7 +24,7 @@ def processor_settings():
         'background_frames': 3,
         'signal_frames': 2,
         'threshold': 40,
-        'min_area': 10,
+        'min_area_px': 10,
         'tracker_iou_threshold': 0.3,
         'tracker_ioumin_threshold': 0.2,
         'tracker_confirm_n': 1,

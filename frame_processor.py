@@ -1442,7 +1442,7 @@ class BaseProcessor:
         self.blobs[:] = extract_blobs(
             mask,
             min_distance=int(self.settings.get('blob_merge_distance', 16)),
-            min_area=self.settings['min_area'],
+            min_area=self.settings['min_area_px'],
         )
         timer.lap('blobs')
 

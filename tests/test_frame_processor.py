@@ -23,7 +23,7 @@ def settings():
         'artifact_sensitivity': 50,
         'artifact_stable_frames': 3,
         'threshold': 40,
-        'min_area': 10,
+        'min_area_px': 10,
         'background_adaptation': 100,
     }
 
@@ -72,7 +72,7 @@ class FrameProcessorTests(WatchdogTestCase):
             DEFAULT_MOG2_SETTINGS,
             warmup_frames=0,
             signal_frames=2,
-            min_area=10,
+            min_area_px=10,
             tracker_confirm_n=1,
             tracker_confirm_m=1,
             tracker_stat_window_min=2,
@@ -150,7 +150,7 @@ class FrameProcessorTests(WatchdogTestCase):
         self.assertAlmostEqual(processor._model.getShadowThreshold(), 0.6)
 
     def test_gsoc_passes_all_configurable_parameters_to_opencv(self):
-        settings = dict(DEFAULT_GSOC_SETTINGS, signal_frames=2, min_area=10)
+        settings = dict(DEFAULT_GSOC_SETTINGS, signal_frames=2, min_area_px=10)
         expected = (
             1,
             24,
@@ -231,7 +231,7 @@ class FrameProcessorTests(WatchdogTestCase):
         settings = dict(
             DEFAULT_GSOC_SETTINGS,
             signal_frames=2,
-            min_area=10,
+            min_area_px=10,
             **values,
         )
         with patch(
@@ -248,7 +248,7 @@ class FrameProcessorTests(WatchdogTestCase):
         settings = dict(
             DEFAULT_GSOC_SETTINGS,
             signal_frames=2,
-            min_area=10,
+            min_area_px=10,
             warmup_frames=0,
             tracker_confirm_n=1,
             tracker_confirm_m=1,

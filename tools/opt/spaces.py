@@ -93,7 +93,7 @@ OUTER = {
 }
 
 INNER_COMMON = {
-    'min_area': _int(4, 60, 2),
+    'min_area_px': _int(4, 100, 2),       # holds the app default 80
     'fill_ratio': _float(0.0, 0.4, 0.05),
     'tracker_min_displacement_bodies': _float(0.05, 1.0, 0.05),
     'tracker_t_stat_min': _float(1.0, 10.0, 0.5),

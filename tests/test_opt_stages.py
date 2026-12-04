@@ -77,6 +77,11 @@ class Stage1PipelineTests(WatchdogTestCase):
 
 
 class StageFrameworkTests(WatchdogTestCase):
+    def test_stored_min_area_is_read_as_min_area_px(self):
+        settings = stages.stage_settings(stages.STAGE3, 'gsoc', {'min_area': 40, 'fill_ratio': 0.2})
+        self.assertEqual((settings['min_area_px'], 'min_area' in settings), (40, False))
+        self.assertEqual(stages.stage_settings(stages.STAGE3, 'gsoc', {'min_area_px': 20})['min_area_px'], 20)
+
     def test_stage1_searches_model_keys_and_blur_only(self):
         dims = stages.STAGE1.searched('gsoc')
         self.assertIn('preprocessing_blur_size', dims)

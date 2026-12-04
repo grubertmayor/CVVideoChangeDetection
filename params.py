@@ -4,11 +4,14 @@ The registry is the single source of truth for defaults, limits, UI controls,
 tooltips and validation.  Values in ``DEFAULT_SETTINGS`` are derived from it.
 """
 
+import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Tuple
 
 from motion_confirmer import minimum_confirmed_speed_bodies_per_second
+
+LOG = logging.getLogger('params')
 
 
 SHOW_NEW_BADGE = True
@@ -755,18 +758,20 @@ _SPECS = (
     ),
     # 9. Фільтри блобів
     _spec(
-        'min_area', 'Мінімальна площа', 'int', 10, 0, 1000, 1, 'px',
+        'min_area_px', 'Мінімальна площа', 'int', 80, 0, 1000, 1, 'px',
         'Відсіює блоби менше зазначеної площі.',
         'Більше відсіювання: менше хибних тривог, можна втратити дрібні об’єкти.',
         'Менше відсіювання: більше дрібних об’єктів і шуму.',
-        PIPELINE_ORDER[8], impact='accuracy',
+        PIPELINE_ORDER[8], impact='accuracy', new=True,
         note=(
-            'Площа = кількість пікселів маски злитого блоба (після злиття '
-            'сусідніх фрагментів), а не площа рамки. Значення задається у '
-            'пікселях вихідного кадру (source pixels) і масштабується до '
-            'пікселів кадру обробки (processing pixels) пропорційно площі: '
-            'для камери 1920x1080 з обробкою 320x180 '
-            'значення 10 стає 1 пікселем обробки, 360 стає 10.'
+            'Одиниця: пікселі кадру обробки (після зменшення до '
+            'processing_max_dimension), без жодного перерахунку від розміру '
+            'камери. Площа = кількість пікселів маски злитого блоба (після '
+            'злиття сусідніх фрагментів), а не площа рамки. Приклад: 80 px '
+            'при обробці 320 px ~ людина висотою 16 px (для камери 1920x1080 '
+            'це 2880 пікселів джерела). 0 = вимкнено. Старий ключ min_area '
+            '(пікселі джерела) з файлів налаштувань перераховується один раз '
+            'при завантаженні.'
         ),
     ),
     _spec(
@@ -1243,6 +1248,65 @@ def migrate_warmup_settings(settings):
         if key in result and result[key] is not None:
             result['warmup_frames'] = result[key]
             break
+    return result
+
+
+LEGACY_MIN_AREA_KEY = 'min_area'
+# 1920x1080 camera processed at 320x180: one processing pixel = 36 source pixels.
+DEFAULT_MIN_AREA_FACTOR = (320.0 * 180.0) / (1920.0 * 1080.0)
+
+
+DEFAULT_SOURCE_SIZE = (1920, 1080)
+
+
+def min_area_factor(source_size=None, processing_max_dimension=None):
+    """Processing / source area ratio.
+
+    An unknown source is taken as 1920x1080 and an unknown processing size as
+    320 px (DEFAULT_MIN_AREA_FACTOR = 1/36).
+    """
+    if not processing_max_dimension:
+        processing_max_dimension = 320
+    try:
+        width, height = (int(value) for value in (source_size or DEFAULT_SOURCE_SIZE))
+    except (TypeError, ValueError):
+        return DEFAULT_MIN_AREA_FACTOR
+    if width <= 0 or height <= 0:
+        return DEFAULT_MIN_AREA_FACTOR
+    if max(width, height) <= processing_max_dimension:
+        return 1.0
+    scale = float(processing_max_dimension) / max(width, height)
+    return (max(1, round(width * scale)) * max(1, round(height * scale))) / float(width * height)
+
+
+def migrate_min_area_settings(settings, source_size=None, processing_max_dimension=None):
+    """Convert the old ``min_area`` (source pixels) to ``min_area_px`` once.
+
+    The new key always wins; the old key is dropped so it can never be read
+    again with the wrong unit.  A conversion is logged as a warning.
+    """
+    result = dict(settings)
+    old = result.pop(LEGACY_MIN_AREA_KEY, None)
+    if old is None or result.get('min_area_px') is not None:
+        return result
+    try:
+        value = float(old)
+    except (TypeError, ValueError):
+        LOG.warning('Ignoring unreadable old min_area value %r; the default is used', old)
+        return result
+    if processing_max_dimension is None:
+        processing_max_dimension = result.get('processing_max_dimension')
+    try:
+        processing_max_dimension = int(processing_max_dimension) if processing_max_dimension else None
+    except (TypeError, ValueError):
+        processing_max_dimension = None
+    factor = min_area_factor(source_size, processing_max_dimension)
+    result['min_area_px'] = 0 if value <= 0 else max(1, int(round(value * factor)))
+    LOG.warning(
+        'Converted old min_area=%s (source pixels) to min_area_px=%d (processing pixels, factor %.5f, %s)',
+        old, result['min_area_px'], factor,
+        'source {}x{}'.format(*source_size) if source_size else 'source unknown: 1920x1080 assumed',
+    )
     return result
 
 

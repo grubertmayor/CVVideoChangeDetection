@@ -109,7 +109,7 @@ def grid_edges(point):
 
 
 def blob_params(point):
-    return {'blob_merge_distance': point.distance, 'min_area': point.min_area, 'fill_ratio': point.fill,
+    return {'blob_merge_distance': point.distance, 'min_area_px': point.min_area, 'fill_ratio': point.fill,
             'max_area': 0}
 
 
@@ -353,7 +353,7 @@ class Stage3:
             'stage': STAGE3.name, 'algorithm': self.algorithm, 'preset': self.preset,
             'dataset_version': _dataset_version(self.labels), 'commit': _commit(),
             'date': datetime.datetime.now().isoformat(timespec='seconds'),
-            'grid_a': {'min_area': list(MIN_AREA), 'fill_ratio': list(FILL), 'blob_merge_distance': GRID_A_DISTANCE},
+            'grid_a': {'min_area_px': list(MIN_AREA), 'fill_ratio': list(FILL), 'blob_merge_distance': GRID_A_DISTANCE},
             'grid_b_distances': list(GRID_B_DISTANCES),
             'grid_a_best': [origin[c.name][0] + ' ' + point_name(origin[c.name][1]) for c in best_a],
             'grid_b': [k + ' ' + point_name(p) for k, p in grid_b],
@@ -396,7 +396,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     configure_determinism(True)
     result = Stage3(args.algorithm, args.preset).run(args.workers)
-    print(json.dumps({'chosen': [(c['combo'], c['blob_merge_distance'], c['min_area'], c['fill_ratio'])
+    print(json.dumps({'chosen': [(c['combo'], c['blob_merge_distance'], c['min_area_px'], c['fill_ratio'])
                                  for c in result['candidates']], 'seconds': result['seconds']}))
 
 

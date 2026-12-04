@@ -81,7 +81,7 @@ BLOB_DISTANCES = (8, 12, 16, 20)
 
 STAGE3 = Stage(
     name='stage3', previous='stage2',
-    searched=lambda algorithm: {'min_area': {'type': 'choice', 'values': list(BLOB_MIN_AREA)},
+    searched=lambda algorithm: {'min_area_px': {'type': 'choice', 'values': list(BLOB_MIN_AREA)},
                                 'fill_ratio': {'type': 'choice', 'values': list(BLOB_FILL)},
                                 'blob_merge_distance': {'type': 'choice', 'values': list(BLOB_DISTANCES)}},
     disabled={'corruption_filter_enabled': False, 'exposure_guard_enabled': False, 'wind_stabilization': False,
@@ -109,11 +109,24 @@ def stage_settings(stage, algorithm, params, fixed=None):
     """App defaults + the space's fixed keys + previous-stage keys + params,
     with the stage's disabled modules switched off."""
     settings = dict(default_settings())
-    settings.update(load_space(algorithm)['fixed'])
-    settings.update(fixed or {})
-    settings.update(params)
-    settings.update(stage.disabled)
+    for layer in (load_space(algorithm)['fixed'], fixed or {}, params, stage.disabled):
+        settings.update(current_keys(layer))
     return settings
+
+
+def current_keys(params):
+    """``params`` with the old ``min_area`` key of stored results renamed to ``min_area_px``.
+
+    The optimization has always used processing pixels (its clips are 320 px,
+    where the old source-to-processing scaling was the identity), so the value
+    is kept as it is.
+    """
+    if 'min_area' not in params:
+        return params
+    out = dict(params)
+    value = out.pop('min_area')
+    out.setdefault('min_area_px', value)
+    return out
 
 
 def capture_masks(processor, frames):

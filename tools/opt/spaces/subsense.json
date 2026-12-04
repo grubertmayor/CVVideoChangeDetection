@@ -59,10 +59,10 @@
   }
  },
  "inner": {
-  "min_area": {
+  "min_area_px": {
    "type": "int",
    "low": 4,
-   "high": 60,
+   "high": 100,
    "step": 2
   },
   "fill_ratio": {

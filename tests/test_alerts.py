@@ -25,7 +25,7 @@ class AlertEventTests(WatchdogTestCase):
             mog2_detect_shadows=False,
             morph_open_size=1,
             morph_close_size=1,
-            min_area=5,
+            min_area_px=5,
             signal_frames=2,
             tracker_confirm_n=1,
             tracker_confirm_m=3,

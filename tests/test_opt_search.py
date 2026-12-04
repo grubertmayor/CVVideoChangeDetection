@@ -110,15 +110,16 @@ class RobustnessTests(WatchdogTestCase):
         outer = {k: defaults[k] for k in space['outer']}
         inner_dims = dict(space['inner'], **space['inner_tracker']['simple'])
         inner = {k: defaults[k] for k in inner_dims}
+        inner['min_area_px'] = 10            # inside the space (4-60); the app default 80 is outside it
         with tempfile.TemporaryDirectory() as folder:
             rows = write_clips(folder)
             result = check(rows, folder, 'mog2', 'simple', outer, inner, Path(folder) / 'rb',
-                           outer_keys={'mog2_history'}, inner_keys={'min_area', 'tracker_confirm_n'})
+                           outer_keys={'mog2_history'}, inner_keys={'min_area_px', 'tracker_confirm_n'})
         keys = sorted((r['key'], r['value']) for r in result['neighbours'])
-        self.assertEqual(keys, [('min_area', 8), ('min_area', 12), ('mog2_history', 400),
+        self.assertEqual(keys, [('min_area_px', 8), ('min_area_px', 12), ('mog2_history', 400),
                                 ('mog2_history', 600), ('tracker_confirm_n', 2), ('tracker_confirm_n', 4)])
         self.assertIn(result['worst'], result['neighbours'])
-        self.assertIn('min_area = 8', report(result))
+        self.assertIn('min_area_px = 8', report(result))
 
 
 if __name__ == '__main__':

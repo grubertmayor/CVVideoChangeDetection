@@ -163,9 +163,9 @@ class DebounceTests(WatchdogTestCase):
     def test_live_key_applies_at_once_without_reset_even_while_pending(self):
         worker = self.attach()
         self.window.mog2_history.setValue(333)
-        min_area = self.window._param_controls['min_area']
+        min_area = self.window._param_controls['min_area_px']
         min_area.setValue(min_area.value() + 7)
-        self.assertEqual(worker.processor.settings['min_area'], min_area.value())
+        self.assertEqual(worker.processor.settings['min_area_px'], min_area.value())
         self.assertNotEqual(worker.processor.settings['mog2_history'], 333)
         self.assertEqual(worker.resets, 0)
         self.settle()
@@ -173,9 +173,9 @@ class DebounceTests(WatchdogTestCase):
 
     def test_live_key_alone_never_resets(self):
         worker = self.attach()
-        min_area = self.window._param_controls['min_area']
+        min_area = self.window._param_controls['min_area_px']
         min_area.setValue(min_area.value() + 7)
-        self.assertEqual(worker.processor.settings['min_area'], min_area.value())
+        self.assertEqual(worker.processor.settings['min_area_px'], min_area.value())
         self.settle()
         self.assertEqual(worker.resets, 0)
 

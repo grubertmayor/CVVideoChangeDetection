@@ -20,7 +20,7 @@ def speck_settings(**overrides):
         'background_frames': 3,
         'signal_frames': 2,
         'threshold': 40,
-        'min_area': 10,
+        'min_area_px': 10,
         'fill_ratio': 0.0,
         'max_area': 0,
         'tracker_iou_threshold': 0.3,
@@ -126,25 +126,19 @@ class BlobMergeTests(WatchdogTestCase):
         print('400 specks 320x180 median: {:.3f} ms'.format(median_ms))
         self.assertLess(median_ms, 3.0)
 
-    def test_area_units_are_documented_and_scale_with_processing_size(self):
-        min_spec = params.PARAM_SPECS['min_area']
+    def test_area_units_are_documented_in_processing_pixels(self):
+        min_spec = params.PARAM_SPECS['min_area_px']
         max_spec = params.PARAM_SPECS['max_area']
         fill_spec = params.PARAM_SPECS['fill_ratio']
-        self.assertIn('source pixels', min_spec.tooltip)
-        self.assertIn('processing pixels', min_spec.tooltip)
+        self.assertIn('пікселі кадру обробки', min_spec.tooltip)
+        self.assertNotIn('source pixels', min_spec.tooltip)
         self.assertIn('% of the frame', max_spec.tooltip)
         self.assertIn('mask pixels / bbox area', fill_spec.tooltip)
 
-        settings = {'min_area': 20, 'processing_max_dimension': 320}
-        source = np.zeros((720, 1280, 3), dtype=np.uint8)
-        small = np.zeros((180, 320, 3), dtype=np.uint8)
-        medium = np.zeros((360, 640, 3), dtype=np.uint8)
-        self.assertEqual(
-            eval_events.processing_settings(settings, source, small)['min_area'], 1
-        )
-        self.assertEqual(
-            eval_events.processing_settings(settings, source, medium)['min_area'], 5
-        )
+        settings = {'min_area_px': 20, 'processing_max_dimension': 320}
+        for width, height in ((1280, 720), (640, 360)):
+            clip_settings, _ = eval_events.clip_processing(settings, width, height)
+            self.assertEqual(clip_settings['min_area_px'], 20)
 
     def test_blob_keeps_legacy_constructor_api(self):
         mask = np.zeros((20, 20), dtype=np.uint8)

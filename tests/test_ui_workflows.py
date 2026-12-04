@@ -324,12 +324,12 @@ class UiWorkflowTests(WatchdogTestCase):
             self.assertTrue(reader.stop())
 
     def test_fast_processing_preserves_output_size_and_minimum_area(self):
-        worker = CaptureWorker('camera', 0, '', {'min_area': 400})
+        worker = CaptureWorker('camera', 0, '', {'min_area_px': 400})
         source_frame = np.full((480, 640, 3), 90, dtype=np.uint8)
 
         processing_frame = worker._prepare_processing_frame(source_frame)
         processing_settings = worker._processing_settings(
-            {'min_area': 400},
+            {'min_area_px': 400},
             source_frame,
             processing_frame,
         )
@@ -341,7 +341,7 @@ class UiWorkflowTests(WatchdogTestCase):
         scaled_blob = worker._scale_blobs([blob], 640, 480, 320, 240)[0]
 
         self.assertEqual(processing_frame.shape, (240, 320, 3))
-        self.assertEqual(processing_settings['min_area'], 100)
+        self.assertEqual(processing_settings['min_area_px'], 400)        # processing pixels: never rescaled
         self.assertEqual(source_frame.shape, (480, 640, 3))
         self.assertEqual(
             (scaled_blob.minX, scaled_blob.minY, scaled_blob.maxX, scaled_blob.maxY),
@@ -1062,16 +1062,16 @@ class UiWorkflowTests(WatchdogTestCase):
         spin.lineEdit().selectAll()
 
         QTest.keyClicks(spin.lineEdit(), str(new_value))
-        self.assertEqual(self.window.settings_values['min_area'], original_value)
+        self.assertEqual(self.window.settings_values['min_area_px'], original_value)
         worker.update_settings.assert_not_called()
 
         QTest.keyClick(spin.lineEdit(), Qt.Key.Key_Return)
 
         self.assertEqual(spin.value(), new_value)
-        self.assertEqual(self.window.settings_values['min_area'], new_value)
+        self.assertEqual(self.window.settings_values['min_area_px'], new_value)
         worker.update_settings.assert_called_once()
         self.assertEqual(
-            worker.update_settings.call_args.args[0]['min_area'],
+            worker.update_settings.call_args.args[0]['min_area_px'],
             new_value,
         )
         spin.setValue(original_value)

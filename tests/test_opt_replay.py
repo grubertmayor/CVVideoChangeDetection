@@ -23,7 +23,7 @@ def _frames():
 
 POST_VARIANTS = (
     {},
-    {'min_area': 40, 'morph_open_size': 5, 'subsense_morph_open_size': 5},
+    {'min_area_px': 40, 'morph_open_size': 5, 'subsense_morph_open_size': 5},
     {'tracker_type': 'ocsort', 'blob_merge_distance': 4, 'tracker_confirm_n': 2},
 )
 

@@ -60,7 +60,7 @@ class AlertIntegrationTests(WatchdogTestCase):
             mog2_detect_shadows=False,
             morph_open_size=1,
             morph_close_size=3,
-            min_area=20,
+            min_area_px=20,
             signal_frames=2,
             tracker_confirm_n=2,
             tracker_confirm_m=3,
