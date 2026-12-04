@@ -71,7 +71,7 @@ A task that adds a setting is done only when all of this holds. Keep old setting
   `alert_cooldown_s` default 0.1.
 - Sound plays until the user presses the button; a new object restarts it.
 - Motion confirmation is the statistical test in `motion_confirmer.py`.
-- `blob_merge_distance` default 16; `min_area` is in SOURCE pixels, scaled to processing pixels.
+- `blob_merge_distance` default 16; `min_area_px` is in PROCESSING pixels (no source scaling; default 80). Old saved `min_area` (source pixels) is converted once on load.
 
 ## Report format (forwarded to a reviewer)
 
