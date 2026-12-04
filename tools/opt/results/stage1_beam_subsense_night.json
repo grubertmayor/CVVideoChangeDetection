@@ -1,0 +1,291 @@
+{
+ "stage": "stage1_beam",
+ "algorithm": "subsense",
+ "preset": "night",
+ "dataset_version": "af37f509c48d",
+ "commit": "08d060f",
+ "date": "2026-12-04T17:29:31",
+ "masks_folder": "datasets/stage_runs/beam1/subsense_night",
+ "members": [
+  {
+   "name": "defaults",
+   "params": {
+    "preprocessing_blur_size": 5,
+    "subsense_rel_lbsp_threshold": 0.333,
+    "subsense_desc_dist_threshold_offset": 3,
+    "subsense_min_color_dist_threshold": 30,
+    "subsense_required_bg_samples": 2,
+    "subsense_samples_for_moving_avgs": 50
+   },
+   "edges": {},
+   "tune": {
+    "required_detected": 99,
+    "required_total": 132,
+    "required_by_class": {
+     "vehicle": [
+      74,
+      104
+     ],
+     "person": [
+      25,
+      28
+     ]
+    },
+    "desired_weighted": 10,
+    "desired_weighted_max": 30,
+    "desired_by_kind": {
+     "bird_approaching": [
+      4,
+      12
+     ],
+     "bird_passing": [
+      2,
+      6
+     ]
+    },
+    "coverage": 0.5134744947064485,
+    "small_per_min": 1502.6899857954547,
+    "large_per_min": 862.5266335227274,
+    "false_pixel_ratio": 0.007892263929733584,
+    "minutes": 12.515555555555554
+   },
+   "recorded_tune": {
+    "clips": 7,
+    "frames": 14964,
+    "bytes": 10247614,
+    "seconds": 830.6
+   },
+   "validation": {
+    "required_detected": 58,
+    "required_total": 66,
+    "required_by_class": {
+     "person": [
+      21,
+      24
+     ],
+     "vehicle": [
+      37,
+      42
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 8,
+    "desired_by_kind": {
+     "bird_approaching": [
+      3,
+      4
+     ]
+    },
+    "coverage": 0.7264879600181735,
+    "small_per_min": 2950.5850585058506,
+    "large_per_min": 1879.6579657965797,
+    "false_pixel_ratio": 0.01803535024413928,
+    "minutes": 3.703333333333333
+   },
+   "recorded_validation": {
+    "clips": 6,
+    "frames": 5383,
+    "bytes": 5386977,
+    "seconds": 307.5
+   },
+   "matches_stage1": true,
+   "p95_runs": [
+    33.136,
+    33.814,
+    33.152
+   ],
+   "p95_ms": 33.152,
+   "kept": false,
+   "dropped": "required 99/132 vs best 119 (tolerance 1.32)"
+  },
+  {
+   "name": "search",
+   "params": {
+    "preprocessing_blur_size": 3,
+    "subsense_rel_lbsp_threshold": 0.443861577923267,
+    "subsense_desc_dist_threshold_offset": 1,
+    "subsense_min_color_dist_threshold": 45,
+    "subsense_required_bg_samples": 4,
+    "subsense_samples_for_moving_avgs": 150
+   },
+   "edges": {
+    "subsense_required_bg_samples": "high",
+    "subsense_samples_for_moving_avgs": "high"
+   },
+   "tune": {
+    "required_detected": 119,
+    "required_total": 132,
+    "required_by_class": {
+     "vehicle": [
+      92,
+      104
+     ],
+     "person": [
+      27,
+      28
+     ]
+    },
+    "desired_weighted": 14,
+    "desired_weighted_max": 30,
+    "desired_by_kind": {
+     "bird_approaching": [
+      6,
+      12
+     ],
+     "bird_passing": [
+      2,
+      6
+     ]
+    },
+    "coverage": 0.7022778312479949,
+    "small_per_min": 2711.6654829545455,
+    "large_per_min": 1713.068181818182,
+    "false_pixel_ratio": 0.011848672485304015,
+    "minutes": 12.515555555555554
+   },
+   "recorded_tune": {
+    "clips": 7,
+    "frames": 14964,
+    "bytes": 12913128,
+    "seconds": 991.2
+   },
+   "validation": {
+    "required_detected": 59,
+    "required_total": 66,
+    "required_by_class": {
+     "person": [
+      22,
+      24
+     ],
+     "vehicle": [
+      37,
+      42
+     ]
+    },
+    "desired_weighted": 8,
+    "desired_weighted_max": 8,
+    "desired_by_kind": {
+     "bird_approaching": [
+      4,
+      4
+     ]
+    },
+    "coverage": 0.7728305315765561,
+    "small_per_min": 4224.032403240324,
+    "large_per_min": 3537.893789378938,
+    "false_pixel_ratio": 0.0361788813961227,
+    "minutes": 3.703333333333333
+   },
+   "recorded_validation": {
+    "clips": 6,
+    "frames": 5383,
+    "bytes": 6398593,
+    "seconds": 361.2
+   },
+   "matches_stage1": true,
+   "p95_runs": [
+    38.922,
+    39.31,
+    38.66
+   ],
+   "p95_ms": 38.922,
+   "kept": true
+  },
+  {
+   "name": "logical",
+   "params": {
+    "preprocessing_blur_size": 3,
+    "subsense_rel_lbsp_threshold": 0.333,
+    "subsense_desc_dist_threshold_offset": 3,
+    "subsense_min_color_dist_threshold": 25,
+    "subsense_required_bg_samples": 2,
+    "subsense_samples_for_moving_avgs": 100
+   },
+   "edges": {},
+   "tune": {
+    "required_detected": 100,
+    "required_total": 132,
+    "required_by_class": {
+     "vehicle": [
+      74,
+      104
+     ],
+     "person": [
+      26,
+      28
+     ]
+    },
+    "desired_weighted": 10,
+    "desired_weighted_max": 30,
+    "desired_by_kind": {
+     "bird_approaching": [
+      4,
+      12
+     ],
+     "bird_passing": [
+      2,
+      6
+     ]
+    },
+    "coverage": 0.5612768687840872,
+    "small_per_min": 2066.388494318182,
+    "large_per_min": 1247.16796875,
+    "false_pixel_ratio": 0.009328173764788849,
+    "minutes": 12.515555555555554
+   },
+   "recorded_tune": {
+    "clips": 7,
+    "frames": 14964,
+    "bytes": 11219596,
+    "seconds": 838.3
+   },
+   "validation": {
+    "required_detected": 60,
+    "required_total": 66,
+    "required_by_class": {
+     "person": [
+      21,
+      24
+     ],
+     "vehicle": [
+      39,
+      42
+     ]
+    },
+    "desired_weighted": 8,
+    "desired_weighted_max": 8,
+    "desired_by_kind": {
+     "bird_approaching": [
+      4,
+      4
+     ]
+    },
+    "coverage": 0.7687414811449341,
+    "small_per_min": 3627.002700270027,
+    "large_per_min": 2615.751575157516,
+    "false_pixel_ratio": 0.02272108956288479,
+    "minutes": 3.703333333333333
+   },
+   "recorded_validation": {
+    "clips": 6,
+    "frames": 5383,
+    "bytes": 5878954,
+    "seconds": 300.2
+   },
+   "p95_runs": [
+    33.303,
+    33.907,
+    33.59
+   ],
+   "p95_ms": 33.59,
+   "kept": false,
+   "dropped": "required 100/132 vs best 119 (tolerance 1.32)"
+  }
+ ],
+ "merged": [],
+ "seconds": {
+  "record_wall": 928.8,
+  "cost": 648.3
+ },
+ "drop_rule": "TUNE required detections vs the best member, tolerance max(1, 1 %)"
+}
