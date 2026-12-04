@@ -2403,6 +2403,21 @@ class MainWindow(QMainWindow):
                 else:
                     visible = True
                 widget.setVisible(visible)
+        self._update_blur_control()
+
+    def _update_blur_control(self):
+        """SuBSENSE never blurs the frame: the shared blur control is greyed for it."""
+        control = getattr(self, '_param_controls', {}).get('preprocessing_blur_size')
+        if control is None:
+            return
+        applies = self.selected_algorithm != 'subsense'
+        control.setEnabled(applies)
+        self._param_labels['preprocessing_blur_size'].setEnabled(applies)
+        tooltip = PARAM_SPECS['preprocessing_blur_size'].tooltip
+        if not applies:
+            tooltip = 'Не діє для SuBSENSE (кадр не розмивається).\n' + tooltip
+        control.setToolTip(tooltip)
+        self._param_labels['preprocessing_blur_size'].setToolTip(tooltip)
 
     def _show_selection_page(self):
         if self._ensure_stopped():
@@ -3996,6 +4011,7 @@ class MainWindow(QMainWindow):
             field.setEnabled(not running or is_gsoc)
         for field in self._subsense_fields().values():
             field.setEnabled(not running or is_subsense)
+        self._update_blur_control()
         if self.selected_algorithm == 'mog2':
             self.mog2_shadow_value.setEnabled(
                 self.mog2_detect_shadows.isChecked()

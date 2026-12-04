@@ -58,8 +58,7 @@ def _choice(*values):
 
 
 OUTER = {
-    'subsense': {
-        'preprocessing_blur_size': _choice(0, 3, 5, 7),
+    'subsense': {          # no blur: the SuBSENSE processor never blurs the frame
         'subsense_rel_lbsp_threshold': _float(0.2, 0.5, 0.05),
         'subsense_desc_dist_threshold_offset': _int(0, 8),
         'subsense_min_color_dist_threshold': _int(10, 60, 5),

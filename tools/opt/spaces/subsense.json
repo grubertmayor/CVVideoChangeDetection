@@ -26,15 +26,6 @@
   "tracker_displacement_pct"
  ],
  "outer": {
-  "preprocessing_blur_size": {
-   "type": "choice",
-   "values": [
-    0,
-    3,
-    5,
-    7
-   ]
-  },
   "subsense_rel_lbsp_threshold": {
    "type": "float",
    "low": 0.2,

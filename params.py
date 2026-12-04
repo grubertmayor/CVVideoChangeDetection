@@ -391,6 +391,8 @@ _SPECS = (
         'Менше розмиття: різкіші контури, але більше хибних тривог.',
         PIPELINE_ORDER[5], group='Advanced', impact='both',
         guessed=True,
+        note='Для SuBSENSE не має ефекту: процесор SuBSENSE кадр не розмиває '
+             '(поле неактивне, коли обрано SuBSENSE).',
     ),
     # 7. Алгоритм фону — спільний warm-up
     _spec(
