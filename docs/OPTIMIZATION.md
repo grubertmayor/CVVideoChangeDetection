@@ -209,3 +209,100 @@ Evaluation runs in deterministic mode (one OpenCV thread, C `rand()`
 reseeded per processor); timing runs use the default threading.
 `--live-sim` (`tools/opt/live_sim.py`) releases frames at the clip FPS in
 real time through the app's `LatestFrameReader`.
+
+# Stage-wise optimization
+
+Replaces the joint 50 x 300 search (its harness stays for later stages).
+Stages: 1) background model + blur; 2) morphology; 3) blob merge and
+filters; 4) tracker and motion confirmation; 5) short joint refinement
+(VALIDATION, then HOLDOUT). Stage 1 keeps its top 3 per search and passes a
+beam (defaults, best, logical) on; stage 2 passes its best 2; results
+are committed as `tools/opt/results/<stage>_<algorithm>_<preset>.json`
+(top 3 with TUNE and VALIDATION metrics, cost, worst neighbour, dataset
+hash, commit, date). App defaults do not change during the stages.
+
+```
+python -m tools.opt.stage1_data                                   # stage-1 clips + masks
+python -m tools.opt.stage_search --algorithm gsoc --preset day --speedup
+python -m tools.opt.stage_search --algorithm gsoc --preset day    # resumable
+python -m tools.opt.stage_report                                  # tables
+```
+
+## Stage 1: background model + blur
+
+- Pipeline (`tools/opt/stages.py`): corruption filter, exposure guard,
+  stabilizer, ROI and morphology (0/0) off; the mask is captured in place
+  of blob extraction, so blobs, filters and tracker see nothing. The
+  captured mask equals the model output; MOG2 shadows (127) are background.
+- Data (`tools/opt/stage1_data.py`, `datasets/stage1/`), no repeated
+  background loops (fewer minutes, user decision):
+  - day TUNE: composites on overpass (trees) and boats (water) + the
+    15 FPS procedural slice; VALIDATION: canoe and fountain02 + the
+    VALIDATION procedural copy (canoe stays in VALIDATION);
+  - night TUNE: colour composites on fluidHighway and streetCornerAtNight,
+    IR composites on overpass and boats, night negatives (IR + insects /
+    headlights / precipitation) on boats, fluidHighway and overpass;
+    VALIDATION: colour on winterStreet, IR on canoe and fountain02, night
+    negatives on canoe, skating and PETS2006. HOLDOUT and fall untouched.
+- Masks (`tools/opt/object_masks.py`): per frame uint8 labels; scored
+  instances (synthetic tracks, CDnet GT events) with class and tier; OTHER
+  (unscored objects); DONTCARE (GT 170, GT 85 / outside ROI, moving shapes
+  of procedural negatives); GT 50 shadow is background.
+- Metric (`tools/opt/mask_metrics.py`), from max(temporal ROI start,
+  warm-up + 1) to the temporal ROI end, all [ПРИПУЩЕННЯ]:
+  coverage >= 50 % of the visible pixels, frames under 20 px ignored;
+  detection = 3 consecutive covered frames within 1.5 s from the first
+  scored visible frame (an ignored frame breaks the run); false components
+  touch no object grown by 2 px, after removing don't-care pixels, SMALL
+  < 30 px <= LARGE, per minute; false-pixel ratio outside grown objects.
+- Rule (`tools/opt/stage_rule.py`): required, weighted desired (approaching
+  bird 2, passing 1), LARGE, coverage, SMALL, speed; ties within 1 object
+  or 1 % (rates: 1 component over the minutes or 1 %); model + blur p95
+  <= 25 ms preferred, slower only when strictly better in detection, never
+  > 40 ms.
+- Search (`tools/opt/stage_search.py`): defaults + 60 seeded random
+  samples of the Phase 0 outer space (model keys + blur; fixed: 320 px,
+  gsoc_samples, subsense_bg_samples, gsoc_motion_compensation, warm-up),
+  cost probe of the best 8 by quality (isolated, default threading, 300
+  frames per real-background clip), one-step refinement around the top 3
+  until stable (at most 3 rounds), all neighbours of the final top 3, top 3
+  and defaults on VALIDATION. Trials run as (trial, clip) tasks in one
+  process pool; `--speedup` measures a 4-trial batch with 1 and N
+  processes.
+
+### Stage-1 beam and mask recording
+
+`tools/opt/stage1_beam.py`, per algorithm x preset (MOG2 excluded):
+- members: current defaults, the best search candidate (stage-1 #1), the
+  logical candidate (`LOGICAL`); a member is dropped only when its TUNE
+  required detections trail the best member beyond the tolerance; members
+  with equal effective parameters merge (the SuBSENSE processor applies no
+  blur, so `preprocessing_blur_size` never changes SuBSENSE masks);
+- `--phase record`: one model run per member, split and clip; the raw model
+  masks (Phase 0 `replay.recording` + `search.save_masks`) go to
+  `datasets/stage_runs/beam1/<alg>_<preset>/<member>/<split>/`, the stage-1
+  metric comes from the same run (checked against the search's own numbers);
+- `--phase cost`: model + blur p95, median of 3 isolated probes;
+- edge flags: values one search step from leaving their range;
+- `--finalize` on `stage_search` writes a result from the trials already
+  computed (used for SuBSENSE night, stopped in refinement round 3).
+
+## Stage 2: morphology (replay only)
+
+`tools/opt/stage2_morph.py`: grid `morph_open_size` {0,1,3,5} x
+`morph_close_size` {0,3,5,7,9} (shared keys; every processor reads them) for
+each kept beam member, TUNE and VALIDATION, from the recorded masks: one
+replay processor per grid point in lockstep on stand-in frames, label maps
+prepared once per frame. Open 1 is a 1x1 kernel (= open 0), evaluated once.
+Metric: the stage-1 mask metric after morphology; morphology cost: the
+processor's `morph` timing, isolated, per member. Stage 2 refuses to select
+when a member's model p95 is missing (run the beam cost phase first). Selection: stage rule (speed = model
+p95 + morphology p95); ties prefer the best worst one-step grid neighbour,
+then speed; the best 2 go to stage 3.
+
+```
+python -m tools.opt.stage1_beam --algorithm gsoc --preset day --phase record
+python -m tools.opt.stage1_beam --algorithm gsoc --preset day --phase cost
+python -m tools.opt.stage2_morph --algorithm gsoc --preset day
+python -m tools.opt.stage_report --stage beam      # or --stage 2
+```
