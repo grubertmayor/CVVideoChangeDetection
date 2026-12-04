@@ -1,4 +1,4 @@
-"""Stage-1 selection rule (lexicographic with tolerances).
+"""Stage selection rule (lexicographic with tolerances).
 
 Criteria in order; values within the tolerance of the best count as a tie
 and fall to the next criterion:
@@ -8,13 +8,17 @@ and fall to the next criterion:
      evaluated minutes or 1 % relative) [ПРИПУЩЕННЯ];
   4) max object-frame coverage (tie: 1 % absolute);
   5) min SMALL false components per minute (tie as in 3);
-  6) faster (model + blur p95).
+  6) faster (the measured p95).
 A candidate may carry ``worst`` (the summary of its worst one-step
 neighbour); then ties after 5) prefer the best worst neighbour under 1)-5)
 (stability, stage 2) before speed.
-Speed: p95 <= PREFERRED_P95_MS is preferred; a slower candidate wins only if
-strictly better than the best preferred one in 1) or 2); never above
-HARD_P95_MS.  A candidate whose cost is not measured yet (None) counts as
+Speed budget per algorithm (BUDGETS): p95 <= preferred_ms is preferred; a
+slower candidate wins only if strictly better than the best preferred one in
+1) or 2); never above hard_ms.  GSOC: target 30 ms, never above 40 ms.
+SuBSENSE: the WHOLE pipeline must stay <= 50 ms at 15 FPS and has no separate
+target (preferred = hard).  Earlier stages measure only part of the pipeline
+(model + blur, + morphology); the limit applies to that part as a necessary
+condition.  A candidate whose cost is not measured yet (None) counts as
 preferred.
 """
 
@@ -22,10 +26,25 @@ import math
 from dataclasses import dataclass
 from typing import Optional
 
-from tools.opt.objective import HARD_P95_MS
-
-PREFERRED_P95_MS = 25.0
 TOLERANCE_SHARE = 0.01
+
+
+@dataclass(frozen=True)
+class Budget:
+    preferred_ms: float
+    hard_ms: float
+
+
+BUDGETS = {
+    'gsoc': Budget(30.0, 40.0),
+    'subsense': Budget(50.0, 50.0),       # whole pipeline at 15 FPS; no separate target
+    'mog2': Budget(30.0, 40.0),           # [ПРИПУЩЕННЯ] excluded from the stages; as GSOC
+}
+DEFAULT_BUDGET = BUDGETS['gsoc']
+
+
+def budget_for(algorithm):
+    return BUDGETS.get(algorithm, DEFAULT_BUDGET)
 
 
 @dataclass(eq=False)          # identity: two candidates may carry equal metrics
@@ -90,9 +109,9 @@ def _strictly_better(slow, fast):
     return abs(s1 - f1) <= t1 and s2 > f2 + t2
 
 
-def select_best(candidates):
-    allowed = [c for c in candidates if c.p95 is None or c.p95 <= HARD_P95_MS]
-    fast = [c for c in allowed if c.p95 is None or c.p95 <= PREFERRED_P95_MS]
+def select_best(candidates, budget=DEFAULT_BUDGET):
+    allowed = [c for c in candidates if c.p95 is None or c.p95 <= budget.hard_ms]
+    fast = [c for c in allowed if c.p95 is None or c.p95 <= budget.preferred_ms]
     slow = [c for c in allowed if c not in fast]
     best_fast = _chain(fast)
     if best_fast is None:
@@ -101,12 +120,12 @@ def select_best(candidates):
     return _chain(winners) if winners else best_fast
 
 
-def rank(candidates, k=3):
+def rank(candidates, k=3, budget=DEFAULT_BUDGET):
     """Top k by repeated selection (each pick removed before the next)."""
     remaining = list(candidates)
     ranked = []
     while remaining and len(ranked) < k:
-        best = select_best(remaining)
+        best = select_best(remaining, budget)
         if best is None:
             break
         ranked.append(best)

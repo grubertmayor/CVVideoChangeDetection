@@ -14,6 +14,9 @@ Communicate with the user (questions, reports) in Ukrainian; code, comments and 
 
 - Algorithm priority: SuBSENSE, then GSOC, then MOG2. Report SuBSENSE and GSOC results first; choose and justify defaults
   for them first.
+- Speed budgets (p95 per frame at 15 FPS, all optimization stages and the final choice): SuBSENSE: the WHOLE pipeline
+  (model + morphology + blobs + tracker + alerts) <= 50 ms, hard limit, no separate target; GSOC: target 30 ms, never
+  above 40 ms.
 - Primary mode: live RTSP. Webcam and video files are secondary: they must keep working (no regressions), but do not
   optimize or tune for them.
 - The legacy algorithm (FrameProcessor, 'cvvideochange') is scheduled for removal: do not extend it.

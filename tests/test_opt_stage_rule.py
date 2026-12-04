@@ -4,7 +4,7 @@ import unittest
 
 from tests import WatchdogTestCase
 
-from tools.opt.stage_rule import Candidate, rank, select_best
+from tools.opt.stage_rule import BUDGETS, Candidate, budget_for, rank, select_best
 
 
 def cand(name, req=50, desired=4, large=10.0, coverage=0.8, small=100.0, p95=20.0, total=100, minutes=10.0):
@@ -36,11 +36,11 @@ class RuleTests(WatchdogTestCase):
 
     def test_a_slower_candidate_wins_only_when_strictly_better_in_detection(self):
         fast = cand('fast', p95=20.0, req=50, large=12.0)
-        slow_quiet = cand('slow_quiet', p95=28.0, req=50, large=2.0)
+        slow_quiet = cand('slow_quiet', p95=33.0, req=50, large=2.0)
         self.assertEqual(select_best([fast, slow_quiet]).name, 'fast')
-        slow_better = cand('slow_better', p95=28.0, req=53)
+        slow_better = cand('slow_better', p95=33.0, req=53)
         self.assertEqual(select_best([fast, slow_quiet, slow_better]).name, 'slow_better')
-        slow_desired = cand('slow_desired', p95=28.0, req=50, desired=9)
+        slow_desired = cand('slow_desired', p95=33.0, req=50, desired=9)
         self.assertEqual(select_best([fast, slow_desired]).name, 'slow_desired')
 
     def test_over_40_ms_never_wins_and_unknown_cost_counts_as_fast(self):
@@ -60,6 +60,22 @@ class RuleTests(WatchdogTestCase):
         better = cand('better', req=60, p95=22.0)             # stability never outranks the criteria
         better.worst = cand('n4', req=10).summary
         self.assertEqual(select_best([steady, better]).name, 'better')
+
+    def test_per_algorithm_speed_budgets(self):
+        self.assertEqual((budget_for('gsoc').preferred_ms, budget_for('gsoc').hard_ms), (30.0, 40.0))
+        self.assertEqual((budget_for('subsense').preferred_ms, budget_for('subsense').hard_ms), (50.0, 50.0))
+        subsense = budget_for('subsense')
+        # SuBSENSE: no separate target; 45 ms competes on quality alone, 55 ms never wins
+        self.assertEqual(select_best([cand('a', p95=45.0, large=5.0), cand('b', p95=31.0)], subsense).name, 'a')
+        self.assertIsNone(select_best([cand('a', p95=55.0)], subsense))
+        gsoc = budget_for('gsoc')
+        # GSOC: 28 ms is inside the 30 ms target; 35 ms wins only when strictly better in detection
+        self.assertEqual(select_best([cand('a', p95=28.0, large=5.0), cand('b', p95=12.0)], gsoc).name, 'a')
+        self.assertEqual(select_best([cand('a', p95=35.0, large=5.0), cand('b', p95=12.0)], gsoc).name, 'b')
+        self.assertIsNone(select_best([cand('a', p95=41.0)], gsoc))
+        self.assertEqual([c.name for c in rank([cand('a', p95=45.0, large=5.0), cand('b', p95=31.0)], 2, subsense)],
+                         ['a', 'b'])
+        self.assertIn('mog2', BUDGETS)
 
     def test_rank_returns_the_top_k_in_order(self):
         names = [c.name for c in rank([cand('a', req=40), cand('b', req=60), cand('c', req=50),

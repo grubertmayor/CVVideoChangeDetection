@@ -42,7 +42,7 @@ from tools.opt.object_masks import MaskReader
 from tools.opt.search import _init_worker
 from tools.opt.spaces import defaults_for, load_space, neighbours, sample
 from tools.opt.stage1_data import LABELS, ROOT
-from tools.opt.stage_rule import Candidate, rank
+from tools.opt.stage_rule import Candidate, budget_for, rank
 from tools.opt.stages import RESULTS, STAGE1, mask_frames, result_path, stage_settings
 
 LOG = logging.getLogger('stage_search')
@@ -220,7 +220,7 @@ class Run:
         quality, then rank with speed."""
         for candidate in rank(self.candidates(keys, with_cost=False), PROBE_TOP):
             self.cost(rows, self.trials[('tune', candidate.name)]['params'])
-        return rank([c for c in self.candidates(keys) if c.p95 is not None], k)
+        return rank([c for c in self.candidates(keys) if c.p95 is not None], k, budget_for(self.algorithm))
 
 
 def search(algorithm, preset, workers=4, n_random=RANDOM_TRIALS, folder=None, seed=SEED,
