@@ -16,9 +16,11 @@ timing over COST_FRAMES frames after warm-up of each TUNE composite clip,
 per member (the cost depends on the mask content).
 
 Selection per algorithm x preset over (member, grid point) on TUNE: the
-stage rule with tolerances (speed = member model + blur p95 + morphology
-p95); ties prefer the best worst one-step grid neighbour of the same member,
-then speed.  The best TOP_K go to stage 3.
+stage rule with tolerances and the algorithm's speed budget (speed = member
+model + blur p95 + morphology p95); ties prefer the best worst one-step grid
+neighbour of the same member, then speed.  Carried to stage 3: the best
+TOP_K, plus the best grid point of every other beam member whose required
+detections are within the tolerance on TUNE or VALIDATION (carry()).
 Result: tools/opt/results/stage2_<alg>_<preset>.json.  Resumable per clip.
 """
 
@@ -42,9 +44,9 @@ from tools.opt.mask_metrics import ClipScorer, aggregate, prepare
 from tools.opt.object_masks import MaskReader
 from tools.opt.replay import replay_processor
 from tools.opt.search import _init_worker, load_masks
-from tools.opt.stage1_beam import BEAM_RUNS, mask_path
+from tools.opt.stage1_beam import BEAM_RUNS, mask_path, trails
 from tools.opt.stage1_data import LABELS, ROOT
-from tools.opt.stage_rule import Candidate, rank
+from tools.opt.stage_rule import Candidate, budget_for, rank
 from tools.opt.stage_search import RUNS, _commit, _dataset_version, select_rows
 from tools.opt.stages import MORPH_CLOSE, MORPH_OPEN, RESULTS, STAGE2, capture_masks, morph_params, stage_settings
 
@@ -68,6 +70,36 @@ def grid_neighbours(combo):
         if 0 <= oi < len(EFFECTIVE_OPEN) and 0 <= ci < len(MORPH_CLOSE):
             out.append((EFFECTIVE_OPEN[oi], MORPH_CLOSE[ci]))
     return out
+
+
+def grid_edges(combo):
+    """Keys whose chosen value is the largest of the grid (the optimum may lie beyond)."""
+    edges = []
+    if combo[1] == MORPH_CLOSE[-1]:
+        edges.append('morph_close_size')
+    if combo[0] == EFFECTIVE_OPEN[-1]:
+        edges.append('morph_open_size')
+    return edges
+
+
+def carry(top, member_best, validation, member_of):
+    """[(candidate, 'rule' | 'origin')] carried to stage 3: the ranked ``top``,
+    plus the best candidate of every beam member (origin) not in it whose
+    required detections are within the tolerance of the best of ``top`` on
+    TUNE or VALIDATION (not trailing on both).  validation: {name: summary};
+    member_of: {candidate name: beam member}."""
+    carried = [(c, 'rule') for c in top]
+    represented = {member_of[c.name] for c in top}
+    best_tune = max(c.summary['required_detected'] for c in top)
+    best_validation = max(validation[c.name]['required_detected'] for c in top)
+    for member, candidate in member_best.items():
+        if member in represented:
+            continue
+        behind_tune, _ = trails(candidate.summary, best_tune)
+        behind_validation, _ = trails(validation[candidate.name], best_validation)
+        if not (behind_tune and behind_validation):
+            carried.append((candidate, 'origin'))
+    return carried
 
 
 def stage2_settings(algorithm, params, combo):
@@ -106,9 +138,9 @@ def replay_clip(algorithm, params, combos, masks, row, root):
 
 
 def _replay_task(task):
-    algorithm, member, params, split, row, root, path = task
+    algorithm, member, params, split, row, root, path, combos = task
     started = time.time()
-    results = replay_clip(algorithm, params, GRID, load_masks(Path(path)), row, root)
+    results = replay_clip(algorithm, params, combos, load_masks(Path(path)), row, root)
     return member, split, row['clip'], {combo_name(c): r for c, r in results.items()}, time.time() - started
 
 
@@ -170,11 +202,13 @@ class Stage2:
         for member in self.members:
             for split in SPLITS:
                 for row in select_rows(split, self.preset, self.labels):
-                    if (member['name'], split, row['clip']) in self.clips:
+                    done = self.clips.get((member['name'], split, row['clip']), {}).get('combos', {})
+                    missing = [c for c in GRID if combo_name(c) not in done]
+                    if not missing:
                         continue
                     path = mask_path(self.beam_folder, member['name'], split, row)
                     tasks.append((self.algorithm, member['name'], member['params'], split, row, str(self.root),
-                                  str(path)))
+                                  str(path), missing))
         tasks.sort(key=lambda t: -int(t[4]['frames']))
         started = time.time()
         if workers <= 1:
@@ -188,7 +222,10 @@ class Stage2:
         return time.time() - started if tasks else 0.0
 
     def _store(self, member, split, clip, combos, seconds):
-        record = {'member': member, 'split': split, 'clip': clip, 'combos': combos, 'seconds': seconds}
+        """Append the clip's record with the new grid points merged into the earlier ones."""
+        old = self.clips.get((member, split, clip), {})
+        record = {'member': member, 'split': split, 'clip': clip, 'combos': dict(old.get('combos', {}), **combos),
+                  'seconds': old.get('seconds', 0.0) + seconds}
         self.clips[(member, split, clip)] = record
         with self.clips_path.open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(record, default=float) + '\n')
@@ -235,7 +272,17 @@ class Stage2:
                                       p95, worst['tune'])
                 origin[candidate.name] = (member, combo, worst)
                 candidates.append(candidate)
-        chosen = rank(candidates, TOP_K)
+        budget = budget_for(self.algorithm)
+        chosen = rank(candidates, TOP_K, budget)
+        member_best = {}
+        for member in self.members:
+            own = rank([c for c in candidates if origin[c.name][0]['name'] == member['name']], 1, budget)
+            if own:
+                member_best[member['name']] = own[0]
+        validation = {c.name: summaries[(origin[c.name][0]['name'], combo_name(origin[c.name][1]), 'validation')]
+                      for c in candidates}
+        member_of = {name: entry[0]['name'] for name, entry in origin.items()}
+        carried = carry(chosen, member_best, validation, member_of) if chosen else []
         grid = [{'member': m['name'], 'morph_open_size': c[0], 'morph_close_size': c[1],
                  'tune': summaries[(m['name'], combo_name(c), 'tune')],
                  'validation': summaries[(m['name'], combo_name(c), 'validation')],
@@ -248,7 +295,13 @@ class Stage2:
             'note': 'open 1 is a 1x1 kernel: identical to open 0, evaluated once',
             'members': [{'name': m['name'], 'params': m['params'], 'p95_ms': m.get('p95_ms')} for m in self.members],
             'merged': self.beam.get('merged', []),
-            'candidates': [self._entry(c, *origin[c.name], summaries, costs) for c in chosen],
+            'budget_ms': {'preferred': budget.preferred_ms, 'hard': budget.hard_ms},
+            'carry_rule': 'best {} by the stage rule, plus the best grid point of every other beam member '
+                          'within the required tolerance on TUNE or VALIDATION'.format(TOP_K),
+            'candidates': [dict(self._entry(c, *origin[c.name], summaries, costs), carried=why,
+                                remaining_ms=None if c.p95 is None else round(budget.hard_ms - c.p95, 2),
+                                remaining_to_target_ms=None if c.p95 is None else round(budget.preferred_ms - c.p95, 2))
+                           for c, why in carried],
             'grid': grid,
             'seconds': {'replay': round(replay_seconds, 1), 'cost': round(cost_seconds, 1),
                         'replay_total_cpu': round(sum(r['seconds'] for r in self.clips.values()), 1)},
@@ -265,11 +318,13 @@ class Stage2:
             'tune': candidate.summary, 'validation': summaries[(member['name'], combo_name(combo), 'validation')],
             'before': {s: summaries[(member['name'], combo_name((0, 0)), s)] for s in SPLITS},
             'p95_ms': candidate.p95, 'morph_ms': costs[member['name']][combo_name(combo)], 'worst_neighbour': worst,
+            'grid_edges': grid_edges(combo),
         }
 
     @staticmethod
     def _worst(member, combo, summaries):
-        items = [(Candidate(combo_name(n), summaries[(member, combo_name(n), 'tune')]), n) for n in grid_neighbours(combo)]
+        items = [(Candidate(combo_name(n), summaries[(member, combo_name(n), 'tune')]), n) for n in grid_neighbours(combo)
+                 if (member, combo_name(n), 'tune') in summaries]
         worst = rank([c for c, _ in items], len(items))[-1]
         n = next(n for c, n in items if c is worst)
         return {'morph_open_size': n[0], 'morph_close_size': n[1], 'tune': worst.summary, 'neighbours': len(items)}

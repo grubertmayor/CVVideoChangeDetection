@@ -3,8 +3,8 @@
  "algorithm": "gsoc",
  "preset": "day",
  "dataset_version": "af37f509c48d",
- "commit": "08d060f",
- "date": "2026-12-04T17:29:30",
+ "commit": "4b6b86d",
+ "date": "2026-12-04T19:01:59",
  "masks_folder": "datasets/stage_runs/beam1/gsoc_day",
  "members": [
   {
@@ -307,5 +307,5 @@
   "record_wall": 209.0,
   "cost": 76.0
  },
- "drop_rule": "TUNE required detections vs the best member, tolerance max(1, 1 %)"
+ "drop_rule": "required detections trail the best member beyond max(1, 1 %) on both TUNE and VALIDATION"
 }

@@ -56,8 +56,8 @@ STAGE1 = Stage(
 )
 
 
-MORPH_OPEN = (0, 1, 3, 5)
-MORPH_CLOSE = (0, 3, 5, 7, 9)
+MORPH_OPEN = (0, 1, 3, 5, 7)
+MORPH_CLOSE = (0, 3, 5, 7, 9, 11, 13)
 
 
 def morph_params(open_size, close_size):

@@ -3,8 +3,8 @@
  "algorithm": "subsense",
  "preset": "day",
  "dataset_version": "af37f509c48d",
- "commit": "08d060f",
- "date": "2026-12-04T17:29:31",
+ "commit": "4b6b86d",
+ "date": "2026-12-04T19:01:59",
  "masks_folder": "datasets/stage_runs/beam1/subsense_day",
  "members": [
   {
@@ -192,12 +192,12 @@
   {
    "name": "logical",
    "params": {
-    "preprocessing_blur_size": 3,
     "subsense_rel_lbsp_threshold": 0.333,
     "subsense_desc_dist_threshold_offset": 3,
     "subsense_min_color_dist_threshold": 25,
     "subsense_required_bg_samples": 2,
-    "subsense_samples_for_moving_avgs": 100
+    "subsense_samples_for_moving_avgs": 100,
+    "preprocessing_blur_size": 3
    },
    "edges": {},
    "tune": {
@@ -284,5 +284,5 @@
   "record_wall": 444.0,
   "cost": 216.0
  },
- "drop_rule": "TUNE required detections vs the best member, tolerance max(1, 1 %)"
+ "drop_rule": "required detections trail the best member beyond max(1, 1 %) on both TUNE and VALIDATION"
 }

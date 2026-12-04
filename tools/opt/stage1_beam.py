@@ -2,8 +2,9 @@
 
 Per algorithm x preset the beam holds the current defaults, the best search
 candidate (stage-1 result #1) and a hand-picked logical candidate (LOGICAL).
-A member is dropped only when its TUNE required detections are worse than
-the best member's beyond the stage tolerance (max(1 object, 1 %)).  Members
+A member is dropped only when its required detections trail the best
+member's beyond the stage tolerance (max(1 object, 1 %)) on BOTH TUNE and
+VALIDATION.  Members
 with the same effective parameters are merged: the SuBSENSE processor
 applies no blur, so preprocessing_blur_size does not change its masks.
 
@@ -118,17 +119,25 @@ def initial_members(algorithm, preset, results=RESULTS, merged=None):
     return members
 
 
-def drop_members(summaries):
-    """{name: TUNE summary} -> {name: reason} for members worse on required detections
-    than the best beyond the tolerance."""
-    best = max(s['required_detected'] for s in summaries.values())
-    dropped = {}
-    for name, summary in summaries.items():
-        tolerance = max(1.0, TOLERANCE_SHARE * summary['required_total'])
-        if best - summary['required_detected'] > tolerance:
-            dropped[name] = 'required {}/{} vs best {} (tolerance {:g})'.format(
-                summary['required_detected'], summary['required_total'], best, tolerance)
-    return dropped
+def trails(summary, best_required):
+    """(trails beyond the tolerance, tolerance) on required detections."""
+    tolerance = max(1.0, TOLERANCE_SHARE * summary['required_total'])
+    return best_required - summary['required_detected'] > tolerance, tolerance
+
+
+def drop_members(tune, validation):
+    """{name: summary} per split -> {name: reason} for members whose required
+    detections trail the best member beyond the tolerance on BOTH splits."""
+    reasons = {}
+    for label, summaries in (('TUNE', tune), ('VALIDATION', validation)):
+        best = max(s['required_detected'] for s in summaries.values())
+        for name, summary in summaries.items():
+            behind, tolerance = trails(summary, best)
+            reasons.setdefault(name, []).append(
+                '{} {}/{} vs best {} (tolerance {:g})'.format(label, summary['required_detected'],
+                                                             summary['required_total'], best, tolerance)
+                if behind else None)
+    return {name: '; '.join(parts) for name, parts in reasons.items() if all(parts)}
 
 
 def _relative(path):
@@ -246,8 +255,9 @@ class Beam:
                 if key in old.get(name, {}):
                     entry[key] = old[name][key]
             entries.append(entry)
-        tune = {e['name']: e['tune'] for e in entries if e['tune'] is not None}
-        dropped = drop_members(tune) if len(tune) == len(entries) else {}
+        complete = all(e['tune'] is not None and e['validation'] is not None for e in entries)
+        dropped = drop_members({e['name']: e['tune'] for e in entries},
+                               {e['name']: e['validation'] for e in entries}) if complete else {}
         for entry in entries:
             entry['kept'] = entry['name'] not in dropped
             if entry['name'] in dropped:
@@ -259,7 +269,8 @@ class Beam:
                'dataset_version': _dataset_version(self.labels), 'commit': _commit(),
                'date': datetime.datetime.now().isoformat(timespec='seconds'),
                'masks_folder': _relative(self.folder), 'members': entries, 'merged': merged, 'seconds': seconds,
-               'drop_rule': 'TUNE required detections vs the best member, tolerance max(1, 1 %)'}
+               'drop_rule': 'required detections trail the best member beyond max(1, 1 %) '
+                            'on both TUNE and VALIDATION'}
         self.result_file.parent.mkdir(parents=True, exist_ok=True)
         self.result_file.write_text(json.dumps(out, indent=1, default=float), encoding='utf-8')
         return out

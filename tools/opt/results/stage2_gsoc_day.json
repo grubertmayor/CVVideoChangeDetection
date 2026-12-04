@@ -3,20 +3,23 @@
  "algorithm": "gsoc",
  "preset": "day",
  "dataset_version": "af37f509c48d",
- "commit": "08d060f",
- "date": "2026-12-04T17:22:52",
+ "commit": "4b6b86d",
+ "date": "2026-12-04T19:23:20",
  "grid_open": [
   0,
   1,
   3,
-  5
+  5,
+  7
  ],
  "grid_close": [
   0,
   3,
   5,
   7,
-  9
+  9,
+  11,
+  13
  ],
  "note": "open 1 is a 1x1 kernel: identical to open 0, evaluated once",
  "members": [
@@ -73,6 +76,11 @@
   }
  ],
  "merged": [],
+ "budget_ms": {
+  "preferred": 30.0,
+  "hard": 40.0
+ },
+ "carry_rule": "best 2 by the stage rule, plus the best grid point of every other beam member within the required tolerance on TUNE or VALIDATION",
  "candidates": [
   {
    "member": "search",
@@ -89,12 +97,12 @@
     "gsoc_noise_removal_foreground": 0.001759607465248762,
     "gsoc_learning_rate": 0.02,
     "morph_open_size": 5,
-    "morph_close_size": 9,
+    "morph_close_size": 13,
     "subsense_morph_open_size": 5,
-    "subsense_morph_close_size": 9
+    "subsense_morph_close_size": 13
    },
    "morph_open_size": 5,
-   "morph_close_size": 9,
+   "morph_close_size": 13,
    "tune": {
     "required_detected": 35,
     "required_total": 36,
@@ -120,10 +128,10 @@
       2
      ]
     },
-    "coverage": 0.9480434067740875,
-    "small_per_min": 539.9208443271768,
-    "large_per_min": 368.15303430079155,
-    "false_pixel_ratio": 0.012443577863006993,
+    "coverage": 0.9496876027622493,
+    "small_per_min": 502.7968337730871,
+    "large_per_min": 349.78891820580475,
+    "false_pixel_ratio": 0.013085708840649354,
     "minutes": 12.633333333333333
    },
    "validation": {
@@ -147,10 +155,10 @@
       2
      ]
     },
-    "coverage": 0.7978560490045942,
-    "small_per_min": 328.4466625077979,
-    "large_per_min": 257.47972551466,
-    "false_pixel_ratio": 0.022393896062074876,
+    "coverage": 0.8009188361408882,
+    "small_per_min": 297.5670617592015,
+    "large_per_min": 241.8714909544604,
+    "false_pixel_ratio": 0.02344310793267492,
     "minutes": 8.905555555555555
    },
    "before": {
@@ -213,14 +221,14 @@
      "minutes": 8.905555555555555
     }
    },
-   "p95_ms": 12.537960024166386,
+   "p95_ms": 12.725159994408022,
    "morph_ms": {
-    "p50": 0.2468499878887087,
-    "p95": 0.3129600241663865
+    "p50": 0.4125499981455505,
+    "p95": 0.5001599944080226
    },
    "worst_neighbour": {
-    "morph_open_size": 3,
-    "morph_close_size": 9,
+    "morph_open_size": 7,
+    "morph_close_size": 13,
     "tune": {
      "required_detected": 35,
      "required_total": 36,
@@ -234,11 +242,11 @@
        13
       ]
      },
-     "desired_weighted": 8,
+     "desired_weighted": 6,
      "desired_weighted_max": 10,
      "desired_by_kind": {
       "bird_passing": [
-       4,
+       2,
        6
       ],
       "bird_approaching": [
@@ -246,14 +254,20 @@
        2
       ]
      },
-     "coverage": 0.9588951002959553,
-     "small_per_min": 2303.6675461741424,
-     "large_per_min": 593.5092348284961,
-     "false_pixel_ratio": 0.016146731305304782,
+     "coverage": 0.9381782308451168,
+     "small_per_min": 342.98153034300793,
+     "large_per_min": 302.8496042216359,
+     "false_pixel_ratio": 0.01117010949683827,
      "minutes": 12.633333333333333
     },
-    "neighbours": 2
-   }
+    "neighbours": 3
+   },
+   "grid_edges": [
+    "morph_close_size"
+   ],
+   "carried": "rule",
+   "remaining_ms": 27.27,
+   "remaining_to_target_ms": 17.27
   },
   {
    "member": "search",
@@ -270,12 +284,12 @@
     "gsoc_noise_removal_foreground": 0.001759607465248762,
     "gsoc_learning_rate": 0.02,
     "morph_open_size": 5,
-    "morph_close_size": 7,
+    "morph_close_size": 11,
     "subsense_morph_open_size": 5,
-    "subsense_morph_close_size": 7
+    "subsense_morph_close_size": 11
    },
    "morph_open_size": 5,
-   "morph_close_size": 7,
+   "morph_close_size": 11,
    "tune": {
     "required_detected": 35,
     "required_total": 36,
@@ -301,10 +315,10 @@
       2
      ]
     },
-    "coverage": 0.9463992107859257,
-    "small_per_min": 570.8707124010555,
-    "large_per_min": 379.2348284960422,
-    "false_pixel_ratio": 0.012020164847370366,
+    "coverage": 0.9493587635646169,
+    "small_per_min": 508.8918205804749,
+    "large_per_min": 356.9920844327177,
+    "false_pixel_ratio": 0.0128001895818395,
     "minutes": 12.633333333333333
    },
    "validation": {
@@ -329,9 +343,9 @@
      ]
     },
     "coverage": 0.7963246554364471,
-    "small_per_min": 358.65252651278854,
-    "large_per_min": 275.10917030567686,
-    "false_pixel_ratio": 0.021601057821530434,
+    "small_per_min": 304.97816593886466,
+    "large_per_min": 247.48596381784157,
+    "false_pixel_ratio": 0.02300690722811417,
     "minutes": 8.905555555555555
    },
    "before": {
@@ -394,14 +408,14 @@
      "minutes": 8.905555555555555
     }
    },
-   "p95_ms": 12.4856200039736,
+   "p95_ms": 12.714685000502504,
    "morph_ms": {
-    "p50": 0.19020000763703138,
-    "p95": 0.2606200039735994
+    "p50": 0.3271999885328114,
+    "p95": 0.4896850005025041
    },
    "worst_neighbour": {
-    "morph_open_size": 3,
-    "morph_close_size": 7,
+    "morph_open_size": 7,
+    "morph_close_size": 11,
     "tune": {
      "required_detected": 35,
      "required_total": 36,
@@ -415,11 +429,11 @@
        13
       ]
      },
-     "desired_weighted": 8,
+     "desired_weighted": 6,
      "desired_weighted_max": 10,
      "desired_by_kind": {
       "bird_passing": [
-       4,
+       2,
        6
       ],
       "bird_approaching": [
@@ -427,14 +441,390 @@
        2
       ]
      },
-     "coverage": 0.9562643867148964,
-     "small_per_min": 2541.767810026385,
-     "large_per_min": 581.8733509234829,
-     "false_pixel_ratio": 0.015425509372933122,
+     "coverage": 0.9378493916474844,
+     "small_per_min": 346.5435356200528,
+     "large_per_min": 308.7862796833773,
+     "false_pixel_ratio": 0.010948545355146775,
+     "minutes": 12.633333333333333
+    },
+    "neighbours": 4
+   },
+   "grid_edges": [],
+   "carried": "rule",
+   "remaining_ms": 27.29,
+   "remaining_to_target_ms": 17.29
+  },
+  {
+   "member": "defaults",
+   "params": {
+    "preprocessing_blur_size": 5,
+    "gsoc_replace_rate": 0.003,
+    "gsoc_propagation_rate": 0.01,
+    "gsoc_hits_threshold": 32,
+    "gsoc_alpha": 0.01,
+    "gsoc_beta": 0.0022,
+    "gsoc_blinking_suppression_decay": 0.1,
+    "gsoc_blinking_suppression_multiplier": 0.1,
+    "gsoc_noise_removal_background": 0.0004,
+    "gsoc_noise_removal_foreground": 0.0008,
+    "gsoc_learning_rate": -1.0,
+    "morph_open_size": 5,
+    "morph_close_size": 9,
+    "subsense_morph_open_size": 5,
+    "subsense_morph_close_size": 9
+   },
+   "morph_open_size": 5,
+   "morph_close_size": 9,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      4,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9700756330154554,
+    "small_per_min": 1483.2981530343009,
+    "large_per_min": 459.6569920844327,
+    "false_pixel_ratio": 0.006572102565544179,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9877488514548239,
+    "small_per_min": 1692.9881472239551,
+    "large_per_min": 411.9900187149096,
+    "false_pixel_ratio": 0.011713546859566552,
+    "minutes": 8.905555555555555
+   },
+   "before": {
+    "tune": {
+     "required_detected": 35,
+     "required_total": 36,
+     "required_by_class": {
+      "vehicle": [
+       22,
+       23
+      ],
+      "person": [
+       13,
+       13
+      ]
+     },
+     "desired_weighted": 7,
+     "desired_weighted_max": 10,
+     "desired_by_kind": {
+      "bird_passing": [
+       5,
+       6
+      ],
+      "bird_approaching": [
+       1,
+       2
+      ]
+     },
+     "coverage": 0.976981256165735,
+     "small_per_min": 2997.54617414248,
+     "large_per_min": 1036.3852242744065,
+     "false_pixel_ratio": 0.00834789610361139,
+     "minutes": 12.633333333333333
+    },
+    "validation": {
+     "required_detected": 16,
+     "required_total": 16,
+     "required_by_class": {
+      "vehicle": [
+       14,
+       14
+      ],
+      "person": [
+       2,
+       2
+      ]
+     },
+     "desired_weighted": 2,
+     "desired_weighted_max": 4,
+     "desired_by_kind": {
+      "bird_approaching": [
+       1,
+       2
+      ]
+     },
+     "coverage": 0.9908116385911179,
+     "small_per_min": 3443.4684965689335,
+     "large_per_min": 637.8041172800998,
+     "false_pixel_ratio": 0.013339709057831566,
+     "minutes": 8.905555555555555
+    }
+   },
+   "p95_ms": 12.599585003237706,
+   "morph_ms": {
+    "p50": 0.454850000096485,
+    "p95": 0.5815850032377056
+   },
+   "worst_neighbour": {
+    "morph_open_size": 7,
+    "morph_close_size": 9,
+    "tune": {
+     "required_detected": 34,
+     "required_total": 36,
+     "required_by_class": {
+      "vehicle": [
+       22,
+       23
+      ],
+      "person": [
+       12,
+       13
+      ]
+     },
+     "desired_weighted": 5,
+     "desired_weighted_max": 10,
+     "desired_by_kind": {
+      "bird_passing": [
+       3,
+       6
+      ],
+      "bird_approaching": [
+       1,
+       2
+      ]
+     },
+     "coverage": 0.9565932259125288,
+     "small_per_min": 802.1635883905013,
+     "large_per_min": 324.7757255936676,
+     "false_pixel_ratio": 0.005317305867903707,
+     "minutes": 12.633333333333333
+    },
+    "neighbours": 4
+   },
+   "grid_edges": [],
+   "carried": "origin",
+   "remaining_ms": 27.4,
+   "remaining_to_target_ms": 17.4
+  },
+  {
+   "member": "logical",
+   "params": {
+    "preprocessing_blur_size": 3,
+    "gsoc_replace_rate": 0.005,
+    "gsoc_propagation_rate": 0.01,
+    "gsoc_hits_threshold": 24,
+    "gsoc_alpha": 0.007,
+    "gsoc_beta": 0.0018,
+    "gsoc_blinking_suppression_decay": 0.1,
+    "gsoc_blinking_suppression_multiplier": 0.25,
+    "gsoc_noise_removal_background": 0.0002,
+    "gsoc_noise_removal_foreground": 0.0012,
+    "gsoc_learning_rate": 0.01,
+    "morph_open_size": 3,
+    "morph_close_size": 13,
+    "subsense_morph_open_size": 3,
+    "subsense_morph_close_size": 13
+   },
+   "morph_open_size": 3,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      5,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9858599145018087,
+    "small_per_min": 2467.6781002638522,
+    "large_per_min": 645.7519788918206,
+    "false_pixel_ratio": 0.020288663484593992,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9785604900459418,
+    "small_per_min": 1453.0255770430444,
+    "large_per_min": 505.86400499064257,
+    "false_pixel_ratio": 0.03575213574278424,
+    "minutes": 8.905555555555555
+   },
+   "before": {
+    "tune": {
+     "required_detected": 35,
+     "required_total": 36,
+     "required_by_class": {
+      "vehicle": [
+       22,
+       23
+      ],
+      "person": [
+       13,
+       13
+      ]
+     },
+     "desired_weighted": 6,
+     "desired_weighted_max": 10,
+     "desired_by_kind": {
+      "bird_passing": [
+       4,
+       6
+      ],
+      "bird_approaching": [
+       1,
+       2
+      ]
+     },
+     "coverage": 0.9720486682012496,
+     "small_per_min": 7797.308707124011,
+     "large_per_min": 915.1978891820581,
+     "false_pixel_ratio": 0.01730874254518947,
+     "minutes": 12.633333333333333
+    },
+    "validation": {
+     "required_detected": 16,
+     "required_total": 16,
+     "required_by_class": {
+      "vehicle": [
+       14,
+       14
+      ],
+      "person": [
+       2,
+       2
+      ]
+     },
+     "desired_weighted": 2,
+     "desired_weighted_max": 4,
+     "desired_by_kind": {
+      "bird_approaching": [
+       1,
+       2
+      ]
+     },
+     "coverage": 0.9096477794793262,
+     "small_per_min": 6656.406737367436,
+     "large_per_min": 754.0237055520898,
+     "false_pixel_ratio": 0.029653244488128557,
+     "minutes": 8.905555555555555
+    }
+   },
+   "p95_ms": 13.522515007399022,
+   "morph_ms": {
+    "p50": 0.6065999914426357,
+    "p95": 0.7845150073990226
+   },
+   "worst_neighbour": {
+    "morph_open_size": 5,
+    "morph_close_size": 13,
+    "tune": {
+     "required_detected": 35,
+     "required_total": 36,
+     "required_by_class": {
+      "vehicle": [
+       22,
+       23
+      ],
+      "person": [
+       13,
+       13
+      ]
+     },
+     "desired_weighted": 5,
+     "desired_weighted_max": 10,
+     "desired_by_kind": {
+      "bird_passing": [
+       3,
+       6
+      ],
+      "bird_approaching": [
+       1,
+       2
+      ]
+     },
+     "coverage": 0.9707333114107202,
+     "small_per_min": 781.7414248021108,
+     "large_per_min": 377.6517150395778,
+     "false_pixel_ratio": 0.014455462006008023,
      "minutes": 12.633333333333333
     },
     "neighbours": 3
-   }
+   },
+   "grid_edges": [
+    "morph_close_size"
+   ],
+   "carried": "origin",
+   "remaining_ms": 26.48,
+   "remaining_to_target_ms": 16.48
   }
  ],
  "grid": [
@@ -501,8 +891,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.050000002374872565,
-    "p95": 0.1273550078622065
+    "p50": 0.049700000090524554,
+    "p95": 0.1533049988211128
    }
   },
   {
@@ -568,8 +958,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.1427999814040959,
-    "p95": 0.15822001005290073
+    "p50": 0.14309999824035913,
+    "p95": 0.16782999737188217
    }
   },
   {
@@ -635,8 +1025,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.20294998830650002,
-    "p95": 0.22744501329725605
+    "p50": 0.2060999977402389,
+    "p95": 0.224739994155243
    }
   },
   {
@@ -702,8 +1092,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.28020000900141895,
-    "p95": 0.3098550005233846
+    "p50": 0.28929999098181725,
+    "p95": 0.31125998357310874
    }
   },
   {
@@ -769,8 +1159,142 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.39229998947121203,
-    "p95": 0.43019001459470013
+    "p50": 0.3910000086762011,
+    "p95": 0.43001501326216385
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 0,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      5,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9832292009207497,
+    "small_per_min": 1776.4116094986807,
+    "large_per_min": 1029.023746701847,
+    "false_pixel_ratio": 0.010827447707414305,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9938744257274119,
+    "small_per_min": 1976.182158452901,
+    "large_per_min": 643.9800374298192,
+    "false_pixel_ratio": 0.017292464834641665,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.455000001238659,
+    "p95": 0.5718449887353927
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 0,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      5,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9832292009207497,
+    "small_per_min": 1718.9445910290237,
+    "large_per_min": 1039.7097625329816,
+    "false_pixel_ratio": 0.0113789278620652,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9938744257274119,
+    "small_per_min": 1889.8315658140987,
+    "large_per_min": 663.0692451653151,
+    "false_pixel_ratio": 0.018037175784705314,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5415000196080655,
+    "p95": 0.7115100030205213
    }
   },
   {
@@ -836,8 +1360,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.14410002040676773,
-    "p95": 0.1727350056171417
+    "p50": 0.14390001888386905,
+    "p95": 0.16240998666035011
    }
   },
   {
@@ -903,8 +1427,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.23729997337795794,
-    "p95": 0.259110021579545
+    "p50": 0.23770000552758574,
+    "p95": 0.26090500759892166
    }
   },
   {
@@ -970,8 +1494,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.30390000029001385,
-    "p95": 0.3357099965796806
+    "p50": 0.3020000003743917,
+    "p95": 0.3349849896039813
    }
   },
   {
@@ -1037,8 +1561,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.3762500127777457,
-    "p95": 0.4145100130699575
+    "p50": 0.37510000402107835,
+    "p95": 0.40711501496843994
    }
   },
   {
@@ -1104,8 +1628,142 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.4292000085115433,
-    "p95": 0.5372099869418889
+    "p50": 0.42884999129455537,
+    "p95": 0.5286749801598488
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 3,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      5,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9822426833278527,
+    "small_per_min": 1789.0765171503958,
+    "large_per_min": 821.7941952506596,
+    "false_pixel_ratio": 0.009557482331628056,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9938744257274119,
+    "small_per_min": 1803.2563942607612,
+    "large_per_min": 578.8521522145977,
+    "false_pixel_ratio": 0.015496748976133066,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5000499950256199,
+    "p95": 0.6517550136777572
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 3,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      5,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9825715225254851,
+    "small_per_min": 1755.5936675461742,
+    "large_per_min": 828.6807387862797,
+    "false_pixel_ratio": 0.009963814620201806,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9938744257274119,
+    "small_per_min": 1755.7579538365565,
+    "large_per_min": 588.3967560823456,
+    "false_pixel_ratio": 0.01603180532084673,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5921500123804435,
+    "p95": 0.8010300152818672
    }
   },
   {
@@ -1171,8 +1829,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.205400021513924,
-    "p95": 0.23430498113157228
+    "p50": 0.20759999461006373,
+    "p95": 0.22633500630035994
    }
   },
   {
@@ -1238,8 +1896,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.301499996567145,
-    "p95": 0.33064498566091055
+    "p50": 0.30220000189729035,
+    "p95": 0.32901997328735877
    }
   },
   {
@@ -1305,8 +1963,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.363900006050244,
-    "p95": 0.38970999885350466
+    "p50": 0.3645999968284741,
+    "p95": 0.39391000173054636
    }
   },
   {
@@ -1372,8 +2030,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.4056000034324825,
-    "p95": 0.4837499873246997
+    "p50": 0.4030499985674396,
+    "p95": 0.464364985236898
    }
   },
   {
@@ -1439,8 +2097,611 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.4569000011542812,
-    "p95": 0.5839049947098829
+    "p50": 0.454850000096485,
+    "p95": 0.5815850032377056
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 5,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      4,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9717198290036172,
+    "small_per_min": 1388.7071240105543,
+    "large_per_min": 471.84696569920845,
+    "false_pixel_ratio": 0.0067944256884852105,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9877488514548239,
+    "small_per_min": 1580.2495321272615,
+    "large_per_min": 429.28259513412354,
+    "false_pixel_ratio": 0.012037424901534133,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5273999995552003,
+    "p95": 0.6887500057928264
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 5,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      4,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9727063465965143,
+    "small_per_min": 1346.5171503957783,
+    "large_per_min": 485.6992084432718,
+    "false_pixel_ratio": 0.007019189957849028,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9877488514548239,
+    "small_per_min": 1512.5389893948848,
+    "large_per_min": 444.1048034934498,
+    "false_pixel_ratio": 0.012365766299510488,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.6266999989748001,
+    "p95": 0.8244199911132455
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 7,
+   "morph_close_size": 0,
+   "tune": {
+    "required_detected": 34,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      12,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9519894771456757,
+    "small_per_min": 878.0738786279684,
+    "large_per_min": 375.83113456464383,
+    "false_pixel_ratio": 0.004948116224229129,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9647779479326187,
+    "small_per_min": 1071.5782907049283,
+    "large_per_min": 377.51715533374926,
+    "false_pixel_ratio": 0.009267450771607287,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.29150000773370266,
+    "p95": 0.31694999634055415
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 7,
+   "morph_close_size": 3,
+   "tune": {
+    "required_detected": 34,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      12,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9523183163433081,
+    "small_per_min": 868.2585751978892,
+    "large_per_min": 359.76253298153034,
+    "false_pixel_ratio": 0.004980825396925482,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9647779479326187,
+    "small_per_min": 1057.2052401746726,
+    "large_per_min": 357.86650031191516,
+    "false_pixel_ratio": 0.009328414058334001,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.3732000041054562,
+    "p95": 0.40864499605959276
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 7,
+   "morph_close_size": 5,
+   "tune": {
+    "required_detected": 34,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      12,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9523183163433081,
+    "small_per_min": 838.2585751978892,
+    "large_per_min": 339.6569920844327,
+    "false_pixel_ratio": 0.005070815760271919,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9693721286370597,
+    "small_per_min": 1013.7492202121024,
+    "large_per_min": 330.2432938240799,
+    "false_pixel_ratio": 0.009490834044404943,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.40469999657943845,
+    "p95": 0.49916998832486564
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 7,
+   "morph_close_size": 7,
+   "tune": {
+    "required_detected": 34,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      12,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9539625123314699,
+    "small_per_min": 821.7150395778365,
+    "large_per_min": 329.9208443271768,
+    "false_pixel_ratio": 0.005165907353362834,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9693721286370597,
+    "small_per_min": 982.6450405489708,
+    "large_per_min": 323.5059263880225,
+    "false_pixel_ratio": 0.009635123570550599,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.43834999087266624,
+    "p95": 0.5484200126375072
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 7,
+   "morph_close_size": 9,
+   "tune": {
+    "required_detected": 34,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      12,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9565932259125288,
+    "small_per_min": 802.1635883905013,
+    "large_per_min": 324.7757255936676,
+    "false_pixel_ratio": 0.005317305867903707,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9724349157733537,
+    "small_per_min": 940.9856519026825,
+    "large_per_min": 317.8914535246413,
+    "false_pixel_ratio": 0.009873789989957603,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.49199999193660915,
+    "p95": 0.6558050168678164
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 7,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 34,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      12,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9575797435054259,
+    "small_per_min": 778.8126649076518,
+    "large_per_min": 324.61741424802113,
+    "false_pixel_ratio": 0.005430569223603706,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9724349157733537,
+    "small_per_min": 894.8346849656893,
+    "large_per_min": 316.7685589519651,
+    "false_pixel_ratio": 0.010052739784143793,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5692500126315281,
+    "p95": 0.7776550119160675
+   }
+  },
+  {
+   "member": "defaults",
+   "morph_open_size": 7,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 34,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      12,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9579085827030582,
+    "small_per_min": 774.9340369393141,
+    "large_per_min": 331.1081794195251,
+    "false_pixel_ratio": 0.005562000692964477,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9724349157733537,
+    "small_per_min": 855.5333749220213,
+    "large_per_min": 326.31316281971306,
+    "false_pixel_ratio": 0.010249304443681844,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.6662999949185178,
+    "p95": 0.8797550035524182
    }
   },
   {
@@ -1506,8 +2767,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.03500000457279384,
-    "p95": 0.08234998240368391
+    "p50": 0.02509998739697039,
+    "p95": 0.09748501179274155
    }
   },
   {
@@ -1573,8 +2834,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.06120000034570694,
-    "p95": 0.11023999541066583
+    "p50": 0.06349998875521123,
+    "p95": 0.11895500356331462
    }
   },
   {
@@ -1640,8 +2901,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.09240000508725643,
-    "p95": 0.16423999913968143
+    "p50": 0.08900000830180943,
+    "p95": 0.12382998393150044
    }
   },
   {
@@ -1707,8 +2968,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.12620000052265823,
-    "p95": 0.16884000506252048
+    "p50": 0.12725000851787627,
+    "p95": 0.17300500767305493
    }
   },
   {
@@ -1774,8 +3035,142 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.18569998792372644,
-    "p95": 0.26480000669835124
+    "p50": 0.18659999477677047,
+    "p95": 0.2525600008084437
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 0,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 8,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      4,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9704044722130878,
+    "small_per_min": 8302.401055408971,
+    "large_per_min": 920.9762532981531,
+    "false_pixel_ratio": 0.023085731974981673,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.885145482388974,
+    "small_per_min": 2720.5489706799754,
+    "large_per_min": 566.1634435433563,
+    "false_pixel_ratio": 0.03702296863010262,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.26020000223070383,
+    "p95": 0.32430499559268355
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 0,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 8,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      4,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9746793817823084,
+    "small_per_min": 7827.704485488127,
+    "large_per_min": 985.5672823218998,
+    "false_pixel_ratio": 0.02484574746053449,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.8943338437978561,
+    "small_per_min": 2393.337492202121,
+    "large_per_min": 567.9600748596382,
+    "false_pixel_ratio": 0.03956331078881953,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.34779999987222254,
+    "p95": 0.43631999869830834
    }
   },
   {
@@ -1841,8 +3236,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.06079999729990959,
-    "p95": 0.09061499149538575
+    "p50": 0.06250001024454832,
+    "p95": 0.10573499021120367
    }
   },
   {
@@ -1908,8 +3303,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.0957999873207882,
-    "p95": 0.14671498211100698
+    "p50": 0.09899999713525176,
+    "p95": 0.2058000216493381
    }
   },
   {
@@ -1975,8 +3370,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.12870001955889165,
-    "p95": 0.1720000000204891
+    "p50": 0.12820000119972974,
+    "p95": 0.17581999854883176
    }
   },
   {
@@ -2042,8 +3437,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.16190001042559743,
-    "p95": 0.22062999196350563
+    "p50": 0.16230001347139478,
+    "p95": 0.22785998880863184
    }
   },
   {
@@ -2109,8 +3504,142 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.21710000874008983,
-    "p95": 0.3016900242073461
+    "p50": 0.22339998395182192,
+    "p95": 0.27702501392923295
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 3,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 8,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      4,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9615258138770142,
+    "small_per_min": 2116.22691292876,
+    "large_per_min": 586.9393139841688,
+    "false_pixel_ratio": 0.016761086488372774,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.8514548238897397,
+    "small_per_min": 1139.5134123518403,
+    "large_per_min": 456.3443543356207,
+    "false_pixel_ratio": 0.029002040846448685,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.29719999292865396,
+    "p95": 0.3752950040507129
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 3,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 8,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      4,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.96514304505097,
+    "small_per_min": 2022.8232189973617,
+    "large_per_min": 573.4828496042217,
+    "false_pixel_ratio": 0.017388140011577236,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.8560490045941807,
+    "small_per_min": 1029.8066126013725,
+    "large_per_min": 442.6450405489707,
+    "false_pixel_ratio": 0.029988688778511977,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.38729999505449086,
+    "p95": 0.5202700005611403
    }
   },
   {
@@ -2176,8 +3705,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.0914999982342124,
-    "p95": 0.1763050036970526
+    "p50": 0.09139999747276306,
+    "p95": 0.11950000771321356
    }
   },
   {
@@ -2243,8 +3772,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.12730000889860094,
-    "p95": 0.165135005954653
+    "p50": 0.12480001896619797,
+    "p95": 0.20101998670725124
    }
   },
   {
@@ -2310,8 +3839,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.15279999934136868,
-    "p95": 0.2144149737432598
+    "p50": 0.15170002006925642,
+    "p95": 0.2078450110275298
    }
   },
   {
@@ -2377,8 +3906,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.19020000763703138,
-    "p95": 0.2606200039735994
+    "p50": 0.19109999993816018,
+    "p95": 0.27774001791840397
    }
   },
   {
@@ -2444,8 +3973,611 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.2468499878887087,
-    "p95": 0.3129600241663865
+    "p50": 0.24655001470819116,
+    "p95": 0.4291400007787152
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 5,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9493587635646169,
+    "small_per_min": 508.8918205804749,
+    "large_per_min": 356.9920844327177,
+    "false_pixel_ratio": 0.0128001895818395,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.7963246554364471,
+    "small_per_min": 304.97816593886466,
+    "large_per_min": 247.48596381784157,
+    "false_pixel_ratio": 0.02300690722811417,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.3271999885328114,
+    "p95": 0.4896850005025041
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 5,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9496876027622493,
+    "small_per_min": 502.7968337730871,
+    "large_per_min": 349.78891820580475,
+    "false_pixel_ratio": 0.013085708840649354,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.8009188361408882,
+    "small_per_min": 297.5670617592015,
+    "large_per_min": 241.8714909544604,
+    "false_pixel_ratio": 0.02344310793267492,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.4125499981455505,
+    "p95": 0.5001599944080226
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 7,
+   "morph_close_size": 0,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      2,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9322591252877342,
+    "small_per_min": 400.60686015831135,
+    "large_per_min": 447.6253298153035,
+    "false_pixel_ratio": 0.009943143327996892,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.7687595712098009,
+    "small_per_min": 244.90330630068624,
+    "large_per_min": 392.5639426076107,
+    "false_pixel_ratio": 0.017961822022571006,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.12784999853465706,
+    "p95": 0.16953498270595443
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 7,
+   "morph_close_size": 3,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      2,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9332456428806314,
+    "small_per_min": 395.54089709762536,
+    "large_per_min": 407.335092348285,
+    "false_pixel_ratio": 0.010021927771067727,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.7687595712098009,
+    "small_per_min": 239.06425452276983,
+    "large_per_min": 345.9638178415471,
+    "false_pixel_ratio": 0.01811728532962138,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.16309999045915902,
+    "p95": 0.24271498550660908
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 7,
+   "morph_close_size": 5,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      2,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9348898388687932,
+    "small_per_min": 384.934036939314,
+    "large_per_min": 353.82585751978894,
+    "false_pixel_ratio": 0.010231322670128438,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.7718223583460949,
+    "small_per_min": 234.01122894572677,
+    "large_per_min": 282.63256394260765,
+    "false_pixel_ratio": 0.018487820832763423,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.19439999596215785,
+    "p95": 0.24103000178001818
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 7,
+   "morph_close_size": 7,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      2,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9352186780664256,
+    "small_per_min": 377.8891820580475,
+    "large_per_min": 332.1372031662269,
+    "false_pixel_ratio": 0.010415273452588115,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.7733537519142419,
+    "small_per_min": 227.72301933873987,
+    "large_per_min": 259.05177791640676,
+    "false_pixel_ratio": 0.018837909548120448,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.2341499930480495,
+    "p95": 0.28936001763213404
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 7,
+   "morph_close_size": 9,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      2,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9362051956593226,
+    "small_per_min": 367.83641160949867,
+    "large_per_min": 316.8601583113457,
+    "false_pixel_ratio": 0.010704365031798432,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.77947932618683,
+    "small_per_min": 220.31191515907673,
+    "large_per_min": 237.71678103555834,
+    "false_pixel_ratio": 0.01932600061400388,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.288500013994053,
+    "p95": 0.49672999884933233
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 7,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      2,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9378493916474844,
+    "small_per_min": 346.5435356200528,
+    "large_per_min": 308.7862796833773,
+    "false_pixel_ratio": 0.010948545355146775,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.77947932618683,
+    "small_per_min": 211.10417966313165,
+    "large_per_min": 223.90517779164068,
+    "false_pixel_ratio": 0.019701584326700668,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.3667999990284443,
+    "p95": 0.46073001431068406
+   }
+  },
+  {
+   "member": "search",
+   "morph_open_size": 7,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 6,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      2,
+      6
+     ],
+     "bird_approaching": [
+      2,
+      2
+     ]
+    },
+    "coverage": 0.9381782308451168,
+    "small_per_min": 342.98153034300793,
+    "large_per_min": 302.8496042216359,
+    "false_pixel_ratio": 0.01117010949683827,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.77947932618683,
+    "small_per_min": 207.62320648783532,
+    "large_per_min": 218.1784154709919,
+    "false_pixel_ratio": 0.020058275730774122,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.46090001706033945,
+    "p95": 0.5703300033928823
    }
   },
   {
@@ -2511,8 +4643,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.052499992307275534,
-    "p95": 0.1754249969962984
+    "p50": 0.050700007705017924,
+    "p95": 0.06683998362859699
    }
   },
   {
@@ -2578,8 +4710,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.145800004247576,
-    "p95": 0.16335999243892724
+    "p50": 0.14439999358728528,
+    "p95": 0.1587150152772665
    }
   },
   {
@@ -2645,8 +4777,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.20700000459328294,
-    "p95": 0.2268100084620528
+    "p50": 0.20530002075247467,
+    "p95": 0.23049500741763032
    }
   },
   {
@@ -2712,8 +4844,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.2906000008806586,
-    "p95": 0.3113749844487756
+    "p50": 0.29070000164210796,
+    "p95": 0.31591001752531156
    }
   },
   {
@@ -2779,8 +4911,142 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.407600004109554,
-    "p95": 0.43070999236078933
+    "p50": 0.40530000114813447,
+    "p95": 0.436485004320275
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 0,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      5,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9888194672804999,
+    "small_per_min": 4062.1899736147757,
+    "large_per_min": 914.0897097625331,
+    "false_pixel_ratio": 0.024454977936524545,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9862174578866769,
+    "small_per_min": 2340.0,
+    "large_per_min": 625.6768558951966,
+    "false_pixel_ratio": 0.042339256581268456,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.4757999995490536,
+    "p95": 0.5813500029034913
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 0,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      5,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9898059848733969,
+    "small_per_min": 3764.485488126649,
+    "large_per_min": 922.7176781002639,
+    "false_pixel_ratio": 0.026239091076750133,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9954058192955589,
+    "small_per_min": 2037.9413599500938,
+    "large_per_min": 606.2507797878977,
+    "false_pixel_ratio": 0.045286649112544,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5590000073425472,
+    "p95": 0.723940011812374
    }
   },
   {
@@ -2846,8 +5112,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.14600000577047467,
-    "p95": 0.16564000834478063
+    "p50": 0.14560000272467732,
+    "p95": 0.16259001422440625
    }
   },
   {
@@ -2913,8 +5179,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.23590002092532814,
-    "p95": 0.2579349849838763
+    "p50": 0.235699990298599,
+    "p95": 0.2587300186860375
    }
   },
   {
@@ -2980,8 +5246,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.304899993352592,
-    "p95": 0.33550499356351793
+    "p50": 0.30499999411404133,
+    "p95": 0.34171501029049967
    }
   },
   {
@@ -3047,8 +5313,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.3834000090137124,
-    "p95": 0.41245499742217356
+    "p50": 0.3871000080835074,
+    "p95": 0.4083149950020015
    }
   },
   {
@@ -3114,8 +5380,142 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.4507999983616173,
-    "p95": 0.5234099982772022
+    "p50": 0.4486999969230965,
+    "p95": 0.5252750095678492
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 3,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      5,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9825715225254851,
+    "small_per_min": 2579.920844327177,
+    "large_per_min": 654.6965699208444,
+    "false_pixel_ratio": 0.019326344590200224,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9678407350689127,
+    "small_per_min": 1574.2981908920774,
+    "large_per_min": 532.1397379912664,
+    "false_pixel_ratio": 0.03428543848109471,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5170999938854948,
+    "p95": 0.6639649916905909
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 3,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 7,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      5,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9858599145018087,
+    "small_per_min": 2467.6781002638522,
+    "large_per_min": 645.7519788918206,
+    "false_pixel_ratio": 0.020288663484593992,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9785604900459418,
+    "small_per_min": 1453.0255770430444,
+    "large_per_min": 505.86400499064257,
+    "false_pixel_ratio": 0.03575213574278424,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.6065999914426357,
+    "p95": 0.7845150073990226
    }
   },
   {
@@ -3181,8 +5581,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.20750000840052962,
-    "p95": 0.23380000493489206
+    "p50": 0.205700023798272,
+    "p95": 0.22849501983728232
    }
   },
   {
@@ -3248,8 +5648,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.3043000178877264,
-    "p95": 0.3358449961524456
+    "p50": 0.3041500021936372,
+    "p95": 0.3354549931827932
    }
   },
   {
@@ -3315,8 +5715,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.36429997999221087,
-    "p95": 0.3938649999327026
+    "p50": 0.3645999968284741,
+    "p95": 0.4018450039438903
    }
   },
   {
@@ -3382,8 +5782,8 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.4241999995429069,
-    "p95": 0.4826250078622252
+    "p50": 0.42124999163206667,
+    "p95": 0.4868499818257987
    }
   },
   {
@@ -3449,14 +5849,617 @@
     "minutes": 8.905555555555555
    },
    "morph_ms": {
-    "p50": 0.4784499906236306,
-    "p95": 0.5795049888547509
+    "p50": 0.4765499907080084,
+    "p95": 0.5898300078115426
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 5,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.968760276224926,
+    "small_per_min": 804.6965699208444,
+    "large_per_min": 377.6517150395778,
+    "false_pixel_ratio": 0.014222374485537514,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.888208269525268,
+    "small_per_min": 742.1210230817218,
+    "large_per_min": 331.25389893948847,
+    "false_pixel_ratio": 0.027108438973402878,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5445999995572492,
+    "p95": 0.7059000185108742
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 5,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9707333114107202,
+    "small_per_min": 781.7414248021108,
+    "large_per_min": 377.6517150395778,
+    "false_pixel_ratio": 0.014455462006008023,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 2,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.8958652373660031,
+    "small_per_min": 723.4809731752964,
+    "large_per_min": 330.13100436681225,
+    "false_pixel_ratio": 0.02745615749281042,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.6451499939430505,
+    "p95": 0.8379500053706579
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 7,
+   "morph_close_size": 0,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9470568891811904,
+    "small_per_min": 523.377308707124,
+    "large_per_min": 399.9736147757256,
+    "false_pixel_ratio": 0.011286554735469018,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.8529862174578867,
+    "small_per_min": 437.8165938864629,
+    "large_per_min": 410.64254522769806,
+    "false_pixel_ratio": 0.02195400924108619,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.291600008495152,
+    "p95": 0.3188700109603813
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 7,
+   "morph_close_size": 3,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9473857283788227,
+    "small_per_min": 515.8575197889182,
+    "large_per_min": 358.17941952506595,
+    "false_pixel_ratio": 0.011380577186703615,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.8560490045941807,
+    "small_per_min": 427.26138490330635,
+    "large_per_min": 360.89831565814103,
+    "false_pixel_ratio": 0.022137622472757405,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.38690000656060874,
+    "p95": 0.40565500385127956
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 7,
+   "morph_close_size": 5,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9483722459717199,
+    "small_per_min": 493.13984168865437,
+    "large_per_min": 307.67810026385223,
+    "false_pixel_ratio": 0.011641199671159697,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.8560490045941807,
+    "small_per_min": 411.6531503431067,
+    "large_per_min": 296.33187772925766,
+    "false_pixel_ratio": 0.022639126692991337,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.42039999971166253,
+    "p95": 0.4836449865251779
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 7,
+   "morph_close_size": 7,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9496876027622493,
+    "small_per_min": 486.8073878627969,
+    "large_per_min": 290.3430079155673,
+    "false_pixel_ratio": 0.01186718268926075,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.8560490045941807,
+    "small_per_min": 400.8733624454149,
+    "large_per_min": 279.37616968184653,
+    "false_pixel_ratio": 0.023049940136391847,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.45834999764338136,
+    "p95": 0.5674250132869929
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 7,
+   "morph_close_size": 9,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9506741203551463,
+    "small_per_min": 482.8496042216359,
+    "large_per_min": 275.85751978891824,
+    "false_pixel_ratio": 0.012212577540972708,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.8575803981623277,
+    "small_per_min": 387.5109170305677,
+    "large_per_min": 260.174672489083,
+    "false_pixel_ratio": 0.023661773899897792,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5085000011604279,
+    "p95": 0.6562050184584223
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 7,
+   "morph_close_size": 11,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9510029595527787,
+    "small_per_min": 457.20316622691297,
+    "large_per_min": 273.48284960422166,
+    "false_pixel_ratio": 0.012474239975698588,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.8591117917304747,
+    "small_per_min": 368.3094198378041,
+    "large_per_min": 251.0792264504055,
+    "false_pixel_ratio": 0.024106631976027283,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.5839999939780682,
+    "p95": 0.7846300082746893
+   }
+  },
+  {
+   "member": "logical",
+   "morph_open_size": 7,
+   "morph_close_size": 13,
+   "tune": {
+    "required_detected": 35,
+    "required_total": 36,
+    "required_by_class": {
+     "vehicle": [
+      22,
+      23
+     ],
+     "person": [
+      13,
+      13
+     ]
+    },
+    "desired_weighted": 5,
+    "desired_weighted_max": 10,
+    "desired_by_kind": {
+     "bird_passing": [
+      3,
+      6
+     ],
+     "bird_approaching": [
+      1,
+      2
+     ]
+    },
+    "coverage": 0.9516606379480435,
+    "small_per_min": 453.87862796833775,
+    "large_per_min": 276.72823218997365,
+    "false_pixel_ratio": 0.012704981222402502,
+    "minutes": 12.633333333333333
+   },
+   "validation": {
+    "required_detected": 16,
+    "required_total": 16,
+    "required_by_class": {
+     "vehicle": [
+      14,
+      14
+     ],
+     "person": [
+      2,
+      2
+     ]
+    },
+    "desired_weighted": 0,
+    "desired_weighted_max": 4,
+    "desired_by_kind": {
+     "bird_approaching": [
+      0,
+      2
+     ]
+    },
+    "coverage": 0.8621745788667687,
+    "small_per_min": 361.3474734872115,
+    "large_per_min": 246.13849033063008,
+    "false_pixel_ratio": 0.02445647443725969,
+    "minutes": 8.905555555555555
+   },
+   "morph_ms": {
+    "p50": 0.6848500052001327,
+    "p95": 0.8863049966748804
    }
   }
  ],
  "seconds": {
-  "replay": 218.6,
-  "cost": 15.4,
-  "replay_total_cpu": 843.0
+  "replay": 213.8,
+  "cost": 31.4,
+  "replay_total_cpu": 1666.4
  }
 }

@@ -34,10 +34,15 @@ class BeamRuleTests(WatchdogTestCase):
         self.assertEqual(stage1_beam.edge_keys({'blur': 3, 'hits': 32, 'alpha': 0.004, 'ratio': 0.6}, dims),
                          {'alpha': 'low', 'ratio': 'outside'})
 
-    def test_a_member_is_dropped_only_beyond_the_required_tolerance(self):
-        dropped = stage1_beam.drop_members({'a': summary(50), 'b': summary(49), 'c': summary(47)})
-        self.assertEqual(set(dropped), {'c'})
-        self.assertEqual(stage1_beam.drop_members({'a': summary(300, 300), 'b': summary(297, 300)}), {})
+    def test_a_member_is_dropped_only_beyond_the_required_tolerance_on_both_splits(self):
+        tune = {'a': summary(50), 'b': summary(49), 'c': summary(47), 'd': summary(40)}
+        validation = {'a': summary(30), 'b': summary(28), 'c': summary(31), 'd': summary(25)}
+        dropped = stage1_beam.drop_members(tune, validation)
+        self.assertEqual(set(dropped), {'d'})        # c trails on TUNE but leads on VALIDATION; b trails on both
+        self.assertIn('TUNE', dropped['d'])
+        self.assertIn('VALIDATION', dropped['d'])
+        self.assertEqual(stage1_beam.drop_members({'a': summary(300, 300), 'b': summary(297, 300)},
+                                                  {'a': summary(10), 'b': summary(5)}), {})
 
     def test_subsense_blur_does_not_change_the_masks_so_blur_only_members_merge(self):
         configure_determinism(True)

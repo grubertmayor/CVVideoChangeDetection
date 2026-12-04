@@ -160,8 +160,23 @@ def stage2_report(results):
         times.append('{:<9} {:<6} replay wall {:>6} s  (cpu {:>7} s)  morph cost {:>5} s'.format(
             result['algorithm'], result['preset'], _num(seconds['replay'], 0), _num(seconds['replay_total_cpu'], 0),
             _num(seconds['cost'], 0)))
+    carried = []
+    for r in results:
+        budget = r.get('budget_ms', {'preferred': 25.0, 'hard': 40.0})    # results before the budgets: 25 / 40
+        for c in r['candidates']:
+            target = ''
+            if budget['preferred'] < budget['hard']:
+                target = '  (to the {:.0f} ms target: {} ms)'.format(budget['preferred'],
+                                                                    _num(c.get('remaining_to_target_ms')))
+            edges = '  GRID EDGE: ' + ', '.join(c['grid_edges']) if c.get('grid_edges') else ''
+            carried.append('{:<9} {:<6} {:<9} open {:<2} close {:<2} via {:<6} p95 {:>5} ms  limit {:.0f}  '
+                           'remaining {:>5} ms{}{}'.format(
+                               r['algorithm'], r['preset'], c['member'], c['morph_open_size'], c['morph_close_size'],
+                               c.get('carried', 'rule'), _num(c['p95_ms']), budget['hard'],
+                               _num(c.get('remaining_ms')), target, edges))
     return '\n'.join(lines + ['', 'worst one-step grid neighbour (TUNE): required desired LARGE/m cover SMALL/m']
-                     + neighbours + [''] + times)
+                     + neighbours + ['', 'carried to stage 3 (p95 = model + blur + morphology)'] + carried
+                     + [''] + times)
 
 
 def main(argv=None):

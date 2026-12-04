@@ -3,8 +3,8 @@
  "algorithm": "gsoc",
  "preset": "night",
  "dataset_version": "af37f509c48d",
- "commit": "08d060f",
- "date": "2026-12-04T17:29:31",
+ "commit": "4b6b86d",
+ "date": "2026-12-04T19:01:59",
  "masks_folder": "datasets/stage_runs/beam1/gsoc_night",
  "members": [
   {
@@ -103,7 +103,7 @@
    ],
    "p95_ms": 11.504,
    "kept": false,
-   "dropped": "required 98/132 vs best 123 (tolerance 1.32)"
+   "dropped": "TUNE 98/132 vs best 123 (tolerance 1.32); VALIDATION 46/66 vs best 61 (tolerance 1)"
   },
   {
    "name": "search",
@@ -301,7 +301,7 @@
    ],
    "p95_ms": 11.72,
    "kept": false,
-   "dropped": "required 95/132 vs best 123 (tolerance 1.32)"
+   "dropped": "TUNE 95/132 vs best 123 (tolerance 1.32); VALIDATION 39/66 vs best 61 (tolerance 1)"
   }
  ],
  "merged": [],
@@ -309,5 +309,5 @@
   "record_wall": 382.7,
   "cost": 218.7
  },
- "drop_rule": "TUNE required detections vs the best member, tolerance max(1, 1 %)"
+ "drop_rule": "required detections trail the best member beyond max(1, 1 %) on both TUNE and VALIDATION"
 }
