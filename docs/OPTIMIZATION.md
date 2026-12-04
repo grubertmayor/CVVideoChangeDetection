@@ -444,3 +444,50 @@ processing pixels; stored results with the old key are read as `min_area_px`
 python -m tools.opt.stage3_blobs --algorithm gsoc --preset day
 python -m tools.opt.stage_report --stage 3
 ```
+
+## Stages 4 and 5: tracker, confirmation, alerts; joint refinement (unattended)
+
+One resumable command runs both stages with fixed rules (no questions):
+
+```
+python -m tools.opt.run_stage45 --workers 4
+```
+
+- Event evaluation (`tools/opt/event_eval.py`): alerts of the whole pipeline
+  attributed to GT boxes (stage-1 clips: boxes from the exact object masks;
+  HOLDOUT: Phase-0 gt.json). Size rule per frame (a required object counts
+  from the first frame at `REQUIRED_MIN_SIZE`; TTA starts there). Required
+  objects at size on fewer than 3 evaluated frames are don't care; 3..13
+  frames stay required and are reported in the "short" column. Misses:
+  strict and GROUP (selection uses GROUP).
+- Rule (`tools/opt/event_rule.py`): measured whole-pipeline p95 above the
+  hard limit (SuBSENSE 50 ms, GSOC 40 ms) is discarded; then GROUP misses
+  (1 event or 1 %) -> weighted birds (1 point) -> FA/h -> duplicates per
+  event -> TTA p90 -> best worst neighbour -> GSOC <= 30 ms -> speed.
+  Chosen on TUNE; dropped only if worse on required beyond tolerance on both
+  TUNE and VALIDATION.
+- Stage 4 (replay of the recorded stage-1 masks): p95 of every stage-3
+  combination, (a) tracker_type, (b) confirmation axes (grid or
+  coordinate-wise, 2 rounds, by the time estimate), (c) alert axes, carry 2.
+- Stage 5: per carried config one coordinate round over morphology,
+  blob_merge_distance and fill_ratio (replay), then the most influential
+  model keys (stage-1 neighbour spread; full runs). Final on TUNE+VALIDATION,
+  safety guard against `presets/pre_optimization.json` on VALIDATION
+  (fallback: best stage-3 combination with pre-optimization tracking/alert
+  values), HOLDOUT once (finals and pre-optimization, "HOLDOUT REGRESSION"
+  flagged, never changed).
+- Time: stage 4 <= 3 h, stage 5 <= 3 h, total <= 7 h; each phase is
+  estimated from measured seconds per frame and reduced when over budget
+  (logged).
+- Outputs: `datasets/stage_runs/stage45.log`, cache
+  `datasets/stage_runs/stage45/results.jsonl`,
+  `tools/opt/results/stage45_summary.json`, `tools/opt/results/stage45_report.txt`,
+  `presets/candidate_<alg>_<preset>.json` (params.py defaults unchanged).
+- Known limits: the beam drop rule is checked for the VALIDATE_TOP (4) best
+  ranked configs; the stability tie-break uses worst neighbours only in grid
+  search (coordinate-wise steps and stage 5 rank without it); edge extension
+  applies to the stage-4 axes; the DONTCARE pixels present on >= 90 % of the
+  labelled frames of a stage-1 clip are the outside of its ROI (an alert
+  centred there is ignored, as for the Phase-0 ROI). The candidate presets
+  store `min_area_px` (the current key) and the app values of the modules
+  switched off for the evaluation (meta `evaluated_with`).
