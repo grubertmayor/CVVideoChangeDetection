@@ -28,9 +28,9 @@ def foreground(*boxes):
     return mask
 
 
-OBJECT = (10, 10, 20, 20)          # 100 px
-COVER_60 = (10, 10, 20, 16)        # 60 px of the object
-COVER_40 = (10, 10, 20, 14)        # 40 px
+OBJECT = (10, 10, 15, 30)          # 100 px, 20 px tall (above the 16 px person minimum)
+COVER_60 = (10, 10, 15, 22)        # 60 px of the object
+COVER_40 = (10, 10, 15, 18)        # 40 px
 
 
 def run(pattern, first_frame=1, start=1, instances=None):
@@ -102,7 +102,7 @@ class NoiseTests(WatchdogTestCase):
         fg = foreground(
             (40, 5, 45, 10),        # 25 px, far from objects: SMALL
             (40, 30, 46, 36),       # 36 px: LARGE
-            (21, 12, 24, 15),       # 1 px gap from the object (within 2 px): not false
+            (16, 12, 19, 15),       # 1 px gap from the object (within 2 px): not false
             (62, 42, 72, 52),       # inside don't-care: excluded
             (72, 2, 76, 4),         # on the OTHER object: not false
         )
@@ -114,9 +114,9 @@ class NoiseTests(WatchdogTestCase):
         self.assertAlmostEqual(summary['large_per_min'], 600.0)
         self.assertAlmostEqual(summary['minutes'], 1.0)
         # false pixels per frame: 25 + 36, plus the 2 x 3 px of the near component beyond the
-        # 2 px margin; background = 4800 - 400 don't-care - 14 x 14 near the object
+        # 2 px margin; background = 4800 - 400 don't-care - 9 x 24 near the object
         # - 8 x 12 near the OTHER object
-        self.assertAlmostEqual(summary['false_pixel_ratio'], 67 / (4800 - 400 - 196 - 96))
+        self.assertAlmostEqual(summary['false_pixel_ratio'], 67 / (4800 - 400 - 216 - 96))
 
     def test_prepared_labels_score_exactly_like_raw_labels(self):
         rng = np.random.default_rng(4)

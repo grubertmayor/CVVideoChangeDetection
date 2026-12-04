@@ -197,10 +197,19 @@ def _area(entry):
     return entry.get('min_area_px', entry.get('min_area'))
 
 
+def _events(candidate, split):
+    misses = candidate['group_misses'][split]
+    birds = candidate['birds'][split]
+    tta = sorted(b['tta_ms'] for b in birds if b['tta_ms'] is not None)
+    timing = '{} / {}'.format(tta[(len(tta) - 1) // 2], tta[-1]) if tta else '- / -'
+    return 'misses {:>2} / {:>2}  birds {}/{} TTA {:>9}'.format(misses['strict'], misses['group'], len(tta),
+                                                                len(birds), timing)
+
+
 def stage3_report(results):
     lines = ['min_area in processing pixels (320 px clips); x{} = source pixels of a 1920x1080 camera'.format(
         SOURCE_PX_1080P), ROW_HEAD.format('dist area (1080p src) fill  p95 ms  blob p95 ms  VALIDATION merge / split')]
-    neighbours, carried, checks, grids, times = [], [], [], [], []
+    neighbours, carried, checks, grids, times, events = [], [], [], [], [], []
     for r in results:
         budget = r['budget_ms']
         for index, c in enumerate(r['candidates'], 1):
@@ -223,6 +232,9 @@ def stage3_report(results):
                 target = '  (to the {:.0f} ms target: {} ms)'.format(budget['preferred'],
                                                                     _num(c['remaining_to_target_ms']))
             edges = '  GRID EDGE: ' + ', '.join(c['grid_edges']) if c['grid_edges'] else ''
+            events.append('{:<9} {:<6} #{} {:<26} d{:<2} f{:<3}  {}  |  {}'.format(
+                r['algorithm'], r['preset'], index, c['combo'], c['blob_merge_distance'], c['fill_ratio'],
+                *(_events(c, split) for split in ('tune', 'validation'))))
             carried.append('{:<9} {:<6} {:<26} d{:<2} a{:<2} f{:<3} via {:<6} p95 {:>5} ms  limit {:.0f}  '
                            'remaining {:>5} ms{}{}'.format(
                                r['algorithm'], r['preset'], c['combo'], c['blob_merge_distance'], _area(c),
@@ -244,9 +256,15 @@ def stage3_report(results):
             r['algorithm'], r['preset'], _num(seconds['replay'], 0), _num(seconds['replay_total_cpu'], 0),
             _num(seconds['cost'], 0)))
     return '\n'.join(lines + ['', 'worst one-step neighbour (TUNE): required desired LARGE/m cover SMALL/m']
-                     + neighbours + ['', 'carried to stage 4 (p95 = model + blur + morphology + blobs; tracker and alerts not yet measured)'] + carried
+                     + neighbours
+                     + ['', 'required events: strict / group misses (group = new objects within 1 s and the merge '
+                            'distance; caught if one member is detected); approaching birds (desired): detected / '
+                            'total, TTA ms median / max (from the first scored frame)', '{:<44}  {:<38}  |  {}'.format(
+                                '', 'TUNE', 'VALIDATION')] + events
+                     + ['', 'carried to stage 4 (p95 = model + blur + morphology + blobs; tracker and alerts not yet measured)'] + carried
                      + ['', 'merge / split per stage-2 combination (ref = same member and opening, closing 0; '
-                            'd0 = no blob merging)'] + checks + [''] + grids + [''] + times)
+                            'd0 = no blob merging; CHECK != STAGE 2: stage 2 scored with the old instance-level '
+                            'size rule, stage 3 with the frame-level one)'] + checks + [''] + grids + [''] + times)
 
 
 def main(argv=None):

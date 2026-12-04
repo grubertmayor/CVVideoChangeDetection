@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 
 from library.Blob import _dilation_kernel
+from tools.opt.size_spec import scored_pixels
 from tools.opt.mask_metrics import (CONSECUTIVE, COVER_SHARE, DETECT_WINDOW_S, MIN_OBJECT_PX, SCORED_TIERS,
                                     SMALL_COMPONENT_PX, aggregate as mask_aggregate)
 
@@ -123,6 +124,8 @@ class _Detection:
         self.run = np.zeros((objects, points), np.int64)
         self.covered = np.zeros((objects, points), np.int64)
         self.detected = np.zeros((objects, points), bool)
+        self.detected_frame = np.full((objects, points), -1, np.int64)   # detection inside the window
+        self.run_frame = np.full((objects, points), -1, np.int64)        # first full run, any time
 
     def observe(self, frame, visible, covered, scored):
         seen = visible >= MIN_OBJECT_PX
@@ -138,7 +141,12 @@ class _Detection:
         run = np.where(covered, np.where(consecutive[:, None], self.run + 1, 1), 0)
         self.run[seen] = run[seen]
         in_window = frame < self.window_start + self.window
-        self.detected[seen] |= (self.run[seen] >= CONSECUTIVE) & in_window[seen][:, None]
+        full = np.zeros_like(self.detected)
+        full[seen] = self.run[seen] >= CONSECUTIVE
+        new = full & ~self.detected & in_window[:, None]
+        self.detected_frame[new] = frame
+        self.run_frame[full & (self.run_frame < 0)] = frame
+        self.detected |= new
 
     def instances(self, column):
         out = []
@@ -147,8 +155,14 @@ class _Detection:
                 continue
             out.append(dict(meta, first_visible=int(self.first_visible[row]), window_start=int(self.window_start[row]),
                             detected=bool(self.detected[row, column]), covered_frames=int(self.covered[row, column]),
+                            detected_frame=_frame(self.detected_frame[row, column]),
+                            run_frame=_frame(self.run_frame[row, column]),
                             counted_frames=int(self.counted[row])))
         return out
+
+
+def _frame(value):
+    return None if value < 0 else int(value)
 
 
 COUNTS = ('small', 'large', 'false_px', 'split_objects', 'covered_objects', 'merged_blobs', 'object_blobs')
@@ -163,6 +177,7 @@ class BlobClipScorer:
         self.last_frame = None if last_frame is None else int(last_frame)
         scored = {int(label): meta for label, meta in instances.items() if meta.get('tier') in SCORED_TIERS}
         self.labels = sorted(scored)
+        self.metas = [scored[label] for label in self.labels]
         self.points = list(points)
         self.detection = _Detection([scored[label] for label in self.labels],
                                     int(round(DETECT_WINDOW_S * self.fps)), len(self.points))
@@ -179,8 +194,8 @@ class BlobClipScorer:
 
     def add(self, frame_number, mask, prepared):
         scored = frame_number >= self.first_frame and (self.last_frame is None or frame_number <= self.last_frame)
-        visible = np.array([prepared.pixels[label].size if label in prepared.pixels else 0
-                            for label in self.labels], np.int64)
+        visible = np.array([scored_pixels(self.metas[row], prepared.pixels[label], prepared.width)
+                            if label in prepared.pixels else 0 for row, label in enumerate(self.labels)], np.int64)
         eligible = (visible >= MIN_OBJECT_PX) & scored
         if scored:
             self.frames += 1

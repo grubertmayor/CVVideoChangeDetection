@@ -88,6 +88,20 @@ or its area changes monotonically by >= 1.5x (all [ПРИПУЩЕННЯ]). GT 17
 - Labels come from the pixels actually drawn (alpha > 1/2, >= 4 px).
 - Tiers: required (person, car, truck), desired_high (approaching bird),
   desired (passing bird).
+- Minimum required size (decision after stage 3, `tools/opt/size_spec.py`):
+  the pipeline keeps blobs of >= 80 processing pixels (320 px frame), so a
+  required person counts from 16 px height and a vehicle from 14 px longest
+  side. Measured: sprite median area 80 px at person height ~20 px and
+  vehicle length ~14 px; drawn labels: person 14-16 px -> 74 px, 16-18 px ->
+  108 px; vehicle 14-16 px -> 96 px. Smaller objects are don't care (neither
+  misses nor false alarms): an object never reaching the size is a
+  `dontcare_small` event (0 in every split of the current dataset); on frames
+  where it is smaller its pixels are not scored and its detection window
+  starts on the first frame it reaches the size. Required objects starting
+  below the size: day TUNE 10/36 (<= 0.53 s below), day VALIDATION 7/16
+  (<= 0.13 s), night TUNE 72/132 (21 of them >= 1.0 s, up to 1.93 s), night
+  VALIDATION 29/66 (<= 0.2 s). The approaching bird stays desired; its time to
+  alert is reported, not only hit/miss.
 
 ### Night
 
@@ -141,6 +155,12 @@ HOLDOUT get copies with other names and therefore other seeds.
   passing bird 1), time to alert from the first visible frame and from the
   motion start (median, p90, required events), duplicates (later alerts on
   an alerted object), per-stage cost p95 and frame p95.
+- GROUP misses (decision after stage 3, `tools/opt/event_groups.py`): new
+  required objects that appear within 1 s of each other and whose boxes, on
+  the frame the later one appears, are within the blob merge distance (or
+  overlap) form a group (transitively); a group is caught when at least one
+  member is detected. From stage 4 on the selection rule uses the GROUP miss
+  count; the strict count is reported next to it for information.
 
 ## Selection rule (B2)
 
@@ -348,11 +368,28 @@ selected) to show what the large closing adds to merges.
 
 Grid A: `min_area` {5, 10, 20, 40, 80} processing pixels x `fill_ratio`
 {0.0, 0.2, 0.3, 0.4} at `blob_merge_distance` 16, `max_area` off. Grid B:
-`blob_merge_distance` {8, 12, 16, 20} on the best 2 points of grid A. All
+`blob_merge_distance` {8, 12, 16, 18, 20} on the best 2 points of grid A. All
 distances are scored in the same pass (cheap); selection follows A then B.
-`min_area` is stored in source pixels in the app and scaled to processing
-pixels: for a 1920x1080 camera processed at 320x180 one processing pixel is
-36 source pixels (5 -> 180, 10 -> 360, 20 -> 720, 40 -> 1440, 80 -> 2880).
+For a 1920x1080 camera processed at 320x180 one processing pixel is 36
+source pixels (5 -> 180, 10 -> 360, 20 -> 720, 40 -> 1440, 80 -> 2880).
+
+Decisions after stage 3 (final):
+- `min_area` = 80 processing pixels for every preset (`SELECTED_MIN_AREA`);
+  smaller objects are deliberately ignored. Grid A selects only `fill_ratio`
+  at min_area 80; the other values are still scored for the record.
+- Merging: `blob_merge_distance` <= 18 and the merge rate (TUNE) at most 5
+  percentage points above the same point at distance 16; among the allowed
+  values the stage rule ranks as before (fewer false blobs). Distance 18 (the
+  limit) was added to grid B, scored at min_area 80 only (the cached clip
+  results are topped up with the missing points); distance 20 is no longer
+  selectable; the stability neighbours are fill and the allowed distances
+  (8, 12, 16, 18).
+- Day keeps the stage-3 choice when it satisfies the merge rule
+  (`KEPT_CHOICES`, commit 4240e6c): SuBSENSE day is kept (all d16 a80);
+  GSOC day had d20 and is re-selected.
+- The selection was re-run on the cached replays with the frame-level size
+  rule above, so the stage-3 detections no longer equal the stage-2 ones
+  (CHECK != STAGE 2 in the report: stage 2 used the instance-level rule).
 
 Metric (`tools/opt/blob_metrics.py`), on the app's blobs (grouping of
 `library.Blob.extract_blobs`, filters of `library.utils.filter_blobs`; a test
@@ -367,13 +404,41 @@ every run: distance 0 without filters reproduces the stage-2 detections and
 coverage; distance 0 with min_area 5 gives the merges made by the mask alone.
 
 Selection: stage rule with the budget (speed = stage-2 p95 + blob p95);
-ties prefer the best worst one-step neighbour (min_area, fill, distance),
+ties prefer the best worst one-step neighbour (fill, distance),
 then the lower merge rate (tie: 1 percentage point [ПРИПУЩЕННЯ]), then
 speed. Carried to stage 4: the best 2 plus the best point of every other
 beam member within the required tolerance on TUNE or VALIDATION.
 
-Before stage 4: fix the tracker cost on noisy frames and check whether
-short required events inflate misses.
+Before stage 4 (done):
+- Tracker cost on noisy frames: SimpleTracker pre-gates track x box pairs
+  with one vectorized centre-distance check (the exact gate and score run on
+  the survivors), skips the motion statistics while a track has fewer
+  observations than the confirmer needs, and StickyIdentityTracker keeps only
+  the current frame's alert details (the list grew by one entry per track per
+  frame). `tests/test_tracker_noise_equivalence.py` compares tracks, alerts and
+  ids with a frozen copy of the old classes (`tests/legacy_tracking.py`).
+  Replay of every carried combination (TUNE + VALIDATION, 193 clip runs):
+  identical confirmed boxes, active ids, new tracks and alert details; tracker
+  p95 3-5x lower (night 10.8-15.4 -> 2.8-5.6 ms, day 5.8-12.0 -> 1.1-2.1 ms).
+- Short required events: the motion confirmer needs >= 3 observations
+  (0.20 s at 15 FPS) inside a 14-frame (0.93 s) window. Required events
+  visible (at the minimum size) for < 14 frames: day TUNE 3/36, VALIDATION
+  6/16; night TUNE 58/132, VALIDATION 12/66 (< 3 frames: night TUNE 3). The
+  event definition is unchanged; the decision is the user's.
+
+Pre-optimization parameters: `presets/pre_optimization.json` (`python -m
+tools.presets`), the PARAM_SPECS defaults of the last commit before stage 1,
+one key per parameter plus a "meta" block (the format of the future day and
+night presets). It stores the old `min_area` (source pixels); loading it
+converts it to `min_area_px` (see below).
+
+`min_area_px` (decision after stage 3): the app's minimum blob area is in
+processing pixels under the new key `min_area_px` (default 80); the old key
+`min_area` (source pixels) is converted once on load (area ratio, or 1/36 =
+1920x1080 -> 320x180 when the source is unknown) with a warning, and the
+source-to-processing scaling is gone. The optimization tools always used
+processing pixels; stored results with the old key are read as `min_area_px`
+(`stages.current_keys`).
 
 ```
 python -m tools.opt.stage3_blobs --algorithm gsoc --preset day

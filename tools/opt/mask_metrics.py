@@ -17,13 +17,16 @@ later ones are outside the CDnet temporal ROI):
   false-pixel ratio = false foreground pixels / background pixels (both
   outside the grown objects and don't-care).
 
-Required tiers: person and vehicle; desired: birds weighted per kind.
+Required tiers: person and vehicle; desired: birds weighted per kind.  A
+required object below size_spec.REQUIRED_MIN_SIZE counts as not visible on
+that frame (min_area decision after stage 3).
 """
 
 import cv2
 import numpy as np
 
 from tools.opt.object_masks import DONTCARE
+from tools.opt.size_spec import scored_pixels
 
 COVER_SHARE = 0.5
 MIN_OBJECT_PX = 20
@@ -72,6 +75,7 @@ class FrameLabels:
 
     def __init__(self, labels):
         self.shape = labels.shape
+        self.width = labels.shape[1]
         present = np.unique(labels)
         self.pixels = {int(label): np.flatnonzero(labels == label) for label in present
                        if 0 < label < DONTCARE}
@@ -110,8 +114,8 @@ class ClipScorer:
         for label, instance in self.instances.items():
             pixels = prepared.pixels.get(label)
             if pixels is not None:
-                visible = int(pixels.size)
-                covered = int(flat[pixels].sum()) >= COVER_SHARE * visible
+                visible = scored_pixels(instance.meta, pixels, prepared.width)
+                covered = visible > 0 and int(flat[pixels].sum()) >= COVER_SHARE * visible
             else:
                 visible, covered = 0, False
             instance.observe(frame_number, visible, covered, scored)

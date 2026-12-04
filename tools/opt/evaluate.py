@@ -27,6 +27,7 @@ import numpy as np
 from tools.eval_events import create_processor, iter_frames, make_clip_transform
 from tools.opt.attribution import FALSE_ALARM, IGNORED, OBJECT, classify_alert
 from tools.opt.objective import DESIRED_WEIGHTS, Metrics
+from tools.opt.size_spec import DONTCARE_TIER
 
 ATTRIBUTION_SLACK = 2          # [ПРИПУЩЕННЯ] frames of tracker lag tolerated
 REAL_FA_SOURCES = ('cdnet',)
@@ -125,14 +126,19 @@ def _attribute(row, gt, frame, box):
     return classify_alert(box, objects, dontcare)
 
 
-def score_clip(row, gt, run):
-    """Per-clip attribution: events with detection/TTA, false alarms."""
+def score_clip(row, gt, run, small=None):
+    """Per-clip attribution: events with detection/TTA, false alarms.
+    small: ids of required events below size_spec.REQUIRED_MIN_SIZE (don't
+    care: their alerts are object alerts, they are never misses)."""
+    small = small or set()
     fps = float(row['fps'])
     events = []
     by_object = {}
     for index, event in enumerate(row['events'], start=1):
         record = {
-            'object_id': _object_id(event, index), 'tier': event['tier'],
+            'object_id': _object_id(event, index),
+            'tier': DONTCARE_TIER if event['tier'] == 'required' and _object_id(event, index) in small
+            else event['tier'],
             'class': event.get('class', event.get('kind')), 'kind': event.get('kind'),
             'first': event['first_object_frame'], 'motion': event.get('motion_start_frame') or event['first_object_frame'],
             'last': event.get('last_frame'), 'alert_frame': None, 'duplicates': 0,

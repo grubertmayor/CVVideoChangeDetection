@@ -59,10 +59,10 @@ class BlobScorerTests(WatchdogTestCase):
 
     def test_one_blob_over_two_neighbouring_objects_is_a_merge(self):
         shape = (40, 60)
-        objects = {1: (10, 20, 10, 20), 2: (10, 20, 24, 34)}
+        objects = {1: (10, 30, 10, 20), 2: (10, 30, 24, 34)}          # 20 px tall people
         mask = np.zeros(shape, np.uint8)
-        mask[10:20, 10:20] = 255
-        mask[10:20, 24:34] = 255
+        mask[10:30, 10:20] = 255
+        mask[10:30, 24:34] = 255
         frames = [labels_frame(shape, objects)] * 5
         apart, near = Point(0, 0, 0.0), Point(8, 0, 0.0)
         summary, raw = self.score([mask] * 5, frames, [apart, near])
@@ -87,9 +87,9 @@ class BlobScorerTests(WatchdogTestCase):
 
     def test_min_area_removes_small_false_blobs_and_can_lose_a_small_object(self):
         shape = (40, 60)
-        objects = {1: (10, 16, 10, 16)}                               # 36 px object
+        objects = {1: (10, 28, 10, 12)}                               # 36 px object, 18 px tall
         mask = np.zeros(shape, np.uint8)
-        mask[10:16, 10:16] = 255
+        mask[10:28, 10:12] = 255
         mask[30:33, 50:53] = 255                                      # 9 px false blob, far away
         frames = [labels_frame(shape, objects)] * 5
         keep, drop = Point(0, 5, 0.0), Point(0, 40, 0.0)

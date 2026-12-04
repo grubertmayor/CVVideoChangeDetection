@@ -10,7 +10,7 @@ closing 0) are replayed for every carried combination with closing >=
 CLOSE_CHECK: they are never selected, they show what the large closing adds
 to the merge rate.
 
-Points (blob_metrics.Point): blob_merge_distance in GRID_B_DISTANCES x
+Points (blob_metrics.Point): blob_merge_distance in GRID_B_DISTANCES (18 only at SELECTED_MIN_AREA) x
 min_area in MIN_AREA (processing pixels) x fill_ratio in FILL, max_area off,
 plus two references at distance 0 (no grouping beyond 8-connectivity):
 CHECK (no filters) must reproduce the stage-2 detections and coverage, and
@@ -20,14 +20,20 @@ in one pass per clip.
 Selection per algorithm x preset, on TUNE, with the algorithm's budget
 (speed = stage-2 p95 + blob p95; blob p95 = extract_blobs + filter_blobs,
 isolated, over COST_FRAMES frames after warm-up of each TUNE composite clip):
-grid A = every combination x MIN_AREA x FILL at distance GRID_A_DISTANCE:
-the best 2 by the stage rule; grid B = GRID_B_DISTANCES on those 2 points;
+grid A = every combination x FILL at min_area SELECTED_MIN_AREA (decision
+after stage 3; the other MIN_AREA values are scored for the record only) and
+distance GRID_A_DISTANCE:
+the best 2 by the stage rule; grid B = the other GRID_B_DISTANCES on those
+2 points that pass merge_allowed (decision after stage 3: distance <= 18,
+merge rate <= rate at 16 + 5 points);
 final = the stage rule over A and B.  Ties: the best worst one-step neighbour
-(min_area, fill, distance over GRID_B_DISTANCES: the stability of a grid-A
-point includes its distances 12 and 20), then the lowest merge
+(fill, distance over ALLOWED_DISTANCES: the stability of a grid-A point
+includes its distance 12), then the lowest merge
 rate, then speed.  Carried to stage 4: the best TOP_K plus the best point of
 every other beam member within the required tolerance on TUNE or VALIDATION
-(stage2_morph.carry).  Result: tools/opt/results/stage3_<alg>_<preset>.json.
+(stage2_morph.carry).  Required objects below size_spec.REQUIRED_MIN_SIZE are
+don't care (restamped from the cached clip results).
+Result: tools/opt/results/stage3_<alg>_<preset>.json.
 Resumable per clip.
 """
 
@@ -50,10 +56,12 @@ from library.utils import filter_blobs
 from tools import eval_events
 from tools.eval_events import configure_determinism
 from tools.opt.blob_metrics import BlobClipScorer, Point, aggregate
+from tools.opt.event_groups import group_misses, groups
 from tools.opt.mask_metrics import prepare
 from tools.opt.object_masks import MaskReader
 from tools.opt.replay import replay_processor
 from tools.opt.search import _init_worker, load_masks
+from tools.opt.size_spec import restamp, small_by_clip
 from tools.opt.stage1_beam import BEAM_RUNS, mask_path
 from tools.opt.stage1_data import LABELS, ROOT
 from tools.opt.stage2_morph import COST_FRAMES, SPLITS, carry
@@ -65,13 +73,19 @@ from tools.opt.stages import (BLOB_DISTANCES, BLOB_FILL, BLOB_MIN_AREA, RESULTS,
 LOG = logging.getLogger('stage3_blobs')
 TOP_K = 2
 MIN_AREA = BLOB_MIN_AREA
+SELECTED_MIN_AREA = 80         # decision after stage 3: smaller objects are deliberately ignored
 FILL = BLOB_FILL
 GRID_A_DISTANCE = 16
-GRID_B_DISTANCES = BLOB_DISTANCES
+GRID_B_DISTANCES = tuple(sorted(set(BLOB_DISTANCES) | {18}))   # 18 = MAX_DISTANCE (decision after stage 3)
+MAX_DISTANCE = 18              # decision after stage 3: reduce merging slightly
+MERGE_ALLOWANCE = 0.05         # merge rate at most 5 points above distance 16 (same point, TUNE)
+ALLOWED_DISTANCES = tuple(d for d in GRID_B_DISTANCES if d <= MAX_DISTANCE)
 CHECK = Point(0, 0, 0.0)
 CLOSING_ONLY = Point(0, MIN_AREA[0], 0.0)      # no blob merging: merges come from the mask (closing)
 CLOSE_CHECK = 11
-POINTS = [CHECK, CLOSING_ONLY] + [Point(d, a, f) for d in GRID_B_DISTANCES for a in MIN_AREA for f in FILL]
+# distance 18 was added after the decision; it is scored only at the selected min_area
+POINTS = [CHECK, CLOSING_ONLY] + [Point(d, a, f) for d in GRID_B_DISTANCES for a in MIN_AREA for f in FILL
+                                  if d in BLOB_DISTANCES or a == SELECTED_MIN_AREA]
 DETECTION_KEYS = ('required_detected', 'required_total', 'desired_weighted', 'coverage')
 
 
@@ -83,10 +97,50 @@ def combo_key(member, open_size, close_size):
     return '{}_open{}_close{}'.format(member, open_size, close_size)
 
 
+def merge_allowed(distance, summary, at_16):
+    """Distance <= MAX_DISTANCE and merge rate <= the same point's rate at 16 + MERGE_ALLOWANCE
+    (an undefined rate, no blob holding an object, is allowed)."""
+    if distance > MAX_DISTANCE:
+        return False
+    rate, base = summary['merge_rate'], at_16['merge_rate']
+    if rate != rate or base != base:
+        return True
+    return rate <= base + MERGE_ALLOWANCE + 1e-12
+
+
+# Stage-3 choices of commit 4240e6c for the day preset.  Decision after stage 3:
+# "Day: keep the stage-3 choice if it already satisfies the same rule".
+KEPT_CHOICES = {
+    ('subsense', 'day'): [('search_open5_close11', Point(16, 80, 0.3), 'rule'),
+                          ('search_open5_close13', Point(16, 80, 0.3), 'rule'),
+                          ('defaults_open7_close0', Point(16, 80, 0.0), 'origin'),
+                          ('logical_open7_close0', Point(16, 80, 0.3), 'origin')],
+    ('gsoc', 'day'): [('search_open5_close11', Point(20, 80, 0.2), 'rule'),
+                      ('search_open5_close13', Point(20, 80, 0.2), 'rule'),
+                      ('defaults_open5_close9', Point(16, 80, 0.2), 'origin'),
+                      ('logical_open3_close13', Point(16, 20, 0.3), 'origin')],
+}
+
+
+def kept_choices(algorithm, preset, summaries):
+    """The KEPT_CHOICES [(combo, point, carried)] of algorithm x preset when every point
+    satisfies merge_allowed (TUNE) and min_area SELECTED_MIN_AREA, else None."""
+    kept = KEPT_CHOICES.get((algorithm, preset))
+    if not kept:
+        return None
+    for key, point, _ in kept:
+        if point.min_area != SELECTED_MIN_AREA or point.distance > MAX_DISTANCE:
+            return None
+        if not merge_allowed(point.distance, summaries[(key, point, 'tune')],
+                             summaries[(key, point._replace(distance=GRID_A_DISTANCE), 'tune')]):
+            return None
+    return kept
+
+
 def neighbours(point):
-    """One-step neighbours along min_area, fill and the grid-B distances."""
+    """One-step neighbours along fill and the allowed grid-B distances (min_area is fixed)."""
     out = []
-    for axis, values in ((1, MIN_AREA), (2, FILL), (0, GRID_B_DISTANCES)):
+    for axis, values in ((2, FILL), (0, ALLOWED_DISTANCES)):
         if point[axis] not in values:
             continue
         index = values.index(point[axis])
@@ -99,11 +153,9 @@ def neighbours(point):
 def grid_edges(point):
     """Values at either end of their grid (fill 0.0 is 'off', its natural lower end)."""
     edges = []
-    if point.min_area in (MIN_AREA[0], MIN_AREA[-1]):
-        edges.append('min_area={}'.format(point.min_area))
     if point.fill == FILL[-1]:
         edges.append('fill_ratio={}'.format(point.fill))
-    if point.distance in (GRID_B_DISTANCES[0], GRID_B_DISTANCES[-1]):
+    if point.distance == ALLOWED_DISTANCES[0]:          # the upper end is the decision's limit, not an edge
         edges.append('blob_merge_distance={}'.format(point.distance))
     return edges
 
@@ -142,9 +194,9 @@ def score_clip(algorithm, params, raw, row, root, points=POINTS):
 
 
 def _score_task(task):
-    algorithm, combo, params, split, row, root, path = task
+    algorithm, combo, params, split, row, root, path, points = task
     started = time.time()
-    results = score_clip(algorithm, params, load_masks(Path(path)), row, root)
+    results = score_clip(algorithm, params, load_masks(Path(path)), row, root, points)
     return combo, split, row['clip'], {point_name(p): r for p, r in results.items()}, time.time() - started
 
 
@@ -183,6 +235,7 @@ class Stage3:
         self.beam_folder = Path(beam_folder or BEAM_RUNS / '{}_{}'.format(algorithm, preset))
         self.root, self.labels, self.results = Path(root), Path(labels), Path(results)
         self.folder.mkdir(parents=True, exist_ok=True)
+        self.small = small_by_clip([r for split in SPLITS for r in select_rows(split, preset, self.labels)], root)
         self.clips_path = self.folder / 'clips.jsonl'
         self.clips = {}
         if self.clips_path.is_file():
@@ -224,10 +277,14 @@ class Stage3:
         for key, combo in self.combos.items():
             for split in SPLITS:
                 for row in select_rows(split, self.preset, self.labels):
-                    if (key, split, row['clip']) in self.clips:
+                    cached = self.clips.get((key, split, row['clip']))
+                    points = POINTS if cached is None else [p for p in POINTS
+                                                            if point_name(p) not in cached['points']]
+                    if not points:
                         continue
                     path = mask_path(self.beam_folder, combo['member'], split, row)
-                    tasks.append((self.algorithm, key, combo['params'], split, row, str(self.root), str(path)))
+                    tasks.append((self.algorithm, key, combo['params'], split, row, str(self.root), str(path),
+                                  points))
         tasks.sort(key=lambda t: -int(t[4]['frames']))
         started = time.time()
         if workers <= 1:
@@ -241,6 +298,11 @@ class Stage3:
         return time.time() - started if tasks else 0.0
 
     def _store(self, combo, split, clip, points, seconds):
+        """Append a clip result; points missing from an older cached record are merged into it."""
+        cached = self.clips.get((combo, split, clip))
+        if cached is not None:
+            points = dict(cached['points'], **points)
+            seconds += cached['seconds']
         record = {'combo': combo, 'split': split, 'clip': clip, 'points': points, 'seconds': seconds}
         self.clips[(combo, split, clip)] = record
         with self.clips_path.open('a', encoding='utf-8') as stream:
@@ -253,7 +315,8 @@ class Stage3:
             for split in SPLITS:
                 records = [self.clips[(key, split, r['clip'])] for r in select_rows(split, self.preset, self.labels)]
                 for point in POINTS:
-                    out[(key, point, split)] = aggregate([r['points'][point_name(point)] for r in records])
+                    out[(key, point, split)] = aggregate([restamp(r['points'][point_name(point)], self.small[r['clip']])
+                                                          for r in records])
         return out
 
     def _cost(self, key, points, cache):
@@ -276,8 +339,8 @@ class Stage3:
         started = time.time()
         summaries = self.summaries()
         budget = budget_for(self.algorithm)
-        cost = {}
-        grid_a = [Point(GRID_A_DISTANCE, a, f) for a in MIN_AREA for f in FILL]
+        cost = self._previous_cost()
+        grid_a = [Point(GRID_A_DISTANCE, SELECTED_MIN_AREA, f) for f in FILL]
         for key in selectable:
             self._cost(key, grid_a, cost)
         candidates = {}
@@ -298,9 +361,18 @@ class Stage3:
                 origin[candidate(key, point).name] = (key, point)
         best_a = rank([candidates[(k, p)] for k in selectable for p in grid_a], TOP_K, budget)
         grid_b = []
+        rejected = []
         for best in best_a:
             key, point = origin[best.name]
-            extra = [point._replace(distance=d) for d in GRID_B_DISTANCES if d != GRID_A_DISTANCE]
+            extra = []
+            for d in GRID_B_DISTANCES:
+                if d == GRID_A_DISTANCE:
+                    continue
+                moved = point._replace(distance=d)
+                if merge_allowed(d, summaries[(key, moved, 'tune')], summaries[(key, point, 'tune')]):
+                    extra.append(moved)
+                else:
+                    rejected.append(key + ' ' + point_name(moved))
             self._cost(key, extra, cost)
             for p in extra:
                 origin[candidate(key, p).name] = (key, p)
@@ -316,9 +388,17 @@ class Stage3:
                 member_best[member] = own[0]
         validation = {c.name: summaries[origin[c.name] + ('validation',)] for c in pool}
         carried = carry(chosen, member_best, validation, member_of) if chosen else []
-        return self.write(summaries, cost, origin, best_a, grid_b, carried, budget, replay_seconds, cost_seconds)
+        kept = kept_choices(self.algorithm, self.preset, summaries)
+        if kept:
+            for key, point, _ in kept:
+                self._cost(key, [point], cost)
+                origin[candidate(key, point).name] = (key, point)
+            carried = [(candidate(key, point), why) for key, point, why in kept]
+        return self.write(summaries, cost, origin, best_a, grid_b, carried, budget, replay_seconds, cost_seconds,
+                          rejected)
 
-    def write(self, summaries, cost, origin, best_a, grid_b, carried, budget, replay_seconds, cost_seconds):
+    def write(self, summaries, cost, origin, best_a, grid_b, carried, budget, replay_seconds, cost_seconds,
+              rejected=()):
         def entry(candidate, why):
             key, point = origin[candidate.name]
             combo = self.combos[key]
@@ -332,6 +412,8 @@ class Stage3:
                 'before': combo['stage2'], 'p95_ms': candidate.p95, 'stage2_p95_ms': combo['p95_ms'],
                 'blob_ms': cost[(key, point)], 'worst_neighbour': self._worst(key, point, summaries),
                 'grid_edges': grid_edges(point), 'carried': why,
+                'group_misses': {s: self._group_misses(key, point, s) for s in SPLITS},
+                'birds': {s: self._birds(key, point, s) for s in SPLITS},
                 'remaining_ms': None if candidate.p95 is None else round(budget.hard_ms - candidate.p95, 2),
                 'remaining_to_target_ms': None if candidate.p95 is None else round(budget.preferred_ms - candidate.p95, 2),
             }
@@ -353,10 +435,13 @@ class Stage3:
             'stage': STAGE3.name, 'algorithm': self.algorithm, 'preset': self.preset,
             'dataset_version': _dataset_version(self.labels), 'commit': _commit(),
             'date': datetime.datetime.now().isoformat(timespec='seconds'),
-            'grid_a': {'min_area_px': list(MIN_AREA), 'fill_ratio': list(FILL), 'blob_merge_distance': GRID_A_DISTANCE},
+            'grid_a': {'min_area_px': [SELECTED_MIN_AREA], 'fill_ratio': list(FILL), 'blob_merge_distance': GRID_A_DISTANCE},
             'grid_b_distances': list(GRID_B_DISTANCES),
             'grid_a_best': [origin[c.name][0] + ' ' + point_name(origin[c.name][1]) for c in best_a],
             'grid_b': [k + ' ' + point_name(p) for k, p in grid_b],
+            'grid_b_rejected': list(rejected),
+            'merge_rule': 'blob_merge_distance <= {}, merge rate <= rate at distance 16 + {} (TUNE)'.format(
+                MAX_DISTANCE, MERGE_ALLOWANCE),
             'budget_ms': {'preferred': budget.preferred_ms, 'hard': budget.hard_ms},
             'carry_rule': 'best {} by the stage rule, plus the best point of every other beam member '
                           'within the required tolerance on TUNE or VALIDATION'.format(TOP_K),
@@ -371,6 +456,55 @@ class Stage3:
         }
         self.result_file.parent.mkdir(parents=True, exist_ok=True)
         self.result_file.write_text(json.dumps(out, indent=1, default=float), encoding='utf-8')
+        return out
+
+    def _previous_cost(self):
+        """{(combo, point): blob cost} measured by an earlier run (the cost does not depend on the metric)."""
+        if not self.result_file.is_file():
+            return {}
+        previous = json.loads(self.result_file.read_text(encoding='utf-8'))
+        return {(g['combo'], Point(g['blob_merge_distance'], g.get('min_area_px', g.get('min_area')),
+                                   g['fill_ratio'])): g['blob_ms']
+                for g in previous.get('grid', []) if g.get('blob_ms') and g['combo'] in self.combos}
+
+    def _clip_results(self, key, point, split):
+        rows = select_rows(split, self.preset, self.labels)
+        return [(row, restamp(self.clips[(key, split, row['clip'])]['points'][point_name(point)],
+                              self.small[row['clip']])) for row in rows]
+
+    def _group_misses(self, key, point, split):
+        strict = grouped = 0
+        for row, result in self._clip_results(key, point, split):
+            events = [{'id': i['id'], 'tier': i['tier'], 'first': i['window_start'], 'detected': i['detected']}
+                      for i in result['instances'] if i['tier'] == 'required']
+            if not events:
+                continue
+            reader = MaskReader(self.root / row['masks'])
+            try:
+                labels = {m['id']: label for label, m in reader.instances.items()}
+
+                def boxes_at(oid, frame):
+                    ys, xs = np.nonzero(reader.frame(frame) == labels[oid])
+                    return None if ys.size == 0 else (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+                found = groups(events, boxes_at, row['fps'], point.distance)
+            finally:
+                reader.close()
+            s, g = group_misses(events, found)
+            strict += s
+            grouped += g
+        return {'strict': strict, 'group': grouped}
+
+    def _birds(self, key, point, split):
+        """Approaching birds: detection and time to alert from the first scored frame (ms)."""
+        out = []
+        for row, result in self._clip_results(key, point, split):
+            fps = float(row['fps'])
+            for i in result['instances']:
+                if i.get('kind') != 'bird_approaching':
+                    continue
+                tta = lambda frame: None if frame is None else round((frame - i['window_start'] + 1) * 1000.0 / fps)  # noqa: E731
+                out.append({'clip': row['clip'], 'id': i['id'], 'detected': i['detected'],
+                            'tta_ms': tta(i.get('detected_frame')), 'run_tta_ms': tta(i.get('run_frame'))})
         return out
 
     @staticmethod
