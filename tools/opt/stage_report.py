@@ -1,6 +1,6 @@
 """Plain-text tables of the stage results (tools/opt/results/*.json).
 
-  python -m tools.opt.stage_report [--stage 1|beam|2]
+  python -m tools.opt.stage_report [--stage 1|beam|2|3]
 """
 
 import mkl_compat  # noqa: F401  (must precede numpy import)
@@ -179,17 +179,84 @@ def stage2_report(results):
                      + [''] + times)
 
 
+def _pct(value):
+    return 'n/a' if value is None or value != value else '{:.1f}%'.format(100.0 * value)
+
+
+def _rates(summary):
+    return 'merge {} ({}/{})  split {} ({}/{})'.format(
+        _pct(summary['merge_rate']), summary['merged_blobs'], summary['object_blobs'],
+        _pct(summary['split_rate']), summary['split_objects'], summary['covered_objects'])
+
+
+SOURCE_PX_1080P = 36       # 1920x1080 processed at 320x180: one processing pixel = 36 source pixels
+
+
+def stage3_report(results):
+    lines = ['min_area in processing pixels (320 px clips); x{} = source pixels of a 1920x1080 camera'.format(
+        SOURCE_PX_1080P), ROW_HEAD.format('dist area (1080p src) fill  p95 ms  blob p95 ms  VALIDATION merge / split')]
+    neighbours, carried, checks, grids, times = [], [], [], [], []
+    for r in results:
+        budget = r['budget_ms']
+        for index, c in enumerate(r['candidates'], 1):
+            name = '#{} {}'.format(index, c['member'])
+            lines.append(ROW.format(r['algorithm'], r['preset'], name, 'before', *metric_cells(c['before']['validation'])[:6],
+                                    'open {} close {} (stage 2, mask level)'.format(c['morph_open_size'],
+                                                                                   c['morph_close_size'])))
+            lines.append(ROW.format(r['algorithm'], r['preset'], name, 'after', *metric_cells(c['validation'])[:6],
+                                    '{:<4} {:<4} ({:>5}) {:<4}  {:>6}  {:>11}  {}'.format(
+                                        c['blob_merge_distance'], c['min_area'], SOURCE_PX_1080P * c['min_area'],
+                                        c['fill_ratio'], _num(c['p95_ms']),
+                                        _num(c['blob_ms']['p95'], 3), _rates(c['validation']))))
+            worst = c['worst_neighbour']
+            neighbours.append('{:<9} {:<6} #{} {:<26} d{} a{} f{} -> worst of {}: d{} a{} f{}  {}'.format(
+                r['algorithm'], r['preset'], index, c['combo'], c['blob_merge_distance'], c['min_area'],
+                c['fill_ratio'], worst['neighbours'], worst['blob_merge_distance'], worst['min_area'],
+                worst['fill_ratio'], ' '.join(metric_cells(worst['tune'])[:5])))
+            target = ''
+            if budget['preferred'] < budget['hard']:
+                target = '  (to the {:.0f} ms target: {} ms)'.format(budget['preferred'],
+                                                                    _num(c['remaining_to_target_ms']))
+            edges = '  GRID EDGE: ' + ', '.join(c['grid_edges']) if c['grid_edges'] else ''
+            carried.append('{:<9} {:<6} {:<26} d{:<2} a{:<2} f{:<3} via {:<6} p95 {:>5} ms  limit {:.0f}  '
+                           'remaining {:>5} ms{}{}'.format(
+                               r['algorithm'], r['preset'], c['combo'], c['blob_merge_distance'], c['min_area'],
+                               c['fill_ratio'], c['carried'], _num(c['p95_ms']), budget['hard'],
+                               _num(c['remaining_ms']), target, edges))
+        for item in r['merge_check']:
+            for point, by_split in item['points'].items():
+                checks.append('{:<9} {:<6} {:<26} {:<4} {:<12} TUNE {}  |  VALIDATION {}  (frames with >= 2 objects: '
+                              '{} / {}){}'.format(
+                    r['algorithm'], r['preset'], item['combo'], 'ref' if item['reference'] else '', point,
+                    _rates(by_split['tune']), _rates(by_split['validation']),
+                    by_split['tune']['multi_object_frames'], by_split['validation']['multi_object_frames'],
+                    '' if all(item['check_matches_stage2'].values()) else '  CHECK != STAGE 2'))
+        grids.append('{:<9} {:<6} grid A best: {}; grid B: {}'.format(r['algorithm'], r['preset'],
+                                                                      ', '.join(r['grid_a_best']),
+                                                                      ', '.join(r['grid_b'])))
+        seconds = r['seconds']
+        times.append('{:<9} {:<6} replay wall {:>6} s  (cpu {:>7} s)  blob cost + selection {:>5} s'.format(
+            r['algorithm'], r['preset'], _num(seconds['replay'], 0), _num(seconds['replay_total_cpu'], 0),
+            _num(seconds['cost'], 0)))
+    return '\n'.join(lines + ['', 'worst one-step neighbour (TUNE): required desired LARGE/m cover SMALL/m']
+                     + neighbours + ['', 'carried to stage 4 (p95 = model + blur + morphology + blobs; tracker and alerts not yet measured)'] + carried
+                     + ['', 'merge / split per stage-2 combination (ref = same member and opening, closing 0; '
+                            'd0 = no blob merging)'] + checks + [''] + grids + [''] + times)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--results', default=str(RESULTS))
-    parser.add_argument('--stage', default='1', choices=('1', 'beam', '2'))
+    parser.add_argument('--stage', default='1', choices=('1', 'beam', '2', '3'))
     args = parser.parse_args(argv)
     if args.stage == '1':
         print(report(load_results(args.results)))
     elif args.stage == 'beam':
         print(beam_report(_load(args.results, 'stage1_beam_*.json')))
-    else:
+    elif args.stage == '2':
         print(stage2_report(_load(args.results, 'stage2_*.json')))
+    else:
+        print(stage3_report(_load(args.results, 'stage3_*.json')))
 
 
 if __name__ == '__main__':

@@ -336,3 +336,46 @@ python -m tools.opt.stage1_beam --algorithm gsoc --preset day --phase cost
 python -m tools.opt.stage2_morph --algorithm gsoc --preset day
 python -m tools.opt.stage_report --stage beam      # or --stage 2
 ```
+
+## Stage 3: blob merge and filters (replay only)
+
+`tools/opt/stage3_blobs.py`, per algorithm x preset, on the stage-2
+combinations carried to stage 3 (beam member + morphology), replayed from
+the recorded stage-1 masks (morphology runs for real; the mask is captured
+at blob extraction). For every carried combination with closing >= 11 the
+same member and opening with closing 0 is replayed as a reference (never
+selected) to show what the large closing adds to merges.
+
+Grid A: `min_area` {5, 10, 20, 40, 80} processing pixels x `fill_ratio`
+{0.0, 0.2, 0.3, 0.4} at `blob_merge_distance` 16, `max_area` off. Grid B:
+`blob_merge_distance` {8, 12, 16, 20} on the best 2 points of grid A. All
+distances are scored in the same pass (cheap); selection follows A then B.
+`min_area` is stored in source pixels in the app and scaled to processing
+pixels: for a 1920x1080 camera processed at 320x180 one processing pixel is
+36 source pixels (5 -> 180, 10 -> 360, 20 -> 720, 40 -> 1440, 80 -> 2880).
+
+Metric (`tools/opt/blob_metrics.py`), on the app's blobs (grouping of
+`library.Blob.extract_blobs`, filters of `library.utils.filter_blobs`; a test
+checks equality): detection and coverage as in stage 1 on the pixels of kept
+blobs; a blob holds an object when it has >= 10 % of its visible pixels
+[ПРИПУЩЕННЯ]; SPLIT = an object held by > 1 kept blob (rate over covered
+object-frames); MERGE = a kept blob holding > 1 object (rate over blob-frames
+holding an object); false blobs per minute (LARGE/SMALL as in stage 1, by
+their pixels outside don't-care); blob cost = extract_blobs + filter_blobs
+p95, isolated, 300 frames after warm-up per TUNE composite clip. Checks in
+every run: distance 0 without filters reproduces the stage-2 detections and
+coverage; distance 0 with min_area 5 gives the merges made by the mask alone.
+
+Selection: stage rule with the budget (speed = stage-2 p95 + blob p95);
+ties prefer the best worst one-step neighbour (min_area, fill, distance),
+then the lower merge rate (tie: 1 percentage point [ПРИПУЩЕННЯ]), then
+speed. Carried to stage 4: the best 2 plus the best point of every other
+beam member within the required tolerance on TUNE or VALIDATION.
+
+Before stage 4: fix the tracker cost on noisy frames and check whether
+short required events inflate misses.
+
+```
+python -m tools.opt.stage3_blobs --algorithm gsoc --preset day
+python -m tools.opt.stage_report --stage 3
+```

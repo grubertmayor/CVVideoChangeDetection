@@ -5,7 +5,7 @@ result file: its top-3 candidates are the beam passed on), the modules it
 disables, its metric and its selection rule.  Results:
 tools/opt/results/<stage>_<algorithm>_<preset>.json.
 
-Stages (1 and 2 exist so far): 1) background model + blur;
+Stages (1 to 3 exist so far): 1) background model + blur;
 2) morphology; 3) blob merge and filters; 4) tracker and motion
 confirmation; 5) short joint refinement.
 
@@ -72,6 +72,21 @@ STAGE2 = Stage(
                                 'morph_close_size': {'type': 'choice', 'values': list(MORPH_CLOSE)}},
     disabled={'corruption_filter_enabled': False, 'exposure_guard_enabled': False, 'wind_stabilization': False},
     metric='mask', description='morphology on the recorded stage-1 masks (replay, no model runs)',
+)
+
+
+BLOB_MIN_AREA = (5, 10, 20, 40, 80)          # processing pixels
+BLOB_FILL = (0.0, 0.2, 0.3, 0.4)
+BLOB_DISTANCES = (8, 12, 16, 20)
+
+STAGE3 = Stage(
+    name='stage3', previous='stage2',
+    searched=lambda algorithm: {'min_area': {'type': 'choice', 'values': list(BLOB_MIN_AREA)},
+                                'fill_ratio': {'type': 'choice', 'values': list(BLOB_FILL)},
+                                'blob_merge_distance': {'type': 'choice', 'values': list(BLOB_DISTANCES)}},
+    disabled={'corruption_filter_enabled': False, 'exposure_guard_enabled': False, 'wind_stabilization': False,
+              'max_area': 0},
+    metric='blobs', description='blob merge and filters on the stage-2 masks (replay, no model runs)',
 )
 
 

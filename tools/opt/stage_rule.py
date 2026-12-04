@@ -11,7 +11,10 @@ and fall to the next criterion:
   6) faster (the measured p95).
 A candidate may carry ``worst`` (the summary of its worst one-step
 neighbour); then ties after 5) prefer the best worst neighbour under 1)-5)
-(stability, stage 2) before speed.
+(stability, stage 2) before speed.  A candidate may also carry
+``merge_rate`` (blobs covering more than one object, stage 3); after
+stability, ties prefer the lowest merge rate (tie: MERGE_TOLERANCE absolute)
+[ПРИПУЩЕННЯ], then speed.
 Speed budget per algorithm (BUDGETS): p95 <= preferred_ms is preferred; a
 slower candidate wins only if strictly better than the best preferred one in
 1) or 2); never above hard_ms.  GSOC: target 30 ms, never above 40 ms.
@@ -27,6 +30,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 TOLERANCE_SHARE = 0.01
+MERGE_TOLERANCE = 0.01        # 1 percentage point of merge rate [ПРИПУЩЕННЯ]
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,7 @@ class Candidate:
     summary: dict
     p95: Optional[float] = None
     worst: Optional[dict] = None      # worst one-step neighbour's summary (stability tie-break)
+    merge_rate: Optional[float] = None    # share of object blobs covering > 1 object (stage 3)
 
 
 def _value(summary, key, default):
@@ -92,10 +97,15 @@ def _ties(pool, summary_of, criteria=range(5)):
 
 def _chain(candidates):
     """Filter by each criterion keeping ties with the best; then the best
-    worst neighbour (when given); then fastest."""
+    worst neighbour (when given); then the lowest merge rate (when given);
+    then fastest."""
     pool = _ties(list(candidates), lambda c: c.summary)
     if len(pool) > 1 and all(c.worst is not None for c in pool):
         pool = _ties(pool, lambda c: c.worst)
+    if len(pool) > 1 and all(c.merge_rate is not None for c in pool):
+        rate = lambda c: math.inf if math.isnan(c.merge_rate) else c.merge_rate  # noqa: E731  (no object blobs)
+        lowest = min(rate(c) for c in pool)
+        pool = [c for c in pool if rate(c) <= lowest + MERGE_TOLERANCE or math.isinf(lowest)]
     pool.sort(key=lambda c: (c.p95 if c.p95 is not None else 0.0, c.name))
     return pool[0] if pool else None
 

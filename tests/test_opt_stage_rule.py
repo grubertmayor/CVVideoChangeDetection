@@ -61,6 +61,25 @@ class RuleTests(WatchdogTestCase):
         better.worst = cand('n4', req=10).summary
         self.assertEqual(select_best([steady, better]).name, 'better')
 
+    def test_after_stability_a_lower_merge_rate_wins_before_speed(self):
+        fast = cand('fast', p95=12.0)
+        fast.merge_rate = 0.10
+        clean = cand('clean', p95=20.0)
+        clean.merge_rate = 0.02
+        self.assertEqual(select_best([fast, clean]).name, 'clean')
+        near = cand('near', p95=11.0)
+        near.merge_rate = 0.025                               # within 1 percentage point -> speed
+        self.assertEqual(select_best([clean, near]).name, 'near')
+        steady = cand('steady', p95=20.0)
+        steady.worst, steady.merge_rate = cand('n1', large=11.0).summary, 0.5
+        fragile = cand('fragile', p95=12.0)
+        fragile.worst, fragile.merge_rate = cand('n2', large=40.0).summary, 0.0
+        self.assertEqual(select_best([fragile, steady]).name, 'steady')   # stability comes first
+        unknown = cand('unknown', p95=5.0)
+        unknown.merge_rate = float('nan')                    # no blob held an object: never preferred
+        for order in ([unknown, clean], [clean, unknown]):
+            self.assertEqual(select_best(order).name, 'clean')
+
     def test_per_algorithm_speed_budgets(self):
         self.assertEqual((budget_for('gsoc').preferred_ms, budget_for('gsoc').hard_ms), (30.0, 40.0))
         self.assertEqual((budget_for('subsense').preferred_ms, budget_for('subsense').hard_ms), (50.0, 50.0))
