@@ -225,6 +225,16 @@ class MotionConfirmer:
         variance = sum((delta - mean_delta) ** 2 for delta in deltas) / len(deltas)
         return areas[-1] / areas[0], (variance ** 0.5) / mean_delta
 
+    @property
+    def required_observations(self):
+        """Fewest observations in the window that metrics() accepts."""
+        return max(self.min_hits, self.stat_window_min)
+
+    def reject_insufficient(self):
+        """Record and return the 'insufficient_history' decision without computing it."""
+        self.last_metrics = self._reject()
+        return dict(self.last_metrics)
+
     @staticmethod
     def _reject(reason='insufficient_history'):
         return {
@@ -261,7 +271,7 @@ class MotionConfirmer:
             (float(index), box) for index, box in zip(indices, items)
             if box is not None
         ]
-        required = max(self.min_hits, self.stat_window_min)
+        required = self.required_observations
         if len(observations) < required:
             self.last_metrics = self._reject()
             return dict(self.last_metrics)

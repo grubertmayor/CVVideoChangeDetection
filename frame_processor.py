@@ -527,17 +527,26 @@ class StickyIdentityTracker:
             decision['id'] for decision in self._frame_decisions
             if decision['confirmed']
         })
+        # Only this frame's details are read (BaseProcessor._update_tracking);
+        # older ones are dropped so a long stream does not grow the list.
+        self.alert_details = [
+            detail for detail in self.alert_details
+            if detail['frame'] == frame_index
+        ]
         for detail in self.alert_details:
-            if detail['frame'] == frame_index:
-                detail['active_ids'] = list(self.active_ids)
+            detail['active_ids'] = list(self.active_ids)
 
-        for identity_id, identity in list(self.identities.items()):
-            if frame_index - identity['last_frame'] <= self.max_age:
-                continue
-            self.identities.pop(identity_id, None)
-            for raw_id, mapped_id in list(self._raw_to_id.items()):
-                if mapped_id == identity_id:
-                    self._raw_to_id.pop(raw_id, None)
+        retired = {
+            identity_id for identity_id, identity in self.identities.items()
+            if frame_index - identity['last_frame'] > self.max_age
+        }
+        if retired:
+            for identity_id in retired:
+                self.identities.pop(identity_id, None)
+            self._raw_to_id = {
+                raw_id: mapped_id for raw_id, mapped_id in self._raw_to_id.items()
+                if mapped_id not in retired
+            }
         self._frame_decisions = []
         return self.confirmed_tracks
 
@@ -736,7 +745,12 @@ class SimpleTracker:
         )
 
     def _match_score(self, track, box, frame_idx):
-        predicted = self._predict_box(track, frame_idx)
+        return self._score_predicted(
+            self._predict_box(track, frame_idx),
+            self._last_valid_position(track)[1], box, frame_idx,
+        )
+
+    def _score_predicted(self, predicted, last_frame, box, frame_idx):
         center_distance = self._distance(self._center(predicted), self._center(box))
         size = max(
             predicted[2] - predicted[0], predicted[3] - predicted[1],
@@ -745,7 +759,8 @@ class SimpleTracker:
         # A fast object can move more than one box width between frames. Scale
         # the centre gate by the frame-number delta so skipped frames never
         # cause an existing track to be replaced by a new identity.
-        elapsed = max(1, frame_idx - self._last_valid_position(track)[1])
+        elapsed = max(1, frame_idx - last_frame)
+        # _gated_pairs pre-checks this same gate in numpy: change both together.
         gate = max(self.center_gate * size, 8.0) * min(elapsed, 30)
         if center_distance > gate:
             return None
@@ -756,14 +771,54 @@ class SimpleTracker:
             overlap_score = min(overlap_score, self.iou_threshold / 2.0)
         return overlap_score + (1.0 - center_distance / gate)
 
+    def _gated_pairs(self, boxes, frame_idx):
+        """(track index, box index, predicted box, last frame) of the pairs that
+        may pass the centre gate (the formula of _score_predicted: change both
+        together).  A vectorized pre-check with a small margin;
+        _score_predicted then applies the exact gate, so the result equals
+        scoring every pair."""
+        if not self.tracks or not boxes:
+            return []
+        predictions = [
+            (self._predict_box(track, frame_idx), self._last_valid_position(track)[1])
+            for track in self.tracks
+        ]
+        predicted = np.array([p for p, _ in predictions], dtype=np.float64)
+        elapsed = np.minimum(np.maximum(
+            1, frame_idx - np.array([f for _, f in predictions], dtype=np.float64)
+        ), 30)
+        current = np.array(boxes, dtype=np.float64).reshape(-1, 4)
+        size = np.maximum(
+            np.maximum(predicted[:, 2] - predicted[:, 0], predicted[:, 3] - predicted[:, 1])[:, None],
+            np.maximum(current[:, 2] - current[:, 0], current[:, 3] - current[:, 1])[None, :],
+        )
+        gate = np.maximum(self.center_gate * size, 8.0) * elapsed[:, None]
+        dx = ((predicted[:, 0] + predicted[:, 2]) / 2.0)[:, None] - ((current[:, 0] + current[:, 2]) / 2.0)[None, :]
+        dy = ((predicted[:, 1] + predicted[:, 3]) / 2.0)[:, None] - ((current[:, 1] + current[:, 3]) / 2.0)[None, :]
+        near = np.sqrt(dx * dx + dy * dy) <= gate * (1.0 + 1e-9) + 1e-6
+        return [
+            (int(t), int(b), predictions[t][0], predictions[t][1])
+            for t, b in zip(*np.nonzero(near))
+        ]
+
     def _is_confirmed(self, track):
         if track['confirmed']:
             return True
+        confirmer = self.motion_confirmer
+        last_frame = track['frames'][-1]
+        first_frame = last_frame - confirmer.stat_window_max + 1
+        # Fewer observations than the confirmer requires: its answer is a
+        # rejection ('insufficient_history'), so skip building the history.
+        observed_count = sum(
+            1 for frame_idx, box in zip(track['frames'], track['positions'])
+            if box is not None and frame_idx >= first_frame
+        )
+        if observed_count < confirmer.required_observations:
+            confirmer.reject_insufficient()
+            return False
         # Rebuild a frame-aligned history: missing detections stay as None so
         # the shared MotionConfirmer can see pauses and gaps correctly.
         observed = dict(zip(track['frames'], track['positions']))
-        last_frame = track['frames'][-1]
-        first_frame = last_frame - self.motion_confirmer.stat_window_max + 1
         frames = list(range(first_frame, last_frame + 1))
         boxes = [observed.get(frame_idx) for frame_idx in frames]
         return self.motion_confirmer.is_confirmed(boxes, frames)
@@ -777,11 +832,10 @@ class SimpleTracker:
             self._frame_idx = frame_idx
 
         candidates = []
-        for track_index, track in enumerate(self.tracks):
-            for box_index, box in enumerate(boxes):
-                score = self._match_score(track, box, frame_idx)
-                if score is not None:
-                    candidates.append((score, track_index, box_index))
+        for track_index, box_index, predicted, last_frame in self._gated_pairs(boxes, frame_idx):
+            score = self._score_predicted(predicted, last_frame, boxes[box_index], frame_idx)
+            if score is not None:
+                candidates.append((score, track_index, box_index))
 
         candidates.sort(reverse=True)
         matched_tracks = set()
