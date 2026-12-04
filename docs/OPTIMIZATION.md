@@ -257,11 +257,26 @@ python -m tools.opt.stage_report                                  # tables
   < 30 px <= LARGE, per minute; false-pixel ratio outside grown objects.
 - Rule (`tools/opt/stage_rule.py`): required, weighted desired (approaching
   bird 2, passing 1), LARGE, coverage, SMALL, speed; ties within 1 object
-  or 1 % (rates: 1 component over the minutes or 1 %); model + blur p95
-  <= 25 ms preferred, slower only when strictly better in detection, never
-  > 40 ms.
+  or 1 % (rates: 1 component over the minutes or 1 %); then speed under
+  the algorithm's budget (below).
+
+### Speed budgets (all stages and the final choice)
+
+p95 per frame at 15 FPS, `stage_rule.BUDGETS`:
+- SuBSENSE: the WHOLE pipeline (model + morphology + blobs + tracker +
+  alerts) <= 50 ms, hard limit; no separate target;
+- GSOC: target 30 ms (a slower candidate wins only when strictly better in
+  required or desired detection), never above 40 ms.
+Earlier stages measure part of the pipeline (stage 1: model + blur; stage 2:
++ morphology); the limit applies to that part as a necessary condition and
+the report gives the remaining budget. The stage-1 searches ran with the
+earlier 25 / 40 ms rule; re-ranked with these budgets from the same trials,
+GSOC and SuBSENSE night keep their #1, SuBSENSE day would take a 44.1 ms
+candidate (desired 8/10, LARGE 4206/min) as #1 (not adopted; beam fixed by
+decision).
 - Search (`tools/opt/stage_search.py`): defaults + 60 seeded random
-  samples of the Phase 0 outer space (model keys + blur; fixed: 320 px,
+  samples of the Phase 0 outer space (model keys + blur, no blur for
+  SuBSENSE since the decision after stage 2; fixed: 320 px,
   gsoc_samples, subsense_bg_samples, gsoc_motion_compensation, warm-up),
   cost probe of the best 8 by quality (isolated, default threading, 300
   frames per real-background clip), one-step refinement around the top 3
@@ -274,10 +289,12 @@ python -m tools.opt.stage_report                                  # tables
 
 `tools/opt/stage1_beam.py`, per algorithm x preset (MOG2 excluded):
 - members: current defaults, the best search candidate (stage-1 #1), the
-  logical candidate (`LOGICAL`); a member is dropped only when its TUNE
-  required detections trail the best member beyond the tolerance; members
-  with equal effective parameters merge (the SuBSENSE processor applies no
-  blur, so `preprocessing_blur_size` never changes SuBSENSE masks);
+  logical candidate (`LOGICAL`); a member is dropped only when its
+  required detections trail the best member beyond the tolerance on BOTH
+  TUNE and VALIDATION; members with equal effective parameters merge (the
+  SuBSENSE processor applies no blur, so `preprocessing_blur_size` never
+  changes SuBSENSE masks; it is no longer in the SuBSENSE space and the UI
+  greys it out for SuBSENSE);
 - `--phase record`: one model run per member, split and clip; the raw model
   masks (Phase 0 `replay.recording` + `search.save_masks`) go to
   `datasets/stage_runs/beam1/<alg>_<preset>/<member>/<split>/`, the stage-1
@@ -289,16 +306,29 @@ python -m tools.opt.stage_report                                  # tables
 
 ## Stage 2: morphology (replay only)
 
-`tools/opt/stage2_morph.py`: grid `morph_open_size` {0,1,3,5} x
-`morph_close_size` {0,3,5,7,9} (shared keys; every processor reads them) for
+`tools/opt/stage2_morph.py`: grid `morph_open_size` {0,1,3,5,7} x
+`morph_close_size` {0,3,5,7,9,11,13} (extended from {0,1,3,5} x {0,3,5,7,9}
+after the first run chose grid-edge values; only the new points were
+replayed; shared keys, every processor reads them) for
 each kept beam member, TUNE and VALIDATION, from the recorded masks: one
 replay processor per grid point in lockstep on stand-in frames, label maps
 prepared once per frame. Open 1 is a 1x1 kernel (= open 0), evaluated once.
 Metric: the stage-1 mask metric after morphology; morphology cost: the
 processor's `morph` timing, isolated, per member. Stage 2 refuses to select
-when a member's model p95 is missing (run the beam cost phase first). Selection: stage rule (speed = model
-p95 + morphology p95); ties prefer the best worst one-step grid neighbour,
-then speed; the best 2 go to stage 3.
+when a member's model p95 is missing (run the beam cost phase first).
+Selection: stage rule with the speed budget (speed = model + blur p95 +
+morphology p95); ties prefer the best worst one-step grid neighbour, then
+speed. Carried to stage 3: the best 2, plus the best grid point of every
+other beam member whose required detections are within the tolerance on
+TUNE or VALIDATION. The report flags chosen values at the largest grid value.
+
+SuBSENSE filters its own mask before the app's morphology (bgslibrary
+`BackgroundSubtractorSuBSENSE.cpp`): MORPH_CLOSE 3x3, hole flood fill, then a
+median filter, 9x9 up to 320x240 processing pixels (11x11 at 640x360, 13x13
+at 640x480). The morphology tooltips say so.
+
+Stage 3 must check that the larger closing does not merge neighbouring
+objects (one blob per object).
 
 ```
 python -m tools.opt.stage1_beam --algorithm gsoc --preset day --phase record
