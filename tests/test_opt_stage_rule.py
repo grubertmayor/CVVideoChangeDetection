@@ -48,6 +48,19 @@ class RuleTests(WatchdogTestCase):
         self.assertIsNone(select_best([cand('a', p95=45.0)]))
         self.assertEqual(select_best([cand('a', req=60, p95=None), cand('b', req=50)]).name, 'a')
 
+    def test_ties_prefer_the_best_worst_neighbour_then_speed(self):
+        steady = cand('steady', p95=22.0)
+        steady.worst = cand('n1', large=11.0).summary
+        fast_fragile = cand('fragile', p95=12.0)
+        fast_fragile.worst = cand('n2', large=40.0).summary
+        self.assertEqual(select_best([fast_fragile, steady]).name, 'steady')
+        same = cand('same_fast', p95=12.0)
+        same.worst = cand('n3', large=11.05).summary          # tie with steady's neighbour -> speed
+        self.assertEqual(select_best([steady, same]).name, 'same_fast')
+        better = cand('better', req=60, p95=22.0)             # stability never outranks the criteria
+        better.worst = cand('n4', req=10).summary
+        self.assertEqual(select_best([steady, better]).name, 'better')
+
     def test_rank_returns_the_top_k_in_order(self):
         names = [c.name for c in rank([cand('a', req=40), cand('b', req=60), cand('c', req=50),
                                        cand('d', p95=50.0)], 3)]

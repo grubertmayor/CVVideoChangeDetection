@@ -5,7 +5,7 @@ result file: its top-3 candidates are the beam passed on), the modules it
 disables, its metric and its selection rule.  Results:
 tools/opt/results/<stage>_<algorithm>_<preset>.json.
 
-Stages (only stage 1 exists so far): 1) background model + blur;
+Stages (1 and 2 exist so far): 1) background model + blur;
 2) morphology; 3) blob merge and filters; 4) tracker and motion
 confirmation; 5) short joint refinement.
 
@@ -56,6 +56,25 @@ STAGE1 = Stage(
 )
 
 
+MORPH_OPEN = (0, 1, 3, 5)
+MORPH_CLOSE = (0, 3, 5, 7, 9)
+
+
+def morph_params(open_size, close_size):
+    """Shared morphology keys (read by every processor) and the legacy SuBSENSE copies."""
+    return {'morph_open_size': open_size, 'morph_close_size': close_size,
+            'subsense_morph_open_size': open_size, 'subsense_morph_close_size': close_size}
+
+
+STAGE2 = Stage(
+    name='stage2', previous='stage1',
+    searched=lambda algorithm: {'morph_open_size': {'type': 'choice', 'values': list(MORPH_OPEN)},
+                                'morph_close_size': {'type': 'choice', 'values': list(MORPH_CLOSE)}},
+    disabled={'corruption_filter_enabled': False, 'exposure_guard_enabled': False, 'wind_stabilization': False},
+    metric='mask', description='morphology on the recorded stage-1 masks (replay, no model runs)',
+)
+
+
 def result_path(stage_name, algorithm, preset, folder=RESULTS):
     return Path(folder) / '{}_{}_{}.json'.format(stage_name, algorithm, preset)
 
@@ -82,11 +101,11 @@ def stage_settings(stage, algorithm, params, fixed=None):
     return settings
 
 
-def mask_frames(frames, algorithm, settings):
-    """Yield (frame number, raw foreground mask or None during warm-up,
-    model + blur ms) through the app processor with blob extraction captured."""
-    processor = create_processor(algorithm, 'simple', settings)
-    processor.set_roi_zones([])          # stage 1: no ROI
+def capture_masks(processor, frames):
+    """Yield (frame number, mask at blob extraction or None during warm-up,
+    the frame's stage timings) through ``processor`` with blob extraction
+    captured (blobs, filters and the tracker see nothing)."""
+    processor.set_roi_zones([])          # stage 1 and 2: no ROI
     captured = []
 
     def capture(mask, timer):
@@ -98,6 +117,12 @@ def mask_frames(frames, algorithm, settings):
     for number, frame in enumerate(frames, start=1):
         captured.clear()
         result = processor.process_frame(frame, use_artifact_filter=False, frame_idx=number)
-        timings = result.get('timings') or {}
-        model_ms = float(timings.get('blur', 0.0)) + float(timings.get('apply', 0.0))
-        yield number, (captured[0] if captured else None), model_ms
+        yield number, (captured[0] if captured else None), (result.get('timings') or {})
+
+
+def mask_frames(frames, algorithm, settings):
+    """Yield (frame number, raw foreground mask or None during warm-up,
+    model + blur ms) through the app processor with blob extraction captured."""
+    processor = create_processor(algorithm, 'simple', settings)
+    for number, mask, timings in capture_masks(processor, frames):
+        yield number, mask, float(timings.get('blur', 0.0)) + float(timings.get('apply', 0.0))

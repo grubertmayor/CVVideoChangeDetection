@@ -67,8 +67,27 @@ class _Instance:
             self.detected = True
 
 
+class FrameLabels:
+    """One label map prepared once (shared by every mask scored against it)."""
+
+    def __init__(self, labels):
+        self.shape = labels.shape
+        present = np.unique(labels)
+        self.pixels = {int(label): np.flatnonzero(labels == label) for label in present
+                       if 0 < label < DONTCARE}
+        self.dontcare = labels == DONTCARE
+        objects = (labels > 0) & ~self.dontcare
+        self.near = cv2.dilate(objects.astype(np.uint8), _MARGIN_KERNEL).astype(bool) if objects.any() else objects
+        self.background = ~self.near & ~self.dontcare
+        self.background_px = int(self.background.sum())
+
+
+def prepare(labels):
+    return FrameLabels(labels)
+
+
 class ClipScorer:
-    """Feed (frame number, bool foreground, label map) frame by frame."""
+    """Feed (frame number, bool foreground, label map or prepared labels) frame by frame."""
 
     def __init__(self, instances, fps, first_frame, last_frame=None):
         self.fps = float(fps)
@@ -83,32 +102,29 @@ class ClipScorer:
         self.false_px = 0
         self.background_px = 0
 
-    def add(self, frame_number, foreground, labels):
+    def add(self, frame_number, foreground, labels=None, prepared=None):
+        if prepared is None:
+            prepared = FrameLabels(labels)
         scored = frame_number >= self.first_frame and (self.last_frame is None or frame_number <= self.last_frame)
-        if self.instances:
-            present = np.unique(labels)
-            for label, instance in self.instances.items():
-                if label in present:
-                    pixels = labels == label
-                    visible = int(pixels.sum())
-                    covered = foreground[pixels].sum() >= COVER_SHARE * visible
-                else:
-                    visible, covered = 0, False
-                instance.observe(frame_number, visible, covered, scored)
+        flat = foreground.reshape(-1)
+        for label, instance in self.instances.items():
+            pixels = prepared.pixels.get(label)
+            if pixels is not None:
+                visible = int(pixels.size)
+                covered = int(flat[pixels].sum()) >= COVER_SHARE * visible
+            else:
+                visible, covered = 0, False
+            instance.observe(frame_number, visible, covered, scored)
         if not scored:
             return
         self.frames += 1
-        dontcare = labels == DONTCARE
-        objects = (labels > 0) & ~dontcare
-        near = cv2.dilate(objects.astype(np.uint8), _MARGIN_KERNEL).astype(bool) if objects.any() else objects
-        fg = foreground & ~dontcare
-        background = ~near & ~dontcare
-        self.background_px += int(background.sum())
-        self.false_px += int((fg & background).sum())
+        fg = foreground & ~prepared.dontcare
+        self.background_px += prepared.background_px
+        self.false_px += int((fg & prepared.background).sum())
         if not fg.any():
             return
         count, components, stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
-        touching = set(np.unique(components[near & fg]).tolist())
+        touching = set(np.unique(components[prepared.near & fg]).tolist())
         for index in range(1, count):
             if index in touching:
                 continue

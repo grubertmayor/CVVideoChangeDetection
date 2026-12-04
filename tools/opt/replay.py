@@ -116,16 +116,39 @@ def recording(algorithm, sink):
         yield
 
 
+def _check_consumed(stream):
+    if stream.overrun:
+        raise ReplayError('more model calls than recorded masks')
+    if stream.index != len(stream.masks):
+        raise ReplayError('{} recorded masks left unused'.format(len(stream.masks) - stream.index))
+
+
 @contextlib.contextmanager
 def replaying(algorithm, masks):
     owner, name = _FACTORIES[algorithm]
     stream = _Stream(masks)
     with mock.patch.object(owner, name, lambda *a, **k: _ReplayModel(stream)):
         yield stream
-    if stream.overrun:
-        raise ReplayError('more model calls than recorded masks')
-    if stream.index != len(masks):
-        raise ReplayError('{} recorded masks left unused'.format(len(masks) - stream.index))
+    _check_consumed(stream)
+
+
+def replay_processor(algorithm, settings, masks, tracker='simple'):
+    """(processor, check): a processor whose model replays ``masks``, for
+    running several processors in lockstep.  Call check() after the last
+    frame: it raises ReplayError unless every mask was used exactly once by
+    the model created here (a processor that recreated its model would run a
+    real one)."""
+    owner, name = _FACTORIES[algorithm]
+    stream = _Stream(masks)
+    with mock.patch.object(owner, name, lambda *a, **k: _ReplayModel(stream)):
+        processor = create_processor(algorithm, tracker, settings)
+    model = processor._model
+
+    def check():
+        if processor._model is not model or not isinstance(model, _ReplayModel):
+            raise ReplayError('the processor recreated its model during replay')
+        _check_consumed(stream)
+    return processor, check
 
 
 def _trace(processor, result):

@@ -6,7 +6,7 @@ from tests import WatchdogTestCase
 
 import numpy as np
 
-from tools.opt.mask_metrics import ClipScorer, aggregate
+from tools.opt.mask_metrics import ClipScorer, aggregate, prepare
 from tools.opt.object_masks import DONTCARE, OTHER
 
 SHAPE = (60, 80)
@@ -117,6 +117,24 @@ class NoiseTests(WatchdogTestCase):
         # 2 px margin; background = 4800 - 400 don't-care - 14 x 14 near the object
         # - 8 x 12 near the OTHER object
         self.assertAlmostEqual(summary['false_pixel_ratio'], 67 / (4800 - 400 - 196 - 96))
+
+    def test_prepared_labels_score_exactly_like_raw_labels(self):
+        rng = np.random.default_rng(4)
+        instances = {1: PERSON, 2: dict(PERSON, id='s2'), 3: dict(PERSON, id='b1', tier='desired',
+                                                                   kind='bird_passing', **{'class': 'bird'})}
+        plain = ClipScorer(instances, FPS, 3, 25)
+        shared = ClipScorer(instances, FPS, 3, 25)
+        for frame in range(1, 31):
+            labels = np.zeros(SHAPE, np.uint8)
+            labels[10:20, frame:frame + 12] = 1
+            labels[30:36, 40:44 + frame % 5] = 2
+            labels[40:50, 60:70] = 3 if frame % 2 else OTHER
+            labels[0:5, 0:30] = DONTCARE
+            fg = rng.random(SHAPE) < 0.3
+            fg[10:20, frame:frame + 8] = True
+            plain.add(frame, fg, labels)
+            shared.add(frame, fg, prepared=prepare(labels))
+        self.assertEqual(plain.result(), shared.result())
 
     def test_frames_after_the_last_scored_frame_are_not_scored(self):
         scorer = ClipScorer({}, FPS, 1, last_frame=10)

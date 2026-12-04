@@ -9,6 +9,9 @@ and fall to the next criterion:
   4) max object-frame coverage (tie: 1 % absolute);
   5) min SMALL false components per minute (tie as in 3);
   6) faster (model + blur p95).
+A candidate may carry ``worst`` (the summary of its worst one-step
+neighbour); then ties after 5) prefer the best worst neighbour under 1)-5)
+(stability, stage 2) before speed.
 Speed: p95 <= PREFERRED_P95_MS is preferred; a slower candidate wins only if
 strictly better than the best preferred one in 1) or 2); never above
 HARD_P95_MS.  A candidate whose cost is not measured yet (None) counts as
@@ -30,6 +33,7 @@ class Candidate:
     name: str
     summary: dict
     p95: Optional[float] = None
+    worst: Optional[dict] = None      # worst one-step neighbour's summary (stability tie-break)
 
 
 def _value(summary, key, default):
@@ -55,16 +59,24 @@ def _criteria(summary):
     )
 
 
-def _chain(candidates, criteria=range(5)):
-    """Filter by each criterion keeping ties with the best; then fastest."""
-    pool = list(candidates)
+def _ties(pool, summary_of, criteria=range(5)):
+    """Keep the candidates tied with the best under each criterion in turn."""
     for index in criteria:
         if len(pool) <= 1:
             break
-        values = [(_criteria(c.summary)[index], c) for c in pool]
+        values = [(_criteria(summary_of(c))[index], c) for c in pool]
         best_value, higher, tolerance = max((v for v, _ in values), key=lambda v: v[0] if v[1] else -v[0])
         pool = [c for (value, _, _), c in values if abs(value - best_value) <= tolerance
                 or (math.isinf(value) and value == best_value)]
+    return pool
+
+
+def _chain(candidates):
+    """Filter by each criterion keeping ties with the best; then the best
+    worst neighbour (when given); then fastest."""
+    pool = _ties(list(candidates), lambda c: c.summary)
+    if len(pool) > 1 and all(c.worst is not None for c in pool):
+        pool = _ties(pool, lambda c: c.worst)
     pool.sort(key=lambda c: (c.p95 if c.p95 is not None else 0.0, c.name))
     return pool[0] if pool else None
 
