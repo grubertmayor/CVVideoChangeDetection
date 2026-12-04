@@ -25,6 +25,14 @@ class SubsenseBlurSpaceTests(WatchdogTestCase):
         self.assertIn('SuBSENSE', params.PARAM_SPECS['preprocessing_blur_size'].tooltip)
 
 
+class SubsenseMorphologyTooltipTests(WatchdogTestCase):
+    def test_morphology_tooltips_mention_the_internal_subsense_median_filter(self):
+        for key in ('morph_open_size', 'morph_close_size'):
+            tooltip = params.PARAM_SPECS[key].tooltip
+            self.assertIn('SuBSENSE', tooltip, key)
+            self.assertIn('медіанний фільтр 9×9', tooltip, key)
+
+
 class SubsenseBlurControlTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):

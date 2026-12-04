@@ -116,6 +116,18 @@ class ParamSpec:
         return '\n'.join(parts)
 
 
+# bgslibrary BackgroundSubtractorSuBSENSE.cpp (initialize, apply): OR of the
+# raw mask, its flood-filled holes and its eroded MORPH_CLOSE 3x3, then
+# cv::medianBlur.  Kernel 9 (DEFAULT_MEDIAN_BLUR_KERNEL_SIZE); for frames of at
+# least 320x240 px with an ROI over half the frame, 9 + round(px / 76800),
+# odd, at most 13: 9 at 320x240, 11 at 640x360, 13 at 640x480.
+SUBSENSE_INTERNAL_FILTER_NOTE = (
+    'SuBSENSE уже обробляє свою маску всередині: закриття 3×3, заповнення дірок '
+    'і медіанний фільтр 9×9 (при обробці до 320×240 px; 11×11 при 640×360, 13×13 '
+    'при 640×480). Ця морфологія діє поверх нього.'
+)
+
+
 def _spec(
     key,
     label,
@@ -711,6 +723,7 @@ _SPECS = (
         'Більше видаляє шум, але може знищити дрібні об’єкти.',
         'Менше зберігає дрібні об’єкти, 0 повністю вимикає відкриття.',
         PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
+        note=SUBSENSE_INTERNAL_FILTER_NOTE,
     ),
     _spec(
         'morph_close_size', 'Морфологія: закриття', 'int', 7, 0, 50, 1, 'px',
@@ -720,6 +733,7 @@ _SPECS = (
         'Більше зливає сусідні об’єкти, але закриває дірки.',
         'Менше зберігає межі, 0 повністю вимикає закриття.',
         PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
+        note=SUBSENSE_INTERNAL_FILTER_NOTE,
     ),
     _spec(
         'subsense_morph_open_size', 'SuBSENSE: відкриття', 'int', 3, 0, 30, 1, 'px',
