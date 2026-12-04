@@ -1,0 +1,457 @@
+{
+ "stage": "stage1",
+ "algorithm": "gsoc",
+ "preset": "night",
+ "dataset_version": "af37f509c48d",
+ "commit": "08d060f",
+ "date": "2026-12-04T01:32:23",
+ "searched_keys": [
+  "gsoc_alpha",
+  "gsoc_beta",
+  "gsoc_blinking_suppression_decay",
+  "gsoc_blinking_suppression_multiplier",
+  "gsoc_hits_threshold",
+  "gsoc_learning_rate",
+  "gsoc_noise_removal_background",
+  "gsoc_noise_removal_foreground",
+  "gsoc_propagation_rate",
+  "gsoc_replace_rate",
+  "preprocessing_blur_size"
+ ],
+ "fixed": {
+  "processing_max_dimension": 320,
+  "gsoc_samples": 20,
+  "subsense_bg_samples": 20,
+  "gsoc_motion_compensation": 0,
+  "blob_merge_distance": 16,
+  "alert_cooldown_s": 0.1,
+  "warmup_frames": 30,
+  "corruption_filter_enabled": false,
+  "exposure_guard_enabled": false,
+  "wind_stabilization": false,
+  "morph_open_size": 0,
+  "morph_close_size": 0,
+  "subsense_morph_open_size": 0,
+  "subsense_morph_close_size": 0
+ },
+ "defaults": {
+  "params": {
+   "preprocessing_blur_size": 5,
+   "gsoc_replace_rate": 0.003,
+   "gsoc_propagation_rate": 0.01,
+   "gsoc_hits_threshold": 32,
+   "gsoc_alpha": 0.01,
+   "gsoc_beta": 0.0022,
+   "gsoc_blinking_suppression_decay": 0.1,
+   "gsoc_blinking_suppression_multiplier": 0.1,
+   "gsoc_noise_removal_background": 0.0004,
+   "gsoc_noise_removal_foreground": 0.0008,
+   "gsoc_learning_rate": -1.0
+  },
+  "tune": {
+   "required_detected": 98,
+   "required_total": 132,
+   "required_by_class": {
+    "vehicle": [
+     72,
+     104
+    ],
+    "person": [
+     26,
+     28
+    ]
+   },
+   "desired_weighted": 10,
+   "desired_weighted_max": 30,
+   "desired_by_kind": {
+    "bird_approaching": [
+     4,
+     12
+    ],
+    "bird_passing": [
+     2,
+     6
+    ]
+   },
+   "coverage": 0.5235803657362849,
+   "small_per_min": 625.381747159091,
+   "large_per_min": 507.7681107954546,
+   "false_pixel_ratio": 0.007189392006662263,
+   "minutes": 12.515555555555554
+  },
+  "validation": {
+   "required_detected": 46,
+   "required_total": 66,
+   "required_by_class": {
+    "person": [
+     12,
+     24
+    ],
+    "vehicle": [
+     34,
+     42
+    ]
+   },
+   "desired_weighted": 6,
+   "desired_weighted_max": 8,
+   "desired_by_kind": {
+    "bird_approaching": [
+     3,
+     4
+    ]
+   },
+   "coverage": 0.5847342117219446,
+   "small_per_min": 1589.6489648964898,
+   "large_per_min": 1102.2502250225023,
+   "false_pixel_ratio": 0.011124008066662645,
+   "minutes": 3.703333333333333
+  },
+  "p95_ms": 11.936764998245053
+ },
+ "candidates": [
+  {
+   "params": {
+    "preprocessing_blur_size": 7,
+    "gsoc_replace_rate": 0.0012725028654510038,
+    "gsoc_propagation_rate": 0.003311877419083816,
+    "gsoc_hits_threshold": 56,
+    "gsoc_alpha": 0.012429911210655861,
+    "gsoc_beta": 0.0010039491126796456,
+    "gsoc_blinking_suppression_decay": 0.11292250542626818,
+    "gsoc_blinking_suppression_multiplier": 0.030845386783590552,
+    "gsoc_noise_removal_background": 0.0002672294226374839,
+    "gsoc_noise_removal_foreground": 0.0003465503899458737,
+    "gsoc_learning_rate": 0.005
+   },
+   "tune": {
+    "required_detected": 123,
+    "required_total": 132,
+    "required_by_class": {
+     "vehicle": [
+      95,
+      104
+     ],
+     "person": [
+      28,
+      28
+     ]
+    },
+    "desired_weighted": 14,
+    "desired_weighted_max": 30,
+    "desired_by_kind": {
+     "bird_approaching": [
+      6,
+      12
+     ],
+     "bird_passing": [
+      2,
+      6
+     ]
+    },
+    "coverage": 0.7914661533525826,
+    "small_per_min": 4685.289417613637,
+    "large_per_min": 2702.237215909091,
+    "false_pixel_ratio": 0.0258248336515491,
+    "minutes": 12.515555555555554
+   },
+   "validation": {
+    "required_detected": 61,
+    "required_total": 66,
+    "required_by_class": {
+     "person": [
+      21,
+      24
+     ],
+     "vehicle": [
+      40,
+      42
+     ]
+    },
+    "desired_weighted": 8,
+    "desired_weighted_max": 8,
+    "desired_by_kind": {
+     "bird_approaching": [
+      4,
+      4
+     ]
+    },
+    "coverage": 0.8146297137664698,
+    "small_per_min": 15995.589558955897,
+    "large_per_min": 8130.243024302431,
+    "false_pixel_ratio": 0.04977717870236825,
+    "minutes": 3.703333333333333
+   },
+   "p95_ms": 12.456309991830492,
+   "worst_neighbour": {
+    "changed": {
+     "gsoc_beta": 0.0015059236690194685
+    },
+    "tune": {
+     "required_detected": 119,
+     "required_total": 132,
+     "required_by_class": {
+      "vehicle": [
+       91,
+       104
+      ],
+      "person": [
+       28,
+       28
+      ]
+     },
+     "desired_weighted": 10,
+     "desired_weighted_max": 30,
+     "desired_by_kind": {
+      "bird_approaching": [
+       4,
+       12
+      ],
+      "bird_passing": [
+       2,
+       6
+      ]
+     },
+     "coverage": 0.7579403272377286,
+     "small_per_min": 3703.790838068182,
+     "large_per_min": 1920.4101562500002,
+     "false_pixel_ratio": 0.020742429721307624,
+     "minutes": 12.515555555555554
+    },
+    "neighbours": 17
+   }
+  },
+  {
+   "params": {
+    "preprocessing_blur_size": 7,
+    "gsoc_replace_rate": 0.0012725028654510038,
+    "gsoc_propagation_rate": 0.003311877419083816,
+    "gsoc_hits_threshold": 64,
+    "gsoc_alpha": 0.012429911210655861,
+    "gsoc_beta": 0.0010039491126796456,
+    "gsoc_blinking_suppression_decay": 0.11292250542626818,
+    "gsoc_blinking_suppression_multiplier": 0.030845386783590552,
+    "gsoc_noise_removal_background": 0.0002672294226374839,
+    "gsoc_noise_removal_foreground": 0.0005198255849188106,
+    "gsoc_learning_rate": 0.005
+   },
+   "tune": {
+    "required_detected": 122,
+    "required_total": 132,
+    "required_by_class": {
+     "vehicle": [
+      94,
+      104
+     ],
+     "person": [
+      28,
+      28
+     ]
+    },
+    "desired_weighted": 14,
+    "desired_weighted_max": 30,
+    "desired_by_kind": {
+     "bird_approaching": [
+      6,
+      12
+     ],
+     "bird_passing": [
+      2,
+      6
+     ]
+    },
+    "coverage": 0.793070259865255,
+    "small_per_min": 4782.368607954546,
+    "large_per_min": 2723.410866477273,
+    "false_pixel_ratio": 0.026062509659907633,
+    "minutes": 12.515555555555554
+   },
+   "validation": {
+    "required_detected": 61,
+    "required_total": 66,
+    "required_by_class": {
+     "person": [
+      21,
+      24
+     ],
+     "vehicle": [
+      40,
+      42
+     ]
+    },
+    "desired_weighted": 8,
+    "desired_weighted_max": 8,
+    "desired_by_kind": {
+     "bird_approaching": [
+      4,
+      4
+     ]
+    },
+    "coverage": 0.8191731031349386,
+    "small_per_min": 15786.588658865887,
+    "large_per_min": 8186.678667866787,
+    "false_pixel_ratio": 0.05032479223416091,
+    "minutes": 3.703333333333333
+   },
+   "p95_ms": 11.123529999167657,
+   "worst_neighbour": {
+    "changed": {
+     "preprocessing_blur_size": 5
+    },
+    "tune": {
+     "required_detected": 120,
+     "required_total": 132,
+     "required_by_class": {
+      "vehicle": [
+       92,
+       104
+      ],
+      "person": [
+       28,
+       28
+      ]
+     },
+     "desired_weighted": 10,
+     "desired_weighted_max": 30,
+     "desired_by_kind": {
+      "bird_approaching": [
+       4,
+       12
+      ],
+      "bird_passing": [
+       2,
+       6
+      ]
+     },
+     "coverage": 0.7818415142765479,
+     "small_per_min": 5229.412286931819,
+     "large_per_min": 2814.737215909091,
+     "false_pixel_ratio": 0.02611962787551539,
+     "minutes": 12.515555555555554
+    },
+    "neighbours": 16
+   }
+  },
+  {
+   "params": {
+    "preprocessing_blur_size": 7,
+    "gsoc_replace_rate": 0.0012725028654510038,
+    "gsoc_propagation_rate": 0.003311877419083816,
+    "gsoc_hits_threshold": 64,
+    "gsoc_alpha": 0.012429911210655861,
+    "gsoc_beta": 0.0010039491126796456,
+    "gsoc_blinking_suppression_decay": 0.11292250542626818,
+    "gsoc_blinking_suppression_multiplier": 0.030845386783590552,
+    "gsoc_noise_removal_background": 0.0002672294226374839,
+    "gsoc_noise_removal_foreground": 0.00023103359329724915,
+    "gsoc_learning_rate": 0.005
+   },
+   "tune": {
+    "required_detected": 122,
+    "required_total": 132,
+    "required_by_class": {
+     "vehicle": [
+      94,
+      104
+     ],
+     "person": [
+      28,
+      28
+     ]
+    },
+    "desired_weighted": 14,
+    "desired_weighted_max": 30,
+    "desired_by_kind": {
+     "bird_approaching": [
+      6,
+      12
+     ],
+     "bird_passing": [
+      2,
+      6
+     ]
+    },
+    "coverage": 0.7927494385627205,
+    "small_per_min": 4783.247514204546,
+    "large_per_min": 2723.0912642045455,
+    "false_pixel_ratio": 0.025990871460675125,
+    "minutes": 12.515555555555554
+   },
+   "validation": {
+    "required_detected": 61,
+    "required_total": 66,
+    "required_by_class": {
+     "person": [
+      21,
+      24
+     ],
+     "vehicle": [
+      40,
+      42
+     ]
+    },
+    "desired_weighted": 8,
+    "desired_weighted_max": 8,
+    "desired_by_kind": {
+     "bird_approaching": [
+      4,
+      4
+     ]
+    },
+    "coverage": 0.8191731031349386,
+    "small_per_min": 15792.799279927993,
+    "large_per_min": 8186.678667866787,
+    "false_pixel_ratio": 0.05012414224012457,
+    "minutes": 3.703333333333333
+   },
+   "p95_ms": 11.32305001228815,
+   "worst_neighbour": {
+    "changed": {
+     "preprocessing_blur_size": 5
+    },
+    "tune": {
+     "required_detected": 120,
+     "required_total": 132,
+     "required_by_class": {
+      "vehicle": [
+       92,
+       104
+      ],
+      "person": [
+       28,
+       28
+      ]
+     },
+     "desired_weighted": 10,
+     "desired_weighted_max": 30,
+     "desired_by_kind": {
+      "bird_approaching": [
+       4,
+       12
+      ],
+      "bird_passing": [
+       2,
+       6
+      ]
+     },
+     "coverage": 0.7816811036252808,
+     "small_per_min": 5230.850497159091,
+     "large_per_min": 2814.5774147727275,
+     "false_pixel_ratio": 0.02603889168412935,
+     "minutes": 12.515555555555554
+    },
+    "neighbours": 15
+   }
+  }
+ ],
+ "trials": {
+  "tune": 235,
+  "validation": 4,
+  "probed": 30
+ },
+ "seconds": {
+  "search": 20269.1,
+  "per_trial_wall": 82.6,
+  "evaluation_total": 19541.1
+ },
+ "speedup": null
+}

@@ -256,6 +256,26 @@ def search(algorithm, preset, workers=4, n_random=RANDOM_TRIALS, folder=None, se
     return write_result(run, dims, final, defaults, search_seconds, results)
 
 
+def finalize(algorithm, preset, workers=4, folder=None, root=ROOT, labels=LABELS, results=RESULTS, dims=None):
+    """Result file from the TUNE trials already computed (a stopped search):
+    top 3 over all of them, no new TUNE trials; the top 3 and the defaults are
+    evaluated on VALIDATION and cost-probed as in search()."""
+    dims = dims or STAGE1.searched(algorithm)
+    run = Run(algorithm, preset, folder or RUNS / 'stage1_{}_{}'.format(algorithm, preset), root, labels)
+    tune = select_rows('tune', preset, labels)
+    validation = select_rows('validation', preset, labels)
+    defaults = defaults_for(dims)
+    reached = {key for split, key in run.trials if split == 'tune'}
+    if params_key(defaults) not in reached:
+        raise RuntimeError('{} {}: the defaults were never evaluated on TUNE'.format(algorithm, preset))
+    started = time.time()
+    final = [run.trials[('tune', c.name)]['params'] for c in run.top(tune, reached)]
+    run.evaluate('validation', final + [defaults], validation, workers, 'validation')
+    run.cost(tune, defaults)
+    seconds = sum(b['seconds'] for b in _batches(run) if b['split'] == 'tune') + time.time() - started
+    return write_result(run, dims, final, defaults, seconds, results, finalized_from_trials=True)
+
+
 # ------------------------------------------------------------------ result
 
 def _summary(run, split, params):
@@ -291,7 +311,7 @@ def _commit():
         return None
 
 
-def write_result(run, dims, final, defaults, search_seconds, folder=RESULTS):
+def write_result(run, dims, final, defaults, search_seconds, folder=RESULTS, **extra):
     tune_trials = [r for (s, _), r in run.trials.items() if s == 'tune']
     trial_seconds = _trial_seconds(run)
     result = {
@@ -314,6 +334,7 @@ def write_result(run, dims, final, defaults, search_seconds, folder=RESULTS):
                     'evaluation_total': round(sum(b['seconds'] for b in _batches(run)), 1)},
         'speedup': _speedup(run),
     }
+    result.update(extra)
     path = result_path(STAGE1.name, run.algorithm, run.preset, folder)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=1, default=float), encoding='utf-8')
@@ -369,6 +390,8 @@ def main(argv=None):
     parser.add_argument('--random', type=int, default=RANDOM_TRIALS)
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--speedup', action='store_true', help='only measure the pool speed-up')
+    parser.add_argument('--finalize', action='store_true',
+                        help='write the result from the TUNE trials already computed (no more search)')
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     configure_determinism(True)
@@ -379,7 +402,10 @@ def main(argv=None):
         (folder / 'speedup.json').write_text(json.dumps(measured), encoding='utf-8')
         print(json.dumps(measured))
         return
-    result = search(args.algorithm, args.preset, args.workers, args.random)
+    if args.finalize:
+        result = finalize(args.algorithm, args.preset, args.workers)
+    else:
+        result = search(args.algorithm, args.preset, args.workers, args.random)
     print(json.dumps({k: result[k] for k in ('algorithm', 'preset', 'trials', 'seconds')}))
 
 

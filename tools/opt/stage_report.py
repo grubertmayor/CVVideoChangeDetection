@@ -1,0 +1,181 @@
+"""Plain-text tables of the stage results (tools/opt/results/*.json).
+
+  python -m tools.opt.stage_report [--stage 1|beam|2]
+"""
+
+import mkl_compat  # noqa: F401  (must precede numpy import)
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+from tools.opt.stages import RESULTS
+
+ORDER = ('subsense', 'gsoc', 'mog2')       # report order: SuBSENSE and GSOC first
+
+
+def _num(value, digits=1):
+    if value is None or (isinstance(value, float) and (math.isnan(value) or math.isinf(value))):
+        return 'n/a'
+    return '{:.{}f}'.format(value, digits)
+
+
+def metric_cells(summary):
+    if not summary:
+        return ['n/a'] * 7
+    return [
+        '{}/{}'.format(summary['required_detected'], summary['required_total']),
+        '{}/{}'.format(summary['desired_weighted'], summary['desired_weighted_max']),
+        _num(summary['large_per_min']), _num(summary['coverage'], 3), _num(summary['small_per_min']),
+        _num(100.0 * summary['false_pixel_ratio'], 3), _num(summary['minutes']),
+    ]
+
+
+HEAD = ('{:<10} {:<6} {:<5} {:<5} {:>8} {:>7} {:>8} {:>6} {:>8} {:>8} {:>5}  {}'.format(
+    'algorithm', 'preset', 'row', 'split', 'required', 'desired', 'LARGE/m', 'cover', 'SMALL/m', 'falsepx%',
+    'min', 'p95 ms'))
+
+
+def result_rows(result):
+    lines = []
+    rows = [('dflt', result['defaults'])] + [('#{}'.format(i), c) for i, c in enumerate(result['candidates'], 1)]
+    for name, entry in rows:
+        for split in ('tune', 'validation'):
+            lines.append('{:<10} {:<6} {:<5} {:<5} {:>8} {:>7} {:>8} {:>6} {:>8} {:>8} {:>5}  {}'.format(
+                result['algorithm'], result['preset'], name, split[:5], *metric_cells(entry.get(split)),
+                _num(entry.get('p95_ms')) if split == 'tune' else ''))
+    return lines
+
+
+def params_rows(result):
+    lines = []
+    defaults = result['defaults']['params']
+    for index, candidate in enumerate(result['candidates'], 1):
+        changed = {k: v for k, v in candidate['params'].items() if v != defaults.get(k)}
+        lines.append('{} {} #{}: {}'.format(result['algorithm'], result['preset'], index,
+                                            json.dumps(changed) if changed else '(= defaults)'))
+    return lines
+
+
+def neighbour_rows(result):
+    lines = []
+    for index, candidate in enumerate(result['candidates'], 1):
+        worst = candidate.get('worst_neighbour')
+        if not worst:
+            lines.append('{} {} #{}: no neighbours'.format(result['algorithm'], result['preset'], index))
+            continue
+        lines.append('{:<10} {:<6} #{:<3} of {:>2}  {:<45} {:>8} {:>7} {:>8} {:>6} {:>8}'.format(
+            result['algorithm'], result['preset'], index, worst['neighbours'], json.dumps(worst['changed']),
+            *metric_cells(worst['tune'])[:5]))
+    return lines
+
+
+def timing_rows(result):
+    seconds = result['seconds']
+    speed = result.get('speedup') or {}
+    return ['{:<10} {:<6} trials tune {:>4} val {:>2} probed {:>3}  per trial {:>6} s  evaluation {:>7} s  '
+            'stage {:>7} s  speed-up {}'.format(
+                result['algorithm'], result['preset'], result['trials']['tune'], result['trials']['validation'],
+                result['trials']['probed'], _num(seconds.get('per_trial_wall')), _num(seconds.get('evaluation_total'), 0),
+                _num(seconds.get('search'), 0),
+                '{}x ({} trials: {} s / {} s with {})'.format(speed['speedup'], speed.get('trials', 1),
+                                                              speed['seconds_1'], speed['seconds_n'],
+                                                              speed['workers']) if speed else 'n/a')]
+
+
+def load_results(folder=RESULTS):
+    return [r for r in _load(folder, 'stage1_*_*.json') if r.get('stage') != 'stage1_beam']
+
+
+def report(results):
+    sections = [[HEAD] + [line for r in results for line in result_rows(r)],
+                [line for r in results for line in params_rows(r)],
+                ['worst one-step neighbour (TUNE): required desired LARGE/m cover SMALL/m']
+                + [line for r in results for line in neighbour_rows(r)],
+                [line for r in results for line in timing_rows(r)]]
+    return '\n\n'.join('\n'.join(section) for section in sections)
+
+
+ROW = '{:<9} {:<6} {:<11} {:<6} {:>8} {:>7} {:>8} {:>6} {:>8} {:>8}  {}'
+ROW_HEAD = ROW.format('algorithm', 'preset', 'member', 'split', 'required', 'desired', 'LARGE/m', 'cover', 'SMALL/m',
+                      'falsepx%', '{}')
+
+
+def _load(folder, pattern):
+    results = [json.loads(p.read_text(encoding='utf-8')) for p in sorted(Path(folder).glob(pattern))]
+    return sorted(results, key=lambda r: (ORDER.index(r['algorithm']), r['preset']))
+
+
+def beam_report(beams):
+    lines = [ROW_HEAD.format('p95 ms (median of 3; runs)  kept  edges')]
+    notes = []
+    for beam in beams:
+        for member in beam['members']:
+            for split in ('tune', 'validation'):
+                extra = ''
+                if split == 'tune':
+                    runs = member.get('p95_runs')
+                    extra = '{} ({})  {}  {}'.format(_num(member.get('p95_ms')),
+                                                     ', '.join(_num(r) for r in runs) if runs else 'n/a',
+                                                     'yes' if member.get('kept', True) else 'NO',
+                                                     ', '.join('{}={}'.format(k, v) for k, v in
+                                                               sorted(member['edges'].items())) or '-')
+                lines.append(ROW.format(beam['algorithm'], beam['preset'], member['name'], split[:5],
+                                        *metric_cells(member.get(split))[:6], extra))
+            if member.get('dropped'):
+                notes.append('{} {} {}: dropped, {}'.format(beam['algorithm'], beam['preset'], member['name'],
+                                                            member['dropped']))
+            if member.get('matches_stage1') is False:
+                notes.append('{} {} {}: recorded metrics differ from the stage-1 search'.format(
+                    beam['algorithm'], beam['preset'], member['name']))
+    size = ['{:<9} {:<6} masks {:>7.1f} MB  record wall {:>6} s  cost {:>6} s'.format(
+        b['algorithm'], b['preset'],
+        sum(m[k]['bytes'] for m in b['members'] for k in ('recorded_tune', 'recorded_validation')
+            if m.get(k)) / 2 ** 20,
+        _num(b['seconds'].get('record_wall'), 0), _num(b['seconds'].get('cost'), 0)) for b in beams]
+    return '\n'.join(lines + [''] + (notes or ['no member dropped']) + [''] + size)
+
+
+def stage2_report(results):
+    lines = [ROW_HEAD.format('open close  p95 ms (model+morph)  morph p95 ms')]
+    neighbours, times = [], []
+    for result in results:
+        for index, chosen in enumerate(result['candidates'], 1):
+            for label, summary, combo in (('before', chosen['before']['validation'], '0     0'),
+                                          ('after', chosen['validation'], '{:<5} {:<5}'.format(
+                                              chosen['morph_open_size'], chosen['morph_close_size']))):
+                extra = combo
+                if label == 'after':
+                    extra += '  {:>8}  {:>6}'.format(_num(chosen['p95_ms']), _num(chosen['morph_ms']['p95'], 3))
+                lines.append(ROW.format(result['algorithm'], result['preset'],
+                                        '#{} {}'.format(index, chosen['member']), label,
+                                        *metric_cells(summary)[:6], extra))
+            worst = chosen['worst_neighbour']
+            neighbours.append('{:<9} {:<6} #{} {:<8} open {} close {} -> worst of {}: open {} close {}  {}'.format(
+                result['algorithm'], result['preset'], index, chosen['member'], chosen['morph_open_size'],
+                chosen['morph_close_size'], worst['neighbours'], worst['morph_open_size'],
+                worst['morph_close_size'], ' '.join(metric_cells(worst['tune'])[:5])))
+        seconds = result['seconds']
+        times.append('{:<9} {:<6} replay wall {:>6} s  (cpu {:>7} s)  morph cost {:>5} s'.format(
+            result['algorithm'], result['preset'], _num(seconds['replay'], 0), _num(seconds['replay_total_cpu'], 0),
+            _num(seconds['cost'], 0)))
+    return '\n'.join(lines + ['', 'worst one-step grid neighbour (TUNE): required desired LARGE/m cover SMALL/m']
+                     + neighbours + [''] + times)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--results', default=str(RESULTS))
+    parser.add_argument('--stage', default='1', choices=('1', 'beam', '2'))
+    args = parser.parse_args(argv)
+    if args.stage == '1':
+        print(report(load_results(args.results)))
+    elif args.stage == 'beam':
+        print(beam_report(_load(args.results, 'stage1_beam_*.json')))
+    else:
+        print(stage2_report(_load(args.results, 'stage2_*.json')))
+
+
+if __name__ == '__main__':
+    main()
