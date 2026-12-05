@@ -57,6 +57,9 @@ class FakeCaptureWorker:
     def isRunning(self):
         return False
 
+    def take_display_frame(self):
+        return None
+
 
 class RtspSourceBlockTests(WatchdogTestCase):
     @classmethod

@@ -702,6 +702,8 @@ class CaptureWorker(QThread):
         self._latest_frame = None
         self._reader = None
         self._last_display_sequence = 0
+        self._display_cursor_lock = threading.Lock()
+        self._display_cursor_reader = None
         self._metrics_lock = threading.Lock()
         self._metrics = {
             'processing_fps': 0.0,
@@ -781,12 +783,20 @@ class CaptureWorker(QThread):
             return self._latest_frame
 
     def take_display_frame(self):
+        """Newest unseen frame for display (called from the display scaler thread).
+
+        The cursor belongs to one reader: after a reconnect the new reader's
+        sequence starts again at 1, so a cursor from the old reader is ignored.
+        """
         reader = self._reader
         if reader is None:
             return None
-        display = reader.read_display(self._last_display_sequence)
-        if display is not None:
-            self._last_display_sequence = display['sequence']
+        with self._display_cursor_lock:
+            last = self._last_display_sequence if self._display_cursor_reader is reader else 0
+            display = reader.read_display(last)
+            if display is not None:
+                self._display_cursor_reader = reader
+                self._last_display_sequence = display['sequence']
         return display
 
     def take_overlay(self):
@@ -1941,6 +1951,72 @@ def _compact_count(count):
     return '{}M'.format(min(count // 1000000, 999))
 
 
+class DisplayScaler:
+    """Reduce the newest live frame to the canvas size on its own thread (INTER_AREA).
+
+    ``source()`` returns the newest display frame dict or None (the worker's
+    take_display_frame). The UI thread only wraps the result in a QImage and
+    draws it 1:1. Frames that already fit are passed through (never upscaled).
+    """
+
+    POLL_S = 0.004
+
+    def __init__(self, source):
+        self._source = source
+        self._lock = threading.Lock()
+        self._target = (0, 0)
+        self._latest = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name='display-scaler', daemon=True)
+        self._thread.start()
+
+    def set_target(self, width, height):
+        """Canvas size in physical pixels."""
+        with self._lock:
+            self._target = (max(0, int(width)), max(0, int(height)))
+
+    def take(self):
+        """The newest scaled frame dict (with 'source_size'), or None if nothing new."""
+        with self._lock:
+            latest, self._latest = self._latest, None
+        return latest
+
+    def is_alive(self):
+        return self._thread.is_alive()
+
+    def stop(self, timeout=2.0):
+        self._stop.set()
+        self._thread.join(timeout)
+
+    @staticmethod
+    def fit(frame, target):
+        height, width = frame.shape[:2]
+        if target[0] <= 0 or target[1] <= 0:
+            return frame
+        fitted = QSize(width, height).scaled(QSize(*target), Qt.AspectRatioMode.KeepAspectRatio)
+        if fitted.width() >= width or fitted.height() >= height:
+            return frame                                  # never upscale (no blur)
+        return cv2.resize(frame, (fitted.width(), fitted.height()), interpolation=cv2.INTER_AREA)
+
+    def _run(self):
+        while not self._stop.wait(self.POLL_S):
+            try:
+                display = self._source()
+                if display is None:
+                    continue
+                frame = display['frame']
+                with self._lock:
+                    target = self._target
+                scaled = dict(display)
+                scaled['frame'] = self.fit(frame, target)
+                scaled['source_size'] = (frame.shape[1], frame.shape[0])
+            except (cv2.error, KeyError, AttributeError, ValueError) as error:
+                _log_rate_limited('display-scaler', 'Display scaling failed: %s', error)
+                continue
+            with self._lock:
+                self._latest = scaled
+
+
 class VideoCanvas(QWidget):
     def __init__(self):
         super().__init__()
@@ -1952,6 +2028,9 @@ class VideoCanvas(QWidget):
         self._overlay_boxes = []
         self._overlay_age = 0
         self.stale_text = ''
+        self._source_size = None            # (w, h) of the camera frame the overlays refer to
+        self.last_paint_scaled = False
+        self.resized = None                 # callback: the display target size changed
         self.corrupted_indicator = False
         self.draw_mode = False
         self.roi_state = RoiState()
@@ -1986,10 +2065,16 @@ class VideoCanvas(QWidget):
         self._notify_roi_changed()
         self.update()
 
+    def source_frame_size(self):
+        """(w, h) of the source frame shown (the displayed image may be reduced)."""
+        if self._source_size is not None:
+            return self._source_size
+        return (self._image.width(), self._image.height())
+
     def _image_geometry(self):
         if self._image.isNull():
             return None
-        image_size = self._image.size().scaled(
+        image_size = QSize(*self.source_frame_size()).scaled(
             self.size(), Qt.AspectRatioMode.KeepAspectRatio
         )
         if image_size.width() <= 0 or image_size.height() <= 0:
@@ -2027,8 +2112,7 @@ class VideoCanvas(QWidget):
         source resolution and letterbox layout.
         """
         target = self._image_geometry()
-        image_width = self._image.width()
-        image_height = self._image.height()
+        image_width, image_height = self.source_frame_size()
         if target is None or image_width <= 0 or image_height <= 0:
             return int(px), int(py)
         return (
@@ -2042,8 +2126,10 @@ class VideoCanvas(QWidget):
         target = self._image_geometry()
         return target is not None and target.contains(position)
 
-    def set_frame(self, frame, overlay_boxes=None, overlay_age=0, corrupted=False):
+    def set_frame(self, frame, overlay_boxes=None, overlay_age=0, corrupted=False, source_size=None):
+        """Show ``frame``; ``source_size`` is the camera frame size when ``frame`` was reduced for display."""
         self._frame_reference = frame
+        self._source_size = tuple(source_size) if source_size is not None else None
         self._overlay_boxes = [tuple(box) for box in (overlay_boxes or [])]
         self._overlay_age = int(overlay_age)
         self.corrupted_indicator = bool(corrupted)
@@ -2065,18 +2151,22 @@ class VideoCanvas(QWidget):
         if self._image.isNull():
             return
 
-        image_size = self._image.size().scaled(
-            self.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-        )
-        target = QRect(
-            (self.width() - image_size.width()) // 2,
-            (self.height() - image_size.height()) // 2,
-            image_size.width(),
-            image_size.height(),
-        )
+        target = self._image_geometry()
+        if target is None:
+            return
+        ratio = self.devicePixelRatioF()
+        fitted = (abs(self._image.width() - target.width() * ratio) <= 1
+                  and abs(self._image.height() - target.height() * ratio) <= 1)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        painter.drawImage(target, self._image)
+        if fitted:
+            # already reduced off the UI thread (DisplayScaler): draw 1:1, no scaling here
+            self._image.setDevicePixelRatio(ratio)
+            painter.drawImage(target.topLeft(), self._image)
+        else:
+            # video files, or a source smaller than the canvas: nearest-neighbour, never blurred
+            self._image.setDevicePixelRatio(1.0)
+            painter.drawImage(target, self._image)
+        self.last_paint_scaled = not fitted
 
         if self._overlay_boxes:
             painter.setPen(QPen(QColor(100, 255, 100), 2))
@@ -2105,6 +2195,11 @@ class VideoCanvas(QWidget):
             self._paint_corrupted_marker(painter, target)
         if self.stale_text:
             self._paint_stale_banner(painter, target)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.resized is not None:
+            self.resized()
 
     def set_stale_text(self, text):
         """Show 'немає сигналу N с' over the last frame ('' hides it)."""
@@ -3334,6 +3429,7 @@ class MainWindow(QMainWindow):
         content.addWidget(self.alert_banner)
 
         self.canvas = VideoCanvas()
+        self.canvas.resized = self._update_display_target
         self.canvas.setObjectName('videoCanvas')
         self.canvas.roi_changed = self._on_roi_changed
         content.addWidget(self.canvas, 1)
@@ -4355,6 +4451,11 @@ class MainWindow(QMainWindow):
         )
         self._attach_worker_settings(worker_settings)
         self.worker = worker
+        self._stop_display_scaler()
+        if source_type in ('camera', 'rtsp'):
+            # live frames are reduced to the canvas off the UI thread
+            self._display_scaler = DisplayScaler(worker.take_display_frame)
+            self._update_display_target()
         worker.statusChanged.connect(
             lambda message, source_worker=worker: (
                 self._set_status(message)
@@ -4506,6 +4607,7 @@ class MainWindow(QMainWindow):
     def _worker_finished(self, finished_worker=None):
         if finished_worker is not None and finished_worker is not self.worker:
             return
+        self._stop_display_scaler()
         self.canvas.set_stale_text('')
         self._discard_pending_model_settings()
         event_text = self.event_label.text().lower()
@@ -4658,6 +4760,17 @@ class MainWindow(QMainWindow):
             self.display_fps_chip, '{:.1f} FPS'.format(self._display_fps)
         )
 
+    def _stop_display_scaler(self):
+        scaler, self._display_scaler = getattr(self, '_display_scaler', None), None
+        if scaler is not None:
+            scaler.stop()
+
+    def _update_display_target(self):
+        scaler = getattr(self, '_display_scaler', None)
+        if scaler is not None:
+            ratio = self.canvas.devicePixelRatioF()
+            scaler.set_target(round(self.canvas.width() * ratio), round(self.canvas.height() * ratio))
+
     def _set_network_metric(self, metrics):
         if getattr(self, 'worker_source_type', None) != 'rtsp':
             self.network_label.hide()
@@ -4796,7 +4909,10 @@ class MainWindow(QMainWindow):
             return
 
         if self.worker_source_type in ('camera', 'rtsp'):
-            display = worker.take_display_frame()
+            scaler = getattr(self, '_display_scaler', None)
+            if scaler is not None:
+                self._update_display_target()        # also follows a move to a screen with another DPI
+            display = scaler.take() if scaler is not None else worker.take_display_frame()
             now = time.perf_counter()
             if display is not None and display['sequence'] != self._last_display_sequence:
                 self._last_new_frame_at = now
@@ -4817,6 +4933,7 @@ class MainWindow(QMainWindow):
                         - int(overlay.get('corrupted_sequence', display['sequence']))
                         <= 1
                     ),
+                    source_size=display.get('source_size'),
                 )
                 self._update_display_fps()
                 self._set_latency_labels(display, worker.take_metrics())
@@ -4954,6 +5071,7 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event):
+        self._stop_display_scaler()
         self._discard_pending_model_settings()
         self._stop_alarm()
         self.settings_store.sync()

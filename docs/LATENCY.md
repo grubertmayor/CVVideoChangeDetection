@@ -180,3 +180,29 @@ the stall, shown once before the reader drops to the newest. No corrupted
 frame was shown after any reconnect (`bad` 0), so no extra display gate
 after reconnect was added for FFmpeg; GStreamer drops corrupt frames in the
 decoder.
+
+## P1.6: live display reduced off the UI thread
+
+`DisplayScaler` (own thread) takes the newest reader frame and reduces it to
+the canvas size in physical pixels with `cv2.INTER_AREA`; a frame that
+already fits is passed through (never upscaled). The canvas draws the
+reduced image 1:1 and maps overlays/ROI through the source frame size.
+Video files keep the previous path. `python -m tools.ui_paint_bench
+--canvas WxH --mode full|scaled` (offscreen render, 110 frames):
+
+```
+canvas     source   UI ms p50/p95 before   UI ms p50/p95 after   scaler thread p50/p95
+960x540    720p       2.02 / 2.89            1.73 / 2.11            5.87 / 6.71
+960x540    1080p      2.04 / 2.70            1.93 / 2.26            1.31 / 1.66
+960x540    4K         2.57 / 3.32            1.92 / 2.27           10.38 / 15.30
+1600x900   720p       5.31 / 6.80            5.22 / 6.95            0.02 / 0.03 (fits, no resize)
+1600x900   1080p      6.06 / 7.53            4.04 / 4.86           10.48 / 14.51
+1600x900   4K         5.97 / 7.69            3.79 / 4.84           23.73 / 29.07
+```
+
+Before, Qt reduced the frame with nearest-neighbour (aliasing on 4K); now
+INTER_AREA. Cost: the resize runs on another core (up to 24 ms p50 for 4K
+into 1600x900) and adds that time plus up to 4 ms polling to the
+capture-to-screen delay for 4K sources. Not measured: end-to-end display
+latency in a real window, display FPS on a real screen, CPU contention with
+SuBSENSE at 4K, device pixel ratio other than 1.
