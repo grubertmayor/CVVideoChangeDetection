@@ -67,6 +67,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from analysis_stride import AnalysisStride
 from frame_processor import (
     FrameProcessor,
     GSOCFrameProcessor,
@@ -701,6 +702,7 @@ class CaptureWorker(QThread):
         self._frame_lock = threading.Lock()
         self._latest_frame = None
         self._reader = None
+        self._last_processor_fps = None
         self._last_display_sequence = 0
         self._display_cursor_lock = threading.Lock()
         self._display_cursor_reader = None
@@ -1294,6 +1296,12 @@ class CaptureWorker(QThread):
         recover_from = None
         lag_over_since = None
         last_settings_version = -1
+        stride = (
+            AnalysisStride(self._settings_snapshot().get(
+                'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
+            if self.algorithm != 'cvvideochange' else None     # legacy: not extended
+        )
+        last_analysed_sequence = 0
         try:
             while not self._stop_event.is_set():
                 self._drain_commands(processor)
@@ -1441,6 +1449,15 @@ class CaptureWorker(QThread):
                     )
                     signal_lost = False
 
+                if stride is not None:
+                    stride.set_max_stride(settings.get(
+                        'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
+                    # over budget: analyse every Nth frame (display is not affected);
+                    # a reader restarted by a reconnect counts from 1 again
+                    if 0 < frame_details['sequence'] - last_analysed_sequence < stride.stride:
+                        continue
+                pipeline_started = time.perf_counter()
+
                 # Process a reusable buffer; the reader frame stays untouched
                 # for immediate display in the UI thread.
                 processing_frame = self._processing_frame_for(
@@ -1451,6 +1468,10 @@ class CaptureWorker(QThread):
                 # Update on user edits and once the source FPS is known from
                 # capture metadata or measured frame timestamps.
                 capture_fps = self._capture_fps()
+                if stride is not None:
+                    # the tracker and motion confirmation see the analysed rate
+                    stride.set_capture_fps(capture_fps)
+                    capture_fps = round(stride.analysis_fps, 3)
                 fps_changed = capture_fps != processor.settings.get(
                     '_capture_fps', REFERENCE_FPS
                 )
@@ -1460,7 +1481,14 @@ class CaptureWorker(QThread):
                     )
                     processor_settings['_capture_fps'] = capture_fps
                     processor.update_settings(processor_settings)
+                    self._last_processor_fps = capture_fps
                     last_settings_version = settings_version
+                max_age = int(settings.get('tracker_max_age', settings.get('ocsort_max_age', 15)))
+                with self._metrics_lock:
+                    self._metrics['analysis_stride'] = stride.stride if stride is not None else 1
+                    self._metrics['analysis_fps'] = float(capture_fps)
+                    if stride is not None:          # the legacy algorithm has no such tracker
+                        self._metrics['max_age_s'] = max_age / max(float(capture_fps), 1e-6)
 
                 # Corruption check on processing resolution (after resize),
                 # then stabilization: a corrupted frame never reaches the
@@ -1470,6 +1498,9 @@ class CaptureWorker(QThread):
                 )
                 stabilized_frame = detection.frame
                 stabilization_shift = detection.shift
+                if detection.corruption_reason is None:
+                    # a rejected frame does not use up the analysis slot
+                    last_analysed_sequence = int(frame_details.get('sequence', 0))
                 if detection.corruption_reason is not None:
                     # Screenshot capture is left as is: a skipped frame must
                     # not end an event's screenshot series.
@@ -1566,6 +1597,9 @@ class CaptureWorker(QThread):
                     self.alertRaised.emit(
                         'New moving object detected (#{})'.format(track_id)
                     )
+                if stride is not None:
+                    # whole pipeline: model, morphology, blobs, tracker, publishing, alerts
+                    stride.record((time.perf_counter() - pipeline_started) * 1000.0)
         finally:
             # reader is None when stop came during a reopen (the old one is stopped)
             if reader is not None and not reader.stop():
@@ -2942,7 +2976,7 @@ class MainWindow(QMainWindow):
             '-- FPS',
             'metricLabel',
             'Frames processed by the detector per second.',
-            ('-- FPS', '999.9 FPS'),
+            ('-- FPS', '999.9 FPS', '1/4 · 29.9'),
         )
         self.display_latency_label = self._metric_value(
             '-- ms',
@@ -4818,10 +4852,22 @@ class MainWindow(QMainWindow):
             _compact_count(int(metrics.get('corrupted_frames', 0))),
         )
         self._set_network_metric(metrics)
+        stride = int(metrics.get('analysis_stride', 1) or 1)
+        fps_text = '{:.1f} FPS'.format(float(metrics.get('processing_fps', 0.0)))
         self._set_metric_text(
             self.processing_fps_label,
-            '{:.1f} FPS'.format(float(metrics.get('processing_fps', 0.0))),
+            fps_text if stride <= 1 else '1/{} · {:.1f}'.format(stride, float(metrics.get('processing_fps', 0.0))),
         )
+        if 'analysis_fps' in metrics:
+            self.processing_fps_label.setToolTip(
+                '{}. Аналізується {} кадр ({:.1f} к/с); трек без оновлень тримається {:.1f} с.'.format(
+                    fps_text,
+                    'кожен' if stride <= 1 else 'кожен {}-й'.format(stride),
+                    float(metrics['analysis_fps']),
+                    float(metrics.get('max_age_s', 0.0)),
+                ) if 'max_age_s' in metrics else '{}. Аналізується кожен кадр ({:.1f} к/с).'.format(
+                    fps_text, float(metrics['analysis_fps']))
+            )
         timings = metrics.get('stage_timings') or {}
         shown = [
             '{}={:.2f}'.format(stage, value)

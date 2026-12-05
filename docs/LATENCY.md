@@ -206,3 +206,30 @@ into 1600x900) and adds that time plus up to 4 ms polling to the
 capture-to-screen delay for 4K sources. Not measured: end-to-end display
 latency in a real window, display FPS on a real screen, CPU contention with
 SuBSENSE at 4K, device pixel ratio other than 1.
+
+## P1.7: adaptive analysis stride (live only)
+
+`AnalysisStride` (analysis_stride.py): when the p95 of the whole pipeline
+(30 analysed frames) exceeds N frame periods, every (N+1)-th frame is
+analysed; back to N-1 only below 0.8 x (N-1) periods. The processor gets
+`_capture_fps` = capture FPS / N, so the tracker and motion confirmation
+scale; `max_age` stays in frames, so its time grows with N (shown in the
+processing-FPS tooltip). Display is never skipped. Setting
+`analysis_max_stride` (default 2, 1 = off). Legacy: no stride.
+
+The trigger is real overload (frame period), not the speed budget: eval
+clips, simple tracker, deterministic (`tools.eval_events --stride N`):
+
+```
+                 stride 1        stride 2        stride 3        stride 2, FPS not passed
+                 missed / 17     missed / 17     missed / 17     (frames dropped by overload)
+SuBSENSE          0               2               7               -
+GSOC              0               2               7               -
+MOG2              0               2               5               2
+```
+
+Missed at stride 2: vehicle_25fps, vehicle_shape_25fps (all three
+algorithms); the same two are missed when overload drops every 2nd frame
+without the stride. Time to alert grows with the stride (person_walk_25fps
+SuBSENSE 760 -> 1920 -> 3240 ms). Skipping inside the budget would only lose
+events, so it starts only when frames are lost anyway.

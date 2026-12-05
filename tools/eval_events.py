@@ -561,6 +561,25 @@ def clip_metadata(path, fallback_fps):
     return float(fps), int(width or 0), int(height or 0)
 
 
+SKIPPED = object()          # a source frame the analysis stride leaves out
+
+
+def strided(frames, stride):
+    """Yield every ``stride``-th frame (1st, 1+stride, ...) and SKIPPED for the others.
+
+    Frame numbers stay source frame numbers, as in the live worker, where the
+    analysis stride skips frames but the clock keeps running.
+    """
+    stride = max(1, int(stride))
+    for index, frame in enumerate(frames):
+        yield frame if index % stride == 0 else SKIPPED
+
+
+def analysis_settings(settings, fps, stride):
+    """Settings for analysing every ``stride``-th frame: the tracker sees fps / stride."""
+    return dict(settings, _capture_fps=round(float(fps) / max(1, int(stride)), 3))
+
+
 def evaluate_clip(
     processor,
     frames,
@@ -576,9 +595,17 @@ def evaluate_clip(
     timings = {}
     frame_count = 0
     rejected_frames = []
+    skipped = 0
     for frame_number, frame in enumerate(frames, start=1):
         if max_frames is not None and frame_count >= max_frames:
             break
+        if frame is SKIPPED:
+            frame_count += 1
+            skipped += 1
+            continue
+        # the processor counts analysed frames, as in the live worker; alerts and
+        # time-to-alert stay in source frame numbers
+        analysed_index = frame_number - skipped
         processing_frame = transform(frame) if transform is not None else frame
         if processing_frame is None:
             # Rejected by the corrupted-frame filter: never reaches the model.
@@ -588,7 +615,7 @@ def evaluate_clip(
         result = processor.process_frame(
             processing_frame,
             use_artifact_filter=artifact_filter,
-            frame_idx=frame_number,
+            frame_idx=analysed_index,
         )
         frame_count += 1
         alerted_ids = {
@@ -601,10 +628,10 @@ def evaluate_clip(
             processor_details = getattr(processor, 'alert_details', None) or []
             details = [
                 dict(detail) for detail in processor_details
-                if detail.get('frame') == frame_number
+                if detail.get('frame') == analysed_index
             ]
         for detail in details:
-            detail.setdefault('frame', frame_number)
+            detail['frame'] = frame_number
             detail.setdefault('box', None)
             detail.setdefault('active_ids', [])
             detail.setdefault('reason', 'new object')
@@ -636,6 +663,9 @@ def run_combination(clips_dir, labels, algorithm, tracker, settings, args):
         path = Path(clips_dir) / label.clip
         fps, width, height = clip_metadata(path, label.fps or args.fps)
         clip_settings, resize_to = clip_processing(settings, width, height)
+        stride = getattr(args, 'stride', None)
+        if stride is not None:
+            clip_settings = analysis_settings(clip_settings, fps, stride)
         processor = create_processor(algorithm, tracker, clip_settings)
         transform = make_clip_transform(
             clip_settings,
@@ -646,7 +676,7 @@ def run_combination(clips_dir, labels, algorithm, tracker, settings, args):
         results.append(
             evaluate_clip(
                 processor,
-                iter_frames(path),
+                iter_frames(path) if stride is None else strided(iter_frames(path), stride),
                 label,
                 fps,
                 artifact_filter=not args.no_artifact_filter,
@@ -1017,6 +1047,13 @@ def build_parser():
         '--stabilize',
         action='store_true',
         help='align frames to a reference with the app stabilizer before detection',
+    )
+    parser.add_argument(
+        '--stride',
+        type=int,
+        default=None,
+        help='analyse every Nth frame like the live analysis stride; the tracker '
+        'gets fps / N (default: every frame, clip FPS not passed)',
     )
     parser.add_argument(
         '--max-frames',
