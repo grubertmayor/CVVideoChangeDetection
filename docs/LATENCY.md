@@ -139,3 +139,44 @@ UDP refused by the camera (461): GStreamer reports "No supported stream
 was found ... allow more transport protocols"; the app shows the 461 hint.
 OpenCV's FFmpeg does not pass the RTSP status, so the FFmpeg path shows the
 generic "try TCP" hint only.
+
+## P1.5: weak-network resilience
+
+- Stall watchdog: no new frame for `rtsp_stall_timeout_ms` (default 2000)
+  -> reopen (was: 25 failed reads or 5 s, and a failed reopen stopped the
+  worker). The UI shows "немає сигналу N с" over the last frame from the
+  same timeout.
+- Reopen on a helper thread: first retry at once, then 0.5 -> 1 -> 2 -> 4 s,
+  capped by `rtsp_reconnect_backoff_max_s` (NEW, 4 s, guess). A failed
+  attempt never ends the worker; stop during an open returns in < 1 s (test).
+  Transport and backend stay the GUI's choice. Tracker state is kept while
+  the signal is down and cleared when the new connection opens.
+- Latency guard: lag = (arrival - PTS) minus its minimum since the open
+  (the baseline creeps up 10 ms/s for clock drift and restarts when PTS goes
+  back). Above `rtsp_latency_guard_ms` (NEW, 1000 ms, guess) for 0.5 s ->
+  reopen at the newest frame; a short catch-up burst does not reopen (test).
+  With GStreamer, rtspsrc stamps PTS from arrival, so the guard does not fire
+  there (the leaky queue and appsink drop keep the backlog away); not
+  validated.
+- Metrics: reconnects, last time to recover, stream lag; shown under the
+  source name for RTSP.
+
+Bench, FFmpeg, TCP, GOP 1 s:
+
+```
+scenario        version    p50  p95   max   drop  first_s  recover_s  bad  cpu%
+clean           baseline   282  289  1771     0     2.5       -        0    23
+clean           P1.5        84   92    99     0     1.6       -        0    14
+stall_2s        baseline   282  289  1802     1     2.9      0.0*      0    23
+stall_2s        P1.5        86   95  2017     0     1.8      0.3       0    13
+disconnect_5s   baseline   284  295  1937     0     2.7     never      0    16
+disconnect_5s   P1.5        85   93   104   118     1.8      3.0       0    11
+```
+
+\* baseline ran on UDP, so the TCP relay stall did not reach the media.
+recover_s = from the end of the impairment until a frame under 500 ms
+latency is shown. The stall_2s max (2017 ms) is the frames TCP held during
+the stall, shown once before the reader drops to the newest. No corrupted
+frame was shown after any reconnect (`bad` 0), so no extra display gate
+after reconnect was added for FFmpeg; GStreamer drops corrupt frames in the
+decoder.

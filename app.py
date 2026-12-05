@@ -108,12 +108,33 @@ SOURCE_WIDGET_KEYS = frozenset({
     'rtsp_transport',
     'rtsp_open_timeout_s',
     'rtsp_stall_timeout_ms',
+    'rtsp_reconnect_backoff_max_s',
+    'rtsp_latency_guard_ms',
     'capture_backend',
     'gst_latency_ms',
     'gst_decoder',
 })
 
 LOG = logging.getLogger('app')
+_LOG_INTERVAL_S = 10.0
+_last_logged = {}
+_last_logged_lock = threading.Lock()
+# Latency guard: the lag must stay above the setting this long (a catch-up burst
+# after a short hiccup is cleared by the reader's newest-frame drop on its own).
+LATENCY_GUARD_HOLD_S = 0.5
+# The lag baseline may creep up this fast to follow camera/PC clock drift; a
+# real backlog grows hundreds of ms per second.
+LAG_BASELINE_DRIFT_MS_PER_S = 10.0
+
+
+def _log_rate_limited(key, message, *args):
+    """LOG.warning at most once per _LOG_INTERVAL_S for ``key``."""
+    now = time.monotonic()
+    with _last_logged_lock:
+        if now - _last_logged.get(key, -_LOG_INTERVAL_S) < _LOG_INTERVAL_S:
+            return
+        _last_logged[key] = now
+    LOG.warning(message, *args)
 
 # FFmpeg options the RTSP open passes (OpenCV format: key;value|key;value). Names checked
 # against this OpenCV build's libavformat (>= 59: 'timeout' is the RTSP socket I/O timeout,
@@ -292,6 +313,20 @@ def rtsp_connection_error(transport, error_text='', source=''):
     return hint
 
 
+def stale_signal_text(age_s, stall_s):
+    """Overlay text once no new frame arrived for the stall timeout ('' before that)."""
+    if age_s < stall_s:
+        return ''
+    return 'немає сигналу {} с'.format(int(age_s))
+
+
+def reconnect_delay_s(attempt, cap_s):
+    """Pause before reopen attempt ``attempt`` (0-based): 0, then 0.5, 1, 2, 4 ... capped."""
+    if attempt <= 0:
+        return 0.0
+    return min(float(cap_s), 0.5 * 2 ** (attempt - 1))
+
+
 def _clamp_rtsp_open_timeout(value):
     try:
         seconds = float(value)
@@ -465,6 +500,9 @@ class LatestFrameReader:
         self._last_display_sequence = 0
         self._dropped_frames = 0
         self._dropped_display_frames = 0
+        self._lag_baseline_ms = None
+        self._lag_last = None              # (arrival ms, pts ms) of the previous frame
+        self._stream_lag_ms = None
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
 
@@ -487,6 +525,7 @@ class LatestFrameReader:
                     error = exc
                 captured_at = time.perf_counter() if ret else 0.0
                 self.last_read_ms = (time.perf_counter() - _t0) * 1000.0
+                stream_lag_ms = self._measure_stream_lag(captured_at) if ret else None
 
                 with self._condition:
                     self._generation += 1
@@ -504,6 +543,7 @@ class LatestFrameReader:
                         self._frame_sequence += 1
                         self._latest_frame = frame
                         self._latest_captured_at = captured_at
+                        self._stream_lag_ms = stream_lag_ms
                         self._failure_count = 0
                         self._error = None
                     else:
@@ -517,6 +557,35 @@ class LatestFrameReader:
             with self._condition:
                 self._stopped = True
                 self._condition.notify_all()
+
+    def _measure_stream_lag(self, captured_at):
+        """How far arrival has run ahead of the stream's own clock since the open, in ms.
+
+        offset = arrival - PTS; its minimum since the open is the network + decode
+        floor; anything above it is queued delay. None when the backend has no PTS.
+        """
+        get = getattr(self.capture, 'get', None)      # optional in the backend contract
+        if get is None:
+            return None
+        try:
+            pts_ms = float(get(cv2.CAP_PROP_POS_MSEC))
+        except (cv2.error, TypeError, ValueError) as error:
+            _log_rate_limited('pts', 'Capture position unavailable: %s', error)
+            return None
+        if not pts_ms > 0.0:
+            return None
+        arrival_ms = captured_at * 1000.0
+        offset = arrival_ms - pts_ms
+        previous, self._lag_last = self._lag_last, (arrival_ms, pts_ms)
+        if previous is not None and pts_ms < previous[1]:
+            self._lag_baseline_ms = None          # PTS went back (rebase / camera restart): start over
+        if self._lag_baseline_ms is None or offset < self._lag_baseline_ms:
+            self._lag_baseline_ms = offset
+        elif previous is not None:
+            # follow slow clock drift without hiding a real backlog
+            creep = LAG_BASELINE_DRIFT_MS_PER_S * max(0.0, arrival_ms - previous[0]) / 1000.0
+            self._lag_baseline_ms = min(offset, self._lag_baseline_ms + creep)
+        return offset - self._lag_baseline_ms
 
     def read_latest(self, last_sequence, last_generation, timeout):
         with self._condition:
@@ -558,6 +627,7 @@ class LatestFrameReader:
                 'failure_count': failures,
                 'error': error,
                 'captured_at': self._latest_captured_at if ret else 0.0,
+                'stream_lag_ms': self._stream_lag_ms if ret else None,
                 'dropped_frames': self._dropped_frames,
                 'dropped_display_frames': self._dropped_display_frames,
             }
@@ -641,6 +711,9 @@ class CaptureWorker(QThread):
             'stage_timings': {},
             'capture_sequence': 0,
             'captured_at': 0.0,
+            'reconnects': 0,
+            'last_recover_s': 0.0,
+            'stream_lag_ms': 0.0,
         }
         self._processing_buffer = None
         self._overlay_lock = threading.Lock()
@@ -964,11 +1037,13 @@ class CaptureWorker(QThread):
             capture.release()
         return None
 
-    def _open_rtsp_capture(self):
+    def _open_rtsp_capture(self, report=True):
+        """Open the stream; ``report=False`` (background reopen) emits no status."""
         transport = normalize_rtsp_transport(self.rtsp_transport)
         self._rtsp_transport = transport
         self._active_rtsp_transport = transport
-        self.statusChanged.emit(rtsp_status(transport, 'підключення'))
+        if report:
+            self.statusChanged.emit(rtsp_status(transport, 'підключення'))
         settings = self._settings_snapshot()
         timeout_ms = _rtsp_open_timeout_ms(settings)
         error_text = ''
@@ -995,9 +1070,11 @@ class CaptureWorker(QThread):
             status = rtsp_status(transport, 'підключено')
             if backend == 'gstreamer':
                 status += ' · GStreamer · {}'.format(getattr(capture, 'decoder_name', '') or '?')
-            self.statusChanged.emit(status)
+            if report:
+                self.statusChanged.emit(status)
             return capture
-        self.statusChanged.emit(rtsp_status(transport, 'не вдалося підключитися'))
+        if report:
+            self.statusChanged.emit(rtsp_status(transport, 'не вдалося підключитися'))
         raise RuntimeError(
             rtsp_connection_error(transport, error_text, self.source)
         )
@@ -1204,6 +1281,8 @@ class CaptureWorker(QThread):
         last_generation = 0
         last_good_frame_time = time.perf_counter()
         frames_since_good = 0
+        recover_from = None
+        lag_over_since = None
         last_settings_version = -1
         try:
             while not self._stop_event.is_set():
@@ -1233,7 +1312,9 @@ class CaptureWorker(QThread):
                 now = time.perf_counter()
                 if not ret:
                     frames_since_good += 1
-                    if failure_count == 0:
+                    stall_s = max(0.1, float(settings.get('rtsp_stall_timeout_ms', 2000)) / 1000.0)
+                    stalled = is_rtsp and (now - last_good_frame_time) >= stall_s
+                    if failure_count == 0 and not stalled:
                         continue
                     if self._screenshot_capture is not None:
                         self._screenshot_capture.finish()
@@ -1256,6 +1337,22 @@ class CaptureWorker(QThread):
                                 read_error,
                             )
                         ) from read_error
+                    if is_rtsp:
+                        if stalled:
+                            # watchdog: reopen in the background; the tracker state
+                            # stays while the signal is down and is cleared once the
+                            # new connection is open
+                            recover_from = last_good_frame_time
+                            reader = self._reconnect_rtsp(reader, 'stall')
+                            if reader is None:
+                                break
+                            processor.reset_alerts()
+                            last_sequence = 0
+                            last_generation = 0
+                            last_good_frame_time = time.perf_counter()
+                            frames_since_good = 0
+                            signal_lost = False
+                        continue
                     should_reconnect = (
                         frames_since_good >= REFERENCE_FRAME_INTERVAL
                         or (now - last_good_frame_time) >= WATCHDOG_TIMEOUT
@@ -1286,6 +1383,31 @@ class CaptureWorker(QThread):
 
                 frames_since_good = 0
                 last_good_frame_time = now
+                if recover_from is not None:
+                    with self._metrics_lock:
+                        self._metrics['last_recover_s'] = now - recover_from
+                    recover_from = None
+                stream_lag_ms = frame_details.get('stream_lag_ms')
+                if stream_lag_ms is not None:
+                    with self._metrics_lock:
+                        self._metrics['stream_lag_ms'] = float(stream_lag_ms)
+                    if not (is_rtsp and stream_lag_ms > float(settings.get('rtsp_latency_guard_ms', 1000))):
+                        lag_over_since = None
+                    elif lag_over_since is None:
+                        lag_over_since = now
+                    elif now - lag_over_since >= LATENCY_GUARD_HOLD_S:
+                        # a backlog built up and stayed: reopen at the newest frame
+                        LOG.warning('RTSP stream %.0f ms behind; reopening', stream_lag_ms)
+                        lag_over_since = None
+                        recover_from = now      # the last good frame, as for a stall
+                        reader = self._reconnect_rtsp(reader, 'latency')
+                        if reader is None:
+                            break
+                        processor.reset_alerts()
+                        last_sequence = 0
+                        last_generation = 0
+                        last_good_frame_time = time.perf_counter()
+                        continue
 
                 if (
                     not isinstance(frame, np.ndarray)
@@ -1435,9 +1557,80 @@ class CaptureWorker(QThread):
                         'New moving object detected (#{})'.format(track_id)
                     )
         finally:
-            if not reader.stop():
+            # reader is None when stop came during a reopen (the old one is stopped)
+            if reader is not None and not reader.stop():
                 raise RuntimeError('Could not stop the live video reader thread.')
             self._reader = None
+
+    def _reconnect_rtsp(self, reader, reason):
+        """Reopen the RTSP stream: first retry at once, then back off; never ends the worker.
+
+        Returns the new reader, or None when stop was requested. The open runs on
+        a helper thread so a stop request never waits for an open timeout.
+        """
+        transport = self._active_rtsp_transport or self.rtsp_transport
+        self.statusChanged.emit(rtsp_status(transport, 'перепідключення'))
+        if not reader.stop():
+            raise RuntimeError('Could not stop the reader thread.')
+        self._reader = None
+        self._capture.release()
+        self._capture = None
+        attempt = 0
+        while not self._stop_event.is_set():
+            cap_s = float(self._settings_snapshot().get('rtsp_reconnect_backoff_max_s', 4.0))
+            if self._stop_event.wait(reconnect_delay_s(attempt, cap_s)):
+                return None
+            attempt += 1
+            self.statusChanged.emit(rtsp_status(transport, 'перепідключення · спроба {}'.format(attempt)))
+            capture, error = self._open_rtsp_in_background()
+            if self._stop_event.is_set():
+                return None
+            if capture is None or not capture.isOpened():
+                _log_rate_limited('rtsp-reopen', 'RTSP reopen attempt %d (%s) failed: %s',
+                                  attempt, reason, error or 'not opened')
+                if capture is not None:
+                    capture.release()
+                continue
+            self._capture = capture
+            new_reader = LatestFrameReader(capture)
+            self._reader = new_reader
+            self._last_display_sequence = 0
+            with self._metrics_lock:
+                self._metrics['reconnects'] += 1
+            LOG.info('RTSP reopened after %d attempt(s) (%s)', attempt, reason)
+            return new_reader
+        return None
+
+    def _open_rtsp_in_background(self):
+        """(capture, None) on success, (None, error) on failure, (None, None) on stop."""
+        result = {'abandoned': False}
+        lock = threading.Lock()
+
+        def open_capture():
+            try:
+                capture = self._open_rtsp_capture(report=False)
+            except Exception as error:   # any failure is one failed attempt, logged by the caller
+                with lock:
+                    result['error'] = error
+                return
+            with lock:
+                if not result['abandoned']:
+                    result['capture'] = capture
+                    return
+            capture.release()                                 # stop came first: nobody will use it
+
+        opener = threading.Thread(target=open_capture, name='rtsp-reopen', daemon=True)
+        opener.start()
+        while opener.is_alive() and not self._stop_event.is_set():
+            opener.join(0.05)
+        with lock:
+            if self._stop_event.is_set():
+                result['abandoned'] = True
+                capture = result.pop('capture', None)
+                if capture is not None:
+                    capture.release()
+                return None, None
+            return result.get('capture'), result.get('error')
 
     def _run_video(self):
         self.statusChanged.emit('Відкриття відео')
@@ -1758,6 +1951,7 @@ class VideoCanvas(QWidget):
         self._image = QImage()
         self._overlay_boxes = []
         self._overlay_age = 0
+        self.stale_text = ''
         self.corrupted_indicator = False
         self.draw_mode = False
         self.roi_state = RoiState()
@@ -1909,6 +2103,20 @@ class VideoCanvas(QWidget):
         self._paint_roi_overlay(painter)
         if self.corrupted_indicator:
             self._paint_corrupted_marker(painter, target)
+        if self.stale_text:
+            self._paint_stale_banner(painter, target)
+
+    def set_stale_text(self, text):
+        """Show 'немає сигналу N с' over the last frame ('' hides it)."""
+        if text != self.stale_text:
+            self.stale_text = text
+            self.update()
+
+    def _paint_stale_banner(self, painter, target):
+        banner = QRect(target.left(), target.top() + target.height() // 2 - 20, target.width(), 40)
+        painter.fillRect(banner, QColor(0, 0, 0, 170))
+        painter.setPen(QColor(255, 200, 60))
+        painter.drawText(banner, Qt.AlignmentFlag.AlignCenter, self.stale_text)
 
     @staticmethod
     def _paint_corrupted_marker(painter, target):
@@ -2063,6 +2271,7 @@ class VideoCanvas(QWidget):
         self._image = QImage()
         self._overlay_boxes = []
         self._overlay_age = 0
+        self.stale_text = ''
         self._empty_label.show()
         self.update()
 
@@ -2915,6 +3124,26 @@ class MainWindow(QMainWindow):
             stall_label,
             lambda field=self.rtsp_stall_timeout: field.value(),
         )
+        backoff_spec = PARAM_SPECS['rtsp_reconnect_backoff_max_s']
+        self.rtsp_backoff = NoWheelDoubleSpinBox()
+        self.rtsp_backoff.setObjectName('sourceRtspBackoff')
+        self.rtsp_backoff.setRange(backoff_spec.min, backoff_spec.max)
+        self.rtsp_backoff.setSingleStep(backoff_spec.step)
+        self.rtsp_backoff.setKeyboardTracking(False)
+        self.rtsp_backoff.setValue(float(self.settings_values['rtsp_reconnect_backoff_max_s']))
+        self.rtsp_backoff.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_reconnect_backoff_max_s', value))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_reconnect_backoff_max_s', self.rtsp_backoff)
+        guard_spec = PARAM_SPECS['rtsp_latency_guard_ms']
+        self.rtsp_latency_guard = NoWheelSpinBox()
+        self.rtsp_latency_guard.setObjectName('sourceRtspLatencyGuard')
+        self.rtsp_latency_guard.setRange(int(guard_spec.min), int(guard_spec.max))
+        self.rtsp_latency_guard.setSingleStep(int(guard_spec.step))
+        self.rtsp_latency_guard.setKeyboardTracking(False)
+        self.rtsp_latency_guard.setValue(int(self.settings_values['rtsp_latency_guard_ms']))
+        self.rtsp_latency_guard.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_latency_guard_ms', value))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_latency_guard_ms', self.rtsp_latency_guard)
         self.gst_latency = NoWheelSpinBox()
         self.gst_latency.setObjectName('sourceGstLatency')
         latency_spec = PARAM_SPECS['gst_latency_ms']
@@ -2947,6 +3176,11 @@ class MainWindow(QMainWindow):
         self.source_label.setObjectName('mutedLabel')
         self.source_label.setWordWrap(True)
         source_layout.addWidget(self.source_label)
+        # RTSP only: stream lag, reconnects (time to recover in the tooltip)
+        self.network_label = QLabel('')
+        self.network_label.setObjectName('mutedLabel')
+        self.network_label.hide()
+        source_layout.addWidget(self.network_label)
         self.algorithm_summary = QLabel()
         self.algorithm_summary.setObjectName('mutedLabel')
         source_layout.addWidget(self.algorithm_summary)
@@ -3695,6 +3929,8 @@ class MainWindow(QMainWindow):
             self.rtsp_stall_timeout, self.settings_values['rtsp_stall_timeout_ms']
         )
         self._set_control_value(self.capture_backend, self.settings_values['capture_backend'])
+        self._set_control_value(self.rtsp_backoff, self.settings_values['rtsp_reconnect_backoff_max_s'])
+        self._set_control_value(self.rtsp_latency_guard, self.settings_values['rtsp_latency_guard_ms'])
         self._set_control_value(self.gst_latency, self.settings_values['gst_latency_ms'])
         self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
         for key, field in self._param_controls.items():
@@ -4104,6 +4340,8 @@ class MainWindow(QMainWindow):
         self._display_fps = 0.0
         self._last_display_refresh = None
         worker_settings = self._settings_snapshot()
+        self._last_new_frame_at = time.perf_counter()     # the stale timer starts with the connection
+        self.canvas.set_stale_text('')
         worker = CaptureWorker(
             source_type,
             source,
@@ -4268,6 +4506,7 @@ class MainWindow(QMainWindow):
     def _worker_finished(self, finished_worker=None):
         if finished_worker is not None and finished_worker is not self.worker:
             return
+        self.canvas.set_stale_text('')
         self._discard_pending_model_settings()
         event_text = self.event_label.text().lower()
         if self._last_error is not None:
@@ -4419,6 +4658,30 @@ class MainWindow(QMainWindow):
             self.display_fps_chip, '{:.1f} FPS'.format(self._display_fps)
         )
 
+    def _set_network_metric(self, metrics):
+        if getattr(self, 'worker_source_type', None) != 'rtsp':
+            self.network_label.hide()
+            return
+        self.network_label.show()
+        self.network_label.setText('Мережа: відставання {:.0f} мс · перепідключень {}'.format(
+            float(metrics.get('stream_lag_ms', 0.0)),
+            int(metrics.get('reconnects', 0)),
+        ))
+        self.network_label.setToolTip(
+            'Відставання потоку від його міток часу: {:.0f} мс. Перепідключень: {}. '
+            'Останнє відновлення: {:.1f} с.'.format(
+                float(metrics.get('stream_lag_ms', 0.0)),
+                int(metrics.get('reconnects', 0)),
+                float(metrics.get('last_recover_s', 0.0)),
+            ))
+
+    def _update_stale_indicator(self, now):
+        """Live sources: 'немає сигналу N с' once no new frame came for the stall timeout."""
+        stall_s = float(self.settings_values.get('rtsp_stall_timeout_ms', 2000)) / 1000.0
+        last = getattr(self, '_last_new_frame_at', None)
+        text = '' if last is None else stale_signal_text(now - last, stall_s)
+        self.canvas.set_stale_text(text)
+
     def _set_latency_labels(self, display, metrics):
         captured_at = float(display.get('captured_at', 0.0))
         display_ms = (
@@ -4441,6 +4704,7 @@ class MainWindow(QMainWindow):
             self.corrupted_frames_label,
             _compact_count(int(metrics.get('corrupted_frames', 0))),
         )
+        self._set_network_metric(metrics)
         self._set_metric_text(
             self.processing_fps_label,
             '{:.1f} FPS'.format(float(metrics.get('processing_fps', 0.0))),
@@ -4533,7 +4797,9 @@ class MainWindow(QMainWindow):
 
         if self.worker_source_type in ('camera', 'rtsp'):
             display = worker.take_display_frame()
+            now = time.perf_counter()
             if display is not None and display['sequence'] != self._last_display_sequence:
+                self._last_new_frame_at = now
                 self._last_display_sequence = display['sequence']
                 overlay = worker.take_overlay()
                 age = max(
@@ -4554,6 +4820,7 @@ class MainWindow(QMainWindow):
                 )
                 self._update_display_fps()
                 self._set_latency_labels(display, worker.take_metrics())
+            self._update_stale_indicator(now)
 
         latest = worker.take_latest_frame()
         if latest is None or latest['sequence'] == self.last_frame_sequence:

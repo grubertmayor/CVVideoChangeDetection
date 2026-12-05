@@ -95,6 +95,7 @@ class GstRtspCapture:
         self._width = self._height = 0
         self._fps = 0.0
         self._opened = False
+        self._pts_ms = 0.0
         self.corrupted_dropped = 0
 
         self._pipeline = Gst.Pipeline.new('rtsp')
@@ -274,6 +275,8 @@ class GstRtspCapture:
         if sample is None:
             return False, None
         buffer = sample.get_buffer()
+        if buffer.pts != self._Gst.CLOCK_TIME_NONE:
+            self._pts_ms = buffer.pts / 1e6
         ok, info = buffer.map(self._Gst.MapFlags.READ)
         if not ok:
             return False, None
@@ -292,6 +295,8 @@ class GstRtspCapture:
     def get(self, prop):
         if prop == cv2.CAP_PROP_FPS:
             return float(self._fps)
+        if prop == cv2.CAP_PROP_POS_MSEC:
+            return float(self._pts_ms)          # stream time of the last retrieved frame
         if prop == cv2.CAP_PROP_FRAME_WIDTH:
             return float(self._width)
         if prop == cv2.CAP_PROP_FRAME_HEIGHT:
