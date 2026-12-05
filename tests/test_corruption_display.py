@@ -39,7 +39,7 @@ class OverlayStateTests(WatchdogTestCase):
         self.assertIsNotNone(detection.corruption_reason)
         overlay = worker.take_overlay()
         self.assertTrue(overlay['corrupted'])
-        self.assertEqual(overlay['boxes'], boxes)
+        self.assertEqual(overlay['boxes'], [box + (None,) for box in boxes])   # (no track id given)
         self.assertEqual(overlay['sequence'], 7)
 
         worker._stabilized_detection_frame(frames[10], settings, processor)

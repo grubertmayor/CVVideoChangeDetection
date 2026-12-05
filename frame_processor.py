@@ -1681,6 +1681,8 @@ class BaseProcessor:
             if int(track_id) not in ignored_ids
         )
         confirmed_boxes = [tuple(box) for box in confirmed_tracks.values()]
+        # ids in the same order, for the labels on the canvas (matched by identity in _build_result)
+        self._confirmed_box_ids = (confirmed_boxes, [int(track_id) for track_id in confirmed_tracks])
         now = time.monotonic()
         self.recent_alert_boxes = [
             (alerted_at, box)
@@ -1743,6 +1745,13 @@ class BaseProcessor:
             new_tracks,
         )
 
+    def _ids_for(self, confirmed_boxes):
+        """Track ids of ``confirmed_boxes`` when they are this frame's tracking output, else None each."""
+        boxes, ids = getattr(self, '_confirmed_box_ids', (None, []))
+        if confirmed_boxes is not None and confirmed_boxes is boxes:
+            return list(ids)
+        return [None] * len(confirmed_boxes or [])
+
     def _build_result(
         self,
         output,
@@ -1769,6 +1778,7 @@ class BaseProcessor:
             'artifact_suspicious': artifact_suspicious,
             'detected': detected,
             'confirmed_boxes': list(confirmed_boxes or []),
+            'confirmed_ids': self._ids_for(confirmed_boxes),
             'new_tracks': list(new_tracks or []),
             'active_ids': list(self.active_ids),
             'warmup_reason': (

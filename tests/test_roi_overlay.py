@@ -30,6 +30,17 @@ def _green_mask(image):
     return (raw[:, :, 1] > 180) & (raw[:, :, 0] < 170) & (raw[:, :, 2] < 170)
 
 
+def _box_mask(canvas):
+    """Green pixels of the box outlines only: the 'NEW OBJECT #id' label plates are cut out.
+
+    The labels have their own tests (tests/test_track_labels.py); here only the box geometry counts.
+    """
+    mask = _green_mask(canvas.grab().toImage())
+    for plate in canvas.last_overlay_label_rects:
+        mask[max(0, plate.top()):plate.bottom() + 1, max(0, plate.left()):plate.right() + 1] = False
+    return mask
+
+
 def _red_mask(image):
     image = image.convertToFormat(QImage.Format.Format_RGB32)
     width, height = image.width(), image.height()
@@ -60,8 +71,8 @@ def _expected_canvas_rect(canvas, frame, box_px):
     return min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
 
 
-def _assert_green_at_rect(test, image, rect):
-    mask = _green_mask(image)
+def _assert_green_at_rect(test, canvas, rect):
+    mask = _box_mask(canvas)
     drawn = _bbox(mask)
     test.assertIsNotNone(drawn, 'no green overlay pixels were rendered')
     x1, y1, x2, y2 = rect
@@ -122,9 +133,8 @@ class CanvasOverlayGeometryTests(WatchdogTestCase):
                     round(frame_height * 0.55),
                 )
                 canvas.set_frame(frame, overlay_boxes=[box_px])
-                image = canvas.grab().toImage()
                 expected = _expected_canvas_rect(canvas, frame, box_px)
-                _assert_green_at_rect(self, image, expected)
+                _assert_green_at_rect(self, canvas, expected)
 
     def test_pixel_box_matches_normalized_zone_position(self):
         frame = np.full((720, 1280, 3), 25, dtype=np.uint8)
@@ -146,7 +156,7 @@ class CanvasOverlayGeometryTests(WatchdogTestCase):
             )
 
         canvas.set_frame(frame, overlay_boxes=[box_px])
-        green_center = _bbox(_green_mask(canvas.grab().toImage()))
+        green_center = _bbox(_box_mask(canvas))
         self.assertIsNotNone(green_center)
 
         canvas.set_frame(frame)
@@ -162,7 +172,7 @@ class CanvasOverlayGeometryTests(WatchdogTestCase):
         canvas = self._canvas((640, 480))
         frame = np.full((360, 640, 3), 25, dtype=np.uint8)
         canvas.set_frame(frame, overlay_boxes=[(5000, 5000, 5200, 5200)])
-        self.assertIsNone(_bbox(_green_mask(canvas.grab().toImage())))
+        self.assertIsNone(_bbox(_box_mask(canvas)))
 
     def test_overlay_age_label_is_still_painted(self):
         canvas = self._canvas((640, 480))
@@ -170,9 +180,17 @@ class CanvasOverlayGeometryTests(WatchdogTestCase):
         box_px = (128, 90, 288, 198)
         canvas.set_frame(frame, overlay_boxes=[box_px], overlay_age=7)
         expected = _expected_canvas_rect(canvas, frame, box_px)
-        mask = _green_mask(canvas.grab().toImage())
+        mask = _green_mask(canvas.grab().toImage())        # the label itself
         above = mask[max(0, expected[1] - 18):expected[1], expected[0]:expected[2]]
         self.assertGreater(above.sum(), 0, 'age label was not rendered')
+        # the '7f' marker: green pixels past the end of the 'NEW OBJECT' text, on the plate
+        plate = canvas.last_overlay_label_rects[0]
+        canvas.set_frame(frame, overlay_boxes=[box_px], overlay_age=0)
+        canvas.grab()
+        end_of_text = canvas.last_overlay_label_rects[0].right()
+        self.assertGreater(plate.right(), end_of_text)
+        marker = mask[plate.top():plate.bottom() + 1, end_of_text + 1:plate.right() + 1]
+        self.assertGreater(marker.sum(), 0, 'age marker was not rendered')
 
     def test_overlay_is_never_burned_into_frame(self):
         canvas = self._canvas((400, 300))
@@ -228,7 +246,7 @@ class CanvasIgnoreRuleTests(WatchdogTestCase):
 
         frame = np.zeros((120, 160, 3), dtype=np.uint8)
         self.canvas.set_frame(frame, overlay_boxes=boxes)
-        self.assertIsNone(_bbox(_green_mask(self.canvas.grab().toImage())))
+        self.assertIsNone(_bbox(_box_mask(self.canvas)))
 
     def test_center_outside_committed_zone_keeps_box_and_alert(self):
         zone = (0.25, 0.25, 0.75, 0.75)
@@ -245,7 +263,7 @@ class CanvasIgnoreRuleTests(WatchdogTestCase):
         frame = np.zeros((120, 160, 3), dtype=np.uint8)
         self.canvas.set_frame(frame, overlay_boxes=boxes)
         expected = _expected_canvas_rect(self.canvas, frame, box)
-        _assert_green_at_rect(self, self.canvas.grab().toImage(), expected)
+        _assert_green_at_rect(self, self.canvas, expected)
 
     def test_apply_tooltip_documents_center_rule(self):
         directory = tempfile.TemporaryDirectory()
@@ -391,7 +409,7 @@ class LiveWorkerOverlayTests(WatchdogTestCase):
             canvas.set_frame(frame, overlay_boxes=overlay['boxes'])
             box_px = overlay['boxes'][0]
             expected = _expected_canvas_rect(canvas, frame, box_px)
-            _assert_green_at_rect(self, canvas.grab().toImage(), expected)
+            _assert_green_at_rect(self, canvas, expected)
             self.assertEqual(frame.tobytes(), before)
         finally:
             canvas.close()

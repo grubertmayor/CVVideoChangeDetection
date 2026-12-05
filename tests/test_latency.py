@@ -120,7 +120,7 @@ class LatencyTests(WatchdogTestCase):
         )
 
         overlay = worker.take_overlay()
-        self.assertEqual(overlay['boxes'], [(1, 2, 11, 12)])
+        self.assertEqual(overlay['boxes'], [(1, 2, 11, 12, None)])     # no track id in this result
         self.assertEqual(overlay['sequence'], 7)
 
         metrics = worker.take_metrics()

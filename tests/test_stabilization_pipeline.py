@@ -15,7 +15,7 @@ from frame_processor import (
     MOG2FrameProcessor,
     SubsenseFrameProcessor,
 )
-from tests.test_roi_overlay import _bbox, _expected_canvas_rect, _green_mask
+from tests.test_roi_overlay import _bbox, _expected_canvas_rect, _box_mask
 from tests.test_stabilizer import textured_scene, view
 
 
@@ -71,7 +71,7 @@ class OrderTests(WatchdogTestCase):
         processing = np.zeros((180, 320, 3), dtype=np.uint8)
         boxes = [(10, 20, 50, 70), (100.6, 33.2, 140.9, 90.4)]
         expected = [
-            (blob.minX, blob.minY, blob.maxX, blob.maxY)
+            (blob.minX, blob.minY, blob.maxX, blob.maxY, None)      # no track ids given
             for blob in worker._scale_blobs(
                 worker._boxes_as_blobs(boxes), 1920, 1080, 320, 180
             )
@@ -227,7 +227,7 @@ class DisplayAlignmentTests(WatchdogTestCase):
         QApplication.processEvents()
         try:
             canvas.set_frame(raw, overlay_boxes=overlay)
-            drawn = _bbox(_green_mask(canvas.grab().toImage()))
+            drawn = _bbox(_box_mask(canvas))
             expected = _expected_canvas_rect(canvas, raw, (300, 200, 360, 280))
         finally:
             canvas.close()

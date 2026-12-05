@@ -278,6 +278,31 @@ RTSP_STATE_TEXT = {
 }
 
 
+def _with_ids(boxes, ids):
+    """Boxes as (x1, y1, x2, y2, track_id): the id rides along to the canvas label (None if unknown)."""
+    ids = list(ids or [])
+    if len(ids) != len(boxes):
+        ids = [None] * len(boxes)
+    return [tuple(box[:4]) + (track_id,) for box, track_id in zip(boxes, ids)]
+
+
+def track_label_text(track_id):
+    return 'NEW OBJECT' if track_id is None else 'NEW OBJECT #{}'.format(track_id)
+
+
+def track_label_rect(box, width, height, image):
+    """Where a box label goes (all QRect, canvas px): on top of the box, or inside it at the image's top edge.
+
+    Shifted left when it would leave the image on the right.
+    """
+    top = box.top() - height - 1          # clear of the 2 px box line
+    if top < image.top():
+        top = max(box.top(), image.top())
+    left = min(box.left(), image.right() + 1 - width)
+    left = max(left, image.left())
+    return QRect(left, top, width, height)
+
+
 def rtsp_status(transport, state):
     return 'RTSP · {} · {}'.format(
         normalize_rtsp_transport(transport).upper(),
@@ -870,10 +895,11 @@ class CaptureWorker(QThread):
         alert_latency_ms=None,
         overlay_boxes=None,
     ):
-        boxes = result.get('confirmed_boxes', []) if overlay_boxes is None else overlay_boxes
+        if overlay_boxes is None:
+            overlay_boxes = _with_ids(result.get('confirmed_boxes', []), result.get('confirmed_ids'))
         with self._overlay_lock:
             self._overlay = {
-                'boxes': [tuple(box) for box in boxes],
+                'boxes': [tuple(box) for box in overlay_boxes],
                 'sequence': int(capture_info.get('sequence', 0)),
                 'captured_at': float(capture_info.get('captured_at', 0.0)),
                 'corrupted': False,
@@ -1255,13 +1281,17 @@ class CaptureWorker(QThread):
             'metrics': self.take_metrics(),
         }
 
-    def _overlay_boxes_for(self, boxes, source_frame, processing_frame, shift):
+    def _overlay_boxes_for(self, boxes, source_frame, processing_frame, shift, ids=None):
         """Map processing-frame boxes onto the raw source frame.
 
         Detection runs on the stabilized (reference-aligned) frame while the
         raw frame is displayed, so each box is moved back by the applied
-        ``shift`` before scaling to source pixels.
+        ``shift`` before scaling to source pixels. ``ids`` (track id per box)
+        ride along as a fifth value for the canvas labels.
         """
+        return _with_ids(self._mapped_boxes(boxes, source_frame, processing_frame, shift), ids)
+
+    def _mapped_boxes(self, boxes, source_frame, processing_frame, shift):
         dx, dy = shift
         proc_h, proc_w = processing_frame.shape[:2]
         orig_h, orig_w = source_frame.shape[:2]
@@ -1626,6 +1656,7 @@ class CaptureWorker(QThread):
                     frame,
                     stabilized_frame,
                     stabilization_shift,
+                    ids=result.get('confirmed_ids'),
                 )
                 frame_index += 1
                 if frame_index % 500 == 0:
@@ -1939,6 +1970,7 @@ class CaptureWorker(QThread):
                 frame,
                 stabilized_frame,
                 stabilization_shift,
+                ids=result.get('confirmed_ids'),
             )
             self._writer.write(display_frame)
             frame_index += 1
@@ -1968,18 +2000,18 @@ class CaptureWorker(QThread):
                 alert_latency_ms,
                 overlay_boxes=overlay_boxes,
             )
-            self._publish_frame(
-                display_frame,
-                self._frame_info(
-                    result,
-                    frame_index,
-                    total_frames,
-                    smoothed_fps,
-                    self.take_metrics(),
-                    (processing_frame.shape[1], processing_frame.shape[0]),
-                    source_fps=self._capture_fps(),
-                ),
+            info = self._frame_info(
+                result,
+                frame_index,
+                total_frames,
+                smoothed_fps,
+                self.take_metrics(),
+                (processing_frame.shape[1], processing_frame.shape[0]),
+                source_fps=self._capture_fps(),
             )
+            # the boxes travel with their own frame: the UI never pairs a frame with another's boxes
+            info['overlay_boxes'] = overlay_boxes
+            self._publish_frame(display_frame, info)
             for track_id in result.get('new_tracks', []):
                 self.alertRaised.emit(
                     'New moving object detected (#{})'.format(track_id)
@@ -2135,6 +2167,8 @@ class VideoCanvas(QWidget):
         self._image = QImage()
         self._overlay_boxes = []
         self._overlay_age = 0
+        self.last_overlay_labels = []          # what the last paint wrote on the boxes (for tests)
+        self.last_overlay_label_rects = []     # and where (canvas QRect per label)
         self.stale_text = ''
         self._source_size = None            # (w, h) of the camera frame the overlays refer to
         self.last_paint_scaled = False
@@ -2276,33 +2310,63 @@ class VideoCanvas(QWidget):
             painter.drawImage(target, self._image)
         self.last_paint_scaled = not fitted
 
+        self._paint_overlay_boxes(painter, target)
+        self._paint_roi_overlay(painter)
+        if self.corrupted_indicator:
+            self._paint_corrupted_marker(painter, target)
+        if self.stale_text:
+            self._paint_stale_banner(painter, target)
+
+    def _label_font_px(self):
+        """Label font follows the shown image height (~3 %), readable from 13 to 28 px."""
+        target = self._image_geometry()
+        height = target.height() if target is not None else self.height()
+        return int(min(28, max(13, round(height * 0.03))))
+
+    def _paint_overlay_boxes(self, painter, target):
+        """Confirmed boxes with 'NEW OBJECT #<id>' on a dark plate, in the box colour."""
+        labels = []
+        plates = []
         if self._overlay_boxes:
-            painter.setPen(QPen(QColor(100, 255, 100), 2))
+            colour = QColor(100, 255, 100)
+            font = QFont(painter.font())
+            font.setPixelSize(self._label_font_px())
+            font.setBold(True)
+            age_font = QFont(font)
+            age_font.setBold(False)
+            age_font.setPixelSize(max(10, int(font.pixelSize() * 0.7)))
+            metrics = QFontMetrics(font)
+            age_metrics = QFontMetrics(age_font)
+            pad = max(2, font.pixelSize() // 5)
             for box_px in self._overlay_boxes:
                 if len(box_px) < 4:
                     continue
                 x1_px, y1_px, x2_px, y2_px = box_px[:4]
                 cx1, cy1 = self._pixel_to_canvas(x1_px, y1_px)
                 cx2, cy2 = self._pixel_to_canvas(x2_px, y2_px)
-                rect = QRect(
-                    min(cx1, cx2),
-                    min(cy1, cy2),
-                    abs(cx2 - cx1),
-                    abs(cy2 - cy1),
-                )
+                rect = QRect(min(cx1, cx2), min(cy1, cy2), abs(cx2 - cx1), abs(cy2 - cy1))
+                painter.setPen(QPen(colour, 2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRect(rect)
-                if self._overlay_age > 0:
-                    painter.drawText(
-                        rect.left(),
-                        max(rect.top() - 4, 0),
-                        '{}f'.format(self._overlay_age),
-                    )
 
-        self._paint_roi_overlay(painter)
-        if self.corrupted_indicator:
-            self._paint_corrupted_marker(painter, target)
-        if self.stale_text:
-            self._paint_stale_banner(painter, target)
+                text = track_label_text(box_px[4] if len(box_px) > 4 else None)
+                # the age marker: only when the box comes from an older processed frame
+                age = '{}f'.format(self._overlay_age) if self._overlay_age > 0 else ''
+                text_w = metrics.horizontalAdvance(text)
+                age_w = age_metrics.horizontalAdvance(' ' + age) if age else 0
+                plate = track_label_rect(rect, text_w + age_w + 2 * pad, metrics.height() + pad, target)
+                painter.fillRect(plate, QColor(8, 13, 22, 220))
+                painter.setPen(colour)
+                painter.setFont(font)
+                baseline = plate.top() + pad // 2 + metrics.ascent()
+                painter.drawText(plate.left() + pad, baseline, text)
+                if age:
+                    painter.setFont(age_font)
+                    painter.drawText(plate.left() + pad + text_w, baseline, ' ' + age)
+                labels.append(text + (' ' + age if age else ''))
+                plates.append(plate)
+        self.last_overlay_labels = labels
+        self.last_overlay_label_rects = plates
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -2528,6 +2592,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.worker_source_type = None
         self.last_frame_sequence = 0
+        self._file_overlay_boxes = []          # last boxes of a video file frame
         self.current_source = None
         self.output_path_custom = False
         self._last_error = None
@@ -4539,6 +4604,7 @@ class MainWindow(QMainWindow):
         self.worker_source_type = source_type
         self.source_label.setText(self.current_source)
         self.last_frame_sequence = 0
+        self._file_overlay_boxes = []
         self._last_display_sequence = 0
         self._last_info_sequence = 0
         self._display_fps = 0.0
@@ -5064,8 +5130,14 @@ class MainWindow(QMainWindow):
             return
         self.last_frame_sequence = latest['sequence']
         if self.worker_source_type not in ('camera', 'rtsp'):
+            # video files: the boxes published with this very frame; a corrupted frame has
+            # none of its own and keeps the last ones, as in live mode
+            if 'overlay_boxes' in latest['info']:
+                self._file_overlay_boxes = latest['info']['overlay_boxes']
             self.canvas.set_frame(
-                latest['frame'], corrupted=latest['info'].get('corrupted', False)
+                latest['frame'],
+                overlay_boxes=self._file_overlay_boxes,
+                corrupted=latest['info'].get('corrupted', False),
             )
             self._update_display_fps()
         self._apply_frame_info(latest['info'])
