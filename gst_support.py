@@ -65,7 +65,10 @@ def _import_gst():
     gi.require_version('Gst', '1.0')
     gi.require_version('GstApp', '1.0')
     gi.require_version('GstVideo', '1.0')
-    from gi.repository import Gst, GstApp, GstVideo  # noqa: F401  (GstApp: appsink methods; GstVideo: VideoInfo)
+    gi.require_version('GstSdp', '1.0')
+    # GstApp: appsink methods; GstVideo: VideoInfo; GstSdp: rtspsrc 'on-sdp' must hand
+    # over a typed SDPMessage (loaded later, it arrives as an opaque GBoxed)
+    from gi.repository import Gst, GstApp, GstSdp, GstVideo  # noqa: F401
     Gst.init(None)
     return Gst
 

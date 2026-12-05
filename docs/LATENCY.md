@@ -233,3 +233,48 @@ algorithms); the same two are missed when overload drops every 2nd frame
 without the stride. Time to alert grows with the stride (person_walk_25fps
 SuBSENSE 760 -> 1920 -> 3240 ms). Skipping inside the budget would only lose
 events, so it starts only when frames are lost anyway.
+
+## P1.8: RTSP on a real relay (rtsplink.com), FFmpeg/GStreamer x TCP/UDP
+
+Stream (ffprobe): H.264 High 3.1, 1280x720, 30 FPS, B-frames (has_b_frames=2),
+GOP 30 frames (1 s), AAC audio track. Scoped to this relay, not a camera.
+
+```
+combination      before                                   cause                     after
+FFmpeg TCP       first open in a process fails            relay/network (+ our 2 s  OK, 2nd attempt, open 7.1-7.3 s
+                 ("Connection ... timeout=2000000 failed")  connect timeout)
+FFmpeg UDP       fails, generic hint                      relay answers 461         461 hint (status via ffprobe)
+GStreamer TCP    401 Unauthorized at SETUP                our code: rtspsrc drops   OK, 189-278 frames / 10 s
+                                                          ?token= from the SETUP URL
+GStreamer UDP    461, hint OK                             relay answers 461         461 hint "use TCP"
+```
+
+Fixes: SDP controls made absolute like FFmpeg (`<url>/trackID=0`) when the URL
+has a query; FFmpeg `timeout` = open timeout (it also caps the TCP connect;
+stalls still end after the stall timeout via CAP_PROP_READ_TIMEOUT_MSEC); one
+more open attempt on a new connection for a user-started open unless the
+server refused for good (401/403/404/461); KeyframeGate drops everything
+before the first keyframe (h264parse config-interval=-1); hints for 401, 461,
+no UDP packets, open timeout vs GOP, unstable link; secrets in query values
+and in error texts are masked. Ruled out (no change): the audio track, user /
+password with special characters, `flags=low_delay` with B-frames.
+
+Bench (TCP unless noted; capture ms p50/p95; broken frames shown):
+
+```
+row                       clean          stall_2s       disconnect_5s   broken before -> after
+FFmpeg TCP                85/103         85/104         85/101          0/0/0 -> 0/0/0
+FFmpeg UDP                85/96          -              -               - -> 0
+GStreamer d3d11 TCP       89/95          89/94          89/101          7/2/21 -> 0/0/0
+GStreamer d3d11 UDP       89/94          -              -               - -> 0
+GStreamer avdec TCP       42/51          41/49          43/51           - -> 0/0/0
+```
+
+First frame / recovery with GStreamer now wait for a keyframe: d3d11 stall
+first frame 0.15 -> 0.68 s, disconnect 0.15 -> 0.82 s, recovery 0.76 -> 0.98 s.
+FFmpeg disconnect recovery 2.98 -> 1.98 s. The 86 ms floor was calibrated
+with FFmpeg decoding; avdec in GStreamer really decodes faster (42 ms).
+
+B-frames (`--bframes 2`, low-latency x264): +265 ms on FFmpeg (85 -> 350) and
++264 ms on GStreamer avdec (42 -> 306), frames in order, none broken: 2 frame
+periods held by the encoder + 2 by the decoder at 15 FPS.

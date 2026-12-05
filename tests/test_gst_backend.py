@@ -77,7 +77,7 @@ class BackendSelectionTests(WatchdogTestCase):
                 'otherwise be missing the right GStreamer RTSP extension plugin.')
         message = app.rtsp_connection_error('udp', text, URL)
         self.assertIn('461', message)
-        self.assertIn('Спробуйте TCP', message)
+        self.assertIn('використайте TCP', message)
 
     def test_default_backend_is_ffmpeg(self):
         capture = Mock()

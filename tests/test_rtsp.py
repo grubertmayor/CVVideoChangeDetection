@@ -205,9 +205,9 @@ class RtspStrictTransportTests(WatchdogTestCase):
     def test_unsupported_transport_error_adds_camera_support_note(self):
         self.assert_single_failure(
             'udp',
-            'Не вдалося підключитися по UDP. Спробуйте TCP.',
+            'Камера не підтримує UDP: використайте TCP',
             'method SETUP failed: 461 (Unsupported Transport)',
-            'Камера не підтримує вибраний транспорт.',
+            'RTSP 461 Unsupported Transport',
         )
 
     def test_status_line_reports_the_transport_actually_used(self):

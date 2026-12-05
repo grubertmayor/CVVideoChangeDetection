@@ -57,10 +57,12 @@ class FfmpegOptionFormatTests(WatchdogTestCase):
         self.assertEqual(set(pairs['fflags'].split('+')), {'nobuffer', 'discardcorrupt'})
         self.assertEqual(pairs['flags'], 'low_delay')
 
-    def test_socket_timeout_follows_the_stall_timeout(self):
-        pairs, parameters = options_for('tcp', {'rtsp_stall_timeout_ms': 1500})
-        self.assertEqual(int(pairs['timeout']), 1500 * 1000)
-        self.assertEqual(int(pairs['rw_timeout']), 1500 * 1000)
+    def test_socket_timeout_covers_the_open_and_the_read_timeout_the_stall(self):
+        # P1.8: FFmpeg's RTSP socket timeout is also the TCP connect timeout (a lost SYN
+        # costs ~3 s); the stall is caught by OpenCV's read timeout
+        pairs, parameters = options_for('tcp', {'rtsp_stall_timeout_ms': 1500, 'rtsp_open_timeout_s': 5.0})
+        self.assertEqual(int(pairs['timeout']), 5000 * 1000)
+        self.assertEqual(int(pairs['rw_timeout']), 5000 * 1000)
         read_timeout = dict(zip(parameters[::2], parameters[1::2])).get(app.cv2.CAP_PROP_READ_TIMEOUT_MSEC)
         self.assertEqual(read_timeout, 1500)
 

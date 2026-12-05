@@ -5,6 +5,8 @@ import json
 import os
 import queue
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -95,6 +97,7 @@ from params import (
 from roi import RoiState, normalize_rects, _clamp
 from exposure_guard import WARMUP_REASON_EXPOSURE
 import gst_support
+from rtsp_secrets import mask_rtsp_text, mask_rtsp_url  # noqa: F401  (re-exported)
 from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
 from gst_capture import GstreamerOpenError, GstRtspCapture
 from stabilizer import FrameStabilizer
@@ -254,20 +257,6 @@ def is_valid_rtsp_url(value):
     return parsed.scheme.lower() in ('rtsp', 'rtsps') and bool(parsed.hostname)
 
 
-def mask_rtsp_url(value):
-    """Hide credentials before an RTSP URL is shown or logged."""
-    text = str(value)
-    try:
-        parsed = urlsplit(text)
-    except ValueError:
-        return text
-    if parsed.username is None or '@' not in parsed.netloc:
-        return text
-    credentials = parsed.netloc.rsplit('@', 1)[0]
-    masked = '***:***' if ':' in credentials else '***'
-    return text.replace(credentials + '@', masked + '@', 1)
-
-
 def normalize_rtsp_transport(value):
     """Return the single transport selected by the user."""
     transport = str(value or 'tcp').lower()
@@ -297,21 +286,85 @@ def rtsp_status(transport, state):
 
 
 def rtsp_connection_error(transport, error_text='', source=''):
+    """User-facing reason for a failed RTSP open (Ukrainian), with the original text masked.
+
+    FFmpeg via OpenCV never passes the RTSP status (the app asks ffprobe, see
+    ffmpeg_rtsp_failure_text); GStreamer reports a 461 as "No supported stream
+    was found ... allow more transport protocols".
+    """
     transport = normalize_rtsp_transport(transport)
-    hint = (
-        'Не вдалося підключитися по TCP. Спробуйте UDP.'
-        if transport == 'tcp'
-        else 'Не вдалося підключитися по UDP. Спробуйте TCP.'
-    )
-    lowered = str(error_text).lower()
-    # FFmpeg via OpenCV never passes the RTSP status; GStreamer reports a 461 as
-    # "No supported stream was found. You might need to allow more transport protocols".
-    if ('461' in lowered or 'unsupported transport' in lowered
-            or 'allow more transport protocols' in lowered):
-        hint += ' Камера не підтримує вибраний транспорт. Відповідь RTSP 461 Unsupported Transport.'
+    other = 'UDP' if transport == 'tcp' else 'TCP'
+    text = str(error_text or '')
+    lowered = text.lower()
+    timeout = re.search(r'no frame within (\d+) ms', lowered)
+    # status codes as whole numbers only: debug lines carry 'gstrtspsrc.c(6401)', ports, IPs
+    if re.search(r'\b401\b|unauthorized', lowered):
+        hint = ('Сервер відхилив доступ (RTSP 401 Unauthorized): перевірте логін, пароль '
+                'або токен у URL.')
+    elif re.search(r'\b461\b|unsupported transport|allow more transport protocols', lowered):
+        hint = ('Камера не підтримує {0}: використайте {1} '
+                '(відповідь RTSP 461 Unsupported Transport).').format(transport.upper(), other)
+    elif 'udp packets' in lowered or ('firewall' in lowered and transport == 'udp'):
+        hint = ('UDP-пакети не надходять після PLAY (брандмауер або NAT). Спробуйте TCP або дозвольте '
+                'вхідний UDP для {} у брандмауері Windows.').format(sys.executable)
+    elif FFPROBE_OPENED_TEXT in text:
+        hint = ('З’єднання з сервером нестабільне: дві спроби не вклалися в таймаут відкриття, а '
+                'одразу після них потік відкрився. Запустіть ще раз; якщо повторюється, перевірте '
+                'мережу або збільште «Таймаут відкриття RTSP».')
+    elif timeout is not None:
+        hint = ('Кадр не надійшов за {} мс. Таймаут відкриття має покривати з’єднання і один GOP '
+                'камери (інтервал ключових кадрів): збільште «Таймаут відкриття RTSP» або зменште '
+                'GOP у налаштуваннях камери.').format(timeout.group(1))
+    else:
+        hint = 'Не вдалося підключитися по {}. Спробуйте {}.'.format(transport.upper(), other)
+    if text:
+        hint += ' Текст помилки: {}'.format(mask_rtsp_text(text.strip())[:300])
     if source:
         hint += ' URL: {}'.format(mask_rtsp_url(source))
     return hint
+
+
+FFPROBE_OPENED_TEXT = 'ffprobe opened the stream right after: the connection is unstable'
+
+
+def _is_definite_rtsp_refusal(error_text):
+    """The server answered with a final status (wrong login, transport, path): retrying cannot help."""
+    return re.search(r'\b(401|403|404|461)\b|unauthorized|forbidden|not found|unsupported transport'
+                     r'|allow more transport protocols', str(error_text).lower()) is not None
+
+
+def _ffprobe_path():
+    """ffprobe of the same environment (the FFmpeg that OpenCV uses), else from PATH."""
+    bundled = Path(sys.executable).resolve().parent / 'Library' / 'bin' / 'ffprobe.exe'
+    if bundled.is_file():
+        return str(bundled)
+    found = shutil.which('ffprobe')
+    return found
+
+
+def ffmpeg_rtsp_failure_text(url, transport, timeout_s):
+    """Why FFmpeg could not open ``url``: ffprobe's error lines (masked), or '' if unknown.
+
+    OpenCV hides the RTSP status (401, 461 ...); one ffprobe run with the same
+    transport shows it. Used only for an open the user started.
+    """
+    probe = _ffprobe_path()
+    if probe is None:
+        return ''
+    command = [probe, '-hide_banner', '-v', 'error', '-rtsp_transport', normalize_rtsp_transport(transport),
+               '-timeout', str(int(timeout_s * 1_000_000)), '-show_entries', 'stream=codec_name', '-of', 'csv=p=0',
+               url]
+    try:
+        completed = subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace',
+                                   timeout=timeout_s + 5,
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        _log_rate_limited('ffprobe', 'ffprobe diagnosis failed: %s', error)
+        return ''
+    lines = [line.strip() for line in (completed.stderr or '').splitlines() if line.strip()]
+    if completed.returncode == 0 and not lines:
+        return FFPROBE_OPENED_TEXT
+    return mask_rtsp_text(' '.join(lines[-3:]))
 
 
 def stale_signal_text(age_s, stall_s):
@@ -973,7 +1026,7 @@ class CaptureWorker(QThread):
                     self.statusChanged.emit('Зупинено')
 
     @staticmethod
-    def _rtsp_capture_options(transport, stall_timeout_ms=2000):
+    def _rtsp_capture_options(transport, stall_timeout_ms=2000, open_timeout_ms=5000):
         """FFmpeg options for an RTSP open, in OpenCV's ``key;value|key;value`` format.
 
         Chosen for the lowest latency on an unstable link (no measured search):
@@ -988,8 +1041,10 @@ class CaptureWorker(QThread):
         - probesize 1 MB / analyzeduration 1 s: start-up probing ends after at
           most 1 s instead of FFmpeg's 5 s (the camera SDP carries the codec
           parameters; the app measures FPS itself);
-        - timeout = stall timeout: the RTSP socket I/O timeout (also caps each
-          TCP connect); a blocked read returns instead of freezing the reader;
+        - timeout = open timeout: the RTSP socket I/O timeout is also the TCP
+          connect timeout, and one lost SYN costs ~3 s on Windows (measured on a
+          relay: 1 of 5 opens failed with 2 s, 0 of 5 with 10 s). Stalls are
+          still caught after the stall timeout by CAP_PROP_READ_TIMEOUT_MSEC;
         - rw_timeout: kept with the same value, but RTSP opens its sockets
           without the options dict, so only 'timeout' takes effect.
         Removed: skip_initial_bytes (drops the start of the stream), stimeout
@@ -998,7 +1053,7 @@ class CaptureWorker(QThread):
         threads are set with CAP_PROP_N_THREADS).
         """
         transport = normalize_rtsp_transport(transport)
-        timeout_us = str(int(stall_timeout_ms) * 1000)
+        timeout_us = str(int(max(open_timeout_ms, stall_timeout_ms)) * 1000)
         options = supported_ffmpeg_options({
             'rtsp_transport': transport,
             'fflags': 'nobuffer+discardcorrupt',
@@ -1033,7 +1088,7 @@ class CaptureWorker(QThread):
         # The options apply to this open only; other FFmpeg captures (video
         # files) must not inherit them.
         previous = os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS')
-        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = self._rtsp_capture_options(transport, stall_ms)
+        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = self._rtsp_capture_options(transport, stall_ms, timeout_ms)
         try:
             capture = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
         finally:
@@ -1060,24 +1115,43 @@ class CaptureWorker(QThread):
         timeout_ms = _rtsp_open_timeout_ms(settings)
         error_text = ''
         backend = settings.get('capture_backend', 'ffmpeg')
-        try:
-            if backend == 'gstreamer':
-                # strictly the chosen backend and transport: no fallback to FFmpeg or the other transport
-                capture = GstRtspCapture(
-                    self.source,
-                    transport=transport,
-                    latency_ms=int(settings.get('gst_latency_ms', 0)),
-                    decoder=settings.get('gst_decoder', 'auto'),
-                    open_timeout_ms=timeout_ms,
-                    stall_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
-                )
-            else:
-                capture = self._open_rtsp_once(transport, timeout_ms)
-        except (cv2.error, OSError, GstreamerOpenError) as error:
-            error_text = str(error)
-            LOG.warning('RTSP open failed (%s, %s): %s', backend, transport,
-                        error_text.replace(self.source, mask_rtsp_url(self.source)))
-            capture = None
+        # A user-started open gets one more attempt on a new connection, same backend and
+        # transport (no fallback): a relay ignored ~1 in 10 TCP connects for >10 s while the
+        # next connect worked in ~2 s. A definite refusal (401, 461 ...) is not retried.
+        # Background reopens have their own retry loop.
+        attempts = 2 if report else 1
+        capture = None
+        for attempt in range(attempts):
+            if attempt and self._stop_event.is_set():
+                break
+            error_text = ''
+            try:
+                if backend == 'gstreamer':
+                    # strictly the chosen backend and transport: no fallback to FFmpeg or the other transport
+                    capture = GstRtspCapture(
+                        self.source,
+                        transport=transport,
+                        latency_ms=int(settings.get('gst_latency_ms', 0)),
+                        decoder=settings.get('gst_decoder', 'auto'),
+                        open_timeout_ms=timeout_ms,
+                        stall_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
+                    )
+                else:
+                    capture = self._open_rtsp_once(transport, timeout_ms)
+            except (cv2.error, OSError, GstreamerOpenError) as error:
+                error_text = str(error)
+                capture = None
+            if capture is not None or _is_definite_rtsp_refusal(error_text):
+                break
+            if attempt + 1 < attempts:
+                _log_rate_limited('rtsp-open-retry', 'RTSP open failed (%s, %s), retrying once: %s',
+                                  backend, transport, mask_rtsp_text(error_text) or 'no reason given')
+        if capture is None and backend != 'gstreamer' and report and not error_text:
+            # OpenCV hides the RTSP status: ask ffprobe once, for an open the user started
+            error_text = ffmpeg_rtsp_failure_text(self.source, transport, timeout_ms / 1000.0)
+        if capture is None and error_text:
+            _log_rate_limited('rtsp-open-failed', 'RTSP open failed (%s, %s): %s', backend, transport,
+                              mask_rtsp_text(error_text))
         if capture is not None:
             status = rtsp_status(transport, 'підключено')
             if backend == 'gstreamer':

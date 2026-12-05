@@ -21,8 +21,15 @@ cv2.VideoCapture (FFmpeg) already has it; GstRtspCapture provides it for GStream
       -> appsink drop=true max-buffers=1 sync=false
 
 No scaling. ``retrieve()`` makes exactly one copy (mapped buffer -> numpy).
-Buffers flagged CORRUPTED are dropped. There is no fallback to the other
-transport or to FFmpeg: a failure raises with a hint.
+Nothing before the first keyframe reaches the decoder (KeyframeGate on the
+parser output, re-armed on every flush): a decoder fed from mid-GOP shows
+broken pictures. Buffers flagged CORRUPTED are dropped. There is no fallback
+to the other transport or to FFmpeg: a failure raises with a hint.
+
+URLs with a query (``...?token=X``): rtspsrc resolves the SDP's relative
+``a=control:trackID=0`` per RFC 3986 and loses the query, so SETUP goes to
+``.../trackID=0`` without the token (401 on a real relay). The controls are
+made absolute the way FFmpeg builds them (``<url>/trackID=0``) before SETUP.
 """
 
 import logging
@@ -33,6 +40,7 @@ import cv2
 import numpy as np
 
 import gst_support
+from rtsp_secrets import mask_rtsp_text
 
 LOG = logging.getLogger('gst_capture')
 _LOG_INTERVAL_S = 10.0
@@ -52,6 +60,78 @@ _PARSERS = {'H264': ('rtph264depay', 'h264parse', 'h264'), 'H265': ('rtph265depa
 
 class GstreamerOpenError(RuntimeError):
     pass
+
+
+def setup_control_url(location, control):
+    """Absolute SETUP URL for a relative SDP control when ``location`` has a query, else None.
+
+    Without a query rtspsrc's own RFC 3986 resolution is right and is kept.
+    """
+    if '?' not in location or not control or '://' in control:
+        return None
+    return location.rstrip('/') + '/' + control.lstrip('/')
+
+
+def rewrite_sdp_controls(sdp, location):
+    """Make every media's relative ``a=control`` absolute (setup_control_url), in place."""
+    from gi.repository import GstSdp
+    for index in range(sdp.medias_len()):
+        media = sdp.get_media(index)
+        for position in range(media.attributes_len()):
+            attribute = media.get_attribute(position)
+            if attribute.key != 'control':
+                continue
+            absolute = setup_control_url(location, attribute.value)
+            if absolute is not None:
+                replacement = GstSdp.SDPAttribute()
+                replacement.set('control', absolute)
+                media.replace_attribute(position, replacement)
+
+
+class KeyframeGate:
+    """Pass buffers only from the first keyframe on; a flush re-arms it.
+
+    Sits on the parser's src pad (one buffer = one access unit), so it works
+    for hardware and software decoders alike.
+    """
+
+    def __init__(self, Gst):
+        self._Gst = Gst
+        self.waiting = True
+        self.dropped = 0
+        self.probe_id = None
+
+    def accept(self, buffer):
+        if self.waiting:
+            if buffer.has_flags(self._Gst.BufferFlags.DELTA_UNIT):
+                self.dropped += 1
+                return False
+            self.waiting = False
+        return True
+
+    def accept_list(self, buffers):
+        """A buffer list is judged by its first buffer (h264parse/h265parse push one access unit each)."""
+        if self.waiting and buffers.length() > 0:
+            if buffers.get(0).has_flags(self._Gst.BufferFlags.DELTA_UNIT):
+                self.dropped += buffers.length()
+                return False
+            self.waiting = False
+        return True
+
+    def on_event(self, event):
+        if event.type in (self._Gst.EventType.FLUSH_STOP, self._Gst.EventType.STREAM_START):
+            self.waiting = True
+
+    def probe(self, _pad, info):
+        Gst = self._Gst
+        if info.type & Gst.PadProbeType.BUFFER:
+            return Gst.PadProbeReturn.OK if self.accept(info.get_buffer()) else Gst.PadProbeReturn.DROP
+        if info.type & Gst.PadProbeType.BUFFER_LIST:
+            return Gst.PadProbeReturn.OK if self.accept_list(info.get_buffer_list()) else Gst.PadProbeReturn.DROP
+        event = info.get_event()
+        if event is not None:
+            self.on_event(event)
+        return Gst.PadProbeReturn.OK
 
 
 def choose_decoder(codec, preference, decoders):
@@ -97,6 +177,8 @@ class GstRtspCapture:
         self._opened = False
         self._pts_ms = 0.0
         self.corrupted_dropped = 0
+        self._gates = []
+        self._url = url
 
         self._pipeline = Gst.Pipeline.new('rtsp')
         source = Gst.ElementFactory.make('rtspsrc', 'source')
@@ -120,6 +202,8 @@ class GstRtspCapture:
         self._convert.link(caps)
         caps.link(self._sink)
         source.connect('pad-added', self._on_pad_added)
+        if '?' in url:
+            source.connect('on-sdp', self._on_sdp)      # only a query is lost by rtspsrc
         self._bus = self._pipeline.get_bus()
 
         if self._pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
@@ -137,6 +221,31 @@ class GstRtspCapture:
         self._fail_open('no frame within {} ms'.format(open_timeout_ms))
 
     # -- pipeline -------------------------------------------------------------------------------
+
+    def _on_sdp(self, _source, sdp):
+        # runs on rtspsrc's thread before SETUP: keep a query (token) in the SETUP URLs
+        try:
+            rewrite_sdp_controls(sdp, self._url)
+        except (TypeError, ValueError, AttributeError) as error:
+            self._set_error('cannot adjust the SDP control URLs: {}'.format(error))
+
+    def _gate_keyframes(self, parse):
+        gate = KeyframeGate(self._Gst)
+        Gst = self._Gst
+        if parse.find_property('config-interval') is not None:
+            # SPS/PPS with every keyframe: the first frame after the gate decodes even when the
+            # camera sends them only once or only in the SDP
+            parse.set_property('config-interval', -1)
+        gate.probe_id = parse.get_static_pad('src').add_probe(
+            Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST
+            | Gst.PadProbeType.EVENT_DOWNSTREAM | Gst.PadProbeType.EVENT_FLUSH,
+            gate.probe)
+        self._gates.append(gate)
+        return gate
+
+    @property
+    def pre_keyframe_dropped(self):
+        return sum(gate.dropped for gate in self._gates)
 
     def _on_pad_added(self, source, pad):
         # runs on a GStreamer streaming thread: every failure must reach _error
@@ -170,6 +279,7 @@ class GstRtspCapture:
             return
         depay = self._make(depay_name)
         parse = self._make(parse_name)
+        self._gate_keyframes(parse)
         decoder = self._make(decoder_name)
         if decoder.find_property('output-corrupt') is not None:
             decoder.set_property('output-corrupt', False)     # libav: drop frames with missing data
@@ -203,10 +313,11 @@ class GstRtspCapture:
         LOG.info('GStreamer RTSP %s via %s (%s)', codec, decoder_name, self.transport)
 
     def _set_error(self, text):
+        text = mask_rtsp_text(text)
         with self._lock:
             if self._error is None:
                 self._error = text
-        LOG.warning('GStreamer RTSP error: %s', text)
+        _log_rate_limited('error', 'GStreamer RTSP error: %s', text)
 
     def _poll_bus(self):
         Gst = self._Gst

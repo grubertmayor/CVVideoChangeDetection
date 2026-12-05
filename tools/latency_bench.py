@@ -164,16 +164,33 @@ def write_mediamtx_config(path):
         'paths:', '  all_others:', '')), encoding='utf-8')
 
 
-def generator_main(send_times, started, stop, gop_s, log_path):
-    """Publish frames until ``stop`` is set; send_times[index % SEND_SLOTS] = wall time of the write."""
-    texture = base_texture()
+def generator_command(gop_s, bframes=0, audio=False):
+    """ffmpeg command: raw BGR frames on stdin -> H.264 (+ AAC sine with ``audio``) -> RTSP.
+
+    ``bframes`` > 0 gives a stream like many cameras and relays (High profile,
+    B-frames: decode order differs from display order).
+    """
     gop = int(round(gop_s * FPS))
     cmd = [ffmpeg_exe(), '-hide_banner', '-loglevel', 'error',
-           '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', '{}x{}'.format(WIDTH, HEIGHT), '-r', str(FPS), '-i', '-',
-           '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
-           '-g', str(gop), '-keyint_min', str(gop), '-sc_threshold', '0', '-bf', '0',
-           '-b:v', BITRATE, '-maxrate', BITRATE, '-bufsize', BITRATE, '-x264-params', 'nal-hrd=cbr',
-           '-f', 'rtsp', '-rtsp_transport', 'tcp', 'rtsp://127.0.0.1:{}/{}'.format(SERVER_PORT, STREAM_PATH)]
+           '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', '{}x{}'.format(WIDTH, HEIGHT), '-r', str(FPS), '-i', '-']
+    if audio:
+        cmd += ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100']
+    cmd += ['-map', '0:v'] + (['-map', '1:a', '-c:a', 'aac', '-b:a', '64k'] if audio else [])
+    # zerolatency (no lookahead, no frame threads) in both cases, so the only added
+    # delay with B-frames is their reordering; b-adapt=0 needs no lookahead
+    x264 = 'nal-hrd=cbr' if bframes <= 0 else 'nal-hrd=cbr:bframes={}:b-adapt=0'.format(int(bframes))
+    cmd += ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency']
+    cmd += [] if bframes <= 0 else ['-profile:v', 'high']
+    cmd += ['-pix_fmt', 'yuv420p', '-g', str(gop), '-keyint_min', str(gop), '-sc_threshold', '0',
+            '-b:v', BITRATE, '-maxrate', BITRATE, '-bufsize', BITRATE, '-x264-params', x264,
+            '-f', 'rtsp', '-rtsp_transport', 'tcp', 'rtsp://127.0.0.1:{}/{}'.format(SERVER_PORT, STREAM_PATH)]
+    return cmd
+
+
+def generator_main(send_times, started, stop, gop_s, log_path, bframes=0, audio=False):
+    """Publish frames until ``stop`` is set; send_times[index % SEND_SLOTS] = wall time of the write."""
+    texture = base_texture()
+    cmd = generator_command(gop_s, bframes, audio)
     with open(log_path, 'ab') as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log)
         t0 = time.perf_counter()
@@ -511,6 +528,8 @@ def summarize(name, transport, probe, impairments, t_start, first_frame_at, wall
         'capture_ms': {'p50': _pct(capture, 50), 'p95': _pct(capture, 95), 'max': max(capture) if capture else None},
         'display_ms': {'p50': _pct(display, 50), 'p95': _pct(display, 95), 'max': max(display) if display else None},
         'corrupted_shown': len(corrupted),
+        # frames shown after a frame with a higher index (decode order leaking to the screen)
+        'out_of_order': sum(1 for a, b in zip(good, good[1:]) if b['index'] < a['index']),
         'bad_share_p99': _pct([r['bad'] for r in good], 99),
         'recover': recover,
         'cpu_pct_one_core': 100.0 * cpu / wall if wall else None,
@@ -527,9 +546,11 @@ def summarize(name, transport, probe, impairments, t_start, first_frame_at, wall
 # ------------------------------------------------------------------ orchestration
 
 class Server:
-    def __init__(self, gop_s, run_dir):
+    def __init__(self, gop_s, run_dir, bframes=0, audio=False):
         self.run_dir = run_dir
         self.gop_s = gop_s
+        self.bframes = bframes
+        self.audio = audio
         self.procs = []
 
     def __enter__(self):
@@ -556,7 +577,8 @@ class Server:
         self.stop = mp.Event()
         started = mp.Event()
         self.generator = mp.Process(target=generator_main, args=(self.send_times, started, self.stop, self.gop_s,
-                                                                 str(self.run_dir / 'ffmpeg.log')), daemon=True)
+                                                                 str(self.run_dir / 'ffmpeg.log'),
+                                                                 self.bframes, self.audio), daemon=True)
         self.relay = mp.Process(target=relay_main, args=(self.link, str(self.run_dir / 'relay.log')), daemon=True)
         self.generator.start()
         self.relay.start()
@@ -674,6 +696,8 @@ def main(argv=None):
     parser.add_argument('--scenarios', default=','.join(DEFAULT_SCENARIOS),
                         help='comma-separated, or "all" (adds jitter and bandwidth cap)')
     parser.add_argument('--gop', type=float, default=1.0, help='keyframe interval, seconds')
+    parser.add_argument('--bframes', type=int, default=0, help='B-frames in the generated H.264 (0 = none)')
+    parser.add_argument('--audio', action='store_true', help='add an AAC audio track, like many cameras')
     parser.add_argument('--algorithm', default='subsense')
     parser.add_argument('--backend', default='ffmpeg', choices=('ffmpeg', 'gstreamer'))
     parser.add_argument('--gst-decoder', default='auto', choices=('auto', 'hardware', 'software'))
@@ -694,7 +718,7 @@ def main(argv=None):
     app = QCoreApplication.instance() or QCoreApplication([])  # noqa: F841  (QThread needs an instance)
     names = list(SCENARIOS) if args.scenarios == 'all' else args.scenarios.split(',')
     results = []
-    with Server(args.gop, run_dir) as server:
+    with Server(args.gop, run_dir, args.bframes, args.audio) as server:
         for name in names:
             LOG.info('scenario %s (%s, gop %s s)', name, args.transport, args.gop)
             result = run_scenario(name, args.transport, args.algorithm, server.send_times, server.link,
@@ -706,7 +730,8 @@ def main(argv=None):
             # media impairments reach the stream only when it really runs over the relayed TCP connection
             result['validated'] = not (result['actual_transport'] != 'tcp' and name in TCP_ONLY)
             results.append(result)
-            LOG.info('%s', json.dumps({k: result[k] for k in ('actual_transport', 'capture_ms', 'corrupted_shown', 'recover',
+            LOG.info('%s', json.dumps({k: result[k] for k in ('actual_transport', 'capture_ms', 'corrupted_shown',
+                                                               'out_of_order', 'recover',
                                                                'first_frame_s', 'cpu_pct_one_core', 'errors')}))
             time.sleep(2.0)
     path = run_dir / 'results.json'
