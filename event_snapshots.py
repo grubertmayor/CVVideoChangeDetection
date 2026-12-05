@@ -168,6 +168,11 @@ class EventSnapshots:
             self.flush()                                   # a seek back in a file: deadlines are void
         self._last_t = t
         if boxes:
+            if any(old[0] is frame for old in self._ring) or (
+                    self._ring and self._ring[-1][1] == int(sequence)):
+                # one reader frame is one entry: a frame handed over again changes nothing
+                self._emit_due(float(t))
+                return
             entry = (frame, int(sequence), float(t), dict(boxes))
             self._ring.append(entry)
             for track_id, state in self._pending.items():
@@ -224,8 +229,9 @@ class EventSnapshots:
         event = TrackEvent(
             track_id=track_id, stamp=state['stamp'],
             best_frame=best[0], best_box=tuple(int(round(v)) for v in best[3][track_id]),
-            first_frame=None if first is best else first[0],
-            first_box=None if first is best else tuple(int(round(v)) for v in first[3][track_id]),
+            # the same reader frame (by its sequence number) is written once, as _full
+            first_frame=None if first[1] == best[1] else first[0],
+            first_box=None if first[1] == best[1] else tuple(int(round(v)) for v in first[3][track_id]),
             jpeg_quality=self.jpeg_quality, crop_margin=self.crop_margin, crop_min_px=self.crop_min_px,
             sequences={'first': first[1], 'best': best[1]},
         )

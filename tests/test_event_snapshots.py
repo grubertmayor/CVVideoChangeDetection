@@ -128,6 +128,27 @@ class BestFrameTests(WatchdogTestCase):
         run(snapshots, [(0.0, frame(), {6: (10, 10, 90, 90)}, []), (0.1, frame(), {6: (10, 10, 50, 50)}, [6])])
         self.assertIsNone(writer.events[0].first_frame)
 
+    def test_first_and_best_from_the_same_sequence_give_no_first_file(self):
+        writer = FakeWriter()
+        snapshots = EventSnapshots(writer, ring_frames=15, window_ms=0)
+        image = frame(7)
+        # the same reader frame handed over twice (e.g. a re-analysed frame): one entry, one frame
+        snapshots.push(image, 5, 0.0, {8: (10, 10, 40, 40)})
+        snapshots.push(image.copy(), 5, 0.0, {8: (10, 10, 90, 90)})
+        snapshots.new_tracks([8])
+        event = writer.events[0]
+        self.assertIsNone(event.first_frame)
+        self.assertEqual(event.sequences, {'first': 5, 'best': 5})
+
+    def test_one_reader_frame_enters_the_ring_once(self):
+        writer = FakeWriter()
+        snapshots = EventSnapshots(writer, ring_frames=15, window_ms=0)
+        image = frame(3)
+        snapshots.push(image, 1, 0.0, {1: (10, 10, 20, 20)})
+        snapshots.push(image, 2, 0.1, {1: (10, 10, 20, 20)})      # same array under another number
+        snapshots.push(frame(4), 3, 0.2, {1: (10, 10, 20, 20)})
+        self.assertEqual([entry[1] for entry in snapshots._ring], [1, 3])
+
     def test_the_ring_keeps_only_the_last_frames(self):
         writer = FakeWriter()
         snapshots = EventSnapshots(writer, ring_frames=3, window_ms=0)
