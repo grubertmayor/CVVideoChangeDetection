@@ -22,9 +22,10 @@ EXPECTED_DEFAULT_CAPTURE_OPTIONS = (
 
 
 def transport_from_options(options):
-    if 'rtsp_transport=udp' in options:
+    # OpenCV format: key;value|key;value
+    if 'rtsp_transport;udp' in options.split('|'):
         return 'udp'
-    if 'rtsp_transport=tcp' in options:
+    if 'rtsp_transport;tcp' in options.split('|'):
         return 'tcp'
     return None
 
@@ -67,7 +68,9 @@ class RtspUrlTests(WatchdogTestCase):
         if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
             expected_parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000))
         if hasattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC'):
-            expected_parameters.extend((cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000))
+            expected_parameters.extend((cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2000))   # rtsp_stall_timeout_ms default
+        if hasattr(cv2, 'CAP_PROP_N_THREADS'):
+            expected_parameters.extend((cv2.CAP_PROP_N_THREADS, 1))              # single decoder thread
 
         fake_capture = Mock()
         fake_capture.isOpened.return_value = True
@@ -129,15 +132,15 @@ class RtspStrictTransportTests(WatchdogTestCase):
     def test_selected_udp_uses_only_rtsp_transport_udp(self):
         options = self.options_for('udp')
 
-        self.assertEqual(options.split(';')[0], 'rtsp_transport=udp')
+        self.assertEqual(options.split('|')[0], 'rtsp_transport;udp')
         self.assertNotIn('prefer_tcp', options)
-        self.assertNotIn('tcp', options.replace('rtsp_transport=udp', ''))
+        self.assertNotIn('tcp', options.replace('rtsp_transport;udp', ''))
         self.assertEqual(transport_from_options(options), 'udp')
 
     def test_selected_tcp_uses_only_rtsp_transport_tcp(self):
         options = self.options_for('tcp')
 
-        self.assertEqual(options.split(';')[0], 'rtsp_transport=tcp')
+        self.assertEqual(options.split('|')[0], 'rtsp_transport;tcp')
         self.assertNotIn('prefer_tcp', options)
         self.assertNotIn('udp', options)
         self.assertEqual(transport_from_options(options), 'tcp')

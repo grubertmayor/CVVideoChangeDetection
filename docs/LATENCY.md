@@ -66,3 +66,43 @@ Findings:
 - The max (1.6-1.9 s) is the first frames after connect (stream probing);
   steady state is within 15 ms of the floor.
 - Time to first frame 2.0-2.9 s (GOP 1 s), 3.6-4.6 s (GOP 3 s).
+
+## P1.2: FFmpeg options (set by reasoning, no parameter search)
+
+Options now reach FFmpeg (OpenCV format `key;value|key;value`), only for the
+RTSP open (the previous environment value is restored afterwards):
+
+- `rtsp_transport` = the GUI choice, no fallback.
+- `fflags=nobuffer+discardcorrupt`: no demuxer buffering; packets the
+  demuxer flags corrupt are dropped (RTP rarely flags them).
+- `flags=low_delay`: the decoder returns each frame as soon as possible.
+- `reorder_queue_size=0`, `max_delay=200000`: no RTP reordering wait; a late
+  packet costs a broken frame, never added delay.
+- `buffer_size=2097152`: UDP receive buffer large enough for a 4K keyframe
+  burst; no added delay because the reader drains it continuously.
+- `probesize=1000000`, `analyzeduration=1000000`: start-up probing ends
+  after at most 1 s (FFmpeg default 5 s); the app measures FPS itself.
+- `timeout` and `CAP_PROP_READ_TIMEOUT_MSEC` = new setting
+  `rtsp_stall_timeout_ms` (default 2000, guess): a blocked read returns
+  instead of freezing the reader. `timeout` also caps each TCP connect at
+  open. On UDP, a camera that sends nothing for longer (smart codec on a
+  static scene) ends the session and reconnects. Below libavformat 59 the
+  same value is sent as `stimeout`. `rw_timeout` is kept with the same value
+  but RTSP ignores it (its sockets are opened without the options dict).
+- One decoder thread (`CAP_PROP_N_THREADS=1`): OpenCV's default frame
+  threading holds N-1 frames back; one thread decodes 1080p H.264 well
+  within a 66 ms frame period (4K / HEVC not validated).
+- Removed: `skip_initial_bytes` (dropped the stream start), `stimeout`
+  (not in FFmpeg >= 5; libavformat here is 63), `fastseek`/`flush_packets`
+  (file seek / muxer flags), `rtsp_flags=filter_src` (can only drop
+  packets), `threads` in the format options (codec threads are set above).
+  Option names are checked against the app's list for the libavformat
+  major of this OpenCV build; a name outside it is logged once and skipped.
+
+Check run (clean, TCP): the session now really uses TCP; capture latency
+p50 85 / p95 95 / max 100 ms (baseline 282 / 289 / 1771 ms); first frame
+1.8 s (GOP 1 s), 3.6 s (GOP 3 s), no open failures. The generator + decode
+floor read directly with one decoder thread is 86 ms p50, so the old
+282 ms was mostly OpenCV's frame-threaded decoding. The bench report now
+prints raw p50/p95 (the floor is printed in its header) instead of values
+minus the floor.

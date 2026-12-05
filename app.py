@@ -19,6 +19,7 @@ except ImportError:
     winsound = None
 
 import cv2
+import logging
 import numpy as np
 from PySide6.QtCore import (
     QEvent,
@@ -104,7 +105,47 @@ SOURCE_WIDGET_KEYS = frozenset({
     'rtsp_url',
     'rtsp_transport',
     'rtsp_open_timeout_s',
+    'rtsp_stall_timeout_ms',
 })
+
+LOG = logging.getLogger('app')
+
+# FFmpeg options the RTSP open passes (OpenCV format: key;value|key;value). Names checked
+# against this OpenCV build's libavformat (>= 59: 'timeout' is the RTSP socket I/O timeout,
+# 'stimeout' no longer exists).
+FFMPEG_RTSP_OPTION_NAMES = frozenset({
+    'rtsp_transport', 'fflags', 'flags', 'max_delay', 'reorder_queue_size', 'buffer_size',
+    'timeout', 'rw_timeout', 'probesize', 'analyzeduration',
+})
+_FFMPEG_OPTION_WARNINGS = set()
+
+
+def _opencv_avformat_major():
+    match = re.search(r'avformat:\s+YES \((\d+)\.', cv2.getBuildInformation())
+    return int(match.group(1)) if match else None
+
+
+def supported_ffmpeg_options(options, avformat_major=None):
+    """``options`` without names this libavformat does not know; each unknown name is logged once."""
+    if avformat_major is None:
+        avformat_major = _opencv_avformat_major()
+    known = set(FFMPEG_RTSP_OPTION_NAMES)
+    if avformat_major is not None and avformat_major < 59:
+        # before FFmpeg 5 'timeout' meant the listen timeout; the socket I/O timeout was 'stimeout'
+        known.discard('timeout')
+        known.add('stimeout')
+        if 'timeout' in options:
+            options = dict(options)
+            options['stimeout'] = options.pop('timeout')
+    kept = {}
+    for name, value in options.items():
+        if name in known:
+            kept[name] = value
+        elif name not in _FFMPEG_OPTION_WARNINGS:
+            _FFMPEG_OPTION_WARNINGS.add(name)
+            LOG.warning('FFmpeg option %r is not supported by libavformat %s; skipped', name, avformat_major)
+    return kept
+
 
 WATCHDOG_TIMEOUT = 5.0
 REFERENCE_FRAME_INTERVAL = 25
@@ -839,23 +880,45 @@ class CaptureWorker(QThread):
                     self.statusChanged.emit('Зупинено')
 
     @staticmethod
-    def _rtsp_capture_options(transport):
+    def _rtsp_capture_options(transport, stall_timeout_ms=2000):
+        """FFmpeg options for an RTSP open, in OpenCV's ``key;value|key;value`` format.
+
+        Chosen for the lowest latency on an unstable link (no measured search):
+        - rtsp_transport: exactly the GUI choice (no fallback);
+        - fflags nobuffer: no demuxer buffering; discardcorrupt: drop packets
+          the demuxer flags corrupt (RTP rarely flags them);
+        - flags low_delay: the decoder outputs each frame as soon as it can;
+        - reorder_queue_size 0 / max_delay 0.2 s: no RTP reordering wait (a late
+          packet costs a broken frame, never added delay);
+        - buffer_size 2 MB: UDP receive buffer big enough for a 4K keyframe
+          burst; it never adds delay because the reader drains it continuously;
+        - probesize 1 MB / analyzeduration 1 s: start-up probing ends after at
+          most 1 s instead of FFmpeg's 5 s (the camera SDP carries the codec
+          parameters; the app measures FPS itself);
+        - timeout = stall timeout: the RTSP socket I/O timeout (also caps each
+          TCP connect); a blocked read returns instead of freezing the reader;
+        - rw_timeout: kept with the same value, but RTSP opens its sockets
+          without the options dict, so only 'timeout' takes effect.
+        Removed: skip_initial_bytes (drops the start of the stream), stimeout
+        (gone since FFmpeg 5), fastseek / flush_packets (file seek and muxer
+        flags), rtsp_flags filter_src (can only drop packets), threads (codec
+        threads are set with CAP_PROP_N_THREADS).
+        """
         transport = normalize_rtsp_transport(transport)
-        return (
-            'rtsp_transport={};'
-            'fflags=nobuffer+discardcorrupt+fastseek+flush_packets+skip_initial_bytes;'
-            'flags=low_delay;'
-            'max_delay=200000;'
-            'probesize=32768;'
-            'analyzeduration=0;'
-            'buffer_size=65536;'
-            'threads=0;'
-            'stimeout=5000000;'
-            'rw_timeout=5000000;'
-            'rtsp_flags=filter_src;'
-            'rtp_reorder_queue_size=0;'
-            'skip_initial_bytes=1024'
-        ).format(transport)
+        timeout_us = str(int(stall_timeout_ms) * 1000)
+        options = supported_ffmpeg_options({
+            'rtsp_transport': transport,
+            'fflags': 'nobuffer+discardcorrupt',
+            'flags': 'low_delay',
+            'max_delay': '200000',
+            'reorder_queue_size': '0',
+            'buffer_size': '2097152',
+            'probesize': '1000000',
+            'analyzeduration': '1000000',
+            'timeout': timeout_us,
+            'rw_timeout': timeout_us,
+        })
+        return '|'.join('{};{}'.format(name, value) for name, value in options.items())
 
     @staticmethod
     def _rtsp_gstreamer_options(transport):
@@ -863,15 +926,28 @@ class CaptureWorker(QThread):
         return 'protocols={}'.format(normalize_rtsp_transport(transport))
 
     def _open_rtsp_once(self, transport, timeout_ms):
-        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = self._rtsp_capture_options(
-            transport
-        )
+        stall_ms = int(self._settings_snapshot().get('rtsp_stall_timeout_ms', 2000))
         parameters = []
         if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
             parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_ms))
         if hasattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC'):
-            parameters.extend((cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000))
-        capture = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
+            parameters.extend((cv2.CAP_PROP_READ_TIMEOUT_MSEC, stall_ms))
+        if hasattr(cv2, 'CAP_PROP_N_THREADS'):
+            # one decoder thread: frame threading holds N-1 frames back
+            # (7 frames = 0.47 s at 15 FPS with 8 threads); one thread decodes
+            # 1080p H.264 well within a 66 ms frame period
+            parameters.extend((cv2.CAP_PROP_N_THREADS, 1))
+        # The options apply to this open only; other FFmpeg captures (video
+        # files) must not inherit them.
+        previous = os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS')
+        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = self._rtsp_capture_options(transport, stall_ms)
+        try:
+            capture = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
+        finally:
+            if previous is None:
+                os.environ.pop('OPENCV_FFMPEG_CAPTURE_OPTIONS', None)
+            else:
+                os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = previous
         if capture is not None and capture.isOpened():
             if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
                 capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -2765,6 +2841,33 @@ class MainWindow(QMainWindow):
             timeout_label,
             lambda field=self.rtsp_open_timeout: field.value(),
         )
+        stall_spec = PARAM_SPECS['rtsp_stall_timeout_ms']
+        stall_row_widget = QWidget()
+        stall_row_widget.setObjectName('sourceWidget:rtsp_stall_timeout_ms')
+        stall_row_layout = QHBoxLayout(stall_row_widget)
+        stall_row_layout.setContentsMargins(0, 0, 0, 0)
+        stall_label = QLabel('{} · NEW'.format(stall_spec.label))
+        stall_label.setObjectName('sourceRtspStallTimeoutLabel')
+        self.rtsp_stall_timeout = NoWheelSpinBox()
+        self.rtsp_stall_timeout.setObjectName('sourceRtspStallTimeout')
+        self.rtsp_stall_timeout.setRange(int(stall_spec.min), int(stall_spec.max))
+        self.rtsp_stall_timeout.setSingleStep(int(stall_spec.step))
+        self.rtsp_stall_timeout.setKeyboardTracking(False)
+        self.rtsp_stall_timeout.setValue(int(self.settings_values['rtsp_stall_timeout_ms']))
+        self.rtsp_stall_timeout.setToolTip(stall_spec.tooltip)
+        stall_label.setToolTip(stall_spec.tooltip)
+        self.rtsp_stall_timeout.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_stall_timeout_ms', value)
+        )
+        stall_row_layout.addWidget(stall_label)
+        stall_row_layout.addStretch(1)
+        stall_row_layout.addWidget(self.rtsp_stall_timeout)
+        rtsp_controls_layout.addWidget(stall_row_widget)
+        self._register_copyable_row(
+            stall_row_widget,
+            stall_label,
+            lambda field=self.rtsp_stall_timeout: field.value(),
+        )
         self.connect_rtsp_button = QPushButton('Connect IP camera')
         self.connect_rtsp_button.setToolTip(
             'Connect to the RTSP stream. Detection remains off until you enable it.'
@@ -3522,6 +3625,9 @@ class MainWindow(QMainWindow):
         )
         self._set_control_value(
             self.rtsp_open_timeout, self.settings_values['rtsp_open_timeout_s']
+        )
+        self._set_control_value(
+            self.rtsp_stall_timeout, self.settings_values['rtsp_stall_timeout_ms']
         )
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])

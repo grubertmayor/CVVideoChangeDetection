@@ -204,6 +204,17 @@ _SPECS = (
         PIPELINE_ORDER[0], group='Advanced', impact='latency',
         apply_mode='restarts_source', new=True, ui=False,
     ),
+    _spec(
+        'rtsp_stall_timeout_ms', 'RTSP: таймаут зависання (мс)', 'int', 2000, 500, 10000, 100, 'мс',
+        'Скільки чекати новий кадр, перш ніж читання вважається зависшим: таймаут сокета FFmpeg '
+        '(timeout) і читання OpenCV; він також обмежує кожне TCP-з’єднання при відкритті. '
+        'Далі — перепідключення. На UDP камера, що на статичній сцені шле кадри рідше, '
+        'ніж цей таймаут, буде перепідключатися.',
+        'Більше: рідше зайві перепідключення на повільній мережі, але довше показується застиглий кадр.',
+        'Менше: швидше помічає обрив і перепідключається, але на мережі з довгими паузами частіше рве сесію.',
+        PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True, guessed=True,
+        ui=False,  # hand-written row in the IP-camera block, next to the open timeout
+    ),
     # 2. Перевірка битих кадрів
     _spec(
         'corruption_laplacian_threshold', 'Поріг лапласіана битих кадрів', 'float', 0.0, 0.0, 200.0, 1.0, '',

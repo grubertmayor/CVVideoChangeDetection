@@ -601,7 +601,9 @@ def calibrate(run_dir, seconds=10.0):
     """Decode the stream straight from mediamtx (no app code) and print the MAD distribution."""
     os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = 'rtsp_transport;tcp|fflags;nobuffer|flags;low_delay'
     with Server(1.0, run_dir) as server:
-        cap = cv2.VideoCapture('rtsp://127.0.0.1:{}/{}'.format(SERVER_PORT, STREAM_PATH), cv2.CAP_FFMPEG)
+        # one decoder thread: OpenCV's default frame threading holds frames back
+        cap = cv2.VideoCapture('rtsp://127.0.0.1:{}/{}'.format(SERVER_PORT, STREAM_PATH), cv2.CAP_FFMPEG,
+                               [cv2.CAP_PROP_N_THREADS, 1])
         texture = base_texture()
         mads, indices, latency = [], 0, []
         end = time.time() + seconds
@@ -635,9 +637,9 @@ def report(labels):
     """Plain-text table of every results.json whose run label is in ``labels``."""
     floor_file = OUT_DIR / 'floor.json'
     floor = json.loads(floor_file.read_text(encoding='utf-8'))['p50'] if floor_file.is_file() else 0.0
-    lines = ['capture latency in ms; "-fl" = minus the generator floor {:.0f} ms (calibrate)'.format(floor),
+    lines = ['capture latency in ms (send -> reader); generator + decode floor {:.0f} ms p50 (calibrate)'.format(floor),
              '{:<11} {:<4} {:<4} {:<22} {:<4} {:>6} {:>6} {:>6} {:>6} {:>7} {:>9} {:>5} {:>5} {:>5} {}'.format(
-                 'label', 'tr', 'gop', 'scenario', 'act', 'p50-fl', 'p95-fl', 'max', 'drop', 'first_s',
+                 'label', 'tr', 'gop', 'scenario', 'act', 'p50', 'p95', 'max', 'drop', 'first_s',
                  'recover_s', 'bad', 'cpu%', 'stop', 'notes')]
     for run in sorted(OUT_DIR.glob('*/results.json')):
         label = run.parent.name.split('_')[0]
@@ -651,7 +653,6 @@ def report(labels):
                 notes.append('not validated')
             if r['errors']:
                 notes.append('worker error: ' + r['errors'][-1][:60].replace(chr(10), ' '))
-            sub = (lambda v: None if v is None else v - floor)
             lines.append('{:<11} {:<4} {:<4} {:<22} {:<4} {:>6} {:>6} {:>6} {:>6} {:>7} {:>9} {:>5} {:>5} {:>5} {}'.format(
                 label, r['transport'], _fmt(r['gop_s']), r['scenario'], r.get('actual_transport') or '?',
                 _fmt(sub(r['capture_ms']['p50'])), _fmt(sub(r['capture_ms']['p95'])), _fmt(r['capture_ms']['max']),
