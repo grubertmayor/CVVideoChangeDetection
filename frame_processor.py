@@ -335,6 +335,7 @@ class StickyIdentityTracker:
         self._frame_decisions = []
         self.alert_details = []
         self.confirmed_tracks = {}
+        self.observed_tracks = {}    # every identity with a box this frame, confirmed or not
         self.active_ids = []
 
     @staticmethod
@@ -580,6 +581,11 @@ class StickyIdentityTracker:
             for decision in self._frame_decisions
             if decision['confirmed'] and not decision['coasting']
             and decision['box'] is not None
+        }
+        self.observed_tracks = {
+            decision['id']: decision['box']
+            for decision in self._frame_decisions
+            if not decision['coasting'] and decision['box'] is not None
         }
         self.active_ids = sorted({
             decision['id'] for decision in self._frame_decisions
@@ -1466,6 +1472,8 @@ class BaseProcessor:
         self.reset_alerts()
 
     def reset_alerts(self):
+        # track ids restart after this: consumers keyed by id (event screenshots) start over
+        self.alert_generation = getattr(self, 'alert_generation', 0) + 1
         self.consecutive_detection_frames = 0
         self.alert_confirmed = False
         self.active_ids = []
@@ -1641,6 +1649,7 @@ class BaseProcessor:
                 if not info.get('coasting', False)
             }
             active_ids = [int(track_id) for track_id in alive_tracks]
+            observed = dict(self.confirmed_tracks)
             self.alert_details = []
             getter = getattr(self.tracker, 'get_newly_confirmed_ids', None)
             if callable(getter):
@@ -1660,6 +1669,7 @@ class BaseProcessor:
                 )
             sticky.finish_frame(tracking_frame)
             self.confirmed_tracks = dict(sticky.confirmed_tracks)
+            observed = dict(sticky.observed_tracks)
             active_ids = sticky.active_ids
             self.alert_details = [
                 detail for detail in sticky.alert_details
@@ -1681,8 +1691,14 @@ class BaseProcessor:
             if int(track_id) not in ignored_ids
         )
         confirmed_boxes = [tuple(box) for box in confirmed_tracks.values()]
-        # ids in the same order, for the labels on the canvas (matched by identity in _build_result)
-        self._confirmed_box_ids = (confirmed_boxes, [int(track_id) for track_id in confirmed_tracks])
+        # ids in the same order, for the labels on the canvas, and the boxes of every track
+        # (also not yet confirmed: the event screenshots look for the earliest one); matched
+        # by identity in _build_result
+        track_boxes = {
+            int(track_id): tuple(box) for track_id, box in observed.items()
+            if int(track_id) not in ignored_ids and not self._box_center_in_roi(box, bgr_frame)
+        }
+        self._confirmed_box_ids = (confirmed_boxes, [int(track_id) for track_id in confirmed_tracks], track_boxes)
         now = time.monotonic()
         self.recent_alert_boxes = [
             (alerted_at, box)
@@ -1747,10 +1763,17 @@ class BaseProcessor:
 
     def _ids_for(self, confirmed_boxes):
         """Track ids of ``confirmed_boxes`` when they are this frame's tracking output, else None each."""
-        boxes, ids = getattr(self, '_confirmed_box_ids', (None, []))
+        boxes, ids, _tracks = getattr(self, '_confirmed_box_ids', (None, [], {}))
         if confirmed_boxes is not None and confirmed_boxes is boxes:
             return list(ids)
         return [None] * len(confirmed_boxes or [])
+
+    def _track_boxes_for(self, confirmed_boxes):
+        """{id: box} of every track in this frame's tracking output, else {}."""
+        boxes, _ids, tracks = getattr(self, '_confirmed_box_ids', (None, [], {}))
+        if confirmed_boxes is not None and confirmed_boxes is boxes:
+            return dict(tracks)
+        return {}
 
     def _build_result(
         self,
@@ -1779,6 +1802,8 @@ class BaseProcessor:
             'detected': detected,
             'confirmed_boxes': list(confirmed_boxes or []),
             'confirmed_ids': self._ids_for(confirmed_boxes),
+            'track_boxes': self._track_boxes_for(confirmed_boxes),
+            'alert_generation': getattr(self, 'alert_generation', 0),
             'new_tracks': list(new_tracks or []),
             'active_ids': list(self.active_ids),
             'warmup_reason': (

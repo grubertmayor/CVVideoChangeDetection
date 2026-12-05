@@ -89,7 +89,7 @@ class LiveDisplayFrameTests(WatchdogTestCase):
         screenshot_frames = []
         worker = CaptureWorker('camera', 0, None, dict(DEFAULT_SETTINGS), algorithm='mog2',
                                screenshot_writer=object())
-        worker._screenshot_capture.update = lambda frame, *_a: screenshot_frames.append(frame)
+        worker._snapshots.push = lambda frame, *_a, **_k: screenshot_frames.append(frame)
         published = []
         original = worker._publish_frame
         worker._publish_frame = lambda frame, info: (published.append((frame, frame.copy())), original(frame, info))

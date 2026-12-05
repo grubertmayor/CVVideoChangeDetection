@@ -1,11 +1,10 @@
 import unittest
 
 from tests import WatchdogTestCase
-from unittest.mock import Mock
 
 import numpy as np
 
-from app import CaptureWorker, EventScreenshotCapture
+from app import CaptureWorker
 
 
 class FrameReuseTests(WatchdogTestCase):
@@ -35,18 +34,6 @@ class FrameReuseTests(WatchdogTestCase):
         self.assertEqual(processing.shape, (21, 32, 3))
         self.assertEqual(source.shape, (64, 96, 3))
         np.testing.assert_array_equal(source, np.full((64, 96, 3), 30, dtype=np.uint8))
-
-    def test_screenshot_capture_copies_frame_before_queueing(self):
-        writer = Mock()
-        capture = EventScreenshotCapture(writer, frame_interval=1)
-        frame = np.full((16, 16, 3), 60, dtype=np.uint8)
-
-        capture.update(frame, detected=True, alert_confirmed=True)
-
-        queued = writer.enqueue_frame.call_args[0][0]
-        self.assertIsNot(queued, frame)
-        np.testing.assert_array_equal(queued, frame)
-
 
 if __name__ == '__main__':
     unittest.main()

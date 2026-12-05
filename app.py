@@ -100,6 +100,7 @@ import gst_support
 from rtsp_secrets import mask_rtsp_text, mask_rtsp_url  # noqa: F401  (re-exported)
 from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
 from gst_capture import GstreamerOpenError, GstRtspCapture
+from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_names
 from stabilizer import FrameStabilizer
 
 
@@ -445,118 +446,97 @@ def create_session_directory(root=None):
 
 
 class ScreenshotWriter(QThread):
-    saved = Signal(int, int)
-    errorOccurred = Signal(str)
+    """Saves one set of JPEG files per new track (event_snapshots.TrackEvent), off the processing thread.
 
-    def __init__(self, session_dir):
+    Bounded queue: when full, the oldest job is dropped and counted (``dropped``), so a
+    burst of new objects never blocks or grows the processing loop. Copies (annotated
+    frame), crops and JPEG encoding happen only here.
+    """
+
+    saved = Signal(int, int)            # event number, files written
+    errorOccurred = Signal(str)
+    droppedChanged = Signal(int)        # total jobs dropped because the queue was full
+
+    def __init__(self, session_dir, max_jobs=32):
         super().__init__()
         self.session_dir = Path(session_dir)
-        self._queue = queue.Queue(maxsize=200)
-        self._event_lock = threading.Lock()
+        self._jobs = deque()
+        self._max_jobs = self.max_jobs = max(1, int(max_jobs))
+        self._condition = threading.Condition()
+        self._stopping = False
         self._next_event_number = 1
-        self._stop_enqueued = False
+        self.dropped = 0
 
-    def enqueue_event(self, frames):
-        if not frames:
-            return None
-        with self._event_lock:
-            if self._stop_enqueued:
+    def enqueue_track_event(self, event):
+        with self._condition:
+            if self._stopping:
                 raise RuntimeError('Screenshot writer is already shutting down.')
-            event_number = self._next_event_number
-            self._next_event_number += 1
-            try:
-                self._queue.put_nowait((event_number, tuple(frames)))
-            except queue.Full:
-                return None
-        return event_number
+            dropped = None
+            if len(self._jobs) >= self._max_jobs:
+                dropped = self._jobs.popleft()
+                self.dropped += 1
+            self._jobs.append(event)
+            self._condition.notify()
+            total = self.dropped
+        if dropped is not None:
+            _log_rate_limited('screenshot-queue-full',
+                              'Event screenshot queue full (%d jobs): dropped the oldest (track %s), %d in total',
+                              self._max_jobs, dropped.track_id, total)
+            self.droppedChanged.emit(total)
 
-    def enqueue_frame(self, frame, timestamp):
-        with self._event_lock:
-            if self._stop_enqueued:
-                raise RuntimeError('Screenshot writer is already shutting down.')
-            try:
-                self._queue.put_nowait(('single', frame, timestamp))
-            except queue.Full:
-                pass
+    def pending_jobs(self):
+        with self._condition:
+            return list(self._jobs)
 
     def stop_saving(self, timeout=5000):
-        with self._event_lock:
-            if not self._stop_enqueued:
-                self._stop_enqueued = True
-                self._queue.put(None)
+        """Write what is queued, then end; waits at most ``timeout`` ms."""
+        with self._condition:
+            self._stopping = True
+            self._condition.notify()
+        if not self.isRunning():
+            return True
         return self.wait(timeout)
 
     def run(self):
         while True:
-            event = self._queue.get()
-            if event is None:
-                self._queue.task_done()
-                return
+            with self._condition:
+                while not self._jobs and not self._stopping:
+                    self._condition.wait()
+                if not self._jobs:
+                    return
+                event = self._jobs.popleft()
+            self._write_event(event)
 
-            if event[0] == 'single':
-                _, frame, timestamp = event
-                path = self.session_dir / 'event_{}.png'.format(timestamp)
-                try:
-                    saved = cv2.imwrite(str(path), frame)
-                except (cv2.error, OSError) as exc:
-                    self.errorOccurred.emit(
-                        'Could not save event screenshot {}: {}'.format(path, exc)
-                    )
-                    self._queue.task_done()
-                    continue
-                if saved:
-                    self.saved.emit(0, 1)
-                else:
-                    self.errorOccurred.emit(
-                        'OpenCV could not save event screenshot: {}'.format(path)
-                    )
-                self._queue.task_done()
+    def _write_event(self, event):
+        names = event_file_names(event.stamp, event.track_id)
+        quality = [cv2.IMWRITE_JPEG_QUALITY, int(event.jpeg_quality)]
+        height, width = event.best_frame.shape[:2]
+        x1, y1, x2, y2 = crop_rect(event.best_box, width, height, event.crop_margin, event.crop_min_px)
+        images = [('full', event.best_frame),
+                  ('annotated', None),
+                  ('crop', event.best_frame[y1:y2, x1:x2])]
+        if event.first_frame is not None:
+            images.append(('first', event.first_frame))
+        event_number = self._next_event_number
+        self._next_event_number += 1
+        written = 0
+        for kind, image in images:
+            path = self.session_dir / names[kind]
+            try:
+                if image is None:
+                    image = annotate(event.best_frame, event.best_box, event.track_id, event.stamp)
+                ok = cv2.imwrite(str(path), image, quality)
+            except (cv2.error, OSError, ValueError) as error:
+                _log_rate_limited('screenshot-write', 'Could not save event screenshot %s: %s', path, error)
+                self.errorOccurred.emit('Could not save event screenshot {}: {}'.format(path, error))
                 continue
-
-            event_number, frames = event
-            saved_count = 0
-            for frame_number, frame in enumerate(frames, start=1):
-                path = self.session_dir / 'event_{:03d}_frame_{:02d}.png'.format(
-                    event_number,
-                    frame_number,
-                )
-                try:
-                    saved = cv2.imwrite(str(path), frame)
-                except (cv2.error, OSError) as exc:
-                    self.errorOccurred.emit(
-                        'Could not save event screenshot {}: {}'.format(path, exc)
-                    )
-                    continue
-                if not saved:
-                    self.errorOccurred.emit(
-                        'OpenCV could not save event screenshot: {}'.format(path)
-                    )
-                    continue
-                saved_count += 1
-
-            if saved_count:
-                self.saved.emit(event_number, saved_count)
-            self._queue.task_done()
-
-
-class EventScreenshotCapture:
-    def __init__(self, writer, frame_interval=5):
-        self.writer = writer
-        self.frame_interval = frame_interval
-        self._counter = 0
-
-    def update(self, frame, detected, alert_confirmed):
-        if not detected or not alert_confirmed:
-            self._counter = 0
-            return None
-        self._counter += 1
-        if self._counter % self.frame_interval == 0:
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-            self.writer.enqueue_frame(frame.copy(), timestamp)
-        return None
-
-    def finish(self):
-        self._counter = 0
+            if not ok:
+                _log_rate_limited('screenshot-write', 'OpenCV could not save event screenshot %s', path)
+                self.errorOccurred.emit('OpenCV could not save event screenshot: {}'.format(path))
+                continue
+            written += 1
+        if written:
+            self.saved.emit(event_number, written)
 
 
 class LatestFrameReader:
@@ -769,11 +749,8 @@ class CaptureWorker(QThread):
         self.roi_zones = normalize_rects(roi_zones)
         self.stabilizer = FrameStabilizer(settings)
         self.corruption_filter = CorruptionFilter(settings)
-        self._screenshot_capture = (
-            EventScreenshotCapture(screenshot_writer)
-            if source_type in ('camera', 'rtsp') and screenshot_writer is not None
-            else None
-        )
+        # one set of event files per new track, live sources and video files alike
+        self._snapshots = EventSnapshots(screenshot_writer) if screenshot_writer is not None else None
         self._settings_lock = threading.Lock()
         self._settings = dict(settings)
         self._settings_version = 0
@@ -1039,8 +1016,8 @@ class CaptureWorker(QThread):
             self.errorOccurred.emit(str(exc))
         finally:
             gc.enable()
-            if self._screenshot_capture is not None:
-                self._screenshot_capture.finish()
+            if self._snapshots is not None:
+                self._snapshots.flush()          # events still collecting their best frame
             if self._capture is not None:
                 self._capture.release()
             if self._writer is not None:
@@ -1291,6 +1268,31 @@ class CaptureWorker(QThread):
         """
         return _with_ids(self._mapped_boxes(boxes, source_frame, processing_frame, shift), ids)
 
+    def _record_event_frame(self, result, frame, processing_frame, shift, sequence, t, settings=None):
+        """Hand an analysed frame (by reference) and its track boxes to the event screenshots.
+
+        ``t`` is stream time in seconds (capture time live, frame time for files).
+        """
+        if self._snapshots is None:
+            return
+        if settings is not None:
+            options = tuple(settings.get(key, default) for key, default in (
+                ('event_ring_frames', 15), ('event_best_window_ms', 300), ('event_jpeg_quality', 90),
+                ('event_crop_margin', 0.15), ('event_crop_min_px', 160)))
+            if options != getattr(self, '_snapshot_options', None):
+                self._snapshot_options = options
+                self._snapshots.configure(*options)
+        tracks = dict(result.get('track_boxes') or {})
+        # a new track always has its confirmed box in the buffer (a miss is worse than a duplicate)
+        for track_id, box in zip(result.get('confirmed_ids') or [], result.get('confirmed_boxes') or []):
+            if track_id is not None and track_id not in tracks:
+                tracks[track_id] = box
+        ids = list(tracks)
+        mapped = self._mapped_boxes([tracks[i] for i in ids], frame, processing_frame, shift) if ids else []
+        self._snapshots.push(frame, sequence, t, dict(zip(ids, mapped)), result.get('alert_generation'))
+        if result.get('new_tracks'):
+            self._snapshots.new_tracks(result['new_tracks'])
+
     def _mapped_boxes(self, boxes, source_frame, processing_frame, shift):
         dx, dy = shift
         proc_h, proc_w = processing_frame.shape[:2]
@@ -1438,8 +1440,8 @@ class CaptureWorker(QThread):
                     stalled = is_rtsp and (now - last_good_frame_time) >= stall_s
                     if failure_count == 0 and not stalled:
                         continue
-                    if self._screenshot_capture is not None:
-                        self._screenshot_capture.finish()
+                    if self._snapshots is not None:
+                        self._snapshots.flush()      # no more frames for now: write what was collected
                     if not signal_lost:
                         self.statusChanged.emit(
                             rtsp_status(
@@ -1538,8 +1540,6 @@ class CaptureWorker(QThread):
                     or frame.shape[2] != 3
                     or frame.size == 0
                 ):
-                    if self._screenshot_capture is not None:
-                        self._screenshot_capture.finish()
                     # Skip the invalid frame without aging or clearing tracks.
                     continue
 
@@ -1692,12 +1692,10 @@ class CaptureWorker(QThread):
                     source_fps=self._capture_fps(),
                 )
                 self._publish_frame(display_frame, info)
-                if self._screenshot_capture is not None:
-                    self._screenshot_capture.update(
-                        display_frame,
-                        result['detected'],
-                        result['alert_confirmed'],
-                    )
+                self._record_event_frame(
+                    result, frame, stabilized_frame, stabilization_shift,
+                    frame_details.get('sequence', frame_index), frame_details.get('captured_at', 0.0), settings,
+                )
                 for track_id in result.get('new_tracks', []):
                     self.alertRaised.emit(
                         'New moving object detected (#{})'.format(track_id)
@@ -2012,6 +2010,8 @@ class CaptureWorker(QThread):
             # the boxes travel with their own frame: the UI never pairs a frame with another's boxes
             info['overlay_boxes'] = overlay_boxes
             self._publish_frame(display_frame, info)
+            self._record_event_frame(result, frame, stabilized_frame, stabilization_shift, frame_index,
+                                     frame_index / max(self._capture_fps(), 1e-6), settings)
             for track_id in result.get('new_tracks', []):
                 self.alertRaised.emit(
                     'New moving object detected (#{})'.format(track_id)
@@ -2617,6 +2617,7 @@ class MainWindow(QMainWindow):
         if self.screenshot_writer is not None:
             self.screenshot_writer.saved.connect(self._screenshots_saved)
             self.screenshot_writer.errorOccurred.connect(self._show_screenshot_error)
+            self.screenshot_writer.droppedChanged.connect(self._screenshots_dropped)
             self.screenshot_writer.start()
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self._refresh_frame)
@@ -3577,6 +3578,16 @@ class MainWindow(QMainWindow):
         self.session_label.setObjectName('hintLabel')
         self.session_label.setWordWrap(True)
         screenshot_layout.addWidget(self.session_label)
+        self.screenshot_dropped_label = QLabel('')
+        self.screenshot_dropped_label.setObjectName('screenshotDroppedLabel')
+        self.screenshot_dropped_label.setWordWrap(True)
+        self.screenshot_dropped_label.setStyleSheet('color: #ffb347;')
+        self.screenshot_dropped_label.setToolTip(
+            'Набори файлів подій, викинуті, бо черга запису ({} подій) була повна: диск не встигав. '
+            'Тривоги й банер від цього не залежать.'.format(
+                getattr(self.screenshot_writer, 'max_jobs', 32)))
+        self.screenshot_dropped_label.hide()
+        screenshot_layout.addWidget(self.screenshot_dropped_label)
         sidebar_layout.addWidget(self.output_card)
         sidebar_layout.addWidget(self.screenshot_card)
 
@@ -4906,18 +4917,26 @@ class MainWindow(QMainWindow):
             return
         session_path = self.session_dir.relative_to(Path(__file__).resolve().parent)
         self.event_label.setText(
-            'Saved {} PNG frame(s) for event {:03d} · {}'.format(
+            'Saved {} JPEG file(s) for event {:03d} · {}'.format(
                 saved_count,
                 event_number,
                 session_path,
             )
         )
 
+    def _screenshots_dropped(self, total):
+        self.screenshot_dropped_label.setText(
+            'Пропущено подій: {} (черга запису була повна)'.format(total))
+        self.screenshot_dropped_label.show()
+
     def _show_screenshot_error(self, message):
         self._last_error = message
         self.status_chip.setText('ERROR')
         self.event_label.setText(message)
-        QMessageBox.critical(self, 'Screenshot save error', message)
+        # one dialog per session: a full disk would otherwise stack one per file
+        if not getattr(self, '_screenshot_error_shown', False):
+            self._screenshot_error_shown = True
+            QMessageBox.critical(self, 'Screenshot save error', message)
 
     def _update_display_fps(self):
         now = time.perf_counter()

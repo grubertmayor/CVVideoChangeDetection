@@ -10,7 +10,8 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLabel, QWidget
 
 import app
-from app import CaptureWorker, EventScreenshotCapture, MainWindow, is_valid_rtsp_url
+from app import CaptureWorker, MainWindow, is_valid_rtsp_url
+from event_snapshots import EventSnapshots
 
 
 # A stale value in the environment before an RTSP open; _open_rtsp_once replaces it.
@@ -93,8 +94,8 @@ class RtspUrlTests(WatchdogTestCase):
             screenshot_writer=screenshot_writer,
         )
 
-        self.assertIsInstance(worker._screenshot_capture, EventScreenshotCapture)
-        self.assertIs(worker._screenshot_capture.writer, screenshot_writer)
+        self.assertIsInstance(worker._snapshots, EventSnapshots)
+        self.assertIs(worker._snapshots.writer, screenshot_writer)
 
 
 class RtspStrictTransportTests(WatchdogTestCase):

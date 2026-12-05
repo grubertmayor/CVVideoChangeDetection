@@ -144,6 +144,7 @@ HIDDEN_BY_DESIGN = {
     'sourceControls:camera': 'Only the selected source block is shown.',
     'sourceControls:video': 'Only the selected source block is shown.',
     'card:videoOutput': 'Video output belongs only to video-file sessions.',
+    'screenshotDroppedLabel': 'P1.10: shown only once an event set was dropped (writer queue full).',
     'legacyCard:background': 'B: obsolete BACKGROUND & ALERTS card removed from the form.',
     'legacyCard:artifact': 'B: obsolete false-alarm card removed from the form.',
     'legacyCard:processing': 'B: obsolete PROCESSING card removed from the form.',
