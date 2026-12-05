@@ -531,8 +531,9 @@ def _pct(values, q):
     return float(np.percentile(values, q)) if len(values) else float('nan')
 
 
-def speed(runner, combos):
-    """Whole-pipeline and per-stage times of each final, one process, default OpenCV threads."""
+def speed(runner, combos, configs=None, out_name='speed.json', probe_repeat=True):
+    """Whole-pipeline and per-stage times of each final (or ``configs``: {combo: config}),
+    one process, default OpenCV threads."""
     import time
 
     import cv2
@@ -546,7 +547,7 @@ def speed(runner, combos):
     out = {}
     for algorithm, preset in combos:
         combo = '{}_{}'.format(algorithm, preset)
-        config = final_config(summary['combos'][combo])
+        config = configs[combo] if configs else final_config(summary['combos'][combo])
         settings = settings_for(algorithm, config['params'])
         whole, stages, per_clip = [], {s: [] for s in STAGES + ('other',)}, {}
         for split, clip in SPEED_CLIPS[preset]:
@@ -580,17 +581,18 @@ def speed(runner, combos):
                      min(windows), max(windows))
         out[combo] = {'config': config['name'], 'whole': {q: _pct(whole, q) for q in (50, 95, 99)},
                       'frames': len(whole), 'stages': {s: {q: _pct(v, q) for q in (50, 95, 99)} for s, v in stages.items()},
-                      'clips': per_clip, 'stored_p95': summary['combos'][combo]['final']['p95_ms']}
+                      'clips': per_clip,
+                      'stored_p95': None if configs else summary['combos'][combo]['final']['p95_ms']}
     # the stage-4 probe repeated on the config with the 35.8 / 52.0 / 59.2 ms spread
     probe = {}
-    if ('subsense', 'day') in combos:
+    if probe_repeat and ('subsense', 'day') in combos:
         config = next(c for c in runner.stage3_configs('subsense', 'day') if c['name'] == 'defaults_open7_close0_d16_f0.0')
         config = runner.variant(config, {'tracker_type': 'ocsort'}, config['name'] + '_ocsort')
         probe['runs'] = [runner_probe(runner, 'subsense', 'day', config) for _ in range(5)]
         LOG.info('probe repeat defaults_open7_close0_d16_f0.0_ocsort: %s', probe['runs'])
     out['probe'] = probe
     DIAG.mkdir(parents=True, exist_ok=True)
-    (DIAG / 'speed.json').write_text(json.dumps(out, indent=1), encoding='utf-8')
+    (DIAG / out_name).write_text(json.dumps(out, indent=1), encoding='utf-8')
     return out
 
 

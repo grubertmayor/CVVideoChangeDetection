@@ -14,6 +14,7 @@ import params
 COMMON_KEYS = frozenset({
     'tracker_type',
     'tracker_max_age',
+    'tracker_identity_reuse_frames',
     'tracker_min_displacement_bodies',
     'tracker_t_stat_min',
     'tracker_straightness_min',

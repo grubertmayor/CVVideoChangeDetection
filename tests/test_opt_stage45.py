@@ -83,6 +83,41 @@ class EventScoreTests(WatchdogTestCase):
         self.assertEqual(event_eval.score(negative, event_eval.procedural_gt(negative), [(5, 1, None)], 16)
                          ['false_alarms'], 1)
 
+    def test_object_in_a_dont_care_zone_for_the_whole_window_is_not_required(self):
+        gt = gt_with(boxes('a', 10, 40), {'a': meta(first=10, last=40)})
+        gt['dontcare'] = {str(f): [[0, 0, 60, 60]] for f in range(10, 41)}
+        result = event_eval.score(row(), gt, [], 16)
+        self.assertEqual(result['events'][0]['tier'], event_eval.DONTCARE_ZONE)
+        self.assertEqual(result['misses_group'], 0)
+        partly = gt_with(boxes('a', 10, 40), {'a': meta(first=10, last=40)})
+        partly['dontcare'] = {str(f): [[0, 0, 60, 60]] for f in range(10, 30)}
+        self.assertEqual(event_eval.score(row(), partly, [], 16)['events'][0]['tier'], 'required')
+        # CDnet marks the boundary of every object as unknown: a zone of the object's own size is not a zone
+        ring = gt_with(boxes('a', 10, 40), {'a': meta(first=10, last=40)})
+        ring['dontcare'] = {str(f): [[0, 0, 22, 22]] for f in range(10, 41)}
+        self.assertEqual(event_eval.score(row(), ring, [], 16)['events'][0]['tier'], 'required')
+
+    def test_object_outside_the_roi_for_the_whole_window_is_not_required(self):
+        import numpy as np
+        roi = np.ones((100, 100), bool)
+        roi[:, :50] = False                                                  # the object (x 0..20) is outside
+        gt = gt_with(boxes('a', 10, 40), {'a': meta(first=10, last=40)})
+        self.assertEqual(event_eval.score(row(), gt, [], 16, roi)['events'][0]['tier'], event_eval.DONTCARE_ZONE)
+        inside = gt_with(boxes('a', 10, 40, x=60), {'a': meta(first=10, last=40)})
+        self.assertEqual(event_eval.score(row(), inside, [], 16, roi)['events'][0]['tier'], 'required')
+
+    def test_an_alert_box_counts_for_every_required_object_it_covers(self):
+        objects = {str(f): [[0, 0, 20, 20, 'a'], [40, 0, 60, 20, 'b'], [100, 0, 120, 20, 'c']] for f in range(10, 40)}
+        gt = gt_with(objects, {k: meta(first=10, last=39) for k in 'abc'})
+        # covers a fully, b's centre (50, 10) is inside, c is untouched
+        result = event_eval.score(row(), gt, [(15, 1, (0, 0, 55, 20))], 0)
+        detected = {e['id']: e['detected'] for e in result['events']}
+        self.assertEqual(detected, {'a': True, 'b': True, 'c': False})
+        self.assertEqual(result['false_alarms'], 0)
+        # b overlaps the box with IoU < 0.1 and its centre outside: not credited
+        thin = event_eval.score(row(), gt, [(15, 1, (0, 0, 42, 20))], 0)
+        self.assertEqual({e['id']: e['detected'] for e in thin['events']}, {'a': True, 'b': False, 'c': False})
+
     def test_histogram_percentile(self):
         hist = event_eval.merge_histograms([event_eval.histogram([1.0] * 94 + [50.0] * 6)])
         self.assertAlmostEqual(event_eval.percentile(hist, 95), 50.05, places=2)

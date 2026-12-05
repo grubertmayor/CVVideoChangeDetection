@@ -43,6 +43,11 @@ from tools.opt.size_spec import DONTCARE_TIER, REQUIRED_MIN_SIZE, main_size
 SHORT_DONTCARE_FRAMES = 3      # decision: visible < 3 frames at 15 FPS -> don't care
 SHORT_FRAMES = 14              # 3..13 frames: real misses, reported as 'short'
 DONTCARE_SHORT = 'dontcare_short'
+DONTCARE_ZONE = 'dontcare_zone'  # in a don't-care zone / outside the ROI on every frame of its window
+ZONE_SHARE = 0.5               # box share inside don't-care zones that puts it "in" the zone [ПРИПУЩЕННЯ]
+ZONE_MIN_RATIO = 4.0           # a zone counts only if its box is >= 4x the object box: CDnet marks every
+                               # object's boundary as unknown, that ring is not a don't-care region [ПРИПУЩЕННЯ]
+CREDIT_IOU = 0.1               # an alert box credits every required object with IoU >= this or its centre inside
 KIND_CLASS = {'person': 'person', 'car': 'vehicle', 'truck': 'vehicle', 'vehicle': 'vehicle'}
 HIST_STEP_MS = 0.1
 HIST_MAX_MS = 1000.0
@@ -239,8 +244,51 @@ def _attribute(gt, frame, box, roi):
     return classify_alert(box, objects, zones)
 
 
+def _box_in_zone(box, zones, roi):
+    """The box centre lies outside the ROI, or don't-care zones (>= ZONE_MIN_RATIO x the box) cover
+    >= ZONE_SHARE of the box."""
+    if roi is not None:
+        cx = int(min(max((box[0] + box[2]) / 2.0, 0), roi.shape[1] - 1))
+        cy = int(min(max((box[1] + box[3]) / 2.0, 0), roi.shape[0] - 1))
+        if not roi[cy, cx]:
+            return True
+    area = max(1e-9, (box[2] - box[0]) * (box[3] - box[1]))
+    zones = [z for z in zones if (z[2] - z[0]) * (z[3] - z[1]) >= ZONE_MIN_RATIO * area]
+    covered = sum(max(0.0, min(box[2], z[2]) - max(box[0], z[0])) * max(0.0, min(box[3], z[3]) - max(box[1], z[1]))
+                  for z in zones)
+    return covered / area >= ZONE_SHARE
+
+
+def _in_zone_whole_window(gt, oid, start, last, roi):
+    frames = 0
+    for frame in range(start, last + 1):
+        for box in gt['objects'].get(str(frame), []):
+            if box[4] == oid:
+                frames += 1
+                if not _box_in_zone(box[:4], gt['dontcare'].get(str(frame), []), roi):
+                    return False
+    return frames > 0
+
+
+def _credits(box, objects):
+    """Ids of the objects an alert box covers (IoU >= CREDIT_IOU or the object centre inside the box)."""
+    out = set()
+    for obj in objects:
+        cx, cy = (obj[0] + obj[2]) / 2.0, (obj[1] + obj[3]) / 2.0
+        ix = max(0.0, min(box[2], obj[2]) - max(box[0], obj[0]))
+        iy = max(0.0, min(box[3], obj[3]) - max(box[1], obj[1]))
+        union = (box[2] - box[0]) * (box[3] - box[1]) + (obj[2] - obj[0]) * (obj[3] - obj[1]) - ix * iy
+        if (union > 0 and ix * iy / union >= CREDIT_IOU) or (box[0] <= cx <= box[2] and box[1] <= cy <= box[3]):
+            out.add(obj[4])
+    return out
+
+
 def score(row, gt, alerts, merge_distance, roi=None):
-    """Clip result: events with detection and TTA, false alarms, strict/group misses."""
+    """Clip result: events with detection and TTA, false alarms, strict/group misses.
+
+    An object in a don't-care zone / outside the ROI on every frame of its
+    window is DONTCARE_ZONE.  An alert attributed to an object also counts
+    for every other required object its box covers (_credits)."""
     fps = float(row['fps'])
     first_eval, last_eval = int(row['eval_first']), int(row['eval_last'])
     events = {}
@@ -249,7 +297,11 @@ def score(row, gt, alerts, merge_distance, roi=None):
                 or meta['first'] > last_eval:
             continue
         start = meta['first_at_size'] if meta['first_at_size'] is not None else max(meta['first'], first_eval)
-        events[oid] = {'id': oid, 'tier': tier_of(meta), 'kind': meta['kind'], 'class': meta['class'],
+        tier = tier_of(meta)
+        if tier == 'required' and gt.get('procedural') is None and _in_zone_whole_window(
+                gt, oid, max(start, first_eval), min(meta['last'], last_eval), roi):
+            tier = DONTCARE_ZONE
+        events[oid] = {'id': oid, 'tier': tier, 'kind': meta['kind'], 'class': meta['class'],
                        'first': start, 'at_size': meta['at_size'], 'alert': None, 'duplicates': 0}
     false_alarms = ignored = other = 0
     for frame, _track, box in alerts:
@@ -260,14 +312,21 @@ def score(row, gt, alerts, merge_distance, roi=None):
             false_alarms += 1
         elif kind == IGNORED:
             ignored += 1
-        elif oid in events:
-            event = events[oid]
-            if event['alert'] is None:
-                event['alert'] = frame
-            else:
-                event['duplicates'] += 1
         else:
-            other += 1
+            if oid in events:
+                event = events[oid]
+                if event['alert'] is None:
+                    event['alert'] = frame
+                else:
+                    event['duplicates'] += 1
+            else:
+                other += 1
+            if box is not None and gt.get('procedural') is None:
+                nearby = [o for f in range(frame - ATTRIBUTION_SLACK, frame + 1) for o in gt['objects'].get(str(f), [])]
+                for extra in _credits(box, nearby) - {oid}:
+                    event = events.get(extra)
+                    if event is not None and event['tier'] == 'required' and event['alert'] is None:
+                        event['alert'] = frame
     for event in events.values():
         event['detected'] = event['alert'] is not None
         event['tta_ms'] = None if event['alert'] is None else max(0, event['alert'] - event['first'] + 1) * 1000.0 / fps

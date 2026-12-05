@@ -23,7 +23,7 @@ NEW_STAT_KEYS = {
     'tracker_t_stat_min': 5.0,
     'tracker_straightness_min': 0.7,
     'tracker_stat_window_min': 4,
-    'tracker_stat_window_max': 24,
+    'tracker_stat_window_max': 16,
     'tracker_sigma_floor_px': 0.4,
 }
 REUSED_KEYS = {
@@ -568,9 +568,10 @@ class SourceFpsTests(WatchdogTestCase):
         slow = minimum_confirmed_speed_bodies_per_second(settings, fps=15.0)
         fast = minimum_confirmed_speed_bodies_per_second(settings, fps=30.0)
 
-        self.assertAlmostEqual(reference, 0.25 * 25.0 / 23.0, places=3)
-        self.assertAlmostEqual(slow, 0.25 * 15.0 / 13.0, places=3)
-        self.assertLess(fast, reference)
+        # d_min 0.25 body over the max window (16 frames at 25 FPS, scaled to 10 at 15 FPS)
+        self.assertAlmostEqual(reference, 0.25 * 25.0 / 15.0, places=3)
+        self.assertAlmostEqual(slow, 0.25 * 15.0 / 9.0, places=3)
+        self.assertAlmostEqual(fast, 0.25 * 30.0 / 18.0, places=3)  # window scaled to 19 at 30 FPS
 
 
 if __name__ == '__main__':

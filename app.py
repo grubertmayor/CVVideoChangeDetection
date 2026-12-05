@@ -146,6 +146,23 @@ class BoxBlob:
 
 # The registry is the single source of truth for defaults and limits.
 DEFAULT_SETTINGS = default_settings()
+# Optimised presets (tools/opt/stage6_final.py): presets/<name>.json, values + meta.
+PRESETS_DIR = Path(__file__).resolve().parent / 'presets'
+OPTIMAL_PRESETS = (
+    ('subsense_day', 'SuBSENSE — день'),
+    ('subsense_night', 'SuBSENSE — ніч'),
+    ('gsoc_day', 'GSOC — день'),
+    ('gsoc_night', 'GSOC — ніч'),
+)
+
+
+def load_optimal_preset(name):
+    """(algorithm, {key: value}) of presets/<name>.json, registry keys only."""
+    data = json.loads((PRESETS_DIR / '{}.json'.format(name)).read_text(encoding='utf-8'))
+    meta = data.pop('meta', {}) or {}
+    data = migrate_min_area_settings(data) if 'min_area' in data and 'min_area_px' not in data else data
+    values = {key: value for key, value in data.items() if key in PARAM_SPECS}
+    return meta.get('algorithm'), values
 
 # Changes to registry 'restarts_model' keys reach a running worker only after
 # this long without another such change, so one burst of edits costs one
@@ -3047,6 +3064,7 @@ class MainWindow(QMainWindow):
         self._param_controls = {}
         self._param_labels = {}
         self._param_algorithm_sections = {}
+        self._build_preset_controls(layout)
         subsection_containers = {}
         current_section = None
 
@@ -3534,6 +3552,65 @@ class MainWindow(QMainWindow):
             self.settings_store.setValue(key, value)
         self._apply_pending_model_settings()
         self._update_algorithm_controls()
+
+    def _build_preset_controls(self, layout):
+        row_widget = QWidget()
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        label = QLabel('Оптимальний пресет')
+        row.addWidget(label)
+        if SHOW_NEW_BADGE:
+            badge = QLabel('NEW')
+            badge.setStyleSheet('color: #4caf50; font-size: 10px; font-weight: bold;')
+            row.addWidget(badge)
+        self.preset_combo = QComboBox()
+        for name, title in OPTIMAL_PRESETS:
+            self.preset_combo.addItem(title, name)
+        tooltip = (
+            'Набір параметрів, підібраний оптимізацією (presets/<алгоритм>_<день|ніч>.json) '
+            'для алгоритму та умов освітлення. Вибір нічого не змінює, поки не натиснуто '
+            '«Скинути до оптимальних».'
+        )
+        self.preset_combo.setToolTip(tooltip)
+        label.setToolTip(tooltip)
+        row.addWidget(self.preset_combo, 1)
+        layout.addWidget(row_widget)
+        self.reset_optimal_button = QPushButton('Скинути до оптимальних')
+        self.reset_optimal_button.setObjectName('resetOptimal')
+        self.reset_optimal_button.setToolTip(
+            'Замінити параметри значеннями вибраного пресета й вибрати його алгоритм. '
+            'Модель фону перезапускається один раз. Інші параметри (джерело, ROI) не змінюються.'
+        )
+        self.reset_optimal_button.clicked.connect(self._reset_to_optimal)
+        layout.addWidget(self.reset_optimal_button)
+
+    def _reset_to_optimal(self):
+        name = self.preset_combo.currentData()
+        try:
+            algorithm, values = load_optimal_preset(name)
+        except (OSError, ValueError) as error:
+            self._set_status('Пресет «{}» не прочитано: {}'.format(name, error))
+            return
+        self.settings_values.update(values)
+        for key, field in self._param_controls.items():
+            if key in values:
+                self._set_control_value(field, values[key])
+        for key, value in values.items():
+            self.settings_store.setValue(key, value)
+        running = getattr(self.worker, 'algorithm', None) if self.worker is not None else None
+        if algorithm:
+            index = self.algorithm_combo.findData(algorithm)
+            if index >= 0:
+                self.algorithm_combo.setCurrentIndex(index)
+                self.selected_algorithm = algorithm
+        self._apply_pending_model_settings()
+        self._update_algorithm_controls()
+        if running and algorithm and running != algorithm:
+            self._set_status('Пресет «{}» застосовано; алгоритм {} діятиме після перезапуску джерела.'.format(
+                self.preset_combo.currentText(), algorithm))
+        else:
+            self._set_status('Пресет «{}» застосовано.'.format(self.preset_combo.currentText()))
 
     def _reset_section(self, section):
         keys = [

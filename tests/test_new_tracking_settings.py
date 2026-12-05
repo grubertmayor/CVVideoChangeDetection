@@ -19,13 +19,13 @@ CURRENT_NEW_SETTINGS = {
     'tracker_t_stat_min': 5.0,
     'tracker_straightness_min': 0.7,
     'tracker_stat_window_min': 4,
-    'tracker_stat_window_max': 24,
+    'tracker_stat_window_max': 16,
     'tracker_sigma_floor_px': 0.4,
     'tracker_min_size_growth': 1.5,
     'tracker_size_growth_cv': 0.8,
     'tracker_stillness_bodies': 0.2,
     'tracker_max_step_bodies': 0.6,
-    'tracker_max_age': 15,
+    'tracker_max_age': 5,
     'ocsort_center_gate_bodies': 2.5,
 }
 NEUTRALIZED_KEYS = (

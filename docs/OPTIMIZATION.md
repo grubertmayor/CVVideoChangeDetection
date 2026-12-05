@@ -482,7 +482,8 @@ python -m tools.opt.run_stage45 --workers 4
 - Outputs: `datasets/stage_runs/stage45.log`, cache
   `datasets/stage_runs/stage45/results.jsonl`,
   `tools/opt/results/stage45_summary.json`, `tools/opt/results/stage45_report.txt`,
-  `presets/candidate_<alg>_<preset>.json` (params.py defaults unchanged).
+  `presets/candidate_<alg>_<preset>.json` (params.py defaults unchanged; removed
+  in stage 6 once the final presets existed).
 - Known limits: the beam drop rule is checked for the VALIDATE_TOP (4) best
   ranked configs; the stability tie-break uses worst neighbours only in grid
   search (coordinate-wise steps and stage 5 rank without it); edge extension
@@ -501,3 +502,77 @@ python -m tools.opt.run_stage45 --workers 4
   (model / size / merged / not confirmed / late / suppressed / other),
   clean per-stage timing, FA counts with exact Poisson intervals and the
   TTA split into detection delay and confirmation.
+
+## Stage 6: evaluation fixes, identity reuse, final presets
+
+```
+python -m tools.opt.stage6_final baseline|tune|final|override|speed|causes|write [--only alg:preset] [--workers N]
+```
+
+Model masks are recorded once (`datasets/stage_runs/stage6/masks/`) and
+replayed; only post-processing, tracker and alerts run again.
+
+- Evaluation (`tools/opt/event_eval.py`):
+  - An object whose box lies outside the ROI (centre) or inside don't-care
+    zones (>= `ZONE_SHARE` 0.5 of the box) on every frame of its window is
+    tier `dontcare_zone`, not required. A zone counts only when it is at
+    least `ZONE_MIN_RATIO` (4x) the object box: CDnet marks every object
+    boundary as "unknown", and that ring is not a don't-care region (with
+    any zone the rule removed 96 of 129 night TUNE objects).
+  - An alert box credits every required object it covers (IoU >= 0.1 or the
+    object centre inside the box) within the attribution slack.
+- Tracker (`frame_processor.StickyIdentityTracker`): an alerted identity is
+  reused only when it was lost for fewer than `tracker_identity_reuse_frames`
+  processed frames and the new box is similar (area ratio <= 2, centre
+  distance <= 1 box height). Otherwise the track gets a new identity, is
+  confirmed again and alerts. A fragmented track that is re-associated keeps
+  its motion statistics (the last window of observed frames).
+- Tuning: one coordinate round per combination (N {0, 3, 8, 15}, stat window,
+  t_stat_min, min displacement, max_age), ranked GROUP -> birds -> TTA p90 ->
+  FA/h -> duplicates -> speed, incumbent kept on ties.
+- Final: gsoc_day tuned vs current final on TUNE+VALIDATION; gsoc_night
+  stage-5 final vs fallback (stage-3 combination, pre-optimization tracking,
+  `min_area_px` 80), HOLDOUT veto; SuBSENSE: stage-5 final vs
+  `pre_optimization_subsense`, HOLDOUT veto.
+
+Final presets (`presets/<alg>_<preset>.json`, meta: commit, date, config,
+metrics, clean p95, decision log). GROUP misses / required per split
+(TUNE, VALIDATION, HOLDOUT), clean whole-pipeline p95 (3 clips x 1000 frames):
+
+| preset | config | TUNE | VAL | HOLDOUT | p95 ms |
+|---|---|---|---|---|---|
+| subsense_day | stage-5 final, tuned, window 16 | 11/35 | 1/16 | 2/42 | 30.4 |
+| subsense_night | pre_optimization (HOLDOUT veto: final 32 vs 28) | 55/117 | 35/64 | 28/104 | 34.9 |
+| gsoc_day | stage-5 final, tuned tracking, window 16 | 8/35 | 1/16 | 3/42 | 14.7 |
+| gsoc_night | fallback d12, tuned tracking, window 16 | 38/117 | 21/64 | 39/104 | 14.0 |
+
+Motion invariants override the ranking: the tuning picked
+`tracker_stat_window` (4, 8) for subsense_day, gsoc_day and gsoc_night, but
+with 8 frames a walker (0.027-0.033 body/frame) is not confirmed within 20
+frames in 6 of 18 cases of `tests/test_motion_confirmation.py`, and no
+`tracker_min_displacement_bodies` passes both that test and the +-3 px sway
+test (0.15 confirms sway, >= 0.2 misses walkers). The presets use (4, 16) and
+0.25. With window 8 the GROUP misses were subsense_day 4/1/1, gsoc_day
+6/1/2, gsoc_night 36/13/32. `override` applies this (`MOTION_FLOOR`) and re-scores; p95 is measured
+after it.
+
+`params.py` defaults follow `subsense_day`, except the MOG2 keys, the blur
+(SuBSENSE does not use it) and `blob_merge_distance` (product decision: 16).
+The shared keys (morphology, fill_ratio, tracker) change for MOG2 and GSOC
+too. The UI applies a preset with "Скинути до оптимальних".
+
+Known limits:
+- All clips are synthetic composites or short CDnet scenes (about 13 min per
+  split); FA differences between configs are not significant at these
+  counts.
+- Night remains weak: 28-36 GROUP misses of 104 on HOLDOUT. Main causes:
+  merged blobs and suppressed alerts (ignored zones, identity alerted
+  before) for GSOC; fragmented tracks, late confirmation and suppressed
+  alerts for SuBSENSE.
+- N (`tracker_identity_reuse_frames`) changed GROUP misses by at most one
+  event on TUNE in every combination; 15 is the tie-kept incumbent.
+- gsoc_night uses `tracker_t_stat_min` 1.0 (FA/h on HOLDOUT 307).
+- gsoc_night: final vs fallback was ranked with window 8; with window 16
+  only the fallback was evaluated.
+- `ZONE_SHARE` and `ZONE_MIN_RATIO` are assumptions; they were checked only
+  on the counts above.

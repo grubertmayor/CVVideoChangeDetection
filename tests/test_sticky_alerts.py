@@ -241,5 +241,84 @@ class StickyIdentityTrackerTests(WatchdogTestCase):
         self.assertEqual(result[4], [1, 2])
 
 
+class IdentityReuseTests(WatchdogTestCase):
+    """An alerted identity is reused only after a short loss (< reuse_frames)
+    and for a similar box; otherwise the object is new and alerts again."""
+
+    @staticmethod
+    def alert_once(tracker, box=(4, 8, 16, 20)):
+        first = tracker.observe(1, box, {1: box}, 1, True)
+        tracker.finish_frame(1)
+        return first
+
+    def test_new_object_next_to_an_alerted_track_gets_a_new_id_and_alert(self):
+        tracker = StickyIdentityTracker(max_age=30, confirmer=permissive_confirmer(), reuse_frames=3)
+        first = self.alert_once(tracker)
+        for frame_index in range(2, 10):                   # the old object is lost for 8 frames
+            tracker.observe(1, None, {}, frame_index, False, coasting=True)
+            tracker.finish_frame(frame_index)
+        alerts = []
+        for frame_index, x in enumerate((20, 24, 28, 32), start=10):
+            box = (x, 8, x + 24, 32)                       # next to the old box, 4x its area
+            # the native tracker re-associated its old raw id 1 to the new blob
+            decision = tracker.observe(1, box, {frame_index: box}, frame_index, True)
+            tracker.finish_frame(frame_index)
+            self.assertNotEqual(decision['id'], first['id'])
+            if decision['new']:
+                alerts.append(decision['id'])
+        self.assertEqual(len(alerts), 1)
+
+    def test_new_raw_track_far_in_time_does_not_inherit_the_alerted_identity(self):
+        tracker = StickyIdentityTracker(max_age=30, confirmer=permissive_confirmer(), reuse_frames=3)
+        first = self.alert_once(tracker)
+        for frame_index in range(2, 8):                    # lost 6 >= 3 frames, same place
+            tracker.observe(1, None, {}, frame_index, False, coasting=True)
+            tracker.finish_frame(frame_index)
+        second = tracker.observe(2, (4, 8, 16, 20), {8: (4, 8, 16, 20)}, 8, True)
+        self.assertNotEqual(second['id'], first['id'])
+        self.assertTrue(second['new'])
+
+    def test_flickering_object_with_short_gaps_does_not_realert(self):
+        tracker = StickyIdentityTracker(max_age=30, confirmer=permissive_confirmer(), reuse_frames=8)
+        first = self.alert_once(tracker)
+        frame_index = 1
+        for _ in range(4):
+            for _ in range(2):                             # lost 2 < 8 frames
+                frame_index += 1
+                tracker.observe(1, None, {}, frame_index, False, coasting=True)
+                tracker.finish_frame(frame_index)
+            frame_index += 1
+            again = tracker.observe(1, (5, 8, 17, 20), {frame_index: (5, 8, 17, 20)}, frame_index, True)
+            tracker.finish_frame(frame_index)
+            self.assertEqual(again['id'], first['id'])
+            self.assertFalse(again['new'])
+
+    def test_fragmented_track_continues_the_confirmation_statistics(self):
+        confirmer = MotionConfirmer(min_hits=2, stat_window_min=6, stat_window_max=8, t_stat_min=0.0,
+                                    min_displacement_bodies=0.05, straightness_min=0.0, sigma_floor_px=0.0,
+                                    max_step_bodies=10.0)
+        tracker = StickyIdentityTracker(max_age=30, confirmer=confirmer, reuse_frames=8)
+        history = {}
+        for frame_index in range(1, 5):                    # 4 observations: not enough (6 needed)
+            x = 4 + 2 * frame_index
+            box = (x, 8, x + 12, 20)
+            history[frame_index] = box
+            decision = tracker.observe(1, box, dict(history), frame_index, False)
+            tracker.finish_frame(frame_index)
+            self.assertFalse(decision['confirmed'])
+        for frame_index in range(5, 10):                   # the raw track is lost (gap 5 frames)
+            tracker.finish_frame(frame_index)
+        confirmed_at = None
+        for frame_index in (10, 11, 12):
+            x = 4 + 2 * frame_index
+            box = (x, 8, x + 12, 20)
+            decision = tracker.observe(2, box, {frame_index: box}, frame_index, False)
+            tracker.finish_frame(frame_index)
+            self.assertEqual(decision['id'], 1)
+            if decision['confirmed'] and confirmed_at is None:
+                confirmed_at = frame_index
+        self.assertEqual(confirmed_at, 11)                 # 4 old + 2 new observations
+
+
 if __name__ == '__main__':
     unittest.main()

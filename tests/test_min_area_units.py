@@ -39,9 +39,17 @@ def flicker_frames():
         yield frame
 
 
+# The expected alerts were recorded with the defaults before the stage-6 presets (params.py now follows
+# subsense_day); the test compares min_area units, so it keeps the defaults it was recorded with.
+OLD_SHARED_DEFAULTS = {
+    'fill_ratio': 0.0, 'tracker_stat_window_max': 24, 'tracker_max_age': 15, 'tracker_identity_reuse_frames': 15,
+}
+
+
 def run_clip(processor_class, tracker, stored):
     """Load ``stored`` like a saved file for a 640x480 source, run the clip at 160x120."""
     settings = AlertIntegrationTests._settings(None, tracker)
+    settings.update(OLD_SHARED_DEFAULTS)
     settings.pop('min_area', None)
     settings.pop('min_area_px', None)
     settings.update(params.migrate_min_area_settings(stored, source_size=SOURCE,

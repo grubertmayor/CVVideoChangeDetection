@@ -95,6 +95,34 @@ class DebounceTests(WatchdogTestCase):
     def settle(self):
         QTest.qWait(MODEL_APPLY_DELAY_MS + 200)
 
+    def test_reset_to_optimal_applies_the_selected_preset_with_one_model_reset(self):
+        import json
+        from pathlib import Path
+
+        import app
+        from params import PARAM_SPECS
+
+        with tempfile.TemporaryDirectory() as folder:
+            values = {'subsense_samples_for_moving_avgs': 60, 'morph_open_size': 7, 'tracker_max_age': 10}
+            (Path(folder) / 'subsense_day.json').write_text(json.dumps(dict(
+                {'meta': {'algorithm': 'subsense', 'preset': 'day'}}, **values)), encoding='utf-8')
+            with patch.object(app, 'PRESETS_DIR', Path(folder)):
+                combo = self.window.preset_combo
+                self.assertEqual([combo.itemData(i) for i in range(combo.count())],
+                                 ['subsense_day', 'subsense_night', 'gsoc_day', 'gsoc_night'])
+                self.assertTrue(combo.toolTip() and self.window.reset_optimal_button.toolTip())
+                self.assertEqual(self.window.reset_optimal_button.text(), 'Скинути до оптимальних')
+                worker = self.attach('subsense')
+                combo.setCurrentIndex(0)
+                self.window.reset_optimal_button.click()
+                self.settle()
+        self.assertEqual(worker.resets, 1)
+        for key, value in values.items():
+            self.assertEqual(self.window.settings_values[key], value)
+            self.assertEqual(worker.processor.settings[key], value)
+        self.assertEqual(self.window.algorithm_combo.currentData(), 'subsense')
+        self.assertIn('tracker_identity_reuse_frames', PARAM_SPECS)
+
     def test_typing_a_value_resets_once_after_enter(self):
         self.window.mog2_history.setValue(120)
         worker = self.attach()

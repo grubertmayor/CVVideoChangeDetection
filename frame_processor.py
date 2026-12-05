@@ -31,7 +31,7 @@ from motion_confirmer import (
     DEFAULT_T_MIN,
     REFERENCE_FPS,
 )
-from params import model_restart_keys
+from params import PARAM_SPECS, model_restart_keys
 from ocsort import ASSO_FUNCS, OCSort
 from exposure_guard import (
     ABSORBED,
@@ -293,13 +293,42 @@ class StickyIdentityTracker:
     # are treated as a new physical object so a delayed second object cannot
     # inherit the first object's alert identity.
     HANDOVER_GAP_FRAMES = 10
+    # An ALERTED identity is reused only when it was lost for fewer than
+    # reuse_frames frames AND the new box is similar (area ratio and centre
+    # distance below); otherwise the box is a new object: new identity,
+    # statistical confirmation, a new alert (a duplicate beats a miss).
+    REUSE_AREA_RATIO = 2.0
+    REUSE_CENTER_HEIGHTS = 1.0
 
-    def __init__(self, max_age=15, confirmer=None):
+    def __init__(self, max_age=15, confirmer=None, reuse_frames=None):
         self.max_age = max(1, int(max_age))
         self.confirmer = confirmer if confirmer is not None else MotionConfirmer()
+        # None: unrestricted reuse (the behaviour before tracker_identity_reuse_frames)
+        self.reuse_frames = None if reuse_frames is None else max(0, int(reuse_frames))
         self.reset()
 
+    @classmethod
+    def _similar(cls, old, new):
+        old_area = max(1e-9, (old[2] - old[0]) * (old[3] - old[1]))
+        new_area = max(1e-9, (new[2] - new[0]) * (new[3] - new[1]))
+        if max(old_area, new_area) / min(old_area, new_area) > cls.REUSE_AREA_RATIO:
+            return False
+        first, second = cls._center(old), cls._center(new)
+        distance = ((first[0] - second[0]) ** 2 + (first[1] - second[1]) ** 2) ** 0.5
+        return distance <= cls.REUSE_CENTER_HEIGHTS * max(1.0, float(old[3]) - float(old[1]))
+
+    def _reuse_allowed(self, identity, box, frame_index):
+        """May ``box`` continue ``identity``?  Only alerted identities are restricted."""
+        if self.reuse_frames is None or not identity['ever_confirmed'] or box is None or identity['box'] is None:
+            return True
+        # processed frames, not frame numbers: frames skipped upstream (corrupt) are not a loss
+        lost = self._tick - identity.get('last_box_tick', self._tick) - 1
+        if lost <= 0:
+            return True
+        return lost < self.reuse_frames and self._similar(identity['box'], box)
+
     def reset(self):
+        self._tick = 0               # frames closed by finish_frame()
         self.identities = {}
         self._raw_to_id = {}
         self._next_id = 1
@@ -363,8 +392,15 @@ class StickyIdentityTracker:
         ordered = sorted(frames, key=lambda value: int(value))
         return {frame: frames[frame] for frame in ordered[-limit:]}
 
-    def _metrics(self, frames, frame_index):
+    def _metrics(self, frames, frame_index, observed=False):
+        """Statistics over the last window frames; observed=True (a track
+        re-associated after a gap): over the last window OBSERVED frames, so
+        the statistics continue from the old track instead of restarting."""
         window = max(self.confirmer.stat_window_max, self.confirmer.min_hits)
+        if observed:
+            indices = sorted(int(f) for f, b in frames.items() if b is not None and int(f) <= int(frame_index))
+            indices = indices[-window:]
+            return self.confirmer.metrics([frames.get(i) for i in indices], indices)
         first = int(frame_index) - window + 1
         indices = list(range(first, int(frame_index) + 1))
         boxes = [frames.get(index) for index in indices]
@@ -398,9 +434,17 @@ class StickyIdentityTracker:
         raw_id = None if raw_id is None else int(raw_id)
         identity = None
         continuation = False
+        detached = False
+        if raw_id is not None and raw_id in self._raw_to_id and not coasting and not self._reuse_allowed(
+                self.identities[self._raw_to_id[raw_id]], box, frame_index):
+            # the native tracker re-associated an alerted track to a different object
+            del self._raw_to_id[raw_id]
+            detached = True
         if raw_id is not None and raw_id in self._raw_to_id:
             identity = self.identities[self._raw_to_id[raw_id]]
             continuation = raw_id in identity['continued_raw_ids']
+        elif detached:
+            pass
         else:
             best_score = None
             for candidate in self.identities.values():
@@ -415,6 +459,8 @@ class StickyIdentityTracker:
                     candidate['last_frame'] == frame_index
                     and candidate['had_box_this_frame']
                 ):
+                    continue
+                if not self._reuse_allowed(candidate, box, frame_index):
                     continue
                 score = self._identity_distance(
                     candidate['frames'], frame_index, box
@@ -440,6 +486,8 @@ class StickyIdentityTracker:
                 'ever_confirmed': False,
                 'continued_raw_ids': set(),
                 'had_box_this_frame': False,
+                'since': frame_index if detached else None,
+                'handovers': 0,
             }
             self.identities[canonical_id] = identity
         else:
@@ -448,11 +496,13 @@ class StickyIdentityTracker:
             identity['last_frame'] = frame_index
 
         merged = dict(identity['frames'])
+        since = identity.get('since')
         for observed_frame, observed_box in (frames or {}).items():
-            if observed_box is not None:
+            if observed_box is not None and (since is None or int(observed_frame) >= since):
                 merged[int(observed_frame)] = tuple(observed_box)
         identity['had_box_this_frame'] = not coasting and box is not None
         if identity['had_box_this_frame']:
+            identity['last_box_tick'] = self._tick
             merged[frame_index] = tuple(box)
             identity['box'] = tuple(box)
             identity['last_box_frame'] = frame_index
@@ -460,14 +510,21 @@ class StickyIdentityTracker:
         if raw_id is not None:
             self._raw_to_id[raw_id] = canonical_id
             if continuation:
+                if raw_id not in identity['continued_raw_ids']:
+                    identity['handovers'] = identity.get('handovers', 0) + 1
                 identity['continued_raw_ids'].add(raw_id)
+            elif detached:
+                # a detached track proves its own motion from here on
+                identity['continued_raw_ids'].add(raw_id)
+                continuation = True
 
         already_confirmed = identity['ever_confirmed']
         metrics = {}
         if already_confirmed:
             confirmed = True
         elif continuation:
-            metrics = self._metrics(identity['frames'], frame_index)
+            metrics = self._metrics(identity['frames'], frame_index,
+                                    observed=identity.get('handovers', 0) > 0)
             confirmed = bool(metrics['confirmed'])
         else:
             confirmed = bool(raw_confirmed)
@@ -517,6 +574,7 @@ class StickyIdentityTracker:
     def finish_frame(self, frame_index):
         """Close one frame and retire identities older than ``max_age``."""
         frame_index = int(frame_index)
+        self._tick += 1
         self.confirmed_tracks = {
             decision['id']: decision['box']
             for decision in self._frame_decisions
@@ -1519,12 +1577,16 @@ class BaseProcessor:
         if confirmer is None:
             confirmer = MotionConfirmer()
         max_age = self._sticky_max_age()
+        reuse = int(self.settings.get(
+            'tracker_identity_reuse_frames', PARAM_SPECS['tracker_identity_reuse_frames'].default))
         if (
             self._sticky is None
             or self._sticky.confirmer is not confirmer
             or self._sticky.max_age != max_age
         ):
-            self._sticky = StickyIdentityTracker(max_age, confirmer)
+            self._sticky = StickyIdentityTracker(max_age, confirmer, None if reuse < 0 else reuse)
+        # a negative value (evaluation only, outside the UI range) keeps the unrestricted reuse
+        self._sticky.reuse_frames = None if reuse < 0 else reuse
         return self._sticky
 
     def _tracking_frame_index(self, frame_idx):
