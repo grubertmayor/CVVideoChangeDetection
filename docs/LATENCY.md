@@ -1,0 +1,68 @@
+# Live latency on a weak network (P1)
+
+## Bench (`tools/latency_bench.py`)
+
+```
+python -m tools.latency_bench calibrate                      # corruption threshold + direct-read floor
+python -m tools.latency_bench run --transport tcp|udp --gop 1|3 --label <label> [--scenarios a,b]
+python -m tools.latency_bench report --label baseline[,new]
+```
+
+- Generator: 1280x720, 15 FPS, libx264 `veryfast`/`zerolatency`, CBR 2 Mbit/s,
+  keyframe every `--gop` s, no B-frames. Each frame carries its index as 24
+  black/white 24 px cells in the top-left corner (16-bit index + 8-bit check).
+  Frames are written to ffmpeg at their due time; that wall time is the send
+  time. ffmpeg publishes to a local mediamtx (`datasets/tools/mediamtx/`,
+  v1.22.1, not committed).
+- Relay (port 8555 -> 8554): delay + jitter, bandwidth cap, stall (data held,
+  at most 256 KB buffered, then TCP back-pressure), link down (open
+  connections closed, new ones held silent until the link is back).
+- Client: the app's `CaptureWorker` (RTSP source, `LatestFrameReader`,
+  reconnect logic, SuBSENSE processing with the registry defaults), polled
+  like the UI (`take_display_frame` every 16 ms).
+- Capture latency = reader capture time - send time. It includes the
+  generator floor: ffmpeg encode + RTSP publish + mediamtx, 282.6 ms p50 /
+  287.8 ms p95 when read directly with OpenCV (`calibrate`).
+- Corrupted frame shown: the index does not decode, or > 2 % of a 160x90 grey
+  thumbnail differs from the generated frame by > 40 levels (clean stream:
+  0 % at p99, `calibrate`).
+- `act` = transport actually used (UDP when the process holds RTP/RTCP UDP
+  sockets). Media impairments need RTSP over TCP through the relay; with UDP
+  they reach only the control connection ("not validated").
+- Recover = from the end of a stall / link-down until a displayed frame is
+  back under 500 ms capture latency. CPU = process CPU time (minus the probe
+  thread) / wall time, % of one core.
+- Not available on this PC: clumsy (UDP packet loss rows are not validated).
+
+Scenarios (P1 before/after, TCP): clean 30 s; 2 s stall at 10 s; 5 s link
+down at 10 s. `--scenarios all` adds 150 +- 100 ms jitter, a 1.5 Mbit/s cap
+and five 1 s link downs in 60 s. UDP packet loss is not simulated.
+
+## Baseline (before P1, commit 01e8a15, GUI transport TCP, GOP 1 s)
+
+Capture latency minus the generator floor (282 ms p50), ms.
+
+```
+scenario        actual  p50-fl  p95-fl  max   drop  first_s  recover_s  bad  cpu%  stop_ms  result
+clean           udp       -1       7    1771    0     2.5        -        0    23    106
+stall_2s        udp        0       7    1802    1     2.9       0.0       0    23    149     stall not applied (media on UDP)
+disconnect_5s   udp        1      12    1937    0     2.7      never      0    16      0     worker stopped: "Не вдалося підключитися по TCP"
+```
+
+(The full matrix, TCP/UDP x GOP 1/3 x 6 scenarios, is in
+`datasets/latency_bench/report_baseline.txt`; same pattern: every session on
+UDP, every link down ends the session.)
+
+Findings:
+
+- The GUI transport is not applied: OpenCV parses `OPENCV_FFMPEG_CAPTURE_OPTIONS`
+  as `key;value|key;value`; the app wrote `key=value;key=value`, so the whole
+  string was one unknown option and FFmpeg used its default (UDP). With "TCP"
+  selected the session held RTP/RTCP UDP sockets (netstat). None of the
+  low-delay options were applied either.
+- A link down ends the session: the reconnect starts ~0.9 s after the loss,
+  its open fails while the link is down, and the worker stops with
+  "Не вдалося підключитися". The picture never comes back without the user.
+- The max (1.6-1.9 s) is the first frames after connect (stream probing);
+  steady state is within 15 ms of the floor.
+- Time to first frame 2.0-2.9 s (GOP 1 s), 3.6-4.6 s (GOP 3 s).
