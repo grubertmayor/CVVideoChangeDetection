@@ -853,7 +853,8 @@ class Runner:
 
     def reference_config(self, algorithm):
         values = pre_optimization(algorithm)
-        return {'name': 'pre_optimization', 'member': 'pre_optimization', 'full': True, 'params': values}
+        # the member names the algorithm: pre_optimization.json holds one parameter set for every algorithm
+        return {'name': 'pre_optimization', 'member': 'pre_optimization_' + algorithm, 'full': True, 'params': values}
 
     def fallback(self, algorithm, preset, record):
         """Best stage-3 carried combination with the pre-optimization tracker/alert values."""

@@ -5,6 +5,7 @@ import json
 import logging
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from tests import WatchdogTestCase
@@ -173,6 +174,28 @@ class OrchestratorPartsTests(WatchdogTestCase):
         values = json.loads(run_stage45.PRE_OPTIMIZATION.read_text(encoding='utf-8'))
         self.assertEqual(settings['min_area_px'], values['min_area'])        # eval clips are not downscaled
         self.assertEqual(settings['blob_merge_distance'], values['blob_merge_distance'])
+
+    def test_pre_optimization_baseline_is_evaluated_per_algorithm(self):
+        # pre_optimization.json has no algorithm key: a SuBSENSE baseline result must not be reused for GSOC
+        clip = row(clip='a.mp4', eval_last=5, frames=5)
+        calls = []
+
+        def fake_task(task):
+            calls.append(task[1])
+            result = event_eval.score(clip, gt_with({}, {}), [], 16)
+            result.update(track_hist=event_eval.histogram([1.0]), frame_hist=event_eval.histogram([1.0]),
+                          frames=5, seconds=0.0)
+            return [(key, result) for key, _ in task[6]]
+
+        with tempfile.TemporaryDirectory() as folder:
+            r = self.runner(folder)
+            r.rows = lambda split, preset: [clip]
+            with mock.patch.object(run_stage45, '_task', fake_task):
+                for algorithm in ('subsense', 'gsoc', 'subsense'):
+                    reference = r.reference_config(algorithm)
+                    self.assertIn(run_stage45.config_key(reference),
+                                  r.evaluate(algorithm, [reference], 'tune', 'day'))
+        self.assertEqual(calls, ['subsense', 'gsoc'])
 
     def test_candidate_preset_keeps_app_values_of_evaluation_only_switches(self):
         with tempfile.TemporaryDirectory() as folder:

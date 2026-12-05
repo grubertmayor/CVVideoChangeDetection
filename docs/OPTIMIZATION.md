@@ -491,3 +491,13 @@ python -m tools.opt.run_stage45 --workers 4
   centred there is ignored, as for the Phase-0 ROI). The candidate presets
   store `min_area_px` (the current key) and the app values of the modules
   switched off for the evaluation (meta `evaluated_with`).
+- Fixed after the first overnight run: `pre_optimization.json` holds one
+  parameter set for every algorithm, and the result cache key had no
+  algorithm, so the SuBSENSE baseline (evaluated first) was reused for GSOC.
+  The reference member is now `pre_optimization_<alg>`.
+- Review diagnostics: `python -m tools.opt.diag_stage45 baseline|misses|speed|report`
+  (outputs in `datasets/stage_runs/diag/`): per-algorithm baseline with the
+  guard re-applied, first pipeline stage where each GROUP miss is lost
+  (model / size / merged / not confirmed / late / suppressed / other),
+  clean per-stage timing, FA counts with exact Poisson intervals and the
+  TTA split into detection delay and confirmation.

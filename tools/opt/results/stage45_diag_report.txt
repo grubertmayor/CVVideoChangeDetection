@@ -1,0 +1,258 @@
+Stage 4-5 review diagnostics
+
+1. Pre-optimization baseline per algorithm (full pipeline)
+
+combo           split       grp old  grp new  strict old  strict new  short new  FA/h old  FA/h new  TTA p90 new
+--------------  ----------  -------  -------  ----------  ----------  ---------  --------  --------  -----------
+subsense_day    tune        15       15       15          15          3/3        46.5      46.5      4800
+subsense_day    validation  2        2        6           6           3/6        13.1      13.1      1073
+subsense_day    holdout     8        8        20          20          6/12       276.4     276.4     1853
+subsense_night  tune        74       74       78          78          47/55      215.7     215.7     2067
+subsense_night  validation  42       42       46          46          11/12      340.2     340.2     2087
+subsense_night  holdout     70       70       74          74          8/12       87.2      87.2      2147
+gsoc_day        tune        15       16       15          16          3/3        46.5      520.9     5400
+gsoc_day        validation  2        6        6           9           5/6        13.1      98.1      1133
+gsoc_day        holdout     8        9        20          22          11/12      276.4     723.8     2733
+gsoc_night      tune        74       68       78          72          41/55      215.7     153.4     1827
+gsoc_night      validation  42       36       46          41          8/12       340.2     97.2      1640
+gsoc_night      holdout     70       70       74          74          9/12       87.2      125.6     2127
+
+combo           guard val grp  pre val grp  guard new  guard old  holdout grp  pre holdout grp  holdout new  holdout old
+--------------  -------------  -----------  ---------  ---------  -----------  ---------------  -----------  -----------
+subsense_day    2              2            pass       pass       2            8                ok           ok
+subsense_night  28             42           pass       pass       57           70               ok           ok
+gsoc_day        5              6            pass       FALLBACK   9            9                ok           ok
+gsoc_night      39             36           FALLBACK   pass       76           70               REGRESSION   REGRESSION
+
+GSOC day: configuration rejected by the overnight guard: search_open5_close13_d18_f0.2_ocsort|tracker_min_displacement_bodies=0.15|tracker_t_stat_min=3.0|tracker_stat_window=[6, 32]|tracker_max_age=15|blob_merge_distance=16|fill_ratio=0.3|guard
+split       grp  strict  FA/h  TTA p90
+----------  ---  ------  ----  -------
+tune        12   12      4.7   4340
+validation  5    9       13.1  1453
+holdout     11   24      21.9  2193
+
+2. Missed required events (GROUP rule), first stage where lost
+
+combo           config  split       events  misses  model  size  merged  not_confirmed  late  suppressed  other
+--------------  ------  ----------  ------  ------  -----  ----  ------  -------------  ----  ----------  -----
+gsoc_day        final   tune        long    11      0      0     0       1              0     10          0
+gsoc_day        final   tune        short   3       0      0     1       1              0     1           0
+gsoc_day        final   validation  long    0       0      0     0       0              0     0           0
+gsoc_day        final   validation  short   2       0      0     0       0              0     2           0
+gsoc_day        final   holdout     long    6       0      0     0       0              0     6           0
+gsoc_day        final   holdout     short   3       0      0     1       0              0     2           0
+gsoc_night      final   tune        long    28      0      0     6       5              0     17          0
+gsoc_night      final   tune        short   40      2      0     21      5              3     9           0
+gsoc_night      final   validation  long    33      1      0     7       10             2     13          0
+gsoc_night      final   validation  short   6       0      0     3       3              0     0           0
+gsoc_night      final   holdout     long    68      0      0     14      5              6     43          0
+gsoc_night      final   holdout     short   8       0      1     1       0              1     5           0
+subsense_day    final   tune        long    7       0      0     0       0              0     7           0
+subsense_day    final   tune        short   2       0      0     1       1              0     0           0
+subsense_day    final   validation  long    1       0      0     0       0              0     1           0
+subsense_day    final   validation  short   1       0      0     0       0              0     1           0
+subsense_day    final   holdout     long    1       0      0     0       0              0     1           0
+subsense_day    final   holdout     short   1       0      0     1       0              0     0           0
+subsense_night  final   tune        long    25      0      0     1       6              0     18          0
+subsense_night  final   tune        short   35      11     0     6       7              0     11          0
+subsense_night  final   validation  long    20      1      0     2       3              1     13          0
+subsense_night  final   validation  short   8       1      0     2       2              2     1           0
+subsense_night  final   holdout     long    49      0      0     1       5              1     42          0
+subsense_night  final   holdout     short   8       0      0     0       2              1     5           0
+
+model: coverage < 0.5 of the object pixels (HOLDOUT boxes: < 0.25 of the box) in every frame; size: no blob after morphology, or below min_area_px, or removed by fill/max area; merged: the blob holds >= half of another GT object box; late: first alert of a matched identity after the last frame of the object (score() has no other deadline); suppressed: a matched identity alerted elsewhere or before the object (identity reuse; cooldown/dedup are not instrumented)
+
+diagnosis run vs stored GROUP misses (same configuration, same split):
+combo           config  split       diag  stored
+--------------  ------  ----------  ----  ------
+gsoc_day        final   tune        14    14
+gsoc_day        final   validation  2     2
+gsoc_day        final   holdout     9     9
+gsoc_night      final   tune        68    68
+gsoc_night      final   validation  39    39
+gsoc_night      final   holdout     76    76
+subsense_day    final   tune        9     9
+subsense_day    final   validation  2     2
+subsense_day    final   holdout     2     2
+subsense_night  final   tune        60    60
+subsense_night  final   validation  28    28
+subsense_night  final   holdout     57    57
+
+sub-causes (all splits):
+combo           config  cause          detail                                   count
+--------------  ------  -------------  ---------------------------------------  -----
+gsoc_day        final   not_confirmed  straightness                             1
+gsoc_day        final   not_confirmed  window                                   1
+gsoc_day        final   suppressed     attributed as false alarm                1
+gsoc_day        final   suppressed     attributed to another object             3
+gsoc_day        final   suppressed     identity alerted before the object       16
+gsoc_day        final   suppressed     ignored (ROI / dont-care)                1
+gsoc_night      final   not_confirmed  displacement                             2
+gsoc_night      final   not_confirmed  max_step                                 1
+gsoc_night      final   not_confirmed  straightness                             2
+gsoc_night      final   not_confirmed  track lost                               21
+gsoc_night      final   not_confirmed  window                                   2
+gsoc_night      final   size           fill/max_area                            1
+gsoc_night      final   suppressed     attributed as false alarm                1
+gsoc_night      final   suppressed     attributed to another object             21
+gsoc_night      final   suppressed     confirmed identity, no alert of its own  4
+gsoc_night      final   suppressed     identity alerted before the object       41
+gsoc_night      final   suppressed     ignored (ROI / dont-care)                20
+subsense_day    final   not_confirmed  window                                   1
+subsense_day    final   suppressed     attributed to another object             2
+subsense_day    final   suppressed     identity alerted before the object       6
+subsense_day    final   suppressed     ignored (ROI / dont-care)                2
+subsense_night  final   not_confirmed  displacement                             3
+subsense_night  final   not_confirmed  t_stat                                   5
+subsense_night  final   not_confirmed  track lost                               16
+subsense_night  final   not_confirmed  window                                   1
+subsense_night  final   suppressed     attributed as false alarm                2
+subsense_night  final   suppressed     attributed to another object             17
+subsense_night  final   suppressed     confirmed identity, no alert of its own  9
+subsense_night  final   suppressed     identity alerted before the object       46
+subsense_night  final   suppressed     ignored (ROI / dont-care)                16
+
+per night clip:
+combo           config  split       clip                                        req  grp  model  size  merged  not_confirmed  late  suppressed  other
+--------------  ------  ----------  ------------------------------------------  ---  ---  -----  ----  ------  -------------  ----  ----------  -----
+gsoc_night      final   holdout     nightVideos_bridgeEntry                     15   9    0      1     2       0              0     6           0
+gsoc_night      final   holdout     nightVideos_tramStation                     76   56   0      0     13      3              7     33          0
+gsoc_night      final   holdout     night_dynamicBackground_fall                5    0    0      0     0       0              0     0           0
+gsoc_night      final   holdout     night_nightVideos_bridgeEntry               0    0    0      0     0       0              0     0           0
+gsoc_night      final   holdout     night_nightVideos_tramStation               17   11   0      0     0       2              0     9           0
+gsoc_night      final   holdout     nightneg_dynamicBackground_fall             0    0    0      0     0       0              0     0           0
+gsoc_night      final   holdout     nightneg_nightVideos_bridgeEntry            0    0    0      0     0       0              0     0           0
+gsoc_night      final   holdout     nightneg_nightVideos_tramStation            0    0    0      0     0       0              0     0           0
+gsoc_night      final   tune        night_dynamicBackground_boats               18   6    0      0     0       1              0     5           0
+gsoc_night      final   tune        night_dynamicBackground_overpass            10   1    0      0     1       0              0     0           0
+gsoc_night      final   tune        nightcolor_nightVideos_fluidHighway         29   24   0      0     22      2              0     0           0
+gsoc_night      final   tune        nightcolor_nightVideos_streetCornerAtNight  39   12   0      0     0       0              0     12          0
+gsoc_night      final   tune        nightneg_dynamicBackground_boats            2    1    0      0     0       0              0     1           0
+gsoc_night      final   tune        nightneg_dynamicBackground_overpass         2    1    0      0     0       0              0     1           0
+gsoc_night      final   tune        nightneg_nightVideos_fluidHighway           29   23   2      0     4       7              3     7           0
+gsoc_night      final   validation  night_dynamicBackground_canoe               1    1    0      0     0       1              0     0           0
+gsoc_night      final   validation  night_dynamicBackground_fountain02          10   0    0      0     0       0              0     0           0
+gsoc_night      final   validation  nightcolor_nightVideos_winterStreet         24   18   0      0     10      3              0     5           0
+gsoc_night      final   validation  nightneg_badWeather_skating                 24   16   0      0     0       7              2     7           0
+gsoc_night      final   validation  nightneg_baseline_PETS2006                  6    3    1      0     0       1              0     1           0
+gsoc_night      final   validation  nightneg_dynamicBackground_canoe            1    1    0      0     0       1              0     0           0
+subsense_night  final   holdout     nightVideos_bridgeEntry                     15   7    0      0     1       3              1     2           0
+subsense_night  final   holdout     nightVideos_tramStation                     76   35   0      0     0       0              1     34          0
+subsense_night  final   holdout     night_dynamicBackground_fall                5    2    0      0     0       2              0     0           0
+subsense_night  final   holdout     night_nightVideos_bridgeEntry               0    0    0      0     0       0              0     0           0
+subsense_night  final   holdout     night_nightVideos_tramStation               17   13   0      0     0       2              0     11          0
+subsense_night  final   holdout     nightneg_dynamicBackground_fall             0    0    0      0     0       0              0     0           0
+subsense_night  final   holdout     nightneg_nightVideos_bridgeEntry            0    0    0      0     0       0              0     0           0
+subsense_night  final   holdout     nightneg_nightVideos_tramStation            0    0    0      0     0       0              0     0           0
+subsense_night  final   tune        night_dynamicBackground_boats               18   9    0      0     0       3              0     6           0
+subsense_night  final   tune        night_dynamicBackground_overpass            10   1    0      0     1       0              0     0           0
+subsense_night  final   tune        nightcolor_nightVideos_fluidHighway         29   16   0      0     4       1              0     11          0
+subsense_night  final   tune        nightcolor_nightVideos_streetCornerAtNight  39   11   0      0     0       2              0     9           0
+subsense_night  final   tune        nightneg_dynamicBackground_boats            2    0    0      0     0       0              0     0           0
+subsense_night  final   tune        nightneg_dynamicBackground_overpass         2    1    0      0     0       1              0     0           0
+subsense_night  final   tune        nightneg_nightVideos_fluidHighway           29   22   11     0     2       6              0     3           0
+subsense_night  final   validation  night_dynamicBackground_canoe               1    0    0      0     0       0              0     0           0
+subsense_night  final   validation  night_dynamicBackground_fountain02          10   2    0      0     0       1              1     0           0
+subsense_night  final   validation  nightcolor_nightVideos_winterStreet         24   16   1      0     4       1              0     10          0
+subsense_night  final   validation  nightneg_badWeather_skating                 24   7    0      0     0       1              2     4           0
+subsense_night  final   validation  nightneg_baseline_PETS2006                  6    3    1      0     0       2              0     0           0
+subsense_night  final   validation  nightneg_dynamicBackground_canoe            1    0    0      0     0       0              0     0           0
+
+example images (night finals; red = mask after morphology, blue = raw model mask, green = GT box, x4):
+  datasets\stage_runs\diag\suppressed_1_subsense_night_nightVideos_bridgeEntry_c12_f1372.png  (subsense_night holdout, vehicle, detail identity alerted before the object)
+  datasets\stage_runs\diag\suppressed_2_gsoc_night_nightVideos_bridgeEntry_c13_f1415.png  (gsoc_night holdout, vehicle, detail ignored (ROI / dont-care))
+  datasets\stage_runs\diag\suppressed_3_subsense_night_nightVideos_tramStation_c101_f1433.png  (subsense_night holdout, vehicle, detail identity alerted before the object)
+  datasets\stage_runs\diag\suppressed_4_subsense_night_nightVideos_tramStation_c103_f1473.png  (subsense_night holdout, vehicle, detail identity alerted before the object)
+  datasets\stage_runs\diag\suppressed_5_gsoc_night_night_dynamicBackground_boats_c2_f3610.png  (gsoc_night tune, vehicle, detail ignored (ROI / dont-care))
+  datasets\stage_runs\diag\merged_1_subsense_night_nightVideos_bridgeEntry_c16_f1646.png  (subsense_night holdout, vehicle, detail -)
+  datasets\stage_runs\diag\merged_2_gsoc_night_nightVideos_bridgeEntry_c16_f1635.png  (gsoc_night holdout, vehicle, detail -)
+  datasets\stage_runs\diag\merged_3_gsoc_night_nightVideos_tramStation_c101_f1433.png  (gsoc_night holdout, vehicle, detail -)
+  datasets\stage_runs\diag\merged_4_gsoc_night_nightVideos_tramStation_c46_f1012.png  (gsoc_night holdout, vehicle, detail -)
+  datasets\stage_runs\diag\merged_5_gsoc_night_night_dynamicBackground_overpass_c2_f1169.png  (gsoc_night tune, vehicle, detail -)
+
+3. Speed: one process, idle machine, 3 clips x 1000 frames, warm-up + 150 frames excluded
+
+combo           frames  p50   p95   p99   overnight p95
+--------------  ------  ----  ----  ----  -------------
+subsense_day    3000    27.0  29.9  33.2  29.1
+subsense_night  3000    25.3  33.3  36.3  33.7
+gsoc_day        3000    12.7  14.4  16.5  14.2
+gsoc_night      3000    11.2  13.8  15.7  14.9
+
+combo           stage       p50    p95    p99
+--------------  ----------  -----  -----  -----
+subsense_day    apply_prep  0.00   0.00   0.00
+subsense_day    apply       25.47  28.19  31.28
+subsense_day    morph       0.32   0.41   0.53
+subsense_day    blobs       0.90   1.22   1.43
+subsense_day    filter      0.01   0.02   0.02
+subsense_day    track       0.28   0.62   0.90
+subsense_day    mask        0.02   0.03   0.05
+subsense_day    other       0.03   0.05   0.06
+subsense_night  apply_prep  0.00   0.00   0.00
+subsense_night  apply       23.21  31.30  34.00
+subsense_night  morph       0.52   0.67   0.85
+subsense_night  blobs       0.86   1.08   1.22
+subsense_night  filter      0.01   0.01   0.02
+subsense_night  track       0.32   0.77   1.09
+subsense_night  mask        0.01   0.03   0.04
+subsense_night  other       0.03   0.05   0.06
+gsoc_day        apply_prep  0.00   0.00   0.00
+gsoc_day        apply       10.41  11.70  13.46
+gsoc_day        morph       0.48   0.58   0.62
+gsoc_day        blobs       1.08   1.59   1.88
+gsoc_day        filter      0.01   0.02   0.03
+gsoc_day        track       0.45   1.06   1.48
+gsoc_day        mask        0.02   0.04   0.05
+gsoc_day        other       0.22   0.29   0.39
+gsoc_night      apply_prep  0.00   0.00   0.00
+gsoc_night      apply       8.45   10.88  12.56
+gsoc_night      morph       0.49   0.63   0.67
+gsoc_night      blobs       1.09   1.42   1.63
+gsoc_night      filter      0.01   0.02   0.03
+gsoc_night      track       0.47   1.09   1.47
+gsoc_night      mask        0.02   0.03   0.05
+gsoc_night      other       0.38   0.49   0.66
+
+combo           clip                                        frames  p50   p95   p99   p95 of 300-frame windows
+--------------  ------------------------------------------  ------  ----  ----  ----  ------------------------
+subsense_day    day_dynamicBackground_overpass              1000    27.0  29.9  32.5  29.2..30.7
+subsense_day    day_dynamicBackground_boats                 1000    28.2  30.9  34.4  30.5..31.5
+subsense_day    day_dynamicBackground_fall                  1000    23.5  26.3  29.1  26.2..26.9
+subsense_night  nightcolor_nightVideos_streetCornerAtNight  1000    15.3  17.3  20.4  16.9..17.8
+subsense_night  night_dynamicBackground_boats               1000    31.1  35.2  37.4  34.6..35.5
+subsense_night  night_nightVideos_tramStation               1000    25.3  28.6  31.0  27.8..29.5
+gsoc_day        day_dynamicBackground_overpass              1000    12.7  14.3  16.2  14.0..14.9
+gsoc_day        day_dynamicBackground_boats                 1000    12.9  14.7  16.9  14.2..15.2
+gsoc_day        day_dynamicBackground_fall                  1000    12.2  13.8  16.0  13.0..14.3
+gsoc_night      nightcolor_nightVideos_streetCornerAtNight  1000    7.8   9.1   10.3  8.5..9.3
+gsoc_night      night_dynamicBackground_boats               1000    12.8  15.2  16.7  14.1..15.7
+gsoc_night      night_nightVideos_tramStation               1000    11.2  13.0  14.2  12.2..13.5
+
+stage-4 probe repeated 5x (subsense day defaults_open7_close0_d16_f0.0_ocsort): [37.4, 37.6, 37.7, 44.2, 40.9]
+
+4. False alarms: footage, counts, exact Poisson 95 % interval
+
+combo           config  split       clips  minutes  FA  FA/h   95 % interval
+--------------  ------  ----------  -----  -------  --  -----  -------------
+gsoc_day        final   tune        8      12.9     14  65.1   35.6..109.3
+gsoc_day        final   validation  8      9.2      7   45.8   18.4..94.3
+gsoc_day        final   holdout     12     13.7     70  307.1  239.4..388.0
+gsoc_night      final   tune        7      12.5     22  105.5  66.1..159.7
+gsoc_night      final   validation  6      3.7      5   81.0   26.3..189.0
+gsoc_night      final   holdout     8      17.2     8   27.9   12.0..55.0
+subsense_day    final   tune        8      12.9     11  51.2   25.5..91.5
+subsense_day    final   validation  8      9.2      11  72.0   35.9..128.7
+subsense_day    final   holdout     12     13.7     19  83.3   50.2..130.2
+subsense_night  final   tune        7      12.5     10  47.9   23.0..88.2
+subsense_night  final   validation  6      3.7      7   113.4  45.6..233.7
+subsense_night  final   holdout     8      17.2     4   14.0   3.8..35.7
+
+TTA of detected required events (strict), ms; detection delay = first frame with a blob of the object - first frame at size; confirmation = alert - first frame with a blob
+
+combo           config  n    p10  p50  p90   max    delay p50  delay p90  confirm p50  confirm p90  confirm share
+--------------  ------  ---  ---  ---  ----  -----  ---------  ---------  -----------  -----------  -------------
+gsoc_day        final   52   200  400  1653  9000   0          273        300          1547         91 %
+gsoc_night      final   107  67   400  2135  12533  0          76         400          1960         85 %
+subsense_day    final   68   267  400  1640  6400   67         700        333          933          71 %
+subsense_night  final   151  133  636  1733  17800  0          133        467          1636         89 %
