@@ -106,3 +106,36 @@ floor read directly with one decoder thread is 86 ms p50, so the old
 282 ms was mostly OpenCV's frame-threaded decoding. The bench report now
 prints raw p50/p95 (the floor is printed in its header) instead of values
 minus the floor.
+
+## P1.4: GStreamer backend (`gst_capture.py`)
+
+Chosen by reasoning, no parameter search: rtspsrc `latency=0`,
+`drop-on-latency`, no retransmission, no NTP sync, `timeout` = stall
+timeout; depay + parse by the RTP caps; decoder `auto` = hardware if present
+(user's choice), else avdec (`output-corrupt=false`; hardware decoders
+`discard-corrupted-frames=true`); a leaky one-frame queue after the decoder
+(a slow conversion drops decoded frames instead of backing up into the
+network buffers); d3d11 decoders convert on the GPU (`d3d11convert` ->
+BGRA -> `d3d11download`); `videoconvert` -> BGR -> appsink `drop=true
+max-buffers=1 sync=false`. One copy per frame, no scaling.
+
+Clean run, TCP, GOP 1 s (whole-process CPU, % of one core):
+
+```
+backend / decoder         p50   p95   max  first_s  bad  cpu%
+FFmpeg (1 thread)          84    93    99    1.8      0    15
+GStreamer d3d11h264dec     89    95   101    0.8      1    16
+GStreamer avdec_h264       42    50    89    0.9      0    55
+```
+
+Without the GPU conversion and the leaky queue, d3d11h264dec reached
+p50 1453 ms (a growing backlog). On this PC (Intel HD 520) the hardware
+decoder adds ~47 ms against avdec; software costs ~40 % of a core more.
+The "auto" default follows the instruction "hardware decoder if present";
+`software` is the lower-latency choice on this PC. Not validated: NVIDIA
+(nvh264dec not present), 1080p/4K, H.265 streams.
+
+UDP refused by the camera (461): GStreamer reports "No supported stream
+was found ... allow more transport protocols"; the app shows the 461 hint.
+OpenCV's FFmpeg does not pass the RTSP status, so the FFmpeg path shows the
+generic "try TCP" hint only.

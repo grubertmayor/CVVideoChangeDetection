@@ -64,7 +64,8 @@ def _import_gst():
     import gi
     gi.require_version('Gst', '1.0')
     gi.require_version('GstApp', '1.0')
-    from gi.repository import Gst, GstApp  # noqa: F401  (GstApp registers appsink methods)
+    gi.require_version('GstVideo', '1.0')
+    from gi.repository import Gst, GstApp, GstVideo  # noqa: F401  (GstApp: appsink methods; GstVideo: VideoInfo)
     Gst.init(None)
     return Gst
 

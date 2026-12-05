@@ -215,6 +215,34 @@ _SPECS = (
         PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True, guessed=True,
         ui=False,  # hand-written row in the IP-camera block, next to the open timeout
     ),
+    _spec(
+        'capture_backend', 'Бекенд захоплення RTSP', 'choice', 'ffmpeg', 0, 1, 1, '',
+        'Чим читати RTSP: FFmpeg (вбудований в OpenCV) або GStreamer (PyGObject, appsink). '
+        'Вибраний бекенд використовується строго, без автоматичного переходу на інший.',
+        'GStreamer: власний jitter-буфер і вибір апаратного декодера; потребує встановлення '
+        '(docs/gstreamer_setup.md).',
+        'FFmpeg: працює без додаткових пакетів.',
+        PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True,
+        options=('ffmpeg', 'gstreamer'), ui=False,   # hand-written, next to the transport
+    ),
+    _spec(
+        'gst_latency_ms', 'GStreamer: jitter-буфер (мс)', 'int', 0, 0, 2000, 10, 'мс',
+        'Скільки GStreamer (rtspsrc) тримає RTP-пакети, щоб вирівняти нерівну мережу; '
+        'запізнілі пакети відкидаються (drop-on-latency).',
+        'Більше: менше битих кадрів на мережі з джитером, але на стільки ж мс більша затримка.',
+        'Менше: мінімальна затримка; на нерівній мережі пакети, що спізнилися, губляться.',
+        PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True, guessed=True,
+        ui=False,
+    ),
+    _spec(
+        'gst_decoder', 'GStreamer: декодер', 'choice', 'auto', 0, 2, 1, '',
+        'Який декодер H.264/H.265 використовує GStreamer: auto — апаратний, якщо є, '
+        'інакше програмний (avdec); hardware — лише апаратний; software — лише avdec.',
+        'Апаратний: менше навантаження CPU, але на слабкому iGPU може додавати затримку.',
+        'Програмний: найменша затримка на цьому ПК, але більше навантаження CPU на 4K.',
+        PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True, guessed=True,
+        options=('auto', 'hardware', 'software'), ui=False,
+    ),
     # 2. Перевірка битих кадрів
     _spec(
         'corruption_laplacian_threshold', 'Поріг лапласіана битих кадрів', 'float', 0.0, 0.0, 200.0, 1.0, '',

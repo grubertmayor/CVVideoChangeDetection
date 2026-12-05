@@ -425,7 +425,7 @@ def _pct(values, q):
     return float(np.percentile(values, q)) if values else None
 
 
-def run_scenario(name, transport, algorithm, send_times, link):
+def run_scenario(name, transport, algorithm, send_times, link, backend_settings=None):
     from PySide6.QtCore import Qt
     from app import CaptureWorker, DEFAULT_SETTINGS
 
@@ -433,6 +433,7 @@ def run_scenario(name, transport, algorithm, send_times, link):
     link.clear()
     url = 'rtsp://127.0.0.1:{}/{}'.format(RELAY_PORT, STREAM_PATH)
     settings = dict(DEFAULT_SETTINGS)
+    settings.update(backend_settings or {})
     worker = CaptureWorker('rtsp', url, None, settings, algorithm=algorithm, rtsp_transport=transport)
     statuses, errors = [], []
     worker.statusChanged.connect(lambda m: statuses.append((time.time(), m)), Qt.ConnectionType.DirectConnection)
@@ -649,6 +650,8 @@ def report(labels):
             rec = [x['back_to_now_s'] for x in r['recover']]
             recover = '-' if not rec else ('never' if None in rec else _fmt(max(rec), 1))
             notes = []
+            if r.get('backend') == 'gstreamer':
+                notes.append('gst/' + r.get('decoder', '?'))
             if not r['validated']:
                 notes.append('not validated')
             if r['errors']:
@@ -672,6 +675,8 @@ def main(argv=None):
                         help='comma-separated, or "all" (adds jitter and bandwidth cap)')
     parser.add_argument('--gop', type=float, default=1.0, help='keyframe interval, seconds')
     parser.add_argument('--algorithm', default='subsense')
+    parser.add_argument('--backend', default='ffmpeg', choices=('ffmpeg', 'gstreamer'))
+    parser.add_argument('--gst-decoder', default='auto', choices=('auto', 'hardware', 'software'))
     parser.add_argument('--label', default='baseline', help='run label; for report: comma-separated labels')
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -692,8 +697,12 @@ def main(argv=None):
     with Server(args.gop, run_dir) as server:
         for name in names:
             LOG.info('scenario %s (%s, gop %s s)', name, args.transport, args.gop)
-            result = run_scenario(name, args.transport, args.algorithm, server.send_times, server.link)
+            result = run_scenario(name, args.transport, args.algorithm, server.send_times, server.link,
+                                  {'capture_backend': args.backend, 'gst_decoder': args.gst_decoder})
             result['gop_s'] = args.gop
+            result['backend'] = args.backend
+            decoders = [m.rsplit(' · ', 1)[-1] for _, m in result['statuses'] if ' · GStreamer · ' in m]
+            result['decoder'] = decoders[-1] if decoders else ('ffmpeg' if args.backend == 'ffmpeg' else '?')
             # media impairments reach the stream only when it really runs over the relayed TCP connection
             result['validated'] = not (result['actual_transport'] != 'tcp' and name in TCP_ONLY)
             results.append(result)

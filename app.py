@@ -93,7 +93,9 @@ from params import (
 )
 from roi import RoiState, normalize_rects, _clamp
 from exposure_guard import WARMUP_REASON_EXPOSURE
+import gst_support
 from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
+from gst_capture import GstreamerOpenError, GstRtspCapture
 from stabilizer import FrameStabilizer
 
 
@@ -106,6 +108,9 @@ SOURCE_WIDGET_KEYS = frozenset({
     'rtsp_transport',
     'rtsp_open_timeout_s',
     'rtsp_stall_timeout_ms',
+    'capture_backend',
+    'gst_latency_ms',
+    'gst_decoder',
 })
 
 LOG = logging.getLogger('app')
@@ -277,8 +282,11 @@ def rtsp_connection_error(transport, error_text='', source=''):
         else 'Не вдалося підключитися по UDP. Спробуйте TCP.'
     )
     lowered = str(error_text).lower()
-    if '461' in lowered or 'unsupported transport' in lowered:
-        hint += ' Камера не підтримує вибраний транспорт.'
+    # FFmpeg via OpenCV never passes the RTSP status; GStreamer reports a 461 as
+    # "No supported stream was found. You might need to allow more transport protocols".
+    if ('461' in lowered or 'unsupported transport' in lowered
+            or 'allow more transport protocols' in lowered):
+        hint += ' Камера не підтримує вибраний транспорт. Відповідь RTSP 461 Unsupported Transport.'
     if source:
         hint += ' URL: {}'.format(mask_rtsp_url(source))
     return hint
@@ -961,15 +969,33 @@ class CaptureWorker(QThread):
         self._rtsp_transport = transport
         self._active_rtsp_transport = transport
         self.statusChanged.emit(rtsp_status(transport, 'підключення'))
-        timeout_ms = _rtsp_open_timeout_ms(self._settings_snapshot())
+        settings = self._settings_snapshot()
+        timeout_ms = _rtsp_open_timeout_ms(settings)
         error_text = ''
+        backend = settings.get('capture_backend', 'ffmpeg')
         try:
-            capture = self._open_rtsp_once(transport, timeout_ms)
-        except (cv2.error, OSError) as error:
+            if backend == 'gstreamer':
+                # strictly the chosen backend and transport: no fallback to FFmpeg or the other transport
+                capture = GstRtspCapture(
+                    self.source,
+                    transport=transport,
+                    latency_ms=int(settings.get('gst_latency_ms', 0)),
+                    decoder=settings.get('gst_decoder', 'auto'),
+                    open_timeout_ms=timeout_ms,
+                    stall_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
+                )
+            else:
+                capture = self._open_rtsp_once(transport, timeout_ms)
+        except (cv2.error, OSError, GstreamerOpenError) as error:
             error_text = str(error)
+            LOG.warning('RTSP open failed (%s, %s): %s', backend, transport,
+                        error_text.replace(self.source, mask_rtsp_url(self.source)))
             capture = None
         if capture is not None:
-            self.statusChanged.emit(rtsp_status(transport, 'підключено'))
+            status = rtsp_status(transport, 'підключено')
+            if backend == 'gstreamer':
+                status += ' · GStreamer · {}'.format(getattr(capture, 'decoder_name', '') or '?')
+            self.statusChanged.emit(status)
             return capture
         self.statusChanged.emit(rtsp_status(transport, 'не вдалося підключитися'))
         raise RuntimeError(
@@ -2064,8 +2090,12 @@ class NoWheelDoubleSpinBox(QDoubleSpinBox):
 
 
 class MainWindow(QMainWindow):
+    gstreamerProbed = Signal(object)
+
     def __init__(self, initial_args=None, session_dir=None):
         super().__init__()
+        self._gstreamer_status = None
+        self.gstreamerProbed.connect(self._apply_gstreamer_status)
         self.setWindowTitle('Frameguard · Change Detection')
         self.setMinimumSize(QSize(1100, 720))
         self.resize(1500, 920)
@@ -2101,6 +2131,7 @@ class MainWindow(QMainWindow):
         self._last_display_sequence = 0
         self._last_info_sequence = 0
         self._build_ui()
+        self._start_gstreamer_probe()
         self._refresh_roi_controls()
         self._install_copy_selection_filters()
         self._enable_label_text_selection()
@@ -2799,9 +2830,25 @@ class MainWindow(QMainWindow):
                 'rtsp_transport', field.currentData()
             )
         )
+        backend_spec = PARAM_SPECS['capture_backend']
+        self.capture_backend = QComboBox()
+        self.capture_backend.setObjectName('sourceCaptureBackend')
+        self.capture_backend.addItem('FFmpeg', 'ffmpeg')
+        self.capture_backend.addItem('GStreamer · NEW', 'gstreamer')
+        self.capture_backend.setCurrentIndex(max(0, self.capture_backend.findData(
+            self.settings_values.get('capture_backend', 'ffmpeg'))))
+        self._capture_backend_tooltip = backend_spec.tooltip
+        self.capture_backend.setToolTip(backend_spec.tooltip)
+        self.capture_backend.currentIndexChanged.connect(
+            lambda _index, field=self.capture_backend: self._setting_changed(
+                'capture_backend', field.currentData()
+            )
+        )
+        self._set_gstreamer_choice_enabled(False, 'Перевірка GStreamer…')
         rtsp_transport_row_layout.addWidget(rtsp_transport_label)
         rtsp_transport_row_layout.addStretch(1)
         rtsp_transport_row_layout.addWidget(self.rtsp_transport)
+        rtsp_transport_row_layout.addWidget(self.capture_backend)
         rtsp_controls_layout.addWidget(rtsp_transport_row_widget)
         self._register_copyable_row(
             rtsp_transport_row_widget,
@@ -2868,6 +2915,24 @@ class MainWindow(QMainWindow):
             stall_label,
             lambda field=self.rtsp_stall_timeout: field.value(),
         )
+        self.gst_latency = NoWheelSpinBox()
+        self.gst_latency.setObjectName('sourceGstLatency')
+        latency_spec = PARAM_SPECS['gst_latency_ms']
+        self.gst_latency.setRange(int(latency_spec.min), int(latency_spec.max))
+        self.gst_latency.setSingleStep(int(latency_spec.step))
+        self.gst_latency.setKeyboardTracking(False)
+        self.gst_latency.setValue(int(self.settings_values['gst_latency_ms']))
+        self.gst_latency.valueChanged.connect(
+            lambda value: self._setting_changed('gst_latency_ms', value))
+        self._add_source_row(rtsp_controls_layout, 'gst_latency_ms', self.gst_latency)
+        self.gst_decoder = QComboBox()
+        self.gst_decoder.setObjectName('sourceGstDecoder')
+        for text, value in (('авто', 'auto'), ('апаратний', 'hardware'), ('програмний', 'software')):
+            self.gst_decoder.addItem(text, value)
+        self.gst_decoder.setCurrentIndex(max(0, self.gst_decoder.findData(self.settings_values['gst_decoder'])))
+        self.gst_decoder.currentIndexChanged.connect(
+            lambda _index, field=self.gst_decoder: self._setting_changed('gst_decoder', field.currentData()))
+        self._add_source_row(rtsp_controls_layout, 'gst_decoder', self.gst_decoder)
         self.connect_rtsp_button = QPushButton('Connect IP camera')
         self.connect_rtsp_button.setToolTip(
             'Connect to the RTSP stream. Detection remains off until you enable it.'
@@ -3629,6 +3694,9 @@ class MainWindow(QMainWindow):
         self._set_control_value(
             self.rtsp_stall_timeout, self.settings_values['rtsp_stall_timeout_ms']
         )
+        self._set_control_value(self.capture_backend, self.settings_values['capture_backend'])
+        self._set_control_value(self.gst_latency, self.settings_values['gst_latency_ms'])
+        self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])
 
@@ -3920,6 +3988,50 @@ class MainWindow(QMainWindow):
         if self._ensure_stopped():
             self._start_worker('camera', camera_index, '', None)
 
+    def _add_source_row(self, layout, key, field):
+        """A hand-written IP-camera row for a registered setting (label, NEW marker, tooltip)."""
+        spec = PARAM_SPECS[key]
+        row = QWidget()
+        row.setObjectName('sourceWidget:{}'.format(key))
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        label = QLabel('{} · NEW'.format(spec.label) if spec.new else spec.label)
+        label.setObjectName('sourceLabel:{}'.format(key))
+        label.setToolTip(spec.tooltip)
+        field.setToolTip(spec.tooltip)
+        row_layout.addWidget(label)
+        row_layout.addStretch(1)
+        row_layout.addWidget(field)
+        layout.addWidget(row)
+        self._register_copyable_row(
+            row, label,
+            lambda field=field: field.currentText() if isinstance(field, QComboBox) else field.value(),
+        )
+
+    def _set_gstreamer_choice_enabled(self, enabled, reason):
+        item = self.capture_backend.model().item(self.capture_backend.findData('gstreamer'))
+        item.setEnabled(enabled)
+        self.capture_backend.setToolTip('{}\n\nGStreamer: {}'.format(self._capture_backend_tooltip, reason))
+
+    def _start_gstreamer_probe(self):
+        """Probe GStreamer off the UI thread (the first registry scan can take seconds)."""
+        def probe():
+            try:
+                status = gst_support.gstreamer_status()
+            except Exception as error:   # report, never crash the window
+                LOG.warning('GStreamer probe failed: %s', error)
+                status = gst_support.GstStatus(False, 'GStreamer недоступний: {}. Див. {}.'.format(
+                    error, gst_support.SETUP_DOC))
+            try:
+                self.gstreamerProbed.emit(status)
+            except RuntimeError as error:   # the window was closed before the probe finished
+                LOG.info('GStreamer probe result dropped: %s', error)
+        threading.Thread(target=probe, name='gstreamer-probe', daemon=True).start()
+
+    def _apply_gstreamer_status(self, status):
+        self._gstreamer_status = status
+        self._set_gstreamer_choice_enabled(status.available, status.message)
+
     def _start_rtsp(self):
         url = self.rtsp_url.text().strip()
         if not is_valid_rtsp_url(url):
@@ -3929,6 +4041,15 @@ class MainWindow(QMainWindow):
                 'Enter a valid rtsp:// or rtsps:// URL with a camera host.',
             )
             return
+        if self.capture_backend.currentData() == 'gstreamer':
+            status = getattr(self, '_gstreamer_status', None)
+            if status is None or not status.available:
+                # no automatic switch to FFmpeg: the user chooses
+                QMessageBox.warning(
+                    self, 'GStreamer недоступний',
+                    status.message if status is not None else 'Перевірка GStreamer ще триває.',
+                )
+                return
         if self._ensure_stopped():
             self._start_worker(
                 'rtsp',
