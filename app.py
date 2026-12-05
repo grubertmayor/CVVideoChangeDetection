@@ -18,11 +18,6 @@ try:
 except ImportError:
     winsound = None
 
-os.environ.setdefault(
-    'OPENCV_FFMPEG_CAPTURE_OPTIONS',
-    'rtsp_transport=tcp;fflags=nobuffer+discardcorrupt+fastseek;flags=low_delay;max_delay=500000;probesize=32768;analyzeduration=0;buffer_size=65536;threads=0',
-)
-
 import cv2
 import numpy as np
 from PySide6.QtCore import (
@@ -599,7 +594,6 @@ class CaptureWorker(QThread):
             'captured_at': 0.0,
         }
         self._processing_buffer = None
-        self._display_buffer = None
         self._overlay_lock = threading.Lock()
         self._overlay = {
             'boxes': [],
@@ -1055,10 +1049,6 @@ class CaptureWorker(QThread):
             return self._processing_buffer
         return prepared
 
-    def _display_frame_for(self, frame):
-        self._display_buffer = self._reusable_buffer(self._display_buffer, frame)
-        return self._display_buffer
-
     @staticmethod
     def _scale_blobs(blobs, src_width, src_height, dst_width, dst_height):
         """Scale blob coordinates from processing resolution to source resolution."""
@@ -1075,13 +1065,6 @@ class CaptureWorker(QThread):
     def _boxes_as_blobs(boxes):
         """Represent confirmed boxes in the shape expected by _scale_blobs."""
         return [BoxBlob(box) for box in boxes]
-
-    @staticmethod
-    def _draw_blobs_on_frame(frame, blobs, color=(100, 255, 100), thickness=2):
-        """Draw blob rectangles on frame."""
-        for blob in blobs:
-            cv2.rectangle(frame, (blob.minX, blob.minY), (blob.maxX, blob.maxY), color, thickness)
-        return frame
 
     def _run_live_source(self):
         is_rtsp = self.source_type == 'rtsp'
@@ -1293,9 +1276,10 @@ class CaptureWorker(QThread):
                         result['timings'],
                         (_t1 - _t0) * 1000.0,
                     )
-                # Keep the display frame clean: confirmed boxes are QPainter
-                # overlays on VideoCanvas, never painted into the frame buffer.
-                display_frame = self._display_frame_for(frame)
+                # The reader frame itself (retrieve() allocates a new array per
+                # frame, so it is never overwritten): no full-res copy per frame.
+                # Confirmed boxes are QPainter overlays, never painted into it.
+                display_frame = frame
                 # Boxes come from the stabilized frame; map them back onto the
                 # raw display frame (undo the shift, then scale).
                 overlay_boxes = self._overlay_boxes_for(
@@ -1499,7 +1483,9 @@ class CaptureWorker(QThread):
             stabilized_frame = detection.frame
             stabilization_shift = detection.shift
             if detection.corruption_reason is not None:
-                display_frame = self._display_frame_for(frame)
+                # read() allocates a new array per frame: the canvas QImage can
+                # wrap it without tearing and without a copy.
+                display_frame = frame
                 self._writer.write(display_frame)
                 self._publish_frame(
                     display_frame,
@@ -1531,7 +1517,8 @@ class CaptureWorker(QThread):
                 )
             # Keep the display frame clean: confirmed boxes are QPainter
             # overlays on VideoCanvas, never painted into the frame buffer.
-            display_frame = self._display_frame_for(frame)
+            # The decoded frame itself (a new array per read()): no tearing.
+            display_frame = frame
             # Boxes come from the stabilized frame; map them back onto the
             # raw display frame (undo the shift, then scale).
             overlay_boxes = self._overlay_boxes_for(

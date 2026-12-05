@@ -13,7 +13,7 @@ import app
 from app import CaptureWorker, EventScreenshotCapture, MainWindow, is_valid_rtsp_url
 
 
-# app.py installs this low-latency default at import time with setdefault().
+# A stale value in the environment before an RTSP open; _open_rtsp_once replaces it.
 EXPECTED_DEFAULT_CAPTURE_OPTIONS = (
     'rtsp_transport=tcp;fflags=nobuffer+discardcorrupt+fastseek;'
     'flags=low_delay;max_delay=500000;probesize=32768;analyzeduration=0;'
@@ -30,11 +30,17 @@ def transport_from_options(options):
 
 
 class RtspUrlTests(WatchdogTestCase):
-    def test_defaults_to_tcp_transport(self):
-        self.assertEqual(
-            os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS'),
-            EXPECTED_DEFAULT_CAPTURE_OPTIONS,
-        )
+    def test_app_import_sets_no_global_capture_options(self):
+        # RTSP options are set per open (_open_rtsp_once); a global default would
+        # silently apply to every other FFmpeg capture.
+        import subprocess
+        import sys
+        environment = {k: v for k, v in os.environ.items() if k != 'OPENCV_FFMPEG_CAPTURE_OPTIONS'}
+        code = "import app, os; print(os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS'))"
+        out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=environment,
+                             timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip().splitlines()[-1:], ['None'])
 
     def test_accepts_rtsp_and_rtsps_urls_with_hosts(self):
         self.assertTrue(is_valid_rtsp_url('rtsp://192.168.1.20:554/stream1'))

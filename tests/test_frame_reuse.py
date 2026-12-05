@@ -36,19 +36,6 @@ class FrameReuseTests(WatchdogTestCase):
         self.assertEqual(source.shape, (64, 96, 3))
         np.testing.assert_array_equal(source, np.full((64, 96, 3), 30, dtype=np.uint8))
 
-    def test_display_frame_uses_reusable_buffer(self):
-        worker = CaptureWorker('rtsp', 'rtsp://example', '', {})
-        first = np.full((32, 48, 3), 40, dtype=np.uint8)
-        second = np.full((32, 48, 3), 50, dtype=np.uint8)
-
-        display = worker._display_frame_for(first)
-        self.assertIsNot(display, first)
-        np.testing.assert_array_equal(display, first)
-
-        reused = worker._display_frame_for(second)
-        self.assertIs(reused, display)
-        np.testing.assert_array_equal(reused, second)
-
     def test_screenshot_capture_copies_frame_before_queueing(self):
         writer = Mock()
         capture = EventScreenshotCapture(writer, frame_interval=1)
