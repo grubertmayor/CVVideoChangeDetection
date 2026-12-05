@@ -137,3 +137,24 @@ class RelayTests(WatchdogTestCase):
         self.assertGreaterEqual(first_after, stall_end - 0.6)        # nothing arrives during the stall...
         self.assertTrue(any(d > 400.0 for _, d in stalled))         # ...then the held data comes late
         self.assertLess(len(after_down), 10)                        # the open connection is cut
+
+
+class ReportTests(WatchdogTestCase):
+    def test_report_prints_a_row_from_saved_results(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        row = {'scenario': 'clean', 'transport': 'tcp', 'gop_s': 1.0, 'actual_transport': 'tcp',
+               'capture_ms': {'p50': 85.0, 'p95': 95.0, 'max': 100.0}, 'dropped': 0, 'first_frame_s': 1.8,
+               'recover': [], 'corrupted_shown': 0, 'cpu_pct_one_core': 14.0, 'stop_ms': 118, 'errors': [],
+               'validated': True}
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder) / 'lbl_tcp_gop1.0'
+            run.mkdir()
+            (run / 'results.json').write_text(json.dumps([row]), encoding='utf-8')
+            with patch.object(bench, 'OUT_DIR', Path(folder)):
+                text = bench.report(['lbl'])
+        line = [line for line in text.splitlines() if line.startswith('lbl')][0]
+        self.assertIn('clean', line)
+        self.assertIn(' 85 ', line)

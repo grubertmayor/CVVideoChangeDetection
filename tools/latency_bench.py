@@ -655,7 +655,7 @@ def report(labels):
                 notes.append('worker error: ' + r['errors'][-1][:60].replace(chr(10), ' '))
             lines.append('{:<11} {:<4} {:<4} {:<22} {:<4} {:>6} {:>6} {:>6} {:>6} {:>7} {:>9} {:>5} {:>5} {:>5} {}'.format(
                 label, r['transport'], _fmt(r['gop_s']), r['scenario'], r.get('actual_transport') or '?',
-                _fmt(sub(r['capture_ms']['p50'])), _fmt(sub(r['capture_ms']['p95'])), _fmt(r['capture_ms']['max']),
+                _fmt(r['capture_ms']['p50']), _fmt(r['capture_ms']['p95']), _fmt(r['capture_ms']['max']),
                 r.get('dropped', '-'), _fmt(r['first_frame_s'], 1), recover, r['corrupted_shown'],
                 _fmt(r['cpu_pct_one_core']), _fmt(r['stop_ms']), '; '.join(notes)))
 
