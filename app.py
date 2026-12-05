@@ -15,11 +15,6 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-try:
-    import winsound
-except ImportError:
-    winsound = None
-
 import cv2
 import logging
 import numpy as np
@@ -101,6 +96,7 @@ from rtsp_secrets import mask_rtsp_text, mask_rtsp_url  # noqa: F401  (re-export
 from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
 from gst_capture import GstreamerOpenError, GstRtspCapture
 from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_names
+import alarm
 from stabilizer import FrameStabilizer
 
 
@@ -2596,7 +2592,14 @@ class MainWindow(QMainWindow):
         self.current_source = None
         self.output_path_custom = False
         self._last_error = None
-        self._alarm_active = False
+        self._alarm_active = False             # an alert is sounding until acknowledged
+        self._alarm_testing = False            # the 'Тест звуку' button is playing
+        self._alert_events = 0                 # new-object alerts this session
+        self._alarm = alarm.AlarmPlayer.default(beep=QApplication.beep)
+        self._alarm_test_timer = QTimer(self)
+        self._alarm_test_timer.setSingleShot(True)
+        self._alarm_test_timer.setInterval(2000)
+        self._alarm_test_timer.timeout.connect(self._end_alarm_test)
         self._copy_selection_items = []
         self._copy_drag_origin = None
         self._copy_drag_start = None
@@ -3637,7 +3640,20 @@ class MainWindow(QMainWindow):
         self.event_label = QLabel('Ready')
         self.event_label.setObjectName('mutedLabel')
         footer.addWidget(self.event_label)
+        self.event_count_label = QLabel('Подій: 0')
+        self.event_count_label.setObjectName('eventCountLabel')
+        self.event_count_label.setToolTip('Тривог про нові об’єкти за цю сесію.')
+        footer.addWidget(self.event_count_label)
         content.addLayout(footer)
+        self.alarm_muted_label = QLabel('ЗВУК ТРИВОГИ ВИМКНЕНО')
+        self.alarm_muted_label.setObjectName('alarmMutedLabel')
+        self.alarm_muted_label.setStyleSheet('color: #ffb347; font-weight: bold;')
+        self.alarm_muted_label.setToolTip(
+            'Звук тривоги вимкнено в «Тривога та вивід» → «Вимкнути звук тривоги». '
+            'Банер, лічильник і скриншоти працюють.')
+        self.statusBar().setSizeGripEnabled(False)
+        self.statusBar().addPermanentWidget(self.alarm_muted_label)
+        self.alarm_muted_label.setVisible(bool(self.settings_values.get('alarm_muted', False)))
         body.addLayout(content, 1)
 
         self.configuration_page = central
@@ -3811,6 +3827,8 @@ class MainWindow(QMainWindow):
 
             self._param_labels[key] = label
             self._param_controls[key] = control
+            if key == 'alarm_muted':
+                target_layout.addWidget(self._make_alarm_test_row())
             if spec.type == 'bool':
                 getter = lambda field=control: 'Enabled' if field.isChecked() else 'Disabled'
             elif spec.type == 'choice':
@@ -4321,6 +4339,14 @@ class MainWindow(QMainWindow):
             self._push_worker_settings()
         if key == 'tracker_type':
             self._update_algorithm_controls()
+        if key == 'alarm_muted':
+            self.alarm_muted_label.setVisible(bool(value))
+            if value:
+                self._alarm.stop()
+            elif self._alarm_active:
+                self._alarm.start(self._alarm_volume())
+        elif key == 'alarm_volume_pct' and self._alarm_active and not self.settings_values.get('alarm_muted'):
+            self._alarm.start(self._alarm_volume())      # a sounding alarm takes the new volume now
 
     def _attach_worker_settings(self, settings):
         """Record the settings a new worker starts with; drop stale pending."""
@@ -4879,34 +4905,55 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, 'Processing error', message)
 
     def _show_alert(self, message):
-        print(message)
+        LOG.warning('%s', mask_rtsp_text(message))
+        self._alert_events += 1
         self.event_label.setText(message)
+        self.event_count_label.setText('Подій: {}'.format(self._alert_events))
         self._start_alarm()
 
+    def _alarm_volume(self):
+        return max(0, min(100, int(self.settings_values.get('alarm_volume_pct', 100)))) / 100.0
+
     def _start_alarm(self):
-        if self._alarm_active:
-            return
+        """Start the alarm, or restart its pattern from the beginning for a new object."""
         self._alarm_active = True
-        if winsound is None:
-            return
-        try:
-            winsound.PlaySound(
-                'SystemExclamation',
-                winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_LOOP,
-            )
-        except Exception:
-            pass
+        if self.settings_values.get('alarm_muted', False):
+            return                              # the banner and the counter still show the alert
+        self._alarm_testing = False
+        self._alarm.start(self._alarm_volume())
 
     def _stop_alarm(self):
-        if not self._alarm_active:
-            return
         self._alarm_active = False
-        if winsound is None:
+        self._alarm_testing = False
+        self._alarm.stop()
+
+    def _make_alarm_test_row(self):
+        row = QWidget()
+        row.setObjectName('alarmTestRow')
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addStretch(1)
+        self.alarm_test_button = QPushButton('Тест звуку')
+        self.alarm_test_button.setToolTip(
+            'Програє звук тривоги 2 с з поточною гучністю, навіть коли звук вимкнено. Якщо тихо: '
+            'перевірте системну гучність і гучність python.exe у мікшері гучності ОС.')
+        self.alarm_test_button.clicked.connect(self._test_alarm)
+        layout.addWidget(self.alarm_test_button)
+        return row
+
+    def _test_alarm(self):
+        backend = self._alarm.start(self._alarm_volume())
+        self._alarm_testing = True
+        self._set_status('Тест звуку: {}'.format(backend or 'жоден спосіб відтворення не спрацював'))
+        self._alarm_test_timer.start()          # a second click restarts the 2 s
+
+    def _end_alarm_test(self):
+        if not self._alarm_testing:
             return
-        try:
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:
-            pass
+        self._alarm_testing = False
+        if self._alarm_active and not self.settings_values.get('alarm_muted', False):
+            return                              # a real alert is sounding: leave it on
+        self._alarm.stop()
 
     def _confirm_change(self):
         self._stop_alarm()
@@ -5109,6 +5156,7 @@ class MainWindow(QMainWindow):
             self.event_label.setText('Різкий кадр · оновлення фону затримано')
 
     def _refresh_frame(self):
+        self._alarm.tick()                      # repeats the beep, when that is the only way to sound
         worker = self.worker
         if worker is None or not worker.isRunning():
             return
@@ -5284,7 +5332,6 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self._stop_display_scaler()
         self._discard_pending_model_settings()
-        self._stop_alarm()
         self.settings_store.sync()
         if self.worker is not None and self.worker.isRunning():
             self.worker.request('stop')
@@ -5305,6 +5352,7 @@ class MainWindow(QMainWindow):
                 )
                 event.ignore()
                 return
+        self._stop_alarm()                      # only once the window really closes
         event.accept()
 
 

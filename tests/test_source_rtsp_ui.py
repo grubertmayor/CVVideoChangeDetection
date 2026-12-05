@@ -126,9 +126,9 @@ class RtspSourceBlockTests(WatchdogTestCase):
         masked = app.rtsp_connection_error('tcp', '461', RTSP_URL)
         self.assertNotIn('password', self.window.event_label.text())
         self.assertIn('***:***@camera.example', self.window.event_label.text())
-        with patch('builtins.print') as printed:
+        with self.assertLogs('app', 'WARNING') as logged:
             self.window._show_alert(masked)
-        joined = '\n'.join(str(call.args) for call in printed.call_args_list)
+        joined = ' | '.join(logged.output)
         self.assertNotIn('password', joined)
         self.assertIn('***:***@camera.example', joined)
 
@@ -144,6 +144,7 @@ HIDDEN_BY_DESIGN = {
     'sourceControls:camera': 'Only the selected source block is shown.',
     'sourceControls:video': 'Only the selected source block is shown.',
     'card:videoOutput': 'Video output belongs only to video-file sessions.',
+    'alarmMutedLabel': 'P1.11: shown in the status bar only while the alarm sound is muted.',
     'screenshotDroppedLabel': 'P1.10: shown only once an event set was dropped (writer queue full).',
     'legacyCard:background': 'B: obsolete BACKGROUND & ALERTS card removed from the form.',
     'legacyCard:artifact': 'B: obsolete false-alarm card removed from the form.',
