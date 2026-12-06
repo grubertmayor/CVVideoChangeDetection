@@ -31,11 +31,6 @@ screenshots/
 *.temp
 *.pid
 
-# Build artifacts
-build/
-dist/
-*.egg-info/
-
 # Local config
 local_settings.py
 config.local.py
@@ -47,15 +42,11 @@ htmlcov/
 .tox/
 
 # IDE specific
-*.swp
-*.swo
 .vscode/*
 !.vscode/extensions.json
-.idea/
 *.iml
 
 # OS
-Thumbs.db
 ehthumbs.db
 Desktop.ini
 
@@ -68,21 +59,11 @@ Desktop.ini
 .ipynb_checkpoints/
 
 # Environment
-.env
 .env.local
 .env.*.local
 
-# Coverage
-.coverage
-htmlcov/
-
 # Distribution / Packaging
-.Python
-build/
-dist/
 dist-packages/
-.eggs/
-*.egg-info/
 *.egg
 lib/
 lib64/
@@ -90,9 +71,7 @@ parts/
 sdist/
 var/
 wheels/
-*.egg-info/
 .installed.cfg
-*.egg
 
 # PyInstaller
 *.manifest
@@ -103,10 +82,7 @@ pip-log.txt
 pip-delete-this-directory.txt
 
 # Unit test / coverage reports
-htmlcov/
-.tox/
 .nox/
-.coverage
 .coverage.*
 .cache
 nosetests.xml
@@ -114,15 +90,12 @@ coverage.xml
 *.cover
 *.py,cover
 .hypothesis/
-.pytest_cache/
 
 # Translations
 *.mo
 *.pot
 
 # Django stuff:
-*.log
-local_settings.py
 db.sqlite3
 db.sqlite3-journal
 
@@ -169,10 +142,7 @@ celerybeat.pid
 *.sage.py
 
 # Environments
-.env
 .venv
-env/
-venv/
 ENV/
 env.bak/
 venv.bak/
@@ -202,24 +172,11 @@ dmypy.json
 cython_debug/
 
 # IDE specific files
-.idea/
-*.swp
-*.swo
-.vscode/*
-!.vscode/extensions.json
 .idea/*
 !**/.gitignore
 
-# Project specific - screenshots (large binary files)
-screenshots/
-
 # Generated evaluation clips (large binary files)
 eval_clips/
-
-# Python cache
-*.pyc
-*.pyo
-*.pyd
 
 # Test files
 *.test.py
@@ -227,19 +184,12 @@ eval_clips/
 test_*.py
 !tests/test_*.py
 
-# Build
-build/
-dist/
-*.egg-info/
-
-# Virtual environments
-venv/
-env/
-.venv
-
 # OS files
-Thumbs.db
-.DS_Store
 # Optimization datasets (videos stay local; only the manifest is committed)
 datasets/*
 !datasets/MANIFEST.json
+
+# Local outputs and secrets (P2.3): recorded videos and the local TLS key pair stay untracked
+*.avi
+auto.crt
+auto.key

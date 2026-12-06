@@ -52,7 +52,8 @@ Rules:
 - Conventional Commits: `type(scope): summary` (<= 72 chars); body gives what/why, test names, suite result.
 - Push after each task. No PR or tag unless asked.
 - User-owned, never stage or modify: `readme.md`, `bgslibrary` (submodule), `frameguard_params2.json`,
-  deleted `screenshots/session*`, `_claude/`.
+  `_claude/`, `auto.crt`, `auto.key`.
+- `screenshots/` and `*.avi` are untracked local outputs (ignored); never add them.
 
 ## Parameter policy
 
