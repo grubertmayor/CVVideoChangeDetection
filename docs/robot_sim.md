@@ -95,6 +95,61 @@ style), then each field ±500 from neutral for 1.5 s, measuring forward displace
 change summed over every ATTITUDE (a pivot turns more than 180° in 1.5 s on ArduPilot SITL, so
 end-minus-start would fold it back).
 
+## Weak link
+
+No netem: WSL2 is not installed (PX4 skipped), so `tc netem` and `tools/sim/netem.sh` are not
+available. Two built-in tools give the same impairment (delay ± uniform jitter, random loss, each
+direction, per MAVLink packet, seeded; `tools/link_impairment.py`):
+
+- fake_robot: `python -m tools.fake_robot --delay-ms 150 --jitter-ms 50 --loss 0.02`;
+- ArduPilot SITL: `tools/sim/lossy_relay.py` between the client and SITL:
+  ```
+  python -m tools.sim.lossy_relay --target tcp:127.0.0.1:5763 --profile mid   :: UDP 14570
+  python -m tools.sim_smoke udpout:127.0.0.1:14570
+  ```
+  The relay takes SITL's spare port 5763 and serves the client on UDP 14570 (`--listen`).
+
+Profiles (as the planned netem ones): `good` 0 ms; `mid` 150 ± 50 ms, 2 % loss; `bad` 400 ± 150 ms,
+10 % loss (one way; the round trip doubles the delay). For a manual test of any Windows program,
+Clumsy (https://jagt.github.io/clumsy/) does the same on the network driver level (not installed,
+not checked here).
+
+Measured 2026-12-06 with `python -m tools.sim_smoke` (defaults): fake_robot with its built-in
+impairment, ArduPilot SITL through `lossy_relay` on 5763. Heartbeat age = time since the last vehicle
+HEARTBEAT at the end; max gap = longest interval between two received heartbeats; loss = downlink
+sequence gaps over the whole run (relay counters agree: mid 1.7 % up / 1.9 % down, bad 10.1 % / 9.6 %).
+
+| Robot, profile | Rates ATTITUDE / SYS_STATUS / IMU, Hz | ARM ACK | Heartbeat age / max gap | Downlink loss | Drive (fwd / rev m, left / right deg) | Stop after control ends | Result |
+|---|---|---|---|---|---|---|---|
+| fake_robot good | 10.0 / 1.0 / 5.0 | 0.011 s | 0.03 / 1.03 s | 0.0 % | +1.00 / -1.00, -87 / +85 | 0.80 s, HOLD | OK |
+| fake_robot mid | 9.4 / 1.0 / 5.0 | 0.359 s | 0.62 / 2.01 s | 1.8 % | +0.98 / -0.99, -87 / +91 | 1.26 s, HOLD | OK |
+| fake_robot bad | 9.4 / 1.0 / 4.6 | 1.073 s | 0.72 / 3.01 s | 9.6 % | +1.01 / -0.86, -90 / +86 | 1.51 s, HOLD | OK (3 of 3 seeds; one earlier run failed, see below) |
+| ArduPilot good | 10.0 / 1.0 / 5.0 | 0.031 s | 0.04 / 1.02 s | 0.0 % | +3.63 / -3.70, -252 / +259 | outputs 1.12 s, stopped 1.96 s | OK |
+| ArduPilot mid | 9.8 / 1.0 / 5.2 | 0.298 s | 0.38 / 2.09 s | 1.9 % | +3.67 / -3.65, -265 / +257 | outputs 1.42 s, stopped 2.31 s | OK |
+| ArduPilot bad | 9.6 / 1.0 / 4.4 | 0.595 s | 0.80 / 2.08 s | 9.6 % | +3.53 / -3.90, -252 / +239 | outputs 1.90 s, stopped 2.82 s | OK |
+
+Stop times include the link delay (MANUAL_CONTROL already sent is still in flight, and the
+telemetry that shows the stop arrives one way late). On `bad` the heartbeat gap reached 3.01 s,
+which is fake_robot's GCS-lost limit (3 s): a GCS on such a link is close to that failsafe.
+One fake_robot `bad` run (before the probe fix below, seed 1) failed the axis mapping: after the
+first probe the robot no longer moved. The cause was not identified (sim_smoke did not yet check the
+mode); sim_smoke now stops with "the vehicle left manual control during the test" and the
+STATUSTEXT when that happens. The probe fix: on a slow link a command's motion starts and ends one
+round trip late, so each probe now waits a round trip and for the stop before it reads the end pose
+(without it, motion spilled into the next probe and the mapping came out wrong).
+
+## SITL on another machine over Tailscale (manual, not automated)
+
+1. On the machine with SITL: start `tools\sim\run_ardupilot_rover.bat` and allow `ArduRover.elf` in
+   Windows Firewall for private networks (Tailscale counts as one), or add an inbound rule for
+   TCP 5760–5763 on the Tailscale interface.
+2. Find its address: `tailscale ip -4` on that machine (`100.x.y.z`).
+3. From this machine: `tailscale ping 100.x.y.z` shows whether the path is direct
+   (`pong from ... via <ip>:<port>`) or relayed (`via DERP(<region>)`); relayed adds tens of ms and
+   is less steady. `tailscale status` shows the same per peer.
+4. Connect: `python -m tools.sim_smoke tcp:100.x.y.z:5762` (Mission Planner on the SITL machine keeps
+   5760). The relay can run on either side, e.g. `--target tcp:100.x.y.z:5763`.
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing

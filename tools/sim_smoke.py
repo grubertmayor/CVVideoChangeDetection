@@ -156,6 +156,7 @@ class Smoke:
         self.mapping = None
         self.result = {}
         self.armed = False
+        self.started = 0.0
 
     # -- helpers ------------------------------------------------------------------------------
     def control(self, values):
@@ -194,16 +195,37 @@ class Smoke:
         return False
 
     def measure(self, values, seconds):
-        """Hold `values` for `seconds`; (forward displacement m, heading change deg, mean speed)."""
+        """Hold `values` for `seconds`, then neutral until stopped; (forward displacement m, heading change
+        deg, displacement / seconds m/s, (dN, dE) m)."""
         start = self.wait_pose()
         t0 = self.link.now()
         self.control(values)
         time.sleep(seconds)
-        end = self.wait_pose()
         self.control(self.neutral)
+        # all the motion this command caused: on a slow link it starts and ends one round trip
+        # late, so wait that long, then for the stop, before reading the end pose
+        time.sleep(self.link.max_round_trip)
+        self.wait_stopped(self.args.settle_timeout)
+        end = self.wait_pose()
+        self.check_still_driving()
         dn, de = end[0] - start[0], end[1] - start[1]
         forward = dn * math.cos(start[2]) + de * math.sin(start[2])
         return forward, self.turn_since(t0, start[2]), math.hypot(dn, de) / seconds, (dn, de)
+
+    def check_still_driving(self):
+        """A failsafe (mode change or disarm) during a measurement makes it meaningless: say so."""
+        # only heartbeats sent after the ARM: on a slow link older ones still arrive for a round trip
+        beats = self.heartbeats(since=self.started + self.link.max_round_trip)
+        if not beats:
+            return
+        hb = beats[-1][1]
+        armed = bool(hb.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+        if hb.custom_mode != self.profile.manual or not armed:
+            texts = self.statustexts_since(self.started)
+            raise SmokeFailure(EXIT_NO_MOTION, 'the vehicle left manual control during the test: mode {}, {}; '
+                               'STATUSTEXT: {}'.format(self.profile.mode_name(hb.custom_mode),
+                                                       'armed' if armed else 'DISARMED',
+                                                       '; '.join(texts[-3:]) or 'none'))
 
     def turn_since(self, t0, yaw0):
         """Heading change in degrees from yaw0, summed over every ATTITUDE since t0, so a turn
@@ -338,6 +360,7 @@ class Smoke:
             self.result['arm_ack_s'], attempts, self.result['arm_after_s']))
         hb = self.current_heartbeat()
         self.result['manual_mode'] = hb.custom_mode if hb else None
+        self.started = self.link.now()
 
     def probe(self, field, delta):
         values = list(self.neutral)

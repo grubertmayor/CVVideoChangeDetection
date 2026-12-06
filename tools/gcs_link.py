@@ -34,6 +34,7 @@ class GcsLink:
         self.seq_lost = 0
         self._last_seq = {}
         self._latest = {}                      # (src, type) -> newest message
+        self.ack_times = []                    # command -> COMMAND_ACK round trips, s
         self._errors = 0
         self._stop = threading.Event()
         self.heartbeat_enabled = heartbeat
@@ -150,7 +151,14 @@ class GcsLink:
         t0 = time.perf_counter()
         self.send(mavlink.MAVLink_command_long_message(
             self.target_system, self.target_component, command, 0, *params))
-        return self.wait('COMMAND_ACK', lambda m: m.command == command, timeout=timeout, since=t0)
+        ack = self.wait('COMMAND_ACK', lambda m: m.command == command, timeout=timeout, since=t0)
+        self.ack_times.append(time.perf_counter() - t0)
+        return ack
+
+    @property
+    def max_round_trip(self):
+        """The longest command -> COMMAND_ACK time seen so far, s (0 before any ACK)."""
+        return max(self.ack_times, default=0.0)
 
     def command_retry(self, command, *params, timeout=1.5, attempts=4):
         """(ack, seconds from the last send to its ACK, attempts used); a lost command or ACK is
