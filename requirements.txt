@@ -11,3 +11,7 @@ PySide6==6.12.0
 scipy==1.18.1
 # optional (ocsort.py falls back to scipy when lap is missing):
 # lap>=0.4.0   (not in the pixi env; install it for faster OC-SORT assignment)
+# Robot teleoperation tools (MAVLink, tools/fake_robot.py, tools/sim_smoke.py). Not on conda-forge:
+# installed with pip inside the pixi env (python -m pip install pymavlink==2.4.50); it pulls
+# lxml and fastcrc. MAVLink 2 framing is selected in tools/mavlink_v2.py (MAVLINK20=1).
+pymavlink==2.4.50

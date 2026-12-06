@@ -47,7 +47,8 @@ Rules:
 
 ## Git
 
-- Work on `feature/p0-tracking-and-alerts`. Never commit to master, force-push, use `--no-verify`, or change git config.
+- Work on `feature/p0-tracking-and-alerts`. Robot-control work lives on `feature/robot-control`.
+- Never commit to master, force-push, use `--no-verify`, or change git config.
 - One commit per task item. Stage by explicit path only (never `git add -A`, `.`, or `commit -a`); check `git diff --staged --stat` first.
 - Conventional Commits: `type(scope): summary` (<= 72 chars); body gives what/why, test names, suite result.
 - Push after each task. No PR or tag unless asked.
