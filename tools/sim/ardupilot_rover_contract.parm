@@ -1,0 +1,6 @@
+# Frameguard robot contract (docs/robot_contract.md) on ArduPilot Rover SITL, loaded after
+# rover.parm and rover-skid.parm by tools\sim\run_ardupilot_rover.bat.
+# Item 5: stop when MANUAL_CONTROL has not arrived for 0.5-1 s. ArduPilot drops a GCS
+# override (MANUAL_CONTROL / RC_CHANNELS_OVERRIDE) after RC_OVERRIDE_TIME seconds (default 3)
+# and falls back to RC input; SITL's RC input is neutral, so the rover stops.
+RC_OVERRIDE_TIME 0.7

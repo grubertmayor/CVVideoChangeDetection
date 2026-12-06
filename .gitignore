@@ -193,3 +193,6 @@ datasets/*
 *.avi
 auto.crt
 auto.key
+
+# Simulator run folders (SITL eeprom.bin, logs): tools/sim scripts, docs/robot_sim.md
+.sim/
