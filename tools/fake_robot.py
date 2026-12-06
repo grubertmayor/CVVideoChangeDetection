@@ -410,6 +410,11 @@ class FakeRobot:
             return mavlink.MAV_RESULT_ACCEPTED
         if self.armed:
             return mavlink.MAV_RESULT_ACCEPTED
+        prearm_left = self.args.prearm_seconds - (now - self.t_boot)
+        if prearm_left > 0:
+            self._statustext('PreArm: initialising ({:.0f} s left)'.format(math.ceil(prearm_left)),
+                             mavlink.MAV_SEVERITY_CRITICAL)
+            return mavlink.MAV_RESULT_DENIED
         if abs(self._fresh_throttle(now)) > ARM_THROTTLE_LIMIT:
             self._statustext('Arm denied: throttle not neutral', mavlink.MAV_SEVERITY_CRITICAL)
             return mavlink.MAV_RESULT_DENIED
@@ -564,6 +569,9 @@ def parse_args(argv=None):
                         help='s without MANUAL_CONTROL before the failsafe stops the robot (default 0.7)')
     parser.add_argument('--battery-drain', type=float, default=0.0005,
                         help='resting battery voltage drop, V/s (default 0.0005)')
+    parser.add_argument('--prearm-seconds', type=float, default=0.0,
+                        help='ARM is denied ("PreArm: initialising") for this long after start, '
+                             'like an autopilot whose pre-arm checks are not ready yet (default 0)')
     parser.add_argument('--quiet', action='store_true', help='no status line')
     add_impairment_arguments(parser)
     args = parser.parse_args(argv)

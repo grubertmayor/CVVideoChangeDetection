@@ -36,6 +36,7 @@ NED yaw grows). ArduPilot and PX4 use their own conventions: see `docs/robot_sim
 | Modes (`HEARTBEAT.custom_mode`) | 0 = MANUAL, 1 = HOLD; `MAV_CMD_DO_SET_MODE` (param2) or `SET_MODE` switches |
 | Armed flag | `MAV_MODE_FLAG_SAFETY_ARMED` in `base_mode` |
 | ARM prerequisite | last `MANUAL_CONTROL.x` within the control timeout is in -50..50; else `MAV_RESULT_DENIED` and `STATUSTEXT` "Arm denied: throttle not neutral" |
+| Pre-arm delay | `--prearm-seconds N`: ARM denied with "PreArm: initialising (N s left)" for N s after start (default 0), like an autopilot whose checks are not ready |
 | Unknown command | `MAV_RESULT_UNSUPPORTED` |
 | Telemetry, default rates | `HEARTBEAT` 1 Hz, `SYS_STATUS` 1 Hz (3S battery), `ATTITUDE` 10 Hz, `SCALED_IMU` 5 Hz, `LOCAL_POSITION_NED` 5 Hz |
 | Rate control | `MAV_CMD_SET_MESSAGE_INTERVAL` (param2 µs, 0 = default, -1 = off), `REQUEST_DATA_STREAM` (RAW_SENSORS → SCALED_IMU, EXTENDED_STATUS → SYS_STATUS, POSITION → LOCAL_POSITION_NED, EXTRA1 → ATTITUDE, ALL), `MAV_CMD_REQUEST_MESSAGE` |

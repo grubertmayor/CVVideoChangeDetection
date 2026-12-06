@@ -68,6 +68,33 @@ Mission Planner can also forward its link (Ctrl+F → "MAVLink Mirror"); not use
 Both clients use system id 255 (ArduPilot accepts MANUAL_CONTROL only from its GCS id: parameter
 `MAV_GCS_SYSID` in 4.7.3, `SYSID_MYGCS` in older versions; 255 by default).
 
+## sim_smoke findings per autopilot
+
+`python -m tools.sim_smoke <connection>` (S0.4; exit codes and steps in its `--help`). Measured
+2026-12-06 with the defaults (5 s rate window, 1.5 s probes at ±500, 2 s drive steps):
+fake_robot `udpout:127.0.0.1:14560`, ArduPilot SITL `tcp:127.0.0.1:5762` (fresh start, `--wipe`).
+
+| | Generic (fake_robot) | ArduPilot Rover 4.7.3 SITL | PX4 |
+|---|---|---|---|
+| HEARTBEAT autopilot / type | GENERIC / GROUND_ROVER, sysid 1 compid 1 | ARDUPILOTMEGA / GROUND_ROVER, sysid 1 compid 1 | pending |
+| Manual / hold mode (`custom_mode`) | 0 MANUAL / 1 HOLD | 0 MANUAL / 4 HOLD (16 INITIALISING at boot) | 1<<16 MANUAL / AUTO.LOITER (assumed, not run) |
+| Set mode | `MAV_CMD_DO_SET_MODE` p1=1, p2=mode: ACCEPTED | same: ACCEPTED in 0.03 s | p2=main, p3=sub (not run) |
+| Throttle axis | `x`, +1000 forward, reverse yes | **`z`**, +1000 forward, reverse yes | pending |
+| Steering axis | `y`, +1000 right (pivot in place) | `y`, +1000 right (pivot in place, skid) | pending |
+| Range / neutral | -1000..1000 / 0 | -1000..1000 / 0 (`x`, `r` ignored) | pending |
+| IMU message | SCALED_IMU | RAW_IMU (also SCALED_IMU2/3) | pending |
+| Position message | LOCAL_POSITION_NED | GLOBAL_POSITION_INT; LOCAL_POSITION_NED only after EKF origin is set | pending |
+| SET_MESSAGE_INTERVAL | works (rates within 1%) | works, per link (SYS_STATUS 1.0, ATTITUDE 10.0, RAW_IMU 5.0, GLOBAL_POSITION_INT 5.0 Hz measured) | pending |
+| Other telemetry by default | none | ~20 types at 1 Hz on SERIAL1: AHRS, AHRS2, BATTERY_STATUS, EKF_STATUS_REPORT, GPS_RAW_INT, MEMINFO, MISSION_CURRENT, POWER_STATUS, RC_CHANNELS, SCALED_IMU2/3, SCALED_PRESSURE/2, SERVO_OUTPUT_RAW, SIMSTATE, SYSTEM_TIME, VFR_HUD, VIBRATION | pending |
+| ARM prerequisites | throttle neutral (`x` within ±50); `--prearm-seconds` simulates a boot delay | pre-arm checks: GPS fix, EKF origin, consistent accels/gyros ("Arm: Accels inconsistent", "Arm: Gyros inconsistent"); fresh start: accepted on attempt 8, 14.2 s after the first attempt (~24 s after SITL start); later: first attempt, ACK in 0.01–0.06 s | pending |
+| Stop after MANUAL_CONTROL ends | HOLD + "Failsafe: control timeout"; stopped 0.91 s after the last packet (0.7 s timeout + braking, 5 Hz position) | stays in MANUAL, no STATUSTEXT; outputs neutral after 1.16 s (`RC_OVERRIDE_TIME` 0.7, then the throttle ramp), stopped after 2.06–2.57 s from 1.8 m/s (default `RC_OVERRIDE_TIME` 3 s: 4.23 s) | pending |
+| GCS failsafe | 3 s without GCS HEARTBEAT → HOLD | `FS_GCS_ENABLE` 0 (off) by default; `FS_THR_ENABLE` 1, `FS_ACTION` 2, `FS_TIMEOUT` 1.5 s | pending |
+
+The mapping is found by experiment: neutral first (all zeros; if that moves, `z` = 500, the 0..1000
+style), then each field ±500 from neutral for 1.5 s, measuring forward displacement and the heading
+change summed over every ATTITUDE (a pivot turns more than 180° in 1.5 s on ArduPilot SITL, so
+end-minus-start would fold it back).
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing

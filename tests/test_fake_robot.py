@@ -228,6 +228,28 @@ class ImpairedLinkTest(FakeRobotCase):
         self.assertAlmostEqual(down, 0.2, delta=0.05)
 
 
+class PrearmTest(FakeRobotCase):
+    robot_args = ('--prearm-seconds', '1.5')
+
+    def test_arm_denied_until_prearm_time_passed(self):
+        self.gcs.manual_stream = (0, 0)
+        t0 = time.perf_counter()
+        self.assertEqual(self.gcs.arm().result, mavlink.MAV_RESULT_DENIED)
+        self.assertTrue(self.gcs.wait('STATUSTEXT', since=t0).text.startswith('PreArm: initialising'))
+        time.sleep(max(0.0, 1.6 - (time.perf_counter() - self.robot.t_boot)))
+        self.assertEqual(self.gcs.arm().result, mavlink.MAV_RESULT_ACCEPTED)
+
+
+class JitteredLinkTest(FakeRobotCase):
+    robot_args = ('--delay-ms', '40', '--jitter-ms', '30')
+
+    def test_reordered_packets_are_not_counted_lost(self):
+        self.gcs.set_interval(mavlink.MAVLINK_MSG_ID_ATTITUDE, 50)   # the 50 Hz tick is the limit
+        time.sleep(2.0)
+        self.assertGreater(self.gcs.seq_received, 100)
+        self.assertLess(self.gcs.measured_loss, 0.01)
+
+
 class DelayedLinkTest(FakeRobotCase):
     robot_args = ('--delay-ms', '150')
 
