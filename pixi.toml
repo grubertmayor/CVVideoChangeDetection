@@ -7,23 +7,23 @@ version = "0.1.0"
 preview = ["pixi-build"]
 
 [tasks]
-# Main app - runs using bgslibrary's pixi env
-run = "pixi run -m ../bgslibrary python app.py"
-run_webcam = "pixi run -m ../bgslibrary python app.py -w 0"
+# Everything runs in the bgslibrary pixi env (the submodule at ./bgslibrary), used as it is
+# (--as-is: no install, no lock-file update). The app CLI: -i FILE, -w [INDEX], --rtsp URL
+# [--transport tcp|udp], -o, -f, -nl. Extra arguments are appended, e.g.
+#   pixi run run --rtsp rtsp://camera/stream --transport udp
+run = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python app.py"
+run_webcam = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python app.py -w 0"
+# RTSP check with the app's open code; URL as an argument or in FRAMEGUARD_RTSP_URL
+rtsp_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.rtsp_check"
 
 # Development
-test = "pixi run -m ../bgslibrary python -m unittest discover tests -v"
-test_frame_processor = "pixi run -m ../bgslibrary python -m unittest tests.test_frame_processor -v"
+test = { cmd = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m unittest discover tests", env = { QT_QPA_PLATFORM = "offscreen", PYTHONPATH = "." } }
+test_frame_processor = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m unittest tests.test_frame_processor -v"
 
 # Build (delegates to bgslibrary)
-build_bgs = "pixi run -m ../bgslibrary build"
-install_bgs = "pixi run -m ../bgslibrary install_python"
+build_bgs = "pixi run --manifest-path bgslibrary/pixi.toml build"
+install_bgs = "pixi run --manifest-path bgslibrary/pixi.toml install_python"
 
 [dependencies]
-# Use same Python version as bgslibrary for pybgs compatibility
-python = ">=3.12,<3.13"
-numpy = ">=1.21"
-opencv = ">=4.13,<4.14"
-pyside6 = ">=6.6,<6.7"
-pip = ">=26.1.1,<27"
-lap = ">=0.4.0"
+# None: the app runs in the bgslibrary pixi env (Python 3.12, pybgs, OpenCV 4.13, PySide6 6.12,
+# see requirements.txt); this workspace only holds the tasks above.

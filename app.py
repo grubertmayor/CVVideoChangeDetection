@@ -2498,6 +2498,8 @@ class MainWindow(QMainWindow):
             self.selected_source_type = 'camera'
         elif initial_args and initial_args.input:
             self.selected_source_type = 'video'
+        elif initial_args and getattr(initial_args, 'rtsp', None):
+            self.selected_source_type = 'rtsp'
         self.session_dir = Path(session_dir) if session_dir is not None else None
         self.screenshot_writer = (
             ScreenshotWriter(self.session_dir)
@@ -2565,6 +2567,9 @@ class MainWindow(QMainWindow):
                 initial_args.output,
                 initial_args.fps,
             ))
+        elif initial_args and getattr(initial_args, 'rtsp', None):
+            QTimer.singleShot(0, lambda: self._start_rtsp_from_arguments(
+                initial_args.rtsp, getattr(initial_args, 'transport', None)))
 
     def _enable_label_text_selection(self):
         selectable = Qt.TextInteractionFlag.TextSelectableByMouse
@@ -4541,6 +4546,30 @@ class MainWindow(QMainWindow):
                 self.rtsp_transport.currentData(),
             )
 
+    def _start_rtsp_from_arguments(self, url, transport=None):
+        """--rtsp URL [--transport]: fill the form for this session only and connect.
+
+        The saved URL and transport are not changed (signals blocked); the transport
+        is used strictly as given, with no fallback.
+        """
+        if (self.capture_backend.currentData() == 'gstreamer'
+                and getattr(self, '_gstreamer_status', None) is None):
+            # the GStreamer probe is still running: start once it has reported
+            def start_after_probe(_status):
+                self.gstreamerProbed.disconnect(start_after_probe)
+                self._start_rtsp_from_arguments(url, transport)
+            self.gstreamerProbed.connect(start_after_probe)
+            return
+        for widget, apply in ((self.rtsp_url, lambda: self.rtsp_url.setText(url)),
+                              (self.rtsp_transport, lambda: transport and self.rtsp_transport.setCurrentIndex(
+                                  self.rtsp_transport.findData(transport)))):
+            blocked = widget.blockSignals(True)
+            try:
+                apply()
+            finally:
+                widget.blockSignals(blocked)
+        self._start_rtsp()
+
     def _start_video(self, path, output=None, fps=None):
         if not self._ensure_stopped():
             return
@@ -5298,13 +5327,18 @@ def parse_arguments(argv):
     parser.add_argument('-o', '--output', default='output', help='annotated AVI output path')
     parser.add_argument('-f', '--fps', type=float, help='output video frame rate')
     parser.add_argument('-nl', '--no-loop', action='store_true', help='process a video once')
+    parser.add_argument('--rtsp', metavar='URL', help='open an RTSP stream (like the start form)')
+    parser.add_argument('--transport', choices=('tcp', 'udp'),
+                        help='RTSP transport for --rtsp, used strictly (default: the saved choice)')
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_arguments(sys.argv[1:] if argv is None else argv)
-    if args.input and args.webcam is not None:
-        raise SystemExit('Choose either a video file or a webcam, not both.')
+    if sum((bool(args.input), args.webcam is not None, bool(args.rtsp))) > 1:
+        raise SystemExit('Choose one source: a video file, a webcam or an RTSP URL.')
+    if args.transport and not args.rtsp:
+        raise SystemExit('--transport applies only to --rtsp.')
     if args.fps is not None and args.fps <= 0:
         raise SystemExit('Output frame rate must be greater than zero.')
 
