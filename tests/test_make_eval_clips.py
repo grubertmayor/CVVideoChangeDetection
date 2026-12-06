@@ -67,7 +67,7 @@ if __name__ == '__main__':
     unittest.main()
 
 
-class RealisticShapeClipTests(unittest.TestCase):
+class RealisticShapeClipTests(WatchdogTestCase):
     """The added true-event clips must have the advertised blob geometry."""
 
     @staticmethod

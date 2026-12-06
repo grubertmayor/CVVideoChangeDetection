@@ -371,7 +371,7 @@ class ParamUiTests(WatchdogTestCase):
                     self.assertEqual(QToolTip.text(), PARAM_SPECS[key].tooltip)
 
     def test_old_qsettings_format_loads_and_unknown_keys_are_ignored(self):
-        store = QSettings('CVVideoChangeDetection', 'Frameguard')
+        store = app.open_settings_store()
         previous = {
             key: store.value(key, None)
             for key in ('mog2_history', 'threshold', 'rtsp_transport', 'obsolete_unknown_key')
@@ -427,7 +427,7 @@ class ParamUiTests(WatchdogTestCase):
         self.assertEqual(labels, ['paramLabel:warmup_frames'])
 
     def test_legacy_qsettings_warmup_values_are_migrated(self):
-        store = QSettings('CVVideoChangeDetection', 'Frameguard')
+        store = app.open_settings_store()
         keys = ('warmup_frames', 'gsoc_warmup_frames', 'background_frames')
         previous = {key: store.value(key, None) for key in keys}
         for key in keys:
@@ -463,7 +463,7 @@ class ParamUiTests(WatchdogTestCase):
         self.assertEqual(self.window.settings_values['warmup_frames'], 23)
 
     def test_legacy_qsettings_subsense_morphology_is_migrated(self):
-        store = QSettings('CVVideoChangeDetection', 'Frameguard')
+        store = app.open_settings_store()
         keys = (
             'morph_open_size',
             'morph_close_size',

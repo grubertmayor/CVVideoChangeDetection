@@ -50,9 +50,8 @@ def _positive(text):
 def saved_settings():
     """The app's saved settings (read-only: nothing is written), migrated and sanitized."""
     import app
-    from PySide6.QtCore import QSettings
     from params import migrate_min_area_settings, migrate_morphology_settings, migrate_warmup_settings
-    store = QSettings('CVVideoChangeDetection', 'Frameguard')
+    store = app.open_settings_store()
     stored = {key: store.value(key) for key in app.DEFAULT_SETTINGS if store.contains(key)}
     stored = migrate_min_area_settings(migrate_morphology_settings(migrate_warmup_settings(stored)))
     return app.sanitize_settings(dict(app.DEFAULT_SETTINGS, **stored))

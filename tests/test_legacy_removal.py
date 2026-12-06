@@ -109,9 +109,9 @@ class OldSettingsTests(WatchdogTestCase):
         cls.application = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        # the window's store is the native one (the registry on Windows): keep and restore its key
+        # the window's store (the suite's temporary INI file, see tests/__init__.py): keep and restore its key
         self.folder = tempfile.TemporaryDirectory()
-        self.store = QSettings('CVVideoChangeDetection', 'Frameguard')
+        self.store = app.open_settings_store()
         self.saved = self.store.value('algorithm') if self.store.contains('algorithm') else None
         self.store.remove('algorithm')
         self.store.sync()
@@ -158,7 +158,7 @@ class OldSettingsTests(WatchdogTestCase):
 
     def test_a_parameter_file_of_the_legacy_algorithm_loads(self):
         window = self.window()
-        # loading writes every value to the store: a throw-away file, not the user's settings
+        # loading writes every value to the store: a separate file so the next window starts clean
         window.settings_store = QSettings(str(Path(self.folder.name) / 'store.ini'), QSettings.Format.IniFormat)
         legacy = {'algorithm': 'cvvideochange', 'background_frames': 55, 'signal_frames': 12, 'threshold': 40,
                   'artifact_sensitivity': 50, 'artifact_stable_frames': 3, 'background_adaptation': 100,

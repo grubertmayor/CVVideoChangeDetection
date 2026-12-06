@@ -423,6 +423,20 @@ def _rtsp_open_timeout_ms(settings):
     ) * 1000.0))
 
 
+SETTINGS_ORGANIZATION = 'CVVideoChangeDetection'
+SETTINGS_APPLICATION = 'Frameguard'
+SETTINGS_FILE_ENV = 'FRAMEGUARD_SETTINGS_FILE'
+
+
+def open_settings_store():
+    """The settings store: the native one (the registry on Windows), or the INI file named by
+    FRAMEGUARD_SETTINGS_FILE (the test suite sets it so tests never touch the user's settings)."""
+    path = os.environ.get(SETTINGS_FILE_ENV, '').strip()
+    if path:
+        return QSettings(path, QSettings.Format.IniFormat)
+    return QSettings(SETTINGS_ORGANIZATION, SETTINGS_APPLICATION)
+
+
 def create_session_directory(root=None):
     screenshot_root = (
         Path(root)
@@ -2506,7 +2520,7 @@ class MainWindow(QMainWindow):
             if self.session_dir is not None
             else None
         )
-        self.settings_store = QSettings('CVVideoChangeDetection', 'Frameguard')
+        self.settings_store = open_settings_store()
         self.settings_values = self._load_settings()
         self.worker = None
         self.worker_source_type = None

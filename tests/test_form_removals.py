@@ -133,7 +133,7 @@ class FormRemovalTests(WatchdogTestCase):
         # the SuBSENSE morphology copies are migrated into the shared keys: test_params covers them
         saved_values = {key: 17 for key in REMOVED_KEYS if not key.startswith('subsense_morph_')}
         saved_values['processing_max_dimension'] = 640
-        store = QSettings('CVVideoChangeDetection', 'Frameguard')
+        store = app.open_settings_store()
         for key, value in saved_values.items():
             store.setValue(key, value)
         try:
