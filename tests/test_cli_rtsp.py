@@ -1,6 +1,9 @@
 """P2.3: app.py --rtsp URL [--transport tcp|udp] opens the RTSP source like the start form."""
 
+import json
 import os
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -69,3 +72,41 @@ class CliRtspTests(WatchdogTestCase):
             finally:
                 window.close()
                 QApplication.processEvents()
+
+    def rtsp_session_window(self, transport):
+        patches = (patch.object(app.MainWindow, '_start_worker', lambda self, *a: None),
+                   patch.object(app.MainWindow, '_ensure_stopped', return_value=True))
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        window = app.MainWindow(app.parse_arguments(['--rtsp', URL, '--transport', transport]), None)
+        self.addCleanup(lambda: (window.close(), QApplication.processEvents()))
+        window.settings_store.setValue('rtsp_transport', 'tcp')
+        window.settings_values['rtsp_transport'] = 'tcp'
+        window._start_rtsp_from_arguments(URL, transport)
+        self.assertEqual(window.rtsp_transport.currentData(), transport)
+        return window
+
+    def test_reset_keeps_the_command_line_transport(self):
+        window = self.rtsp_session_window('udp')
+        window._reset_parameters()
+        self.assertEqual(window.rtsp_transport.currentData(), 'udp')
+        # the command-line transport is never saved
+        self.assertEqual(window.settings_store.value('rtsp_transport'), app.DEFAULT_SETTINGS['rtsp_transport'])
+
+    def test_load_keeps_the_command_line_transport(self):
+        window = self.rtsp_session_window('udp')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'params.json'
+            path.write_text(json.dumps({'rtsp_transport': 'tcp', 'min_area_px': 90}), encoding='utf-8')
+            with patch.object(app.QFileDialog, 'getOpenFileName', return_value=(str(path), '')):
+                window._load_parameters()
+        self.assertEqual(window.settings_values['min_area_px'], 90)
+        self.assertEqual(window.rtsp_transport.currentData(), 'udp')
+        self.assertEqual(window.settings_store.value('rtsp_transport'), 'tcp')      # the file's value
+
+    def test_a_transport_picked_in_the_form_ends_the_command_line_choice(self):
+        window = self.rtsp_session_window('udp')
+        window.rtsp_transport.setCurrentIndex(window.rtsp_transport.findData('tcp'))   # the user's choice
+        window._reset_parameters()
+        self.assertEqual(window.rtsp_transport.currentData(), app.DEFAULT_SETTINGS['rtsp_transport'])

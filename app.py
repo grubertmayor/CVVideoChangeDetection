@@ -2522,6 +2522,9 @@ class MainWindow(QMainWindow):
         )
         self.settings_store = open_settings_store()
         self.settings_values = self._load_settings()
+        # --transport of a --rtsp session: shown instead of the saved choice until the user
+        # picks a transport in the form (Reset / Load keep it); never saved
+        self._session_rtsp_transport = None
         self.worker = None
         self.worker_source_type = None
         self.last_frame_sequence = 0
@@ -3281,9 +3284,7 @@ class MainWindow(QMainWindow):
         )
         self.rtsp_transport.setToolTip(rtsp_transport_label.toolTip())
         self.rtsp_transport.currentIndexChanged.connect(
-            lambda _index, field=self.rtsp_transport: self._setting_changed(
-                'rtsp_transport', field.currentData()
-            )
+            lambda _index, field=self.rtsp_transport: self._rtsp_transport_picked(field.currentData())
         )
         backend_spec = PARAM_SPECS['capture_backend']
         self.capture_backend = QComboBox()
@@ -4160,9 +4161,13 @@ class MainWindow(QMainWindow):
                 field.blockSignals(False)
                 self._setting_changed(key, value)
 
+    def _rtsp_transport_picked(self, transport):
+        self._session_rtsp_transport = None        # the user's own choice replaces --transport
+        self._setting_changed('rtsp_transport', transport)
+
     def _restore_controls(self):
         self._set_control_value(
-            self.rtsp_transport, self.settings_values['rtsp_transport']
+            self.rtsp_transport, self._session_rtsp_transport or self.settings_values['rtsp_transport']
         )
         self._set_control_value(
             self.rtsp_open_timeout, self.settings_values['rtsp_open_timeout_s']
@@ -4582,6 +4587,8 @@ class MainWindow(QMainWindow):
                 apply()
             finally:
                 widget.blockSignals(blocked)
+        if transport:
+            self._session_rtsp_transport = normalize_rtsp_transport(transport)
         self._start_rtsp()
 
     def _start_video(self, path, output=None, fps=None):
