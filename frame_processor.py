@@ -34,7 +34,6 @@ from motion_confirmer import (
 from params import PARAM_SPECS, model_restart_keys
 from ocsort import ASSO_FUNCS, OCSort
 from exposure_guard import (
-    ABSORBED,
     JUMP,
     WARMUP_REASON_EXPOSURE,
     ExposureGuard,
@@ -1284,11 +1283,6 @@ class BaseProcessor:
         self.calibration_active = False
         self.calibration_target = 0
         self.calibration_count = 0
-        self.calibration_sum = None
-        self.calibration_samples = []
-        self.merge_requested = False
-        self.alert_confirmation_frames = settings['signal_frames']
-        self.consecutive_detection_frames = 0
         self.alert_confirmed = False
         self.active_ids = []
         self.warmup_target = self._warmup_target_from_settings(settings)
@@ -1362,7 +1356,6 @@ class BaseProcessor:
 
     def update_settings(self, settings):
         self.settings = dict(settings)
-        self.alert_confirmation_frames = self.settings['signal_frames']
         self.alert_cooldown_s = float(self.settings.get('alert_cooldown_s', 0.1))
         self.alert_dedup_iou = float(self.settings.get('alert_dedup_iou', 0.3))
         if not self.detection_enabled and not self.warmup_active:
@@ -1429,9 +1422,9 @@ class BaseProcessor:
         event = self.exposure_guard.observe(
             cell_means(bgr_frame, keep), in_guard_warmup=guard_warmup
         )
-        if event == ABSORBED:
-            self._exposure_changed_during_relearn()
-        elif event == JUMP and self.reset_for_scene_change(
+        # ABSORBED (a further jump during the guard's own relearn) needs nothing more:
+        # the online models are already relearning from scratch
+        if event == JUMP and self.reset_for_scene_change(
             self.exposure_guard.warmup_frames
         ):
             self.warmup_reason = WARMUP_REASON_EXPOSURE
@@ -1447,9 +1440,6 @@ class BaseProcessor:
             self.warmup_target = max(0, int(warmup_frames))
             self.calibration_target = self.warmup_target
 
-    def _exposure_changed_during_relearn(self):
-        """Hook for a further jump while the background is being relearned."""
-
     def _consume_warmup_frame(self):
         if not self.warmup_active:
             return False
@@ -1464,7 +1454,7 @@ class BaseProcessor:
             self.reset_alerts()
         return True
 
-    def cancel_calibration(self):
+    def cancel_warmup(self):
         self.calibration_active = False
         self.warmup_active = False
         self.calibration_count = 0
@@ -1474,7 +1464,6 @@ class BaseProcessor:
     def reset_alerts(self):
         # track ids restart after this: consumers keyed by id (event screenshots) start over
         self.alert_generation = getattr(self, 'alert_generation', 0) + 1
-        self.consecutive_detection_frames = 0
         self.alert_confirmed = False
         self.active_ids = []
         self.alerted_ids.clear()
@@ -1818,219 +1807,6 @@ class BaseProcessor:
         return result
 
 
-class FrameProcessor(BaseProcessor):
-    def __init__(self, settings):
-        super().__init__(settings)
-        self.background = None
-        self.calibration_target = settings['background_frames']
-        self.artifact_filter = None
-        self.artifact_notification_pending = False
-        self.artifact_detection_frames = 0
-
-    def start_calibration(self, frames=None):
-        self.start_warmup(frames)
-        self.calibration_sum = None
-        self.calibration_samples = []
-        self.background = None
-        self.background_ready = False
-        self.detection_enabled = False
-
-    def start_detection(self):
-        self.calibration_active = False
-        self.detection_enabled = True
-        self.background_ready = True
-        self.reset_alerts()
-
-    def _relearn_background(self, warmup_frames=None):
-        # The static background is useless after a global change: rebuild it
-        # from the next ``background_frames`` frames (process_frame does this
-        # while calibration_active is set).  The guard warm-up length does not
-        # apply: a shorter average would give a noisier static background.
-        self.start_calibration(self.settings['background_frames'])
-
-    def _exposure_changed_during_relearn(self):
-        # Never average frames from both sides of a second jump.
-        self.start_calibration(self.settings['background_frames'])
-
-    def request_merge(self):
-        if self.background_ready and not self.detection_enabled:
-            self.merge_requested = True
-
-    def reset_alerts(self):
-        super().reset_alerts()
-        self.artifact_notification_pending = False
-        self.artifact_detection_frames = 0
-
-    def set_background(self, backgrounds):
-        """Set background from list of frames."""
-        if backgrounds:
-            self.background = backgrounds[0].copy()
-            self.background_ready = True
-            self.calibration_active = False
-            self.warmup_active = False
-            self.calibration_count = 0
-            self.detection_enabled = True
-            self.reset_alerts()
-
-    def _update_alert_state(self, detected, artifact_suspicious):
-        if detected and artifact_suspicious:
-            self.artifact_detection_frames += 1
-            # Return True ONLY the first time we reach the threshold
-            if self.artifact_detection_frames == self.settings.get('artifact_stable_frames', 3):
-                self.artifact_notification_pending = True
-                return True
-        elif not detected:
-            self.artifact_detection_frames = 0
-            self.artifact_notification_pending = False
-        return False
-
-    def _is_frame_corrupted(self, gray_frame):
-        """Check if frame is corrupted/abrupt using Laplacian and gradient std."""
-        laplacian_threshold = self.settings.get('corruption_laplacian_threshold', 0.0)
-        gradient_std_threshold = self.settings.get('corruption_gradient_std_threshold', 0.0)
-        
-        # Use artifact_sensitivity as fallback threshold (normalized to 0-1 range)
-        if laplacian_threshold <= 0 and gradient_std_threshold <= 0:
-            sensitivity = self.settings.get('artifact_sensitivity', 0)
-            if sensitivity > 0:
-                laplacian_threshold = sensitivity / 100.0 * 100.0  # Convert 0-100 to reasonable threshold
-                gradient_std_threshold = sensitivity / 100.0 * 10.0
-            else:
-                return False
-
-        # Laplacian variance (measure of focus/blur)
-        if laplacian_threshold > 0:
-            laplacian = cv2.Laplacian(gray_frame, cv2.CV_64F).var()
-            if laplacian < laplacian_threshold:
-                return True
-
-        # Gradient standard deviation (measure of contrast/texture)
-        if gradient_std_threshold > 0:
-            grad_x = cv2.Sobel(gray_frame, cv2.CV_64F, 1, 0, ksize=3)
-            grad_y = cv2.Sobel(gray_frame, cv2.CV_64F, 0, 1, ksize=3)
-            grad_mag = cv2.magnitude(grad_x, grad_y)
-            if grad_mag.std() < gradient_std_threshold:
-                return True
-
-        return False
-
-    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
-        self._validate_frame(bgr_frame)
-        self._guard_exposure(bgr_frame)
-        bgr_frame = self._apply_roi_to_input(bgr_frame)
-
-        output = bgr_frame
-        new_alert = False
-        detected = False
-        confirmed_boxes = []
-        new_tracks = []
-        artifact_suspicious = False
-
-        if self.calibration_active:
-            timer = StageTimer()
-            gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            if self.calibration_sum is None:
-                self.calibration_sum = gray
-            else:
-                cv2.accumulate(gray, self.calibration_sum)
-            self.calibration_count += 1
-            self.calibration_samples.append(gray)
-            output = bgr_frame
-            timer.lap('calibration')
-            if self.calibration_count >= self.calibration_target:
-                self.background = (self.calibration_sum / self.calibration_target).astype(np.uint8)
-                self.background_ready = True
-                self.calibration_active = False
-                self.warmup_active = False
-                self.detection_enabled = True
-                self.reset_alerts()
-
-        elif self.merge_requested:
-            timer = StageTimer()
-            gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            cv2.accumulateWeighted(gray, self.background.astype(np.float32), 0.5)
-            self.merge_requested = False
-            self.detection_enabled = True
-            self.background_ready = True
-            timer.lap('merge')
-            output = bgr_frame
-
-        elif self.detection_enabled:
-            if self.background is None:
-                self.background = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
-
-            timer = StageTimer()
-            gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
-            blur_size = self.settings.get('preprocessing_blur_size', 5)
-            if blur_size > 0:
-                gray = cv2.GaussianBlur(gray, (blur_size, blur_size), 0)
-            timer.lap('blur')
-
-            # Artifact filter: detect corrupted/abrupt frames
-            artifact_suspicious = False
-            if use_artifact_filter:
-                artifact_suspicious = self._is_frame_corrupted(gray)
-                if artifact_suspicious:
-                    # Abrupt frame detected - don't update background, skip detection
-                    timer.lap('artifact')
-                    return {
-                        'frame': bgr_frame,
-                        'detection_enabled': self.detection_enabled,
-                        'calibrating': self.calibration_active,
-                        'calibration_count': self.calibration_count,
-                        'calibration_target': self.calibration_target,
-                        'nblobs': 0,
-                        'alert_confirmed': bool(self.active_ids),
-                        'new_alert': False,
-                        'confirmed_boxes': [],
-                        'new_tracks': [],
-                        'active_ids': list(self.active_ids),
-                        'artifact_suspicious': True,
-                        'detected': False,
-                        'timings': timer.timings,
-                    }
-
-            diff = cv2.absdiff(gray, self.background)
-            _, thresh = cv2.threshold(diff, self.settings['threshold'], 255, cv2.THRESH_BINARY)
-            timer.lap('thresh')
-            thresh = self._apply_morphology(thresh, self.settings['morph_open_size'], self.settings['morph_close_size'])
-            timer.lap('morph')
-            thresh = self._apply_roi_to_mask(thresh)
-            self._extract_blobs(thresh, timer)
-            self._filter_blobs(bgr_frame, timer)
-            detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
-                bgr_frame, frame_idx, timer
-            )
-
-            output = draw_boxes(bgr_frame, confirmed_boxes)
-            timer.lap('mask')
-        else:
-            self.merge_requested = False
-            self.reset_alerts()
-            output = bgr_frame
-
-        if not self.detection_enabled:
-            output = bgr_frame
-
-        timings = (
-            timer.timings
-            if self.detection_enabled and 'timer' in locals()
-            else None
-        )
-        return self._build_result(
-            output,
-            detected,
-            new_alert,
-            artifact_suspicious,
-            self.calibration_active,
-            self.calibration_count,
-            self.calibration_target,
-            timings=timings,
-            confirmed_boxes=confirmed_boxes,
-            new_tracks=new_tracks,
-        )
-
-
 class MOG2FrameProcessor(BaseProcessor):
     def __init__(self, settings):
         super().__init__(settings)
@@ -2153,7 +1929,6 @@ class MOG2FrameProcessor(BaseProcessor):
             output = draw_boxes(bgr_frame, confirmed_boxes)
             timer.lap('mask')
         else:
-            self.merge_requested = False
             self.reset_alerts()
             output = bgr_frame
 
@@ -2287,7 +2062,6 @@ class GSOCFrameProcessor(BaseProcessor):
             output = draw_boxes(bgr_frame, confirmed_boxes)
             timer.lap('mask')
         else:
-            self.merge_requested = False
             self.reset_alerts()
             output = bgr_frame
 
@@ -2434,7 +2208,6 @@ class SubsenseFrameProcessor(BaseProcessor):
             output = draw_boxes(bgr_frame, confirmed_boxes)
             timer.lap('mask')
         else:
-            self.merge_requested = False
             self.reset_alerts()
             output = bgr_frame
 

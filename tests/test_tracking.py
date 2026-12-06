@@ -7,7 +7,6 @@ import numpy as np
 
 from app import DEFAULT_SETTINGS
 from frame_processor import (
-    FrameProcessor,
     GSOCFrameProcessor,
     MOG2FrameProcessor,
     OCSortTracker,
@@ -188,8 +187,7 @@ class TrackingRegressionTests(WatchdogTestCase):
         simple_settings = self.settings(tracker_type='simple')
         ocsort_settings = self.settings(tracker_type='ocsort')
         for processor_class in (
-            FrameProcessor,
-            MOG2FrameProcessor,
+                    MOG2FrameProcessor,
             GSOCFrameProcessor,
             SubsenseFrameProcessor,
         ):

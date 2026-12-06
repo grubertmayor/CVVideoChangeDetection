@@ -1,1 +1,1 @@
-python changedet.py %*
+python app.py %*

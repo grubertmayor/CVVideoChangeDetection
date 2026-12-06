@@ -532,20 +532,18 @@ class UiWorkflowTests(WatchdogTestCase):
         self.assertTrue(start_item['row'].property('copySelected'))
         self.assertTrue(end_item['row'].property('copySelected'))
 
-    def test_webcam_can_calibrate_detect_and_stop(self):
+    def test_webcam_with_the_default_subsense_warms_up_detects_and_stops(self):
         self.choose_source('camera')
-        # The algorithm combo only lists online subtractors; this test covers
-        # the CVVideoChange calibration path.
-        self.window.selected_algorithm = 'cvvideochange'
-        original_value = self.window.settings_values['background_frames']
-        self.window._setting_changed('background_frames', 2)
+        self.assertEqual(self.window.selected_algorithm, 'subsense')
+        original_value = self.window.settings_values['warmup_frames']
+        self.window._setting_changed('warmup_frames', 2)
         capture = FakeCapture()
 
         try:
             with patch('app.cv2.VideoCapture', return_value=capture):
                 self.window._start_camera(0)
                 worker = self.window.worker
-                self.window._start_or_cancel_detection()
+                self.window._start_detection()
                 latest = self.wait_for_worker(
                     worker,
                     lambda frame: frame['info']['state'] == 'ДЕТЕКЦІЯ АКТИВНА',
@@ -557,7 +555,7 @@ class UiWorkflowTests(WatchdogTestCase):
             self.assertTrue(capture.released)
             self.wait_for_status('STOPPED')
         finally:
-            self.window._setting_changed('background_frames', original_value)
+            self.window._setting_changed('warmup_frames', original_value)
 
     def test_mog2_runs_with_webcam_and_rtsp_sources(self):
         self.window.algorithm_combo.setCurrentIndex(
@@ -589,7 +587,7 @@ class UiWorkflowTests(WatchdogTestCase):
                         self.window._start_rtsp()
                     worker = self.window.worker
                     self.assertEqual(worker.algorithm, 'mog2')
-                    self.window._start_or_cancel_detection()
+                    self.window._start_detection()
                     latest = self.wait_for_worker(
                         worker,
                         lambda frame: (
@@ -633,7 +631,7 @@ class UiWorkflowTests(WatchdogTestCase):
                         self.window._start_rtsp()
                     worker = self.window.worker
                     self.assertEqual(worker.algorithm, 'gsoc')
-                    self.window._start_or_cancel_detection()
+                    self.window._start_detection()
                     latest = self.wait_for_worker(
                         worker,
                         lambda frame: (
@@ -646,54 +644,6 @@ class UiWorkflowTests(WatchdogTestCase):
                 self.assertEqual(latest['info']['state'], 'ДЕТЕКЦІЯ АКТИВНА')
                 self.assertTrue(capture.released)
                 self.wait_for_status('STOPPED')
-
-    def test_background_count_change_is_applied_during_live_detection(self):
-        self.choose_source('camera')
-        self.window.selected_algorithm = 'cvvideochange'
-        original_value = self.window.settings_values['background_frames']
-        self.window._setting_changed('background_frames', 2)
-        capture = FakeCapture(delay=0.01)
-        worker = None
-        try:
-            with patch('app.cv2.VideoCapture', return_value=capture):
-                self.window._start_camera(0)
-                worker = self.window.worker
-                self.window._start_or_cancel_detection()
-                self.assertTrue(
-                    capture.first_frame_read.wait(5),
-                    'capture never read a frame',
-                )
-                self.wait_for_frame(
-                    worker,
-                    lambda frame: frame['info']['state'] == 'ДЕТЕКЦІЯ АКТИВНА',
-                )
-                frame_index_before_change = worker.take_latest_frame()['info']['frame_index']
-
-                self.window._setting_changed('background_frames', 3)
-
-                self.assertEqual(worker._settings_snapshot()['background_frames'], 3)
-                calibration = self.wait_for_frame(
-                    worker,
-                    lambda frame: frame['info']['state'].startswith('ПРОГРІВАННЯ'),
-                )
-                self.assertTrue(calibration['info']['state'].endswith('/3'))
-                completed = self.wait_for_frame(
-                    worker,
-                    lambda frame: (
-                        frame['info']['state'] == 'ДЕТЕКЦІЯ АКТИВНА'
-                        and frame['info']['frame_index'] > frame_index_before_change
-                    ),
-                )
-                self.assertEqual(completed['info']['state'], 'ДЕТЕКЦІЯ АКТИВНА')
-                self.assertIs(self.window.worker, worker)
-
-                worker.request('stop')
-                self.wait_for_worker(worker)
-        finally:
-            if worker is not None and worker.isRunning():
-                worker.request('stop')
-                worker.wait(5000)
-            self.window._setting_changed('background_frames', original_value)
 
     def test_invalid_rtsp_url_is_rejected_and_valid_url_is_retained_after_start(self):
         self.choose_source('rtsp')
@@ -1005,14 +955,15 @@ class UiWorkflowTests(WatchdogTestCase):
         self.window.worker = worker
         self.window.worker_source_type = 'camera'
 
-        self.window._start_or_cancel_detection()
+        self.window._start_detection()
         worker.request.assert_called_once_with('start_detection')
         self.assertEqual(
             self.window.start_detection_button.text(),
-            'Cancel calibration',
+            'Detection active',
         )
-        self.window._start_or_cancel_detection()
-        self.assertEqual(worker.request.call_args.args, ('cancel_calibration',))
+        self.assertFalse(self.window.start_detection_button.isEnabled())
+        self.window._disable_detection()
+        self.assertEqual(worker.request.call_args.args, ('disable_detection',))
         self.assertEqual(
             self.window.start_detection_button.text(),
             'Enable detection',
@@ -1083,7 +1034,7 @@ class UiWorkflowTests(WatchdogTestCase):
         self.window.worker_source_type = 'rtsp'
         self.window._last_error = 'Could not open RTSP stream.'
         self.window.event_label.setText(self.window._last_error)
-        self.window.start_detection_button.setText('Cancel calibration')
+        self.window.start_detection_button.setText('Warming up')
 
         self.window._worker_finished(worker)
 

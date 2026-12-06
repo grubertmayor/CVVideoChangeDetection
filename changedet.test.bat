@@ -1,1 +1,1 @@
-python3 changedet.py -i input.avi
+python app.py -i input.avi

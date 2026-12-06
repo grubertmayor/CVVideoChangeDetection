@@ -72,9 +72,6 @@ class SubsenseBlurControlTests(WatchdogTestCase):
         self._select('mog2')
         self.window._set_running_controls(True)
         self.assertTrue(control.isEnabled())       # blur applies to the running MOG2 model
-        self._select('cvvideochange')
-        self.window._set_running_controls(True)
-        self.assertTrue(control.isEnabled())       # the legacy processor blurs too
 
 
 if __name__ == '__main__':

@@ -10,7 +10,6 @@ from PySide6.QtWidgets import QApplication
 
 from app import DEFAULT_SETTINGS, CaptureWorker, VideoCanvas
 from frame_processor import (
-    FrameProcessor,
     GSOCFrameProcessor,
     MOG2FrameProcessor,
     SubsenseFrameProcessor,
@@ -93,10 +92,7 @@ class RereferenceTests(WatchdogTestCase):
         )
         worker = make_worker(settings)
         processor = processor_class(settings)
-        if processor_class is FrameProcessor:
-            processor.start_calibration(3)
-        else:
-            processor.start_detection()
+        processor.start_detection()
         scene = textured_scene(margin=80)
         reference = view(scene, 0, 0, margin=80)
         worker._stabilized_detection_frame(reference, settings, processor)
@@ -128,12 +124,6 @@ class RereferenceTests(WatchdogTestCase):
                 self.assertEqual(processor.warmup_count, 0)
                 self.assertIsNot(processor._model, model_before)
 
-    def test_legacy_background_is_rebuilt(self):
-        processor, _ = self._bump_after_warmup(FrameProcessor)
-        self.assertTrue(processor.calibration_active)
-        self.assertFalse(processor.detection_enabled)
-        self.assertIsNone(processor.background)
-
 
 class VideoLoopTests(WatchdogTestCase):
     def test_video_loop_runs_with_stabilization_and_corrupted_frames(self):
@@ -147,9 +137,7 @@ class VideoLoopTests(WatchdogTestCase):
                 frames.append(np.full((HEIGHT_PX, WIDTH_PX, 3), 90, np.uint8))
             else:
                 frames.append(view(scene, 3 * np.sin(index), 2 * np.cos(index)))
-        # The legacy algorithm ('cvvideochange') is not covered: its video path
-        # calls a missing FrameProcessor.initialize_background (pre-existing).
-        for algorithm in ('mog2', 'gsoc'):
+        for algorithm in ('mog2', 'gsoc', 'subsense'):
             with self.subTest(algorithm=algorithm), tempfile.TemporaryDirectory() as folder:
                 source = Path(folder) / 'jitter.avi'
                 writer = cv2.VideoWriter(

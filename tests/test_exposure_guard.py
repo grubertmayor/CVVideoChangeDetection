@@ -133,32 +133,6 @@ class LargeObjectTests(WatchdogTestCase):
                 self.assertTrue(alerts, 'vehicle was missed')
 
 
-class LegacyTests(WatchdogTestCase):
-    def test_step_rebuilds_legacy_background_and_a_second_step_restarts_it(self):
-        from frame_processor import FrameProcessor
-
-        settings = guard_settings(background_frames=20, exposure_warmup_frames=4)
-        scene = Scene()
-        processor = FrameProcessor(settings)
-        processor.start_calibration(20)
-        run(processor, (scene.frame() for _ in range(25)))
-        self.assertTrue(processor.detection_enabled)
-
-        alerts, states = run(processor, (scene.frame(1.5) for _ in range(10)))
-        self.assertEqual(processor.scene_resets, 1)
-        self.assertTrue(processor.calibration_active)
-        self.assertEqual(processor.calibration_target, 20)  # not the guard length
-        count_before = processor.calibration_count
-
-        run(processor, [scene.frame(0.8)])  # second jump during the rebuild
-        self.assertTrue(processor.calibration_active)
-        self.assertLess(processor.calibration_count, count_before)
-
-        more, _ = run(processor, (scene.frame(0.8) for _ in range(60)))
-        self.assertTrue(processor.detection_enabled)
-        self.assertEqual(alerts + more, [])
-
-
 class RoiTests(WatchdogTestCase):
     def test_brightness_change_inside_an_ignore_zone_is_not_a_jump(self):
         # A lamp lights the left 75% of the frame (12 of 16 guard cells, so

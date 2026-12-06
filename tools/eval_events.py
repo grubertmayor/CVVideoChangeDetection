@@ -48,7 +48,6 @@ from frame_processor import (
     DEFAULT_MOG2_SETTINGS,
     DEFAULT_OCSORT_SETTINGS,
     DEFAULT_SUBSense_SETTINGS,
-    FrameProcessor,
     GSOCFrameProcessor,
     MOG2FrameProcessor,
     SubsenseFrameProcessor,
@@ -105,16 +104,9 @@ def _reseed_c_rand():
 
 BASE_SETTINGS = {
     'background_frames': 100,
-    'signal_frames': 10,
-    'artifact_sensitivity': 50,
-    'artifact_stable_frames': 3,
-    'threshold': 40,
     'min_area_px': 10,
-    'background_adaptation': 100,
     'processing_max_dimension': 320,
     'rtsp_transport': 'tcp',
-    'corruption_laplacian_threshold': 0.0,
-    'corruption_gradient_std_threshold': 0.0,
     'wind_stabilization': False,
     'tracker_iou_threshold': 0.3,
     'tracker_ioumin_threshold': 0.2,
@@ -148,14 +140,12 @@ for _key in (
 
 
 PROCESSOR_FACTORIES = {
-    'cvvideochange': FrameProcessor,
     'mog2': MOG2FrameProcessor,
     'gsoc': GSOCFrameProcessor,
     'subsense': SubsenseFrameProcessor,
 }
 
 ALGORITHM_LABELS = {
-    'cvvideochange': 'CVVideoChange',
     'mog2': 'MOG2',
     'gsoc': 'GSOC',
     'subsense': 'SuBSENSE',
@@ -471,10 +461,7 @@ def create_processor(algorithm, tracker, settings):
     if _deterministic:
         _reseed_c_rand()
     processor = PROCESSOR_FACTORIES[algorithm](processor_settings)
-    if algorithm == 'cvvideochange':
-        processor.start_calibration(processor_settings['background_frames'])
-    else:
-        processor.start_detection()
+    processor.start_detection()
     return processor
 
 
@@ -1016,8 +1003,8 @@ def build_parser():
     parser.add_argument('labels', help='JSON or CSV labels file')
     parser.add_argument(
         '--algorithms',
-        default='cvvideochange,mog2,gsoc',
-        help='comma-separated algorithms (default: cvvideochange,mog2,gsoc)',
+        default='subsense,gsoc,mog2',
+        help='comma-separated algorithms (default: subsense,gsoc,mog2)',
     )
     parser.add_argument(
         '--trackers',

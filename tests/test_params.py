@@ -299,6 +299,9 @@ class ParamUiTests(WatchdogTestCase):
             self.assertEqual(visible_in_section, expected, section)
 
     def test_every_spec_has_a_control_label_and_tooltips(self):
+        # with SuBSENSE (the default) the blur tooltip gets a 'not used' note: see test_subsense_blur_control
+        self.window._select_algorithm('gsoc')
+        self.window._update_algorithm_controls()
         controls = self.window._parameter_controls()
         labels = self.window._parameter_labels()
         self.assertEqual(set(controls), set(VISIBLE_SPECS))
@@ -371,18 +374,20 @@ class ParamUiTests(WatchdogTestCase):
         store = QSettings('CVVideoChangeDetection', 'Frameguard')
         previous = {
             key: store.value(key, None)
-            for key in ('threshold', 'rtsp_transport', 'obsolete_unknown_key')
+            for key in ('mog2_history', 'threshold', 'rtsp_transport', 'obsolete_unknown_key')
         }
-        store.setValue('threshold', 77)
+        store.setValue('mog2_history', 77)
+        store.setValue('threshold', 30)                  # read only by the removed CVVideoChange
         store.setValue('rtsp_transport', 'udp')
         store.setValue('obsolete_unknown_key', 'ignored')
         store.sync()
 
         window = MainWindow(None, None)
         try:
-            self.assertEqual(window.settings_values['threshold'], 77)
+            self.assertEqual(window.settings_values['mog2_history'], 77)
             self.assertEqual(window.settings_values['rtsp_transport'], 'udp')
             self.assertNotIn('obsolete_unknown_key', window.settings_values)
+            self.assertNotIn('threshold', window.settings_values)
         finally:
             window.close()
             for key, value in previous.items():
@@ -394,7 +399,8 @@ class ParamUiTests(WatchdogTestCase):
 
     def test_old_json_format_loads_and_unknown_keys_are_ignored(self):
         payload = dict(DEFAULT_SETTINGS)
-        payload['threshold'] = 88
+        payload['mog2_history'] = 88
+        payload['threshold'] = 30                        # read only by the removed CVVideoChange
         payload['obsolete_unknown_key'] = 'ignored'
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, 'old_params.json')
@@ -404,8 +410,9 @@ class ParamUiTests(WatchdogTestCase):
                 'app.QFileDialog.getOpenFileName', return_value=(path, '')
             ):
                 self.window._load_parameters()
-        self.assertEqual(self.window.settings_values['threshold'], 88)
+        self.assertEqual(self.window.settings_values['mog2_history'], 88)
         self.assertNotIn('obsolete_unknown_key', self.window.settings_values)
+        self.assertNotIn('threshold', self.window.settings_values)
 
     def test_shared_warmup_subsection_has_exactly_one_control(self):
         wrappers = widgets_by_object_name(

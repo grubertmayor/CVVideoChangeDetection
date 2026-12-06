@@ -299,10 +299,12 @@ class RegistryTests(WatchdogTestCase):
                 self.assertEqual(spec.section, PIPELINE_ORDER[1])
                 self.assertTrue(spec.ui)
                 self.assertTrue(spec.tooltip.startswith('[NEW] [ПРИПУЩЕННЯ] '))
+        from params import LEGACY_ONLY_KEYS
         for key in ('corruption_laplacian_threshold', 'corruption_gradient_std_threshold'):
-            self.assertFalse(PARAM_SPECS[key].ui)
+            # read only by the removed CVVideoChange: no longer registered, ignored on load
+            self.assertNotIn(key, PARAM_SPECS)
+            self.assertIn(key, LEGACY_ONLY_KEYS)
         loaded = sanitize_settings({'corruption_laplacian_threshold': 40.0})
-        self.assertEqual(loaded['corruption_laplacian_threshold'], 40.0)
         self.assertTrue(loaded['corruption_filter_enabled'])
 
 

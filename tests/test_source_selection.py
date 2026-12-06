@@ -26,7 +26,7 @@ class SourceSelectionTests(WatchdogTestCase):
             self.window.page_stack.currentWidget(),
             self.window.selection_page,
         )
-        self.assertEqual(self.window.algorithm_combo.currentData(), 'gsoc')
+        self.assertEqual(self.window.algorithm_combo.currentData(), 'subsense')
 
         source_controls = {
             'camera': self.window.camera_controls,

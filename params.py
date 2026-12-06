@@ -265,22 +265,6 @@ _SPECS = (
     ),
     # 2. Перевірка битих кадрів
     _spec(
-        'corruption_laplacian_threshold', 'Поріг лапласіана битих кадрів', 'float', 0.0, 0.0, 200.0, 1.0, '',
-        'Відсіює кадри з аномальною різкістю (0 вимикає перевірку).',
-        'Більше кадрів вважається битими: менше хибних тривог, більше пропусків.',
-        'Менше відсіювання: рідше пропускаємо об’єкти, але можливі хибні тривоги.',
-        PIPELINE_ORDER[1], group='Advanced', impact='both', guessed=True,
-        ui=False,  # P0.9: kept loadable; only the legacy algorithm reads it
-    ),
-    _spec(
-        'corruption_gradient_std_threshold', 'Поріг градієнта битих кадрів', 'float', 0.0, 0.0, 50.0, 0.5, '',
-        'Відсіює кадри з аномальним розкидом градієнта (0 вимикає перевірку).',
-        'Більше кадрів вважається битими: менше хибних тривог, більше пропусків.',
-        'Менше відсіювання: рідше пропускаємо об’єкти, але можливі хибні тривоги.',
-        PIPELINE_ORDER[1], group='Advanced', impact='both', guessed=True,
-        ui=False,  # P0.9: kept loadable; only the legacy algorithm reads it
-    ),
-    _spec(
         'corruption_filter_enabled', 'Фільтр битих кадрів', 'bool', True, 0, 1, 1, '',
         'Пропускає биті кадри (чорні, сірі, зелені, розмазані макроблоки) ще до '
         'стабілізації, захисту від засвітлення та моделі фону. Порівнює кадр із '
@@ -485,14 +469,6 @@ _SPECS = (
         'Менше значення раніше прискорювало старт.',
         PIPELINE_ORDER[6], impact='accuracy',
         ui=False,
-    ),
-    _spec(
-        'signal_frames', 'Кадрів сигналів', 'int', 10, 1, 100000, 1, 'кадрів',
-        'Скільки кадрів використовується для оцінки стабільності сигналу.',
-        'Стабільніша оцінка, але повільніша реакція.',
-        'Швидша реакція, але більше хибних спрацьовувань.',
-        PIPELINE_ORDER[6], impact='accuracy',
-        guessed=True, ui=False,
     ),
     # 7. MOG2
     _spec(
@@ -768,14 +744,6 @@ _SPECS = (
         subsection='SuBSENSE', algorithm='subsense',
         apply_mode='restarts_model',
     ),
-    _spec(
-        'background_adaptation', 'Адаптація фону (legacy)', 'int', 100, 0, 100, 1, '%',
-        'Застаріле налаштування швидкості адаптації фону.',
-        'Більше значення раніше прискорювало адаптацію.',
-        'Менше значення раніше уповільнювало адаптацію.',
-        PIPELINE_ORDER[6], impact='accuracy', guessed=True,
-        subsection='Legacy', ui=False,
-    ),
     # 8. Морфологія
     _spec(
         'morph_open_size', 'Морфологія: відкриття', 'int', 5, 0, 30, 1, 'px',
@@ -872,27 +840,6 @@ _SPECS = (
         ),
     ),
     # 10. Придушення хибних тривог
-    _spec(
-        'threshold', 'Поріг виявлення', 'int', 40, 0, 255, 1, '',
-        'Поріг різниці для перетворення в бінарну маску.',
-        'Вищий поріг: менше хибних тривог, більше пропусків.',
-        'Нижчий поріг: чутливіший детектор, більше шуму.',
-        PIPELINE_ORDER[9], impact='accuracy', ui=False,
-    ),
-    _spec(
-        'artifact_sensitivity', 'Чутливість до артефактів', 'int', 50, 0, 100, 1, '%',
-        'Наскільки суворо перевіряються підозрілі кадри.',
-        'Більша чутливість: менше хибних тривог, більше пропусків.',
-        'Менша чутливість: рідше пропускаємо об’єкти, але більше хибних тривог.',
-        PIPELINE_ORDER[9], impact='both', guessed=True, ui=False,
-    ),
-    _spec(
-        'artifact_stable_frames', 'Стабільних кадрів артефакту', 'int', 3, 1, 100000, 1, 'кадрів',
-        'Скільки кадрів потрібно, щоб підозра стала підтвердженою.',
-        'Більше кадрів: менше хибних тривог, повільніша реакція.',
-        'Менше кадрів: швидша реакція, більше хибних тривог.',
-        PIPELINE_ORDER[9], impact='both', guessed=True, ui=False,
-    ),
     # 11. Трекінг
     _spec(
         'tracker_type', 'Тип трекера', 'choice', 'simple', 0, 1, 1, '',
@@ -1345,6 +1292,38 @@ def print_tracker_classification():
     for key, tracker_class, reason in rows:
         print('{} | {} | {}'.format(key, tracker_class, reason))
     return rows
+
+
+# Detection algorithms (P2.1: the legacy CVVideoChange algorithm was removed).
+ALGORITHMS = ('mog2', 'gsoc', 'subsense')
+DEFAULT_ALGORITHM = 'subsense'
+REMOVED_ALGORITHMS = {'cvvideochange': 'CVVideoChange'}
+# Settings read only by the removed algorithm: ignored when old settings load.
+LEGACY_ONLY_KEYS = frozenset({
+    'signal_frames',
+    'threshold',
+    'artifact_sensitivity',
+    'artifact_stable_frames',
+    'background_adaptation',
+    'corruption_laplacian_threshold',
+    'corruption_gradient_std_threshold',
+})
+
+
+def migrate_algorithm(name):
+    """(algorithm, message) for a saved algorithm name; message is None unless it changed.
+
+    The removed algorithm falls back to DEFAULT_ALGORITHM; an unknown or empty
+    name too. A known name is returned as it is.
+    """
+    if name in ALGORITHMS:
+        return name, None
+    if name in REMOVED_ALGORITHMS:
+        return DEFAULT_ALGORITHM, (
+            'Алгоритм {} вилучено; замість нього вибрано SuBSENSE.'.format(REMOVED_ALGORITHMS[name]))
+    if name:
+        return DEFAULT_ALGORITHM, 'Невідомий алгоритм «{}»; вибрано SuBSENSE.'.format(name)
+    return DEFAULT_ALGORITHM, None
 
 
 # Internal values are kept for backward compatibility but are implementation

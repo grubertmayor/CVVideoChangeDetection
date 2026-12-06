@@ -8,7 +8,6 @@ import numpy as np
 from app import DEFAULT_SETTINGS, CaptureWorker
 from frame_processor import (
     DEFAULT_MOG2_SETTINGS,
-    FrameProcessor,
     MOG2FrameProcessor,
     OCSortTracker,
     SimpleTracker,
@@ -147,28 +146,6 @@ class BannerStateTests(WatchdogTestCase):
                 self.assertEqual(results[5]['active_ids'], [track_id])
                 self.assertEqual(len(results[5]['confirmed_boxes']), 1)
                 self.assertEqual(results[5]['new_tracks'], [])
-
-    def test_corrupted_frame_carries_previous_active_ids(self):
-        settings = _settings('simple')
-        processor = FrameProcessor(settings)
-        background = np.full((48, 64), 100, dtype=np.uint8)
-        processor.set_background([background])
-        processor.blobs.append(Mock(minX=10, minY=10, maxX=30, maxY=30))
-        processor._update_tracking(
-            np.full((48, 64, 3), 50, dtype=np.uint8), 1, Mock()
-        )
-        processor.blobs = [Mock(minX=14, minY=10, maxX=34, maxY=30)]
-        processor._update_tracking(
-            np.full((48, 64, 3), 50, dtype=np.uint8), 2, Mock()
-        )
-
-        frame = np.full((48, 64, 3), 50, dtype=np.uint8)
-        with patch.object(processor, '_is_frame_corrupted', return_value=True):
-            result = processor.process_frame(frame, use_artifact_filter=True, frame_idx=2)
-
-        self.assertTrue(result['artifact_suspicious'])
-        self.assertEqual(result['active_ids'], [1])
-        self.assertTrue(result['alert_confirmed'])
 
     def test_warmup_and_model_reset_clear_active_ids(self):
         processor, results = self._run('simple', [_mask(BOX), _mask((14, 10, 34, 30))])

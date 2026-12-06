@@ -228,7 +228,7 @@ class DebounceTests(WatchdogTestCase):
         self.window.worker_source_type = 'rtsp'
         self.window.selected_algorithm = 'mog2'
         self.window.mog2_history.setValue(640)
-        self.window._start_or_cancel_detection()
+        self.window._start_detection()
         self.assertEqual(worker.commands, [('start_detection', 640)])
         self.assertFalse(self.window._model_apply_timer.isActive())
 

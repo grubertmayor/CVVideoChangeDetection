@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 
 import app
 import frame_processor
-from frame_processor import FrameProcessor
+from frame_processor import DEFAULT_MOG2_SETTINGS, MOG2FrameProcessor
 from library.Blob import Blob
 
 
@@ -44,7 +44,7 @@ class HotPathTests(WatchdogTestCase):
         self.assertFalse(hasattr(frame_processor, 'Image'))
         self.assertFalse(hasattr(frame_processor, 'FilePipeline'))
 
-        processor = FrameProcessor(processor_settings())
+        processor = MOG2FrameProcessor(dict(DEFAULT_MOG2_SETTINGS, **processor_settings()))
         for attribute in (
             'mask_pipe',
             'change_detection_pipe',
@@ -57,7 +57,7 @@ class HotPathTests(WatchdogTestCase):
             )
 
     def test_extract_blobs_accepts_raw_cv2_mask(self):
-        processor = FrameProcessor(processor_settings())
+        processor = MOG2FrameProcessor(dict(DEFAULT_MOG2_SETTINGS, **processor_settings()))
         mask = np.zeros((48, 64), dtype=np.uint8)
         cv2.rectangle(mask, (5, 7), (20, 25), 255, -1)
         timer = Mock()

@@ -1,1 +1,2 @@
-python3 changedet.py -i input.avi
+#!/bin/sh
+exec python3 app.py -i input.avi

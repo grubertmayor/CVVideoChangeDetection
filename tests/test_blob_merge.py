@@ -8,7 +8,7 @@ import numpy as np
 
 from tests import WatchdogTestCase
 
-from frame_processor import FrameProcessor, StickyIdentityTracker, extract_blobs
+from frame_processor import DEFAULT_MOG2_SETTINGS, MOG2FrameProcessor, StickyIdentityTracker, extract_blobs
 from library.Blob import Blob
 from library.utils import filter_blobs
 import params
@@ -81,7 +81,7 @@ class BlobMergeTests(WatchdogTestCase):
         mask = np.zeros((40, 40), dtype=np.uint8)
         for index in range(20):
             mask[5 + index, 5 + index] = 255
-        processor = FrameProcessor(speck_settings(fill_ratio=0.6))
+        processor = MOG2FrameProcessor(dict(DEFAULT_MOG2_SETTINGS, **speck_settings(fill_ratio=0.6)))
         processor.blobs[:] = extract_blobs(mask, min_distance=0, min_area=10)
         self.assertEqual(len(processor.blobs), 1)
         self.assertLess(processor.blobs[0].fill, 0.1)
@@ -93,7 +93,7 @@ class BlobMergeTests(WatchdogTestCase):
     def test_solid_box_passes_fill_ratio(self):
         mask = np.zeros((40, 40), dtype=np.uint8)
         cv2.rectangle(mask, (5, 5), (14, 14), 255, -1)
-        processor = FrameProcessor(speck_settings(fill_ratio=0.6))
+        processor = MOG2FrameProcessor(dict(DEFAULT_MOG2_SETTINGS, **speck_settings(fill_ratio=0.6)))
         processor.blobs[:] = extract_blobs(mask, min_distance=0, min_area=10)
         processor._filter_blobs(
             np.zeros((40, 40, 3), dtype=np.uint8), Mock()
@@ -155,7 +155,7 @@ class BlobMergeTests(WatchdogTestCase):
         mask = np.zeros((40, 40), dtype=np.uint8)
         for index in range(20):
             mask[5 + index, 5 + index] = 255
-        processor = FrameProcessor(speck_settings())
+        processor = MOG2FrameProcessor(dict(DEFAULT_MOG2_SETTINGS, **speck_settings()))
         processor.blobs[:] = extract_blobs(mask, min_distance=0, min_area=10)
         blob = processor.blobs[0]
         detail = {

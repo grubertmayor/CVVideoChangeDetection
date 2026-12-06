@@ -4,7 +4,6 @@ from tests import WatchdogTestCase
 
 from frame_processor import (
     BaseProcessor,
-    FrameProcessor,
     GSOCFrameProcessor,
     MOG2FrameProcessor,
     SubsenseFrameProcessor,
@@ -14,8 +13,7 @@ from frame_processor import (
 class BaseProcessorTests(WatchdogTestCase):
     def test_all_processors_share_the_base_class(self):
         for processor_class in (
-            FrameProcessor,
-            MOG2FrameProcessor,
+                    MOG2FrameProcessor,
             GSOCFrameProcessor,
             SubsenseFrameProcessor,
         ):

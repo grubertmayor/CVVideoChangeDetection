@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 import app
 from app import MainWindow, parse_arguments
+from params import LEGACY_ONLY_KEYS
 
 
 REMOVED_KEYS = (
@@ -138,9 +139,13 @@ class FormRemovalTests(WatchdogTestCase):
             window = MainWindow(None, None)
             try:
                 for key, value in saved_values.items():
+                    self.assertNotIn(key, window._parameter_controls(), key)
+                    if key in LEGACY_ONLY_KEYS:
+                        # read only by the removed CVVideoChange (P2.1): ignored on load
+                        self.assertNotIn(key, window.settings_values, key)
+                        continue
                     self.assertIn(key, window.settings_values, key)
                     self.assertEqual(window.settings_values[key], value, key)
-                    self.assertNotIn(key, window._parameter_controls(), key)
             finally:
                 window.close()
                 QApplication.processEvents()

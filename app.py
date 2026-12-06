@@ -66,7 +66,6 @@ from PySide6.QtWidgets import (
 
 from analysis_stride import AnalysisStride
 from frame_processor import (
-    FrameProcessor,
     GSOCFrameProcessor,
     MOG2FrameProcessor,
     OCSortTracker,
@@ -77,6 +76,7 @@ from motion_confirmer import (
     minimum_confirmed_speed_bodies_per_second,
 )
 from params import (
+    DEFAULT_ALGORITHM,
     INTERNAL_KEYS,
     PARAM_SPECS,
     PIPELINE_ORDER,
@@ -85,6 +85,7 @@ from params import (
     LEGACY_MIN_AREA_KEY,
     migrate_min_area_settings,
     migrate_morphology_settings,
+    migrate_algorithm,
     migrate_warmup_settings,
     model_restart_keys,
     sanitize_settings,
@@ -225,7 +226,8 @@ def load_optimal_preset(name):
     meta = data.pop('meta', {}) or {}
     data = migrate_min_area_settings(data) if 'min_area' in data and 'min_area_px' not in data else data
     values = {key: value for key, value in data.items() if key in PARAM_SPECS}
-    return meta.get('algorithm'), values
+    algorithm = meta.get('algorithm')
+    return (migrate_algorithm(algorithm)[0] if algorithm else None), values
 
 # Changes to registry 'restarts_model' keys reach a running worker only after
 # this long without another such change, so one burst of edits costs one
@@ -729,7 +731,7 @@ class CaptureWorker(QThread):
         settings,
         output_fps=None,
         screenshot_writer=None,
-        algorithm='cvvideochange',
+        algorithm=DEFAULT_ALGORITHM,
         rtsp_transport='tcp',
         roi_zones=None,
     ):
@@ -978,25 +980,14 @@ class CaptureWorker(QThread):
             if isinstance(command, tuple) and command[0] == 'roi_zones':
                 processor.set_roi_zones(command[1])
             elif command == 'start_detection':
-                if self.algorithm in ('mog2', 'gsoc', 'subsense'):
-                    self._sync_model_restart_settings(processor)
-                    processor.start_detection()
-                    self.statusChanged.emit('Детекція активна')
-                else:
-                    settings = self._settings_snapshot()
-                    processor.start_calibration(settings['background_frames'])
-                    self.statusChanged.emit('Навчання фону')
-            elif command == 'cancel_calibration':
-                processor.cancel_calibration()
-                processor.detection_enabled = False
-                self.statusChanged.emit('Навчання фону скасовано')
+                self._sync_model_restart_settings(processor)
+                processor.start_detection()
+                self.statusChanged.emit('Детекція активна')
             elif command == 'disable_detection':
-                processor.cancel_calibration()
+                processor.cancel_warmup()
                 processor.detection_enabled = False
                 processor.reset_alerts()
                 self.statusChanged.emit('Детекцію вимкнено')
-            elif command == 'merge':
-                processor.merge_requested = True
             elif command == 'pause':
                 self._paused = not self._paused
                 self.statusChanged.emit('Пауза' if self._paused else 'Обробка')
@@ -1173,7 +1164,7 @@ class CaptureWorker(QThread):
         elif self.algorithm == 'subsense':
             processor = SubsenseFrameProcessor(settings)
         else:
-            processor = FrameProcessor(settings)
+            raise ValueError('Unknown detection algorithm: {!r}'.format(self.algorithm))
         processor.set_roi_zones(self.roi_zones)
         return processor
 
@@ -1398,26 +1389,13 @@ class CaptureWorker(QThread):
         recover_from = None
         lag_over_since = None
         last_settings_version = -1
-        stride = (
-            AnalysisStride(self._settings_snapshot().get(
-                'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
-            if self.algorithm != 'cvvideochange' else None     # legacy: not extended
-        )
+        stride = AnalysisStride(self._settings_snapshot().get(
+            'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
         last_analysed_sequence = 0
         try:
             while not self._stop_event.is_set():
                 self._drain_commands(processor)
                 settings_version, settings = self.settings_revision()
-                background_frames_changed = (
-                    self.algorithm not in ('mog2', 'gsoc')
-                    and settings['background_frames']
-                    != processor.settings.get('background_frames')
-                )
-                if (
-                    background_frames_changed
-                    and (processor.calibration_active or processor.detection_enabled)
-                ):
-                    processor.start_calibration(settings['background_frames'])
 
                 frame_details = reader.read_latest_detailed(
                     last_sequence, last_generation, 0.1
@@ -1549,13 +1527,12 @@ class CaptureWorker(QThread):
                     )
                     signal_lost = False
 
-                if stride is not None:
-                    stride.set_max_stride(settings.get(
-                        'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
-                    # over budget: analyse every Nth frame (display is not affected);
-                    # a reader restarted by a reconnect counts from 1 again
-                    if 0 < frame_details['sequence'] - last_analysed_sequence < stride.stride:
-                        continue
+                stride.set_max_stride(settings.get(
+                    'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
+                # over budget: analyse every Nth frame (display is not affected);
+                # a reader restarted by a reconnect counts from 1 again
+                if 0 < frame_details['sequence'] - last_analysed_sequence < stride.stride:
+                    continue
                 pipeline_started = time.perf_counter()
 
                 # Process a reusable buffer; the reader frame stays untouched
@@ -1568,10 +1545,9 @@ class CaptureWorker(QThread):
                 # Update on user edits and once the source FPS is known from
                 # capture metadata or measured frame timestamps.
                 capture_fps = self._capture_fps()
-                if stride is not None:
-                    # the tracker and motion confirmation see the analysed rate
-                    stride.set_capture_fps(capture_fps)
-                    capture_fps = round(stride.analysis_fps, 3)
+                # the tracker and motion confirmation see the analysed rate
+                stride.set_capture_fps(capture_fps)
+                capture_fps = round(stride.analysis_fps, 3)
                 fps_changed = capture_fps != processor.settings.get(
                     '_capture_fps', REFERENCE_FPS
                 )
@@ -1585,10 +1561,9 @@ class CaptureWorker(QThread):
                     last_settings_version = settings_version
                 max_age = int(settings.get('tracker_max_age', settings.get('ocsort_max_age', 15)))
                 with self._metrics_lock:
-                    self._metrics['analysis_stride'] = stride.stride if stride is not None else 1
+                    self._metrics['analysis_stride'] = stride.stride
                     self._metrics['analysis_fps'] = float(capture_fps)
-                    if stride is not None:          # the legacy algorithm has no such tracker
-                        self._metrics['max_age_s'] = max_age / max(float(capture_fps), 1e-6)
+                    self._metrics['max_age_s'] = max_age / max(float(capture_fps), 1e-6)
 
                 # Corruption check on processing resolution (after resize),
                 # then stabilization: a corrupted frame never reaches the
@@ -1696,9 +1671,8 @@ class CaptureWorker(QThread):
                     self.alertRaised.emit(
                         'New moving object detected (#{})'.format(track_id)
                     )
-                if stride is not None:
-                    # whole pipeline: model, morphology, blobs, tracker, publishing, alerts
-                    stride.record((time.perf_counter() - pipeline_started) * 1000.0)
+                # whole pipeline: model, morphology, blobs, tracker, publishing, alerts
+                stride.record((time.perf_counter() - pipeline_started) * 1000.0)
         finally:
             # reader is None when stop came during a reopen (the old one is stopped)
             if reader is not None and not reader.stop():
@@ -1785,70 +1759,7 @@ class CaptureWorker(QThread):
         settings = self._settings_snapshot()
         processor = self._create_processor(settings)
         total_frames = int(self._capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        is_online_subtractor = self.algorithm in ('mog2', 'gsoc', 'subsense')
-        if is_online_subtractor:
-            processor.start_detection()
-        else:
-            target_count = settings['background_frames']
-            if total_frames > 0:
-                target_count = min(target_count, total_frames)
-            sample_count = min(target_count, 100)
-            sample_indices = set(
-                np.linspace(0, target_count - 1, sample_count, dtype=int).tolist()
-            )
-            frame_sum = None
-            samples = []
-            frames_read = 0
-            self.statusChanged.emit(
-                'Навчання фону · 0/{}'.format(target_count)
-            )
-
-            while frames_read < target_count and not self._stop_event.is_set():
-                ret, frame = self._capture.read()
-                if not ret:
-                    break
-                self._validate_frame(frame)
-                processing_frame = self._prepare_processing_frame(
-                    frame,
-                    settings['processing_max_dimension'],
-                )
-                detection = self._stabilized_detection_frame(
-                    processing_frame, settings, processor
-                )
-                if detection.corruption_reason is not None:
-                    # Corrupted frames never enter the background average.
-                    continue
-                if detection.rereferenced:
-                    # Camera moved: frames before the move must not be mixed
-                    # into the background, so restart the average.
-                    frame_sum = None
-                    samples = []
-                    frames_read = 0
-                processing_frame = detection.frame
-                gray = cv2.cvtColor(processing_frame, cv2.COLOR_BGR2GRAY)
-                if frame_sum is None:
-                    frame_sum = np.zeros(gray.shape, dtype=np.float32)
-                frame_sum += gray
-                if frames_read in sample_indices:
-                    samples.append(gray.copy())
-                frames_read += 1
-                if frames_read % 10 == 0 or frames_read == target_count:
-                    self.statusChanged.emit(
-                        'Навчання фону · {}/{}'.format(
-                            frames_read,
-                            target_count,
-                        )
-                    )
-
-            if self._stop_event.is_set():
-                return
-            if frames_read == 0 or frame_sum is None:
-                raise RuntimeError('The selected video contains no readable frames.')
-            processor.initialize_background(frame_sum, samples, frames_read)
-            if not self._capture.set(cv2.CAP_PROP_POS_FRAMES, 0):
-                raise RuntimeError(
-                    'Could not rewind the video after background setup.'
-                )
+        processor.start_detection()
 
         source_fps = self._capture.get(cv2.CAP_PROP_FPS)
         video_fps = self.output_fps or (source_fps if source_fps > 0 else 30.0)
@@ -2572,7 +2483,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(QSize(1100, 720))
         self.resize(1500, 920)
         self.selected_source_type = None
-        self.selected_algorithm = 'cvvideochange'
+        self.selected_algorithm = DEFAULT_ALGORITHM
         if initial_args and initial_args.webcam is not None:
             self.selected_source_type = 'camera'
         elif initial_args and initial_args.input:
@@ -2633,6 +2544,9 @@ class MainWindow(QMainWindow):
         self._model_apply_timer.setSingleShot(True)
         self._model_apply_timer.setInterval(MODEL_APPLY_DELAY_MS)
         self._model_apply_timer.timeout.connect(self._apply_pending_model_settings)
+        note = self._restore_algorithm_choice()
+        if note:
+            self._set_status(note)
         if initial_args and initial_args.webcam is not None:
             QTimer.singleShot(0, lambda: self._start_camera(initial_args.webcam))
         elif initial_args and initial_args.input:
@@ -2881,7 +2795,8 @@ class MainWindow(QMainWindow):
         self.algorithm_combo.addItem('MOG2', 'mog2')
         self.algorithm_combo.addItem('GSOC', 'gsoc')
         self.algorithm_combo.addItem('SuBSENSE', 'subsense')
-        self.algorithm_combo.setCurrentIndex(1)  # GSOC default
+        # P2.1: SuBSENSE is the default (CLAUDE.md priority); before, GSOC was preselected
+        self.algorithm_combo.setCurrentIndex(self.algorithm_combo.findData(DEFAULT_ALGORITHM))
         self.algorithm_combo.setToolTip(
             'Select the background-subtraction algorithm. MOG2, GSOC, and '
             'SuBSENSE are available.'
@@ -2925,6 +2840,26 @@ class MainWindow(QMainWindow):
         )
         layout.addStretch(1)
         return page
+
+    def _select_algorithm(self, algorithm):
+        index = self.algorithm_combo.findData(algorithm)
+        if index >= 0:
+            self.algorithm_combo.setCurrentIndex(index)
+            self.selected_algorithm = algorithm
+
+    def _restore_algorithm_choice(self):
+        """Select a saved algorithm; the removed CVVideoChange becomes SuBSENSE once (P2.1).
+
+        Returns the one-time status message, or None.
+        """
+        if not self.settings_store.contains('algorithm'):
+            return None
+        algorithm, note = migrate_algorithm(str(self.settings_store.value('algorithm') or ''))
+        if note:
+            LOG.info('%s', note)
+            self.settings_store.setValue('algorithm', algorithm)
+        self._select_algorithm(algorithm)
+        return note
 
     def _confirm_selection(self):
         self.selected_source_type = self.source_type_combo.currentData()
@@ -3468,7 +3403,7 @@ class MainWindow(QMainWindow):
         action_card, action_layout = self._make_card('DETECTION')
         self.start_detection_button = QPushButton('Enable detection')
         self.start_detection_button.setObjectName('primaryButton')
-        self.start_detection_button.clicked.connect(self._start_or_cancel_detection)
+        self.start_detection_button.clicked.connect(self._start_detection)
         action_layout.addWidget(self.start_detection_button)
         self.stop_detection_button = QPushButton('Disable detection')
         self.stop_detection_button.clicked.connect(self._disable_detection)
@@ -3861,26 +3796,8 @@ class MainWindow(QMainWindow):
     def _add_spin(self, layout, label, minimum, maximum, key):
         descriptions = {
             'background_frames': (
-                'Number of frames used by CVVideoChange to build the background. '
-                'Changing it during live detection starts a new background calibration.'
-            ),
-            'signal_frames': (
-                'Consecutive changed frames required for a normal scene-change alert. '
-                'Higher values reduce brief alerts but increase delay. Used with live '
-                'sources and MOG2.'
-            ),
-            'artifact_sensitivity': (
-                'Sensitivity for abrupt changes against the background: 0 flags only '
-                'the strongest jumps; 100 flags the smallest changes as artifacts. '
-                'Used with live cameras.'
-            ),
-            'artifact_stable_frames': (
-                'Consecutive frames an abrupt change must persist before its alert is '
-                'accepted. Used with live cameras.'
-            ),
-            'threshold': (
-                'Pixel-difference threshold from 0 to 255. Lower values detect subtler '
-                'changes; higher values require stronger differences.'
+                'Old name of the shared warm-up length (warmup_frames); kept so old '
+                'settings load.'
             ),
             'min_area_px': (
                 'Minimum detected region area in pixels of the processing frame '
@@ -3910,10 +3827,6 @@ class MainWindow(QMainWindow):
             'tracker_displacement_pct': (
                 'Legacy percent-of-diagonal threshold kept for compatibility only. '
                 'Ignored by the shared MotionConfirmer.'
-            ),
-            'background_adaptation': (
-                'Background update speed. 0 pauses adaptation; 100 uses the strongest '
-                'adaptation.'
             ),
             'mog2_history': (
                 'Number of recent frames used by MOG2 to model the background. Larger '
@@ -4424,11 +4337,22 @@ class MainWindow(QMainWindow):
                 'The file does not contain a valid parameter object.',
             )
             return
+        # keys the app no longer has (e.g. the removed CVVideoChange's) are ignored
         stored = {
             key: loaded[key]
             for key in DEFAULT_SETTINGS
             if key in loaded
         }
+        saved_algorithm = loaded.get('algorithm') or (loaded.get('meta') or {}).get('algorithm')
+        algorithm_note = None
+        if saved_algorithm:
+            algorithm, algorithm_note = migrate_algorithm(str(saved_algorithm))
+            self._select_algorithm(algorithm)
+            self._update_algorithm_controls()
+            running = getattr(self.worker, 'algorithm', None) if self.worker is not None else None
+            if running and running != algorithm:
+                restart = 'алгоритм {} діятиме після перезапуску джерела.'.format(algorithm)
+                algorithm_note = algorithm_note + ' ' + restart if algorithm_note else restart
         if LEGACY_MIN_AREA_KEY in loaded:
             stored[LEGACY_MIN_AREA_KEY] = loaded[LEGACY_MIN_AREA_KEY]
         stored = migrate_warmup_settings(stored)
@@ -4442,7 +4366,8 @@ class MainWindow(QMainWindow):
             self.settings_store.setValue(key, value)
         self._restore_controls()
         self._apply_pending_model_settings()
-        self._set_status('Parameters loaded from {}'.format(path))
+        self._set_status('Parameters loaded from {}'.format(path)
+                         + (' · ' + algorithm_note if algorithm_note else ''))
 
     def _settings_snapshot(self):
         return dict(self.settings_values)
@@ -4714,26 +4639,18 @@ class MainWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             self.worker.request(command)
 
-    def _start_or_cancel_detection(self):
+    def _start_detection(self):
         if (
             self.worker is None
             or not self.worker.isRunning()
             or self.worker_source_type not in ('camera', 'rtsp')
         ):
             return
-        if self.selected_algorithm in ('mog2', 'gsoc', 'subsense'):
-            # Pending model changes go first so the model is built once.
-            self._apply_pending_model_settings()
-            self._send_command('start_detection')
-            self.start_detection_button.setText('Detection active')
-            self.start_detection_button.setEnabled(False)
-            return
-        if self.start_detection_button.text() == 'Cancel calibration':
-            self._send_command('cancel_calibration')
-            self.start_detection_button.setText('Enable detection')
-        else:
-            self._send_command('start_detection')
-            self.start_detection_button.setText('Cancel calibration')
+        # Pending model changes go first so the model is built once.
+        self._apply_pending_model_settings()
+        self._send_command('start_detection')
+        self.start_detection_button.setText('Detection active')
+        self.start_detection_button.setEnabled(False)
 
     def _disable_detection(self):
         self._send_command('disable_detection')
@@ -4891,10 +4808,6 @@ class MainWindow(QMainWindow):
             or message.startswith(('Биті кадри', 'Сигнал відновлено'))
         ):
             self.status_chip.setText('RUNNING')
-        elif 'скасовано' in lowered:
-            self.status_chip.setText('CONNECTED')
-        elif 'навчання фону' in lowered:
-            self.status_chip.setText('CALIBRATING')
         else:
             self.status_chip.setText('CONNECTED')
 
@@ -5088,9 +5001,9 @@ class MainWindow(QMainWindow):
     def _apply_frame_info(self, info):
         self.live_status.setText(info['state'])
         if info['state'].startswith(STATE_WARMING_UP):
-            self.status_chip.setText('CALIBRATING')
-            self.start_detection_button.setText('Cancel calibration')
-            self.start_detection_button.setEnabled(True)
+            self.status_chip.setText('WARMING UP')
+            self.start_detection_button.setText('Warming up')
+            self.start_detection_button.setEnabled(False)
         elif info['state'] == STATE_DETECTING:
             self.status_chip.setText('DETECTING')
             self.start_detection_button.setText('Detection active')
@@ -5098,7 +5011,7 @@ class MainWindow(QMainWindow):
         elif self.worker_source_type in ('camera', 'rtsp'):
             self.status_chip.setText('LIVE')
             if self.start_detection_button.text() not in (
-                'Cancel calibration',
+                'Warming up',
                 'Detection active',
             ):
                 self.start_detection_button.setText('Enable detection')

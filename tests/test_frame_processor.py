@@ -10,63 +10,12 @@ import numpy as np
 from frame_processor import (
     DEFAULT_GSOC_SETTINGS,
     DEFAULT_MOG2_SETTINGS,
-    FrameProcessor,
     GSOCFrameProcessor,
     MOG2FrameProcessor,
 )
 
 
-def settings():
-    return {
-        'background_frames': 3,
-        'signal_frames': 2,
-        'artifact_sensitivity': 50,
-        'artifact_stable_frames': 3,
-        'threshold': 40,
-        'min_area_px': 10,
-        'background_adaptation': 100,
-    }
-
-
 class FrameProcessorTests(WatchdogTestCase):
-    def test_calibration_enables_detection_after_requested_frames(self):
-        processor = FrameProcessor(settings())
-        processor.start_calibration(2)
-        frame = np.full((48, 64, 3), 100, dtype=np.uint8)
-
-        first = processor.process_frame(frame)
-        second = processor.process_frame(frame)
-
-        self.assertTrue(first['calibrating'])
-        self.assertFalse(first['detection_enabled'])
-        self.assertFalse(second['calibrating'])
-        self.assertTrue(second['detection_enabled'])
-        self.assertEqual(second['frame'].shape, frame.shape)
-
-    def test_suspicious_frame_is_detected_but_not_adapted_into_background(self):
-        processor = FrameProcessor(settings())
-        background = np.full((48, 64), 100, dtype=np.uint8)
-        processor.set_background([background])
-
-        frame = np.zeros((48, 64, 3), dtype=np.uint8)
-        result = processor.process_frame(frame, use_artifact_filter=True)
-
-        self.assertTrue(result['artifact_suspicious'])
-        np.testing.assert_array_equal(processor.background, background)
-        self.assertEqual(result['frame'].shape, frame.shape)
-
-    def test_artifact_alert_waits_for_stable_frame_count(self):
-        processor = FrameProcessor(settings())
-
-        self.assertFalse(processor._update_alert_state(True, True))
-        self.assertFalse(processor._update_alert_state(True, True))
-        self.assertTrue(processor._update_alert_state(True, True))
-        self.assertFalse(processor._update_alert_state(True, True))
-
-        processor._update_alert_state(False, False)
-        self.assertFalse(processor.artifact_notification_pending)
-        self.assertEqual(processor.artifact_detection_frames, 0)
-
     def test_mog2_starts_immediately_and_uses_area_and_signal_thresholds(self):
         settings = dict(
             DEFAULT_MOG2_SETTINGS,
