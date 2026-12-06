@@ -53,7 +53,7 @@ from frame_processor import (
     SubsenseFrameProcessor,
 )
 from corruption import CorruptionFilter
-from params import PARAM_SPECS, migrate_min_area_settings
+from params import PARAM_SPECS, migrate_min_area_settings, migrate_morphology_settings
 from stabilizer import FrameStabilizer
 
 
@@ -441,14 +441,14 @@ def settings_from_args(args):
             overrides = json.load(stream)
         if not isinstance(overrides, dict):
             raise ValueError('settings file must contain a JSON object')
-        settings.update(migrate_min_area_settings(overrides))
+        settings.update(migrate_morphology_settings(migrate_min_area_settings(overrides)))
     command_line = {}
     for override in getattr(args, 'set', None) or []:
         if '=' not in override:
             raise ValueError('expected key=value, got {!r}'.format(override))
         key, value = override.split('=', 1)
         command_line[key.strip()] = _parse_override(value)
-    settings.update(migrate_min_area_settings(command_line))
+    settings.update(migrate_morphology_settings(migrate_min_area_settings(command_line)))
     return settings
 
 

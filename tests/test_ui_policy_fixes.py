@@ -15,8 +15,6 @@ ODD_OR_OFF_KEYS = (
     'preprocessing_blur_size',
     'morph_open_size',
     'morph_close_size',
-    'subsense_morph_open_size',
-    'subsense_morph_close_size',
 )
 
 
@@ -68,8 +66,6 @@ class OddKernelPolicyTests(WatchdogTestCase):
             ('morph_open_size', 30, 29),
             ('morph_close_size', 2, 3),
             ('morph_close_size', 50, 49),
-            ('subsense_morph_open_size', 8, 9),
-            ('subsense_morph_close_size', 50, 49),
         )
         for key, raw, expected in cases:
             with self.subTest(key=key, raw=raw):

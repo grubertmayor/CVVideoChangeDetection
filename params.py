@@ -744,6 +744,18 @@ _SPECS = (
         subsection='SuBSENSE', algorithm='subsense',
         apply_mode='restarts_model',
     ),
+    _spec(
+        'subsense_color_input', 'SuBSENSE: кольоровий вхід', 'bool', False, 0, 1, 1, '',
+        'Подає в SuBSENSE кольоровий кадр (BGR) замість сірого. Краще відокремлює об’єкти, '
+        'схожі на фон за яскравістю, але іншого кольору; модель працює повільніше. '
+        'Усі пресети й етапи оптимізації налаштовано на сірому вході. Типово вимкнено. '
+        'Зміна перезапускає модель (новий warm-up).',
+        'Увімкнено: кольоровий вхід, краще розрізнення за кольором, повільніше.',
+        'Вимкнено: сірий вхід, як під час налаштування пресетів, швидше.',
+        PIPELINE_ORDER[6], group='Advanced', impact='both', new=True,
+        subsection='SuBSENSE', algorithm='subsense',
+        apply_mode='restarts_model',
+    ),
     # 8. Морфологія
     _spec(
         'morph_open_size', 'Морфологія: відкриття', 'int', 5, 0, 30, 1, 'px',
@@ -764,24 +776,6 @@ _SPECS = (
         'Менше зберігає межі, 0 повністю вимикає закриття.',
         PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
         note=SUBSENSE_INTERNAL_FILTER_NOTE,
-    ),
-    _spec(
-        'subsense_morph_open_size', 'SuBSENSE: відкриття', 'int', 5, 0, 30, 1, 'px',
-        'Власне відкриття для маски SuBSENSE. Використовуються непарні значення '
-        '(1, 3, 5...); парні збільшуються на 1. 0 = вимкнено.',
-        'Більше пригнічує шум, але може втратити дрібні об’єкти.',
-        'Менше зберігає деталі, але збільшує шум.',
-        PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
-        subsection='SuBSENSE', algorithm='subsense', ui=False,
-    ),
-    _spec(
-        'subsense_morph_close_size', 'SuBSENSE: закриття', 'int', 0, 0, 50, 1, 'px',
-        'Власне закриття для маски SuBSENSE. Використовуються непарні значення '
-        '(1, 3, 5...); парні збільшуються на 1. 0 = вимкнено.',
-        'Більше зливає об’єкти, але закриває дірки.',
-        'Менше зберігає окремі об’єкти, але залишає дірки.',
-        PIPELINE_ORDER[7], group='Advanced', impact='accuracy', guessed=True,
-        subsection='SuBSENSE', algorithm='subsense', ui=False,
     ),
     # 9. Фільтри блобів
     _spec(
@@ -1333,8 +1327,6 @@ ODD_OR_OFF_KEYS = frozenset({
     'preprocessing_blur_size',
     'morph_open_size',
     'morph_close_size',
-    'subsense_morph_open_size',
-    'subsense_morph_close_size',
 })
 LEGACY_SUBSENSE_MORPH_KEYS = {
     'morph_open_size': 'subsense_morph_open_size',
@@ -1441,15 +1433,17 @@ def migrate_min_area_settings(settings, source_size=None, processing_max_dimensi
 
 
 def migrate_morphology_settings(settings):
-    """Copy legacy SuBSENSE-only kernel sizes into the shared keys.
+    """Map the old SuBSENSE-only kernel sizes onto the shared keys (P2.2).
 
-    Explicit shared values always win; legacy keys are retained so the saved
-    settings stay loadable.
+    A saved shared value wins: the SuBSENSE processor has always run with the
+    shared keys, so effective behaviour does not change. The old keys are
+    dropped from the result; callers that persist settings remove them once.
     """
     result = dict(settings)
     for key, legacy_key in LEGACY_SUBSENSE_MORPH_KEYS.items():
-        if result.get(key) is None and result.get(legacy_key) is not None:
-            result[key] = result[legacy_key]
+        legacy = result.pop(legacy_key, None)
+        if result.get(key) is None and legacy is not None:
+            result[key] = legacy
     return result
 
 

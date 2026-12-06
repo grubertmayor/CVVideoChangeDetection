@@ -481,6 +481,11 @@ class ParamUiTests(WatchdogTestCase):
         try:
             self.assertEqual(window.settings_values['morph_open_size'], 15)
             self.assertEqual(window.settings_values['morph_close_size'], 21)
+            # P2.2: converted once: the shared keys are stored, the SuBSENSE copies removed
+            self.assertEqual(int(store.value('morph_open_size')), 15)
+            self.assertEqual(int(store.value('morph_close_size')), 21)
+            self.assertFalse(store.contains('subsense_morph_open_size'))
+            self.assertFalse(store.contains('subsense_morph_close_size'))
         finally:
             window.close()
             for key in keys:

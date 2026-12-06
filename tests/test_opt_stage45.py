@@ -172,8 +172,9 @@ class OrchestratorPartsTests(WatchdogTestCase):
             r = self.runner(folder)
             config = {'name': 'c', 'member': 'search', 'params': {'morph_open_size': 3, 'morph_close_size': 9}}
             changed = r.set_axis(config, 'morph_open_size', 5)
-            self.assertEqual(changed['params']['subsense_morph_open_size'], 5)
-            self.assertEqual(changed['params']['subsense_morph_close_size'], 9)
+            self.assertEqual(changed['params']['morph_open_size'], 5)
+            self.assertEqual(changed['params']['morph_close_size'], 9)
+            self.assertNotIn('subsense_morph_open_size', changed['params'])
             window = r.set_axis(changed, 'tracker_stat_window', (4, 16))
             settings = run_stage45.settings_for('gsoc', window['params'])
             self.assertEqual((settings['tracker_stat_window_min'], settings['tracker_stat_window_max']), (4, 16))

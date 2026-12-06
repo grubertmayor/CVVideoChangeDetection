@@ -130,7 +130,8 @@ class FormRemovalTests(WatchdogTestCase):
         self.assertIn('Processing detail', selection_labels)
 
     def test_old_saved_keys_still_load_without_creating_controls(self):
-        saved_values = {key: 17 for key in REMOVED_KEYS}
+        # the SuBSENSE morphology copies are migrated into the shared keys: test_params covers them
+        saved_values = {key: 17 for key in REMOVED_KEYS if not key.startswith('subsense_morph_')}
         saved_values['processing_max_dimension'] = 640
         store = QSettings('CVVideoChangeDetection', 'Frameguard')
         for key, value in saved_values.items():

@@ -50,7 +50,6 @@ STAGE1 = Stage(
     disabled={
         'corruption_filter_enabled': False, 'exposure_guard_enabled': False, 'wind_stabilization': False,
         'morph_open_size': 0, 'morph_close_size': 0,
-        'subsense_morph_open_size': 0, 'subsense_morph_close_size': 0,
     },
     metric='mask', description='background model + blur, raw foreground mask',
 )
@@ -61,9 +60,8 @@ MORPH_CLOSE = (0, 3, 5, 7, 9, 11, 13)
 
 
 def morph_params(open_size, close_size):
-    """Shared morphology keys (read by every processor) and the legacy SuBSENSE copies."""
-    return {'morph_open_size': open_size, 'morph_close_size': close_size,
-            'subsense_morph_open_size': open_size, 'subsense_morph_close_size': close_size}
+    """The morphology keys (one set for every algorithm since P2.2)."""
+    return {'morph_open_size': open_size, 'morph_close_size': close_size}
 
 
 STAGE2 = Stage(

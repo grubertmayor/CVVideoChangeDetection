@@ -109,7 +109,7 @@ INNER_COMMON = {
     'alert_dedup_iou': _float(0.1, 0.6, 0.05),
 }
 INNER_MORPHOLOGY = {
-    'subsense': {'subsense_morph_open_size': _int(0, 7), 'subsense_morph_close_size': _int(0, 15)},
+    'subsense': {'morph_open_size': _int(0, 7), 'morph_close_size': _int(0, 15)},
     'gsoc': {'morph_open_size': _int(0, 7), 'morph_close_size': _int(0, 15)},
     'mog2': {'morph_open_size': _int(0, 7), 'morph_close_size': _int(0, 15)},
 }

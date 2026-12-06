@@ -83,6 +83,7 @@ from params import (
     SHOW_NEW_BADGE,
     default_settings,
     LEGACY_MIN_AREA_KEY,
+    LEGACY_SUBSENSE_MORPH_KEYS,
     migrate_min_area_settings,
     migrate_morphology_settings,
     migrate_algorithm,
@@ -225,7 +226,10 @@ def load_optimal_preset(name):
     data = json.loads((PRESETS_DIR / '{}.json'.format(name)).read_text(encoding='utf-8'))
     meta = data.pop('meta', {}) or {}
     data = migrate_min_area_settings(data) if 'min_area' in data and 'min_area_px' not in data else data
+    data = migrate_morphology_settings(data)
     values = {key: value for key, value in data.items() if key in PARAM_SPECS}
+    # every preset was tuned on gray SuBSENSE input (P2.2): applying one turns colour off
+    values.setdefault('subsense_color_input', False)
     algorithm = meta.get('algorithm')
     return (migrate_algorithm(algorithm)[0] if algorithm else None), values
 
@@ -1607,6 +1611,9 @@ class CaptureWorker(QThread):
                     use_artifact_filter=True,
                     frame_idx=frame_index,
                 )
+                model_notice = result.get('model_error')     # once per burst of model errors
+                if model_notice:
+                    self.statusChanged.emit(model_notice)
                 result['stabilization_shift'] = stabilization_shift
                 _t1 = time.perf_counter()
                 if frame_index % 5 == 0 and 'timings' in result:
@@ -1855,6 +1862,9 @@ class CaptureWorker(QThread):
 
             _t0 = time.perf_counter()
             result = processor.process_frame(stabilized_frame, frame_idx=frame_index)
+            model_notice = result.get('model_error')     # once per burst of model errors
+            if model_notice:
+                self.statusChanged.emit(model_notice)
             result['stabilization_shift'] = stabilization_shift
             _t1 = time.perf_counter()
             if frame_index % 5 == 0 and 'timings' in result:
@@ -2729,6 +2739,10 @@ class MainWindow(QMainWindow):
             )
         if self.settings_store.contains(LEGACY_MIN_AREA_KEY):
             stored[LEGACY_MIN_AREA_KEY] = self.settings_store.value(LEGACY_MIN_AREA_KEY)
+        old_morph_keys = [key for key in LEGACY_SUBSENSE_MORPH_KEYS.values()
+                          if self.settings_store.contains(key)]
+        for key in old_morph_keys:
+            stored[key] = self.settings_store.value(key)
         stored = migrate_warmup_settings(stored)
         stored = migrate_morphology_settings(stored)
         stored = migrate_min_area_settings(stored)
@@ -2740,6 +2754,12 @@ class MainWindow(QMainWindow):
         settings = dict(DEFAULT_SETTINGS)
         settings.update(stored)
         settings = self._sanitize_settings(settings)
+        if old_morph_keys:
+            # P2.2, converted once: the shared keys hold the values, the SuBSENSE copies go.
+            for key in LEGACY_SUBSENSE_MORPH_KEYS:
+                self.settings_store.setValue(key, settings[key])
+            for key in old_morph_keys:
+                self.settings_store.remove(key)
         if 'warmup_frames' in stored and any(
             key in stored for key in ('gsoc_warmup_frames', 'background_frames')
         ):
@@ -3899,14 +3919,6 @@ class MainWindow(QMainWindow):
                 'Affects how quickly the model adapts. '
                 'Applied when the SuBSENSE model is created or restarted.'
             ),
-            'subsense_morph_open_size': (
-                'Elliptical MORPH_OPEN kernel size for SuBSENSE. '
-                'Removes small noise. Set to 0 to disable.'
-            ),
-            'subsense_morph_close_size': (
-                'Elliptical MORPH_CLOSE kernel size for SuBSENSE. '
-                'Joins broken parts of objects. Set to 0 to disable.'
-            ),
             'ocsort_det_thresh': (
                 'Detection confidence threshold. Detections above this are used for '
                 'first-round association. We use fixed score 0.8 for all blobs.'
@@ -4355,6 +4367,9 @@ class MainWindow(QMainWindow):
                 algorithm_note = algorithm_note + ' ' + restart if algorithm_note else restart
         if LEGACY_MIN_AREA_KEY in loaded:
             stored[LEGACY_MIN_AREA_KEY] = loaded[LEGACY_MIN_AREA_KEY]
+        for key in LEGACY_SUBSENSE_MORPH_KEYS.values():
+            if key in loaded:
+                stored[key] = loaded[key]
         stored = migrate_warmup_settings(stored)
         stored = migrate_morphology_settings(stored)
         stored = migrate_min_area_settings(stored)

@@ -42,6 +42,22 @@ from exposure_guard import (
 from roi import RoiMaskCache, normalize_rects
 
 _LOGGER = logging.getLogger(__name__)
+_LOG_INTERVAL_S = 30.0
+_last_logged = {}
+_last_logged_lock = threading.Lock()
+
+
+def _log_rate_limited(key, message, *args):
+    now = time.monotonic()
+    with _last_logged_lock:
+        if now - _last_logged.get(key, -_LOG_INTERVAL_S) < _LOG_INTERVAL_S:
+            return
+        _last_logged[key] = now
+    _LOGGER.warning(message, *args)
+
+
+# SuBSENSE model errors closer together than this are one burst: one status message.
+MODEL_ERROR_BURST_S = 5.0
 
 DEFAULT_WARMUP_FRAMES = 30
 
@@ -2090,6 +2106,7 @@ class SubsenseFrameProcessor(BaseProcessor):
         super().__init__(settings)
         self.settings = {}
         self._model = None
+        self._last_model_error = None          # monotonic time of the last apply error
         self.update_settings(settings)
         self._reset_model()
 
@@ -2146,27 +2163,30 @@ class SubsenseFrameProcessor(BaseProcessor):
             timer = StageTimer()
             timer.lap('apply_prep')
             try:
-                # No blur for SuBSENSE as requested
-                gray_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
-                foreground = self._model.apply(gray_frame)
-            except Exception:
+                # No blur for SuBSENSE. Gray by default: presets and optimisation were tuned on it.
+                if self.settings.get('subsense_color_input', False):
+                    model_input = bgr_frame
+                else:
+                    model_input = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+                foreground = self._model.apply(model_input)
+            except (RuntimeError, cv2.error) as error:
+                # pybgs reports C++ (OpenCV) failures as RuntimeError, cv2 as cv2.error, e.g.
+                # a frame size or channel change; anything else is a bug and propagates.
+                _log_rate_limited('subsense-apply', 'SuBSENSE failed on a %s frame, model reset: %s',
+                                  'x'.join(str(v) for v in bgr_frame.shape), error)
+                now = time.monotonic()
+                new_burst = (self._last_model_error is None
+                             or now - self._last_model_error > MODEL_ERROR_BURST_S)
+                self._last_model_error = now
                 self._reset_model()
-                return {
-                    'frame': output,
-                    'detection_enabled': self.detection_enabled,
-                    'calibrating': False,
-                    'calibration_count': 0,
-                    'calibration_target': 0,
-                    'nblobs': 0,
-                    'alert_confirmed': False,
-                    'new_alert': False,
-                    'confirmed_boxes': [],
-                    'new_tracks': [],
-                    'active_ids': [],
-                    'artifact_suspicious': True,
-                    'detected': False,
-                    'timings': {},
-                }
+                # a complete result of the reset state (warm-up restarted, ids restart with a
+                # new alert generation), not a 'sudden frame' notice
+                result = self._build_result(output, False, False, False, False, 0, 0, timings={})
+                result['model_error'] = (
+                    'SuBSENSE: помилка моделі, модель перезапущено ({})'.format(
+                        str(error).strip().splitlines()[-1][:120] if str(error).strip() else type(error).__name__)
+                    if new_burst else None)
+                return result
             timer.lap('apply')
             if self._consume_warmup_frame():
                 return self._build_result(

@@ -101,7 +101,7 @@ class SubsenseMorphologyTests(WatchdogTestCase):
         )
         self.assertEqual(migrated['morph_open_size'], 15)
         self.assertEqual(migrated['morph_close_size'], 21)
-        self.assertEqual(migrated['subsense_morph_open_size'], 15)
+        self.assertNotIn('subsense_morph_open_size', migrated)            # P2.2: one set of keys
 
     def test_generic_specs_allow_zero_and_document_odd_even_policy(self):
         for key in ('morph_open_size', 'morph_close_size'):

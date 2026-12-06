@@ -597,7 +597,7 @@ class Runner:
         rest = [p for p in config['name'].split('|')[1:] if not p.startswith(axis + '=')]
         name = '|'.join([config['name'].split('|')[0]] + rest + ['{}={}'.format(axis, value)])
         change = {axis: value}
-        if axis in ('morph_open_size', 'morph_close_size'):      # the shared keys and the SuBSENSE copies move together
+        if axis in ('morph_open_size', 'morph_close_size'):      # open and close travel as one pair
             open_size = value if axis == 'morph_open_size' else config['params'].get('morph_open_size', 0)
             close_size = value if axis == 'morph_close_size' else config['params'].get('morph_close_size', 0)
             change = morph_params(open_size, close_size)
