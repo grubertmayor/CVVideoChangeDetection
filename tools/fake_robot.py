@@ -1,0 +1,595 @@
+"""Reference robot for the MAVLink teleoperation client (Generic profile, docs/robot_contract.md).
+
+A standalone 4-wheel skid-steer rover simulated at 50 Hz that implements the minimal robot
+contract, so the client can be tested without SITL:
+
+    python -m tools.fake_robot                         # UDP server on 0.0.0.0:14560
+    python -m tools.fake_robot --listen tcp:5770       # TCP server, one client at a time
+    python -m tools.fake_robot --push udp:127.0.0.1:14550
+    python -m tools.fake_robot --delay-ms 150 --jitter-ms 50 --loss 0.02
+
+Transports (one, chosen by argument): `--listen udp:[HOST:]PORT` replies to the address the last
+GCS packet came from; `--listen tcp:[HOST:]PORT` serves one client; `--push udp:HOST:PORT` sends
+to a fixed GCS and accepts its replies. The impairment options apply to both directions, per
+MAVLink message (over TCP a "lost" message is one the robot did not send or did not handle).
+
+Axis convention (Generic): MANUAL_CONTROL x = throttle (-1000 reverse .. +1000 forward),
+y = steering (-1000 left .. +1000 right); z, r and buttons are ignored.
+Modes (HEARTBEAT custom_mode): 0 = MANUAL, 1 = HOLD.
+"""
+import argparse
+import math
+import random
+import select
+import socket
+import sys
+import threading
+import time
+
+from tools.link_impairment import add_impairment_arguments, impairment_pair
+from tools.mavlink_v2 import disable_udp_connreset, mavlink
+
+MODE_MANUAL = 0
+MODE_HOLD = 1
+MODE_NAMES = {MODE_MANUAL: 'MANUAL', MODE_HOLD: 'HOLD'}
+
+TICK_HZ = 50
+GCS_LOST_S = 3.0
+ARM_THROTTLE_LIMIT = 50          # |x| above this (of 1000) denies ARM
+BATTERY_FULL_V = 12.6            # 3S
+BATTERY_EMPTY_V = 10.5
+
+# telemetry messages and their default rates, Hz
+DEFAULT_RATES = {
+    'HEARTBEAT': 1.0,
+    'SYS_STATUS': 1.0,
+    'ATTITUDE': 10.0,
+    'SCALED_IMU': 5.0,
+    'LOCAL_POSITION_NED': 5.0,
+}
+MSG_IDS = {
+    'HEARTBEAT': mavlink.MAVLINK_MSG_ID_HEARTBEAT,
+    'SYS_STATUS': mavlink.MAVLINK_MSG_ID_SYS_STATUS,
+    'ATTITUDE': mavlink.MAVLINK_MSG_ID_ATTITUDE,
+    'SCALED_IMU': mavlink.MAVLINK_MSG_ID_SCALED_IMU,
+    'LOCAL_POSITION_NED': mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED,
+}
+MSG_NAMES = {v: k for k, v in MSG_IDS.items()}
+# REQUEST_DATA_STREAM stream id -> messages it controls
+DATA_STREAMS = {
+    mavlink.MAV_DATA_STREAM_RAW_SENSORS: ('SCALED_IMU',),
+    mavlink.MAV_DATA_STREAM_EXTENDED_STATUS: ('SYS_STATUS',),
+    mavlink.MAV_DATA_STREAM_POSITION: ('LOCAL_POSITION_NED',),
+    mavlink.MAV_DATA_STREAM_EXTRA1: ('ATTITUDE',),
+}
+DATA_STREAMS[mavlink.MAV_DATA_STREAM_ALL] = tuple(n for names in DATA_STREAMS.values() for n in names)
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def approach(value, target, max_step):
+    return value + clamp(target - value, -max_step, max_step)
+
+
+def _host_port(spec, default_host):
+    parts = spec.split(':')
+    if len(parts) == 1:
+        return default_host, int(parts[0])
+    if len(parts) == 2:
+        return parts[0] or default_host, int(parts[1])
+    raise ValueError('expected [HOST:]PORT, got {!r}'.format(spec))
+
+
+# --- transports ------------------------------------------------------------------------------
+class UdpListen:
+    name = 'udp-listen'
+
+    def __init__(self, host, port):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((host, port))
+        self.sock.setblocking(False)
+        disable_udp_connreset(self.sock)
+        self.port = self.sock.getsockname()[1]
+        self.peer = None
+
+    def fileno_list(self):
+        return [self.sock]
+
+    def receive(self, ready):
+        chunks = []
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                return chunks
+            except ConnectionResetError:
+                # Windows reports an ICMP port-unreachable of an earlier send here; harmless
+                continue
+            self.peer = addr
+            chunks.append(data)
+
+    def send(self, data):
+        if self.peer is None:
+            return False
+        try:
+            self.sock.sendto(data, self.peer)
+            return True
+        except OSError:
+            return False
+
+    @property
+    def connected(self):
+        return self.peer is not None
+
+    def new_connection(self):
+        return False
+
+    def close(self):
+        self.sock.close()
+
+
+class UdpPush(UdpListen):
+    name = 'udp-push'
+
+    def __init__(self, host, port):
+        super().__init__('0.0.0.0' if host not in ('127.0.0.1', 'localhost') else '127.0.0.1', 0)
+        self.peer = (host, port)
+
+    def receive(self, ready):
+        chunks = []
+        while True:
+            try:
+                data, _addr = self.sock.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                return chunks
+            except ConnectionResetError:
+                continue
+            chunks.append(data)
+
+
+class TcpListen:
+    name = 'tcp-listen'
+
+    def __init__(self, host, port):
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind((host, port))
+        self.server.listen(1)
+        self.server.setblocking(False)
+        self.port = self.server.getsockname()[1]
+        self.client = None
+        self._new = False
+
+    def fileno_list(self):
+        return [self.server] + ([self.client] if self.client else [])
+
+    def receive(self, ready):
+        if self.server in ready:
+            try:
+                conn, _addr = self.server.accept()
+            except (BlockingIOError, InterruptedError):
+                conn = None
+            if conn is not None:
+                if self.client is not None:        # one client: the newest wins
+                    self.client.close()
+                conn.setblocking(False)
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.client = conn
+                self._new = True
+        if self.client is None:
+            return []
+        chunks = []
+        while True:
+            try:
+                data = self.client.recv(65535)
+            except (BlockingIOError, InterruptedError):
+                return chunks
+            except OSError:
+                data = b''
+            if not data:
+                self.client.close()
+                self.client = None
+                return chunks
+            chunks.append(data)
+
+    def send(self, data):
+        if self.client is None:
+            return False
+        try:
+            self.client.sendall(data)
+            return True
+        except OSError:
+            self.client.close()
+            self.client = None
+            return False
+
+    @property
+    def connected(self):
+        return self.client is not None
+
+    def new_connection(self):
+        new, self._new = self._new, False
+        return new
+
+    def close(self):
+        if self.client is not None:
+            self.client.close()
+        self.server.close()
+
+
+def open_transport(args):
+    if args.push:
+        proto, _, rest = args.push.partition(':')
+        if proto != 'udp':
+            raise ValueError('--push supports udp:HOST:PORT only')
+        host, port = _host_port(rest, None)
+        if host is None:
+            raise ValueError('--push needs udp:HOST:PORT')
+        return UdpPush(host, port)
+    proto, _, rest = args.listen.partition(':')
+    host, port = _host_port(rest, '0.0.0.0')
+    if proto == 'udp':
+        return UdpListen(host, port)
+    if proto == 'tcp':
+        return TcpListen(host, port)
+    raise ValueError('--listen supports udp:[HOST:]PORT or tcp:[HOST:]PORT, got {!r}'.format(args.listen))
+
+
+# --- the robot -------------------------------------------------------------------------------
+class FakeRobot:
+    def __init__(self, args):
+        self.args = args
+        self.transport = open_transport(args)
+        self.port = self.transport.port
+        self._mav = mavlink.MAVLink(None, srcSystem=1, srcComponent=1)
+        self._parser = mavlink.MAVLink(None)
+        self._parser.robust_parsing = True
+        self.uplink, self.downlink = impairment_pair(args)
+        self._rng = random.Random(args.seed)
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+
+        now = time.perf_counter()
+        self.t_boot = now
+        self.armed = False
+        self.mode = MODE_MANUAL
+        self.failsafe = None                      # None or the reason text
+        self.manual_x = 0
+        self.manual_y = 0
+        self.last_manual = None                   # monotonic time of the last MANUAL_CONTROL
+        self.last_gcs_heartbeat = None
+        self.control_ref = now                    # start of the control-timeout window
+        self.throttle_out = 0.0
+        self.steer_out = 0.0
+        # model state (NED, m, rad)
+        self.north = 0.0
+        self.east = 0.0
+        self.yaw = 0.0
+        self.speed = 0.0
+        self.yaw_rate = 0.0
+        self.accel_fwd = 0.0
+        # telemetry schedule
+        self.intervals = {name: 1.0 / hz for name, hz in DEFAULT_RATES.items()}
+        self.next_send = {name: now for name in self.intervals}
+        # statistics
+        self.rx_counts = {}
+        self.tx_counts = {}
+        self._rx_window = 0
+        self._tx_window = 0
+        self.rx_rate = 0.0
+        self.tx_rate = 0.0
+
+    # -- lifecycle ----------------------------------------------------------------------------
+    def start(self):
+        self._thread = threading.Thread(target=self.run, name='fake_robot', daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(3)
+        self.transport.close()
+
+    def run(self):
+        tick = 1.0 / TICK_HZ
+        next_tick = time.perf_counter()
+        next_status = next_tick + 1.0
+        while not self._stop.is_set():
+            now = time.perf_counter()
+            wake = min(next_tick, next_status)
+            for q in (self.uplink, self.downlink):
+                due = q.next_due()
+                if due is not None:
+                    wake = min(wake, due)
+            timeout = max(0.0, min(wake - now, tick))
+            try:
+                ready, _w, _x = select.select(self.transport.fileno_list(), [], [], timeout)
+            except (OSError, ValueError):
+                if self._stop.is_set():
+                    return
+                raise
+            self._receive(ready)
+            now = time.perf_counter()
+            for msg in self.uplink.pop_due(now):
+                self._handle(msg, now)
+            if now >= next_tick:
+                self._step(tick, now)
+                self._send_telemetry(now)
+                next_tick += tick
+                if next_tick < now - 0.5:            # far behind (debugger, suspend): resync
+                    next_tick = now + tick
+            for data in self.downlink.pop_due(now):
+                self.transport.send(data)
+            if now >= next_status:
+                self._status(now)
+                next_status += 1.0
+
+    # -- receive ------------------------------------------------------------------------------
+    def _receive(self, ready):
+        chunks = self.transport.receive(ready)
+        if self.transport.new_connection():
+            self._parser = mavlink.MAVLink(None)
+            self._parser.robust_parsing = True
+        now = time.perf_counter()
+        for data in chunks:
+            try:
+                msgs = self._parser.parse_buffer(data) or []
+            except mavlink.MAVError as exc:
+                print('fake_robot: bad MAVLink data: {}'.format(exc), file=sys.stderr)
+                continue
+            for msg in msgs:
+                if msg.get_type() != 'BAD_DATA':
+                    self.uplink.submit(msg, now)
+
+    def _handle(self, msg, now):
+        mtype = msg.get_type()
+        with self._lock:
+            self.rx_counts[mtype] = self.rx_counts.get(mtype, 0) + 1
+            self._rx_window += 1
+        if mtype == 'HEARTBEAT':
+            if msg.get_srcSystem() != 1:
+                self.last_gcs_heartbeat = now
+            return
+        target = getattr(msg, 'target_system', None)
+        if target not in (None, 0, 1):
+            return
+        if mtype == 'MANUAL_CONTROL':
+            self.manual_x = clamp(msg.x, -1000, 1000)
+            self.manual_y = clamp(msg.y, -1000, 1000)
+            self.last_manual = now
+            if self.mode == MODE_MANUAL and not self.failsafe:
+                self.control_ref = now
+        elif mtype == 'COMMAND_LONG':
+            self._command(msg, now)
+        elif mtype == 'SET_MODE':
+            self._set_mode(msg.custom_mode, now)
+        elif mtype == 'REQUEST_DATA_STREAM':
+            hz = msg.req_message_rate if msg.start_stop else 0
+            for name in DATA_STREAMS.get(msg.req_stream_id, ()):
+                self._set_rate(name, hz, now)
+
+    def _command(self, msg, now):
+        cmd = msg.command
+        result = mavlink.MAV_RESULT_UNSUPPORTED
+        if cmd == mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+            result = self._arm(msg.param1 >= 0.5, now)
+        elif cmd == mavlink.MAV_CMD_DO_SET_MODE:
+            result = self._set_mode(int(msg.param2), now)
+        elif cmd == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL:
+            name = MSG_NAMES.get(int(msg.param1))
+            if name is not None:
+                interval_us = msg.param2
+                if interval_us == 0:
+                    hz = DEFAULT_RATES[name]
+                elif interval_us < 0:
+                    hz = 0
+                else:
+                    hz = 1e6 / interval_us
+                self._set_rate(name, hz, now)
+                result = mavlink.MAV_RESULT_ACCEPTED
+        elif cmd == mavlink.MAV_CMD_REQUEST_MESSAGE:
+            name = MSG_NAMES.get(int(msg.param1))
+            if name is not None:
+                self._send(self._telemetry(name, now))
+                result = mavlink.MAV_RESULT_ACCEPTED
+        self._send(mavlink.MAVLink_command_ack_message(
+            cmd, result, 0, 0, msg.get_srcSystem(), msg.get_srcComponent()))
+
+    def _fresh_throttle(self, now):
+        fresh = self.last_manual is not None and now - self.last_manual <= self.args.control_timeout
+        return self.manual_x if fresh else 0
+
+    def _arm(self, arm, now):
+        if not arm:
+            if self.armed:
+                self.armed = False
+                self._statustext('Disarmed', mavlink.MAV_SEVERITY_INFO)
+            return mavlink.MAV_RESULT_ACCEPTED
+        if self.armed:
+            return mavlink.MAV_RESULT_ACCEPTED
+        if abs(self._fresh_throttle(now)) > ARM_THROTTLE_LIMIT:
+            self._statustext('Arm denied: throttle not neutral', mavlink.MAV_SEVERITY_CRITICAL)
+            return mavlink.MAV_RESULT_DENIED
+        self.armed = True
+        self.control_ref = now
+        self.last_gcs_heartbeat = self.last_gcs_heartbeat or now
+        self._statustext('Armed', mavlink.MAV_SEVERITY_INFO)
+        return mavlink.MAV_RESULT_ACCEPTED
+
+    def _set_mode(self, mode, now):
+        if mode not in MODE_NAMES:
+            return mavlink.MAV_RESULT_DENIED
+        self.mode = mode
+        if mode == MODE_MANUAL:
+            self.failsafe = None
+            self.control_ref = now
+        return mavlink.MAV_RESULT_ACCEPTED
+
+    def _set_rate(self, name, hz, now):
+        self.intervals[name] = 1.0 / hz if hz > 0 else None
+        self.next_send[name] = now
+
+    # -- model --------------------------------------------------------------------------------
+    def _check_failsafe(self, now):
+        if not self.armed or self.mode != MODE_MANUAL or self.failsafe:
+            return
+        reason = None
+        if now - self.control_ref > self.args.control_timeout:
+            reason = 'Failsafe: control timeout'
+        elif self.last_gcs_heartbeat is None or now - self.last_gcs_heartbeat > GCS_LOST_S:
+            reason = 'Failsafe: GCS lost'
+        if reason:
+            self.failsafe = reason
+            self.mode = MODE_HOLD
+            self._statustext(reason, mavlink.MAV_SEVERITY_CRITICAL)
+
+    def _step(self, dt, now):
+        self._check_failsafe(now)
+        driving = self.armed and self.mode == MODE_MANUAL and not self.failsafe
+        if driving:
+            self.throttle_out = self.manual_x / 1000.0
+            self.steer_out = self.manual_y / 1000.0
+        else:
+            self.throttle_out = self.steer_out = 0.0
+        # skid steer: left/right sides, steering +right speeds up the left side
+        left = clamp(self.throttle_out + self.steer_out, -1.0, 1.0)
+        right = clamp(self.throttle_out - self.steer_out, -1.0, 1.0)
+        target_speed = (left + right) / 2.0 * self.args.max_speed
+        target_rate = (left - right) / 2.0 * math.radians(self.args.max_turn_rate)
+        old_speed = self.speed
+        self.speed = approach(self.speed, target_speed, self.args.max_accel * dt)
+        self.yaw_rate = approach(self.yaw_rate, target_rate, math.radians(self.args.max_turn_accel) * dt)
+        self.accel_fwd = (self.speed - old_speed) / dt if dt > 0 else 0.0
+        self.yaw = math.remainder(self.yaw + self.yaw_rate * dt, 2 * math.pi)
+        self.north += self.speed * math.cos(self.yaw) * dt
+        self.east += self.speed * math.sin(self.yaw) * dt
+
+    def battery_voltage(self, now):
+        rest = max(BATTERY_EMPTY_V, BATTERY_FULL_V - self.args.battery_drain * (now - self.t_boot))
+        sag = 0.8 * max(abs(self.throttle_out), abs(self.steer_out))
+        return rest - sag + self._rng.gauss(0, 0.005)
+
+    # -- send ---------------------------------------------------------------------------------
+    def _send(self, msg):
+        data = msg.pack(self._mav)                  # the sequence number is assigned here
+        self._mav.seq = (self._mav.seq + 1) % 256
+        mtype = msg.get_type()
+        with self._lock:
+            self.tx_counts[mtype] = self.tx_counts.get(mtype, 0) + 1
+            self._tx_window += 1
+        self.downlink.submit(data)
+
+    def _statustext(self, text, severity):
+        self._send(mavlink.MAVLink_statustext_message(severity, text.encode('ascii')[:50]))
+
+    def _send_telemetry(self, now):
+        if not self.transport.connected:
+            return
+        for name, interval in self.intervals.items():
+            if interval is None or now < self.next_send[name]:
+                continue
+            self._send(self._telemetry(name, now))
+            self.next_send[name] += interval
+            if self.next_send[name] < now:
+                self.next_send[name] = now + interval
+
+    def _telemetry(self, name, now):
+        t_ms = int((now - self.t_boot) * 1000) & 0xFFFFFFFF
+        noise = self._rng.gauss
+        if name == 'HEARTBEAT':
+            base = mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | mavlink.MAV_MODE_FLAG_MANUAL_INPUT_ENABLED
+            if self.armed:
+                base |= mavlink.MAV_MODE_FLAG_SAFETY_ARMED
+            state = mavlink.MAV_STATE_ACTIVE if self.armed else mavlink.MAV_STATE_STANDBY
+            if self.failsafe:
+                state = mavlink.MAV_STATE_CRITICAL
+            return mavlink.MAVLink_heartbeat_message(
+                mavlink.MAV_TYPE_GROUND_ROVER, mavlink.MAV_AUTOPILOT_GENERIC, base, self.mode, state, 3)
+        if name == 'SYS_STATUS':
+            sensors = (mavlink.MAV_SYS_STATUS_SENSOR_3D_GYRO | mavlink.MAV_SYS_STATUS_SENSOR_3D_ACCEL
+                       | mavlink.MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS | mavlink.MAV_SYS_STATUS_SENSOR_BATTERY)
+            volts = self.battery_voltage(now)
+            remaining = int(clamp((volts - BATTERY_EMPTY_V) / (BATTERY_FULL_V - BATTERY_EMPTY_V) * 100, 0, 100))
+            current_ca = int((0.3 + 8.0 * max(abs(self.throttle_out), abs(self.steer_out))) * 100)
+            return mavlink.MAVLink_sys_status_message(
+                sensors, sensors, sensors, 100, int(volts * 1000), current_ca, remaining, 0, 0, 0, 0, 0, 0)
+        if name == 'ATTITUDE':
+            return mavlink.MAVLink_attitude_message(
+                t_ms, noise(0, 0.005), noise(0, 0.005), self.yaw, noise(0, 0.002), noise(0, 0.002), self.yaw_rate)
+        if name == 'SCALED_IMU':
+            g = 9.80665
+            ax = self.accel_fwd / g * 1000 + noise(0, 5)
+            ay = self.speed * self.yaw_rate / g * 1000 + noise(0, 5)
+            az = -1000 + noise(0, 5)
+            return mavlink.MAVLink_scaled_imu_message(
+                t_ms, int(ax), int(ay), int(az), int(noise(0, 2)), int(noise(0, 2)), int(self.yaw_rate * 1000),
+                int(200 * math.cos(self.yaw)), int(-200 * math.sin(self.yaw)), -400)
+        if name == 'LOCAL_POSITION_NED':
+            return mavlink.MAVLink_local_position_ned_message(
+                t_ms, self.north, self.east, 0.0,
+                self.speed * math.cos(self.yaw), self.speed * math.sin(self.yaw), 0.0)
+        raise KeyError(name)
+
+    # -- console ------------------------------------------------------------------------------
+    def status_line(self):
+        return ('armed={} mode={:<6} thr={:+.2f} steer={:+.2f} speed={:+.2f}m/s V={:.2f} '
+                'rx={:.0f}/s tx={:.0f}/s failsafe={}'.format(
+                    int(self.armed), MODE_NAMES[self.mode], self.throttle_out, self.steer_out, self.speed,
+                    self.battery_voltage(time.perf_counter()), self.rx_rate, self.tx_rate,
+                    self.failsafe or 'none'))
+
+    def _status(self, now):
+        with self._lock:
+            self.rx_rate, self._rx_window = float(self._rx_window), 0
+            self.tx_rate, self._tx_window = float(self._tx_window), 0
+        if not self.args.quiet:
+            print(self.status_line(), flush=True)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(prog='python -m tools.fake_robot', description=__doc__.split('\n\n')[0])
+    link = parser.add_mutually_exclusive_group()
+    link.add_argument('--listen', default=None,
+                      help='udp:[HOST:]PORT or tcp:[HOST:]PORT, server (default udp:14560, host 0.0.0.0)')
+    link.add_argument('--push', default=None, help='udp:HOST:PORT, send to a fixed GCS')
+    parser.add_argument('--max-speed', type=float, default=1.0, help='m/s at full throttle (default 1.0)')
+    parser.add_argument('--max-turn-rate', type=float, default=90.0,
+                        help='deg/s at full steering, turning in place (default 90)')
+    parser.add_argument('--max-accel', type=float, default=8.0, help='m/s^2 (default 8)')
+    parser.add_argument('--max-turn-accel', type=float, default=720.0, help='deg/s^2 (default 720)')
+    parser.add_argument('--control-timeout', type=float, default=0.7,
+                        help='s without MANUAL_CONTROL before the failsafe stops the robot (default 0.7)')
+    parser.add_argument('--battery-drain', type=float, default=0.0005,
+                        help='resting battery voltage drop, V/s (default 0.0005)')
+    parser.add_argument('--quiet', action='store_true', help='no status line')
+    add_impairment_arguments(parser)
+    args = parser.parse_args(argv)
+    if args.listen is None and args.push is None:
+        args.listen = 'udp:14560'
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        robot = FakeRobot(args)
+    except (OSError, ValueError) as exc:
+        print('fake_robot: {}'.format(exc), file=sys.stderr)
+        return 2
+    where = args.push or args.listen
+    print('fake_robot: {} {} (port {}), delay {} ms, jitter {} ms, loss {}'.format(
+        robot.transport.name, where, robot.port, args.delay_ms, args.jitter_ms, args.loss), flush=True)
+    try:
+        robot.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        robot.transport.close()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

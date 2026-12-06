@@ -1,0 +1,241 @@
+"""S0.2: tools/fake_robot.py implements the minimal robot contract (docs/robot_contract.md)."""
+import math
+import socket
+import time
+import unittest
+
+from tests import WatchdogTestCase
+from tests.robot_helpers import Gcs, speed_of, start_robot
+from tools.mavlink_v2 import mavlink
+
+MANUAL, HOLD = 0, 1
+
+
+class FakeRobotCase(WatchdogTestCase):
+    robot_args = ()
+
+    def setUp(self):
+        super().setUp()
+        self.robot = start_robot(*self.robot_args)
+        self.addCleanup(self.robot.stop)
+        self.gcs = Gcs('udpout:127.0.0.1:{}'.format(self.robot.port))
+        self.addCleanup(self.gcs.close)
+        self.hb = self.gcs.wait('HEARTBEAT', timeout=3)
+
+    def armed(self):
+        hb = self.gcs.latest('HEARTBEAT')
+        return bool(hb.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+
+    def wait_mode(self, mode, timeout=2.5):
+        t0 = time.perf_counter()
+        return self.gcs.wait('HEARTBEAT', lambda m: m.custom_mode == mode, timeout=timeout, since=t0)
+
+
+class ContractTest(FakeRobotCase):
+    def test_heartbeat_identity_and_rate(self):
+        self.assertEqual(self.hb.type, mavlink.MAV_TYPE_GROUND_ROVER)
+        self.assertEqual(self.hb.autopilot, mavlink.MAV_AUTOPILOT_GENERIC)
+        self.assertEqual((self.hb.get_srcSystem(), self.hb.get_srcComponent()), (1, 1))
+        self.assertEqual(self.hb.custom_mode, MANUAL)
+        self.assertFalse(self.armed())
+        t0 = time.perf_counter()
+        time.sleep(4.2)
+        times = [t for t, _m in self.gcs.since(t0, 'HEARTBEAT')]
+        self.assertIn(len(times), (4, 5))
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        self.assertAlmostEqual(sum(gaps) / len(gaps), 1.0, delta=0.1)
+
+    def test_contract_telemetry(self):
+        sys_status = self.gcs.wait('SYS_STATUS', timeout=2.5)
+        self.assertGreater(sys_status.voltage_battery, 11000)   # 3S, mV
+        self.assertLessEqual(sys_status.voltage_battery, 12700)
+        att = self.gcs.wait('ATTITUDE')
+        self.assertLess(abs(att.roll), 0.05)
+        imu = self.gcs.wait('SCALED_IMU')
+        self.assertAlmostEqual(imu.zacc, -1000, delta=60)          # gravity, mG
+        self.gcs.wait('LOCAL_POSITION_NED')
+
+    def test_arm_accepted_at_zero_throttle_denied_otherwise(self):
+        self.gcs.manual(x=600)
+        t0 = time.perf_counter()
+        ack = self.gcs.arm()
+        self.assertEqual(ack.result, mavlink.MAV_RESULT_DENIED)
+        text = self.gcs.wait('STATUSTEXT', since=t0)
+        self.assertIn('throttle', text.text.lower())
+        self.gcs.manual(x=0)
+        ack = self.gcs.arm()
+        self.assertEqual(ack.result, mavlink.MAV_RESULT_ACCEPTED)
+        self.gcs.wait('HEARTBEAT', lambda m: m.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED, timeout=2.5)
+        self.assertEqual(self.gcs.arm(False).result, mavlink.MAV_RESULT_ACCEPTED)
+        self.gcs.wait('HEARTBEAT', lambda m: not m.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED, timeout=2.5)
+
+    def test_unknown_command_is_unsupported(self):
+        ack = self.gcs.command(mavlink.MAV_CMD_NAV_TAKEOFF)
+        self.assertEqual(ack.result, mavlink.MAV_RESULT_UNSUPPORTED)
+
+    def test_forward_moves_north_and_right_steering_turns_clockwise(self):
+        self.gcs.manual()
+        self.assertEqual(self.gcs.arm().result, mavlink.MAV_RESULT_ACCEPTED)
+        start = self.gcs.wait('LOCAL_POSITION_NED', since=time.perf_counter())
+        self.gcs.drive(1.0, x=800)
+        moved = self.gcs.wait('LOCAL_POSITION_NED', since=time.perf_counter())
+        self.assertGreater(moved.x - start.x, 0.3)       # heading 0 = north = +x
+        self.assertLess(abs(moved.y - start.y), 0.05)
+        yaw0 = self.gcs.wait('ATTITUDE', since=time.perf_counter()).yaw
+        self.gcs.drive(1.0, y=800)                         # +y = right
+        yaw1 = self.gcs.wait('ATTITUDE', since=time.perf_counter()).yaw
+        turned = math.remainder(yaw1 - yaw0, 2 * math.pi)
+        self.assertGreater(turned, 0.3)                    # NED yaw grows clockwise
+        self.gcs.drive(1.0, x=-800)
+        back = self.gcs.wait('LOCAL_POSITION_NED', since=time.perf_counter())
+        self.assertLess(back.vx * math.cos(yaw1) + back.vy * math.sin(yaw1), -0.2)   # reverse
+
+    def test_set_message_interval_changes_rate(self):
+        ack = self.gcs.set_interval(mavlink.MAVLINK_MSG_ID_ATTITUDE, 25)
+        self.assertEqual(ack.result, mavlink.MAV_RESULT_ACCEPTED)
+        time.sleep(0.3)
+        self.assertAlmostEqual(self.gcs.rate('ATTITUDE', 2.0), 25, delta=5)
+        self.gcs.command(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, mavlink.MAVLINK_MSG_ID_SYS_STATUS, -1)
+        time.sleep(1.2)
+        self.assertEqual(self.gcs.rate('SYS_STATUS', 2.0), 0)
+
+    def test_request_data_stream_changes_rate(self):
+        self.gcs.send(mavlink.MAVLink_request_data_stream_message(
+            1, 1, mavlink.MAV_DATA_STREAM_RAW_SENSORS, 20, 1))
+        time.sleep(0.3)
+        self.assertAlmostEqual(self.gcs.rate('SCALED_IMU', 2.0), 20, delta=4)
+
+    def test_status_line(self):
+        line = self.robot.status_line()
+        for field in ('armed', 'mode', 'thr', 'steer', 'speed', 'V=', 'rx', 'tx', 'failsafe'):
+            self.assertIn(field, line)
+
+
+class FailsafeTest(FakeRobotCase):
+    def drive_armed(self):
+        self.gcs.manual()
+        self.assertEqual(self.gcs.arm().result, mavlink.MAV_RESULT_ACCEPTED)
+        self.gcs.set_interval(mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED, 50)
+        self.gcs.drive(0.8, x=1000)
+        self.assertGreater(speed_of(self.gcs.latest('LOCAL_POSITION_NED')), 0.5)
+
+    def test_control_timeout_stops_and_holds(self):
+        self.drive_armed()
+        last_sent = time.perf_counter()
+        stopped = self.gcs.wait('LOCAL_POSITION_NED', lambda m: speed_of(m) < 0.02, timeout=3, since=last_sent)
+        stop_time = [t for t, m in self.gcs.since(last_sent, 'LOCAL_POSITION_NED') if m is stopped][0]
+        self.assertLessEqual(stop_time - last_sent, 0.7 + 0.2)
+        self.assertGreater(stop_time - last_sent, 0.5)    # it is the timeout, not something earlier
+        text = self.gcs.wait('STATUSTEXT', since=last_sent)
+        self.assertEqual(text.text, 'Failsafe: control timeout')
+        self.wait_mode(HOLD)
+        self.assertTrue(self.armed())
+        # control again: stays in HOLD until an explicit mode change
+        t0 = time.perf_counter()
+        self.gcs.drive(0.6, x=1000)
+        self.assertLess(max(speed_of(m) for _t, m in self.gcs.since(t0, 'LOCAL_POSITION_NED')), 0.02)
+        self.assertEqual(self.gcs.set_mode(MANUAL).result, mavlink.MAV_RESULT_ACCEPTED)
+        self.gcs.drive(0.6, x=1000)
+        self.assertGreater(speed_of(self.gcs.latest('LOCAL_POSITION_NED')), 0.3)
+
+    def test_gcs_lost(self):
+        self.drive_armed()
+        self.gcs.heartbeat_enabled = False
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < 4.5:
+            self.gcs.manual(x=1000)
+            time.sleep(0.04)
+            if self.gcs.since(t0, 'STATUSTEXT'):
+                break
+        text = self.gcs.wait('STATUSTEXT', since=t0, timeout=0.1)
+        self.assertEqual(text.text, 'Failsafe: GCS lost')
+        self.wait_mode(HOLD)
+        self.gcs.drive(0.3, x=1000)
+        self.assertLess(speed_of(self.gcs.latest('LOCAL_POSITION_NED')), 0.02)
+
+
+class TransportTest(WatchdogTestCase):
+    def check_link(self, gcs):
+        self.addCleanup(gcs.close)
+        hb = gcs.wait('HEARTBEAT', timeout=3)
+        self.assertEqual(hb.type, mavlink.MAV_TYPE_GROUND_ROVER)
+        gcs.manual()
+        self.assertEqual(gcs.arm().result, mavlink.MAV_RESULT_ACCEPTED)
+
+    def test_tcp_listen(self):
+        robot = start_robot(listen='tcp:127.0.0.1:0')
+        self.addCleanup(robot.stop)
+        self.check_link(Gcs('tcp:127.0.0.1:{}'.format(robot.port)))
+
+    def test_udp_listen(self):
+        robot = start_robot()
+        self.addCleanup(robot.stop)
+        self.check_link(Gcs('udpout:127.0.0.1:{}'.format(robot.port)))
+
+    def test_udp_push(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        gcs = Gcs('udpin:127.0.0.1:{}'.format(port))
+        robot = start_robot('--push', 'udp:127.0.0.1:{}'.format(port), listen=None)
+        self.addCleanup(robot.stop)
+        self.check_link(gcs)
+
+    def test_udpout_does_not_bind_the_destination_port(self):
+        # pymavlink binds udpout to 0.0.0.0:<destination port> on Windows; the robot on that
+        # port then receives its own replies (see tools.mavlink_v2.mavlink_connection)
+        from tools.mavlink_v2 import mavlink_connection
+        conn = mavlink_connection('udpout:127.0.0.1:14599')
+        self.addCleanup(conn.close)
+        self.assertNotEqual(conn.port.getsockname()[1], 14599)
+
+    def test_listen_and_push_are_exclusive(self):
+        from tools import fake_robot
+        with self.assertRaises(SystemExit):
+            fake_robot.parse_args(['--listen', 'udp:1', '--push', 'udp:127.0.0.1:2'])
+
+
+class ImpairedLinkTest(FakeRobotCase):
+    robot_args = ('--loss', '0.2', '--seed', '7')
+
+    def retry(self, call, attempts=6):
+        """A lost command or ACK is sent again, as a GCS would."""
+        for _attempt in range(attempts):
+            try:
+                return call(timeout=0.5)
+            except AssertionError:
+                continue
+        self.fail('no COMMAND_ACK after {} attempts'.format(attempts))
+
+    def test_commands_get_through_and_loss_is_measured(self):
+        # enough downlink messages for the loss estimate: ~120 msg/s
+        for msg_id in (mavlink.MAVLINK_MSG_ID_ATTITUDE, mavlink.MAVLINK_MSG_ID_SCALED_IMU):
+            self.retry(lambda timeout: self.gcs.set_interval(msg_id, 50, timeout=timeout))
+        self.gcs.manual_stream = (0, 0)       # neutral control at 25 Hz while ARM is retried
+        self.assertEqual(self.retry(self.gcs.arm).result, mavlink.MAV_RESULT_ACCEPTED)
+        self.gcs.manual_stream = None
+        time.sleep(0.1)
+        before = self.robot.rx_counts.get('MANUAL_CONTROL', 0)
+        sent = 600
+        for _i in range(sent):
+            self.gcs.manual(x=600)
+            time.sleep(0.004)
+        time.sleep(0.2)
+        received = self.robot.rx_counts.get('MANUAL_CONTROL', 0) - before
+        self.assertAlmostEqual(1 - received / sent, 0.2, delta=0.05)
+        self.assertGreater(speed_of(self.gcs.latest('LOCAL_POSITION_NED')), 0.2)
+        down = self.gcs.seq_lost / (self.gcs.seq_lost + self.gcs.seq_received)
+        self.assertAlmostEqual(down, 0.2, delta=0.05)
+
+
+class DelayedLinkTest(FakeRobotCase):
+    robot_args = ('--delay-ms', '150')
+
+    def test_round_trip_is_twice_the_delay(self):
+        t0 = time.perf_counter()
+        self.gcs.command(mavlink.MAV_CMD_REQUEST_MESSAGE, mavlink.MAVLINK_MSG_ID_SYS_STATUS)
+        self.assertAlmostEqual(time.perf_counter() - t0, 0.3, delta=0.08)
+
+
+if __name__ == '__main__':
+    unittest.main()

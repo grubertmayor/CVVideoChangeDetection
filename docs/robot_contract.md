@@ -1,0 +1,44 @@
+# Minimal robot contract (MAVLink)
+
+The Frameguard teleoperation client supports any robot that meets this contract: ArduPilot Rover,
+PX4 rover, or custom firmware. `tools/fake_robot.py` is the reference implementation (Generic
+profile); `tools/sim_smoke.py` checks a real robot or simulator against it.
+
+A robot that the client must support:
+
+1. Sends `HEARTBEAT` at 1 Hz.
+2. Accepts `MANUAL_CONTROL` and turns it into throttle and steering.
+3. Accepts `COMMAND_LONG` `MAV_CMD_COMPONENT_ARM_DISARM` and answers `COMMAND_ACK`.
+4. Sends `SYS_STATUS` (battery voltage) and at least one of `ATTITUDE` / `SCALED_IMU` / `RAW_IMU` /
+   `HIGHRES_IMU`.
+5. Stops by itself when `MANUAL_CONTROL` has not arrived for longer than its timeout (0.5–1 s).
+
+MAVLink 2 framing. The client is system 255, component 190 (`MAV_COMP_ID_MISSIONPLANNER`):
+ArduPilot accepts manual control only from `SYSID_MYGCS` (default 255).
+
+## Generic axis convention (custom firmware only)
+
+| MANUAL_CONTROL field | meaning  | range                                   |
+|----------------------|----------|-----------------------------------------|
+| `x`                  | throttle | -1000 full reverse … 0 stop … +1000 full forward |
+| `y`                  | steering | -1000 full left … 0 straight … +1000 full right  |
+| `z`, `r`             | unused   | send 0                                  |
+| `buttons`            | unused   | send 0                                  |
+
+Steering +1000 at zero throttle turns the robot in place to the right (clockwise seen from above;
+NED yaw grows). ArduPilot and PX4 use their own conventions: see `docs/robot_sim.md`.
+
+## What fake_robot adds (reference behaviour, not required of other robots)
+
+| Item | fake_robot |
+|------|-----------|
+| Identity | sysid 1, compid 1, `MAV_TYPE_GROUND_ROVER`, `MAV_AUTOPILOT_GENERIC` |
+| Modes (`HEARTBEAT.custom_mode`) | 0 = MANUAL, 1 = HOLD; `MAV_CMD_DO_SET_MODE` (param2) or `SET_MODE` switches |
+| Armed flag | `MAV_MODE_FLAG_SAFETY_ARMED` in `base_mode` |
+| ARM prerequisite | last `MANUAL_CONTROL.x` within the control timeout is in -50..50; else `MAV_RESULT_DENIED` and `STATUSTEXT` "Arm denied: throttle not neutral" |
+| Unknown command | `MAV_RESULT_UNSUPPORTED` |
+| Telemetry, default rates | `HEARTBEAT` 1 Hz, `SYS_STATUS` 1 Hz (3S battery), `ATTITUDE` 10 Hz, `SCALED_IMU` 5 Hz, `LOCAL_POSITION_NED` 5 Hz |
+| Rate control | `MAV_CMD_SET_MESSAGE_INTERVAL` (param2 µs, 0 = default, -1 = off), `REQUEST_DATA_STREAM` (RAW_SENSORS → SCALED_IMU, EXTENDED_STATUS → SYS_STATUS, POSITION → LOCAL_POSITION_NED, EXTRA1 → ATTITUDE, ALL), `MAV_CMD_REQUEST_MESSAGE` |
+| Control failsafe | armed in MANUAL and no `MANUAL_CONTROL` for `--control-timeout` (0.7 s) → outputs 0, mode HOLD, `STATUSTEXT` "Failsafe: control timeout" |
+| GCS failsafe | armed in MANUAL and no GCS `HEARTBEAT` for 3 s → same, "Failsafe: GCS lost" |
+| Leaving HOLD | only by an explicit mode change to MANUAL; the robot stays armed |
