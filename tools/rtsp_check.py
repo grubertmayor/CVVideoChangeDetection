@@ -9,7 +9,9 @@ options or GStreamer pipeline, same timeouts, same single retry, transport stric
 frames go through the app's corrupted-frame filter, and a failed open prints the app's own
 hint (401 / 461 / firewall ...). Credentials and tokens are masked in all output.
 
-Exit codes: 0 frames received, 1 opened but no frame, 2 open failed, 3 bad arguments.
+Settings (timeouts, GStreamer latency/decoder, processing size, corrupted-frame filter) are
+the app's saved ones, read-only. Exit codes: 0 frames received, 1 opened but no frame,
+2 open failed, 3 bad arguments, 4 the stream failed while reading.
 """
 
 import argparse
@@ -31,11 +33,29 @@ def build_parser():
                         help='RTSP transport, used strictly (no fallback); default tcp')
     parser.add_argument('--backend', choices=('ffmpeg', 'gstreamer'), default='ffmpeg',
                         help='capture backend, as in the app; default ffmpeg')
-    parser.add_argument('--seconds', type=float, default=10.0, help='how long to read frames (default 10)')
-    parser.add_argument('--open-timeout', type=float, default=None,
-                        help='open timeout in s (default: the app setting rtsp_open_timeout_s)')
+    parser.add_argument('--seconds', type=_positive, default=10.0, help='how long to read frames (default 10)')
+    parser.add_argument('--open-timeout', type=_positive, default=None,
+                        help='open timeout in s (default: the saved app setting rtsp_open_timeout_s)')
     parser.add_argument('--show', action='store_true', help='show the frames in a window (Esc stops)')
     return parser
+
+
+def _positive(text):
+    value = float(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError('must be greater than zero')
+    return value
+
+
+def saved_settings():
+    """The app's saved settings (read-only: nothing is written), migrated and sanitized."""
+    import app
+    from PySide6.QtCore import QSettings
+    from params import migrate_min_area_settings, migrate_morphology_settings, migrate_warmup_settings
+    store = QSettings('CVVideoChangeDetection', 'Frameguard')
+    stored = {key: store.value(key) for key in app.DEFAULT_SETTINGS if store.contains(key)}
+    stored = migrate_min_area_settings(migrate_morphology_settings(migrate_warmup_settings(stored)))
+    return app.sanitize_settings(dict(app.DEFAULT_SETTINGS, **stored))
 
 
 def _percentile(values, q):
@@ -43,7 +63,7 @@ def _percentile(values, q):
 
 
 def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=None, show=False,
-          out=print, worker_factory=None, clock=time.perf_counter):
+          out=print, worker_factory=None, clock=time.perf_counter, settings=None):
     """Run the check; returns (exit code, report dict). ``out`` gets masked lines only."""
     import app
     from rtsp_secrets import mask_rtsp_text, mask_rtsp_url
@@ -51,7 +71,7 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
     def say(text):
         out(mask_rtsp_text(str(text)))
 
-    settings = dict(app.DEFAULT_SETTINGS, capture_backend=backend)
+    settings = dict(settings if settings is not None else app.DEFAULT_SETTINGS, capture_backend=backend)
     if open_timeout is not None:
         settings['rtsp_open_timeout_s'] = float(open_timeout)
     factory = worker_factory or app.CaptureWorker
@@ -76,7 +96,14 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
     try:
         while clock() < deadline:
             before = clock()
-            ok, frame = capture.read()
+            # grab + retrieve like the app's reader (the GStreamer capture has no read())
+            try:
+                ok = capture.grab()
+                frame = capture.retrieve()[1] if ok else None
+            except (cv2.error, OSError, RuntimeError) as error:
+                say('STREAM ERROR after {} frames: {}'.format(report['frames'], error))
+                report['error'] = str(error)
+                return 4, report
             now = clock()
             if not ok or frame is None:
                 say('read failed after {} frames'.format(report['frames']))
@@ -138,7 +165,8 @@ def main(argv=None):
         return 3
     from PySide6.QtCore import QCoreApplication
     _qt = QCoreApplication.instance() or QCoreApplication([])   # noqa: F841  (the worker is a QObject)
-    code, _report = check(url, args.transport, args.backend, args.seconds, args.open_timeout, args.show)
+    code, _report = check(url, args.transport, args.backend, args.seconds, args.open_timeout, args.show,
+                          settings=saved_settings())
     return code
 
 

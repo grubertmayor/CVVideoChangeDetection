@@ -20,16 +20,21 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class FakeCapture:
-    def __init__(self, count=6, shape=(72, 96, 3)):
-        self.count, self.shape, self.n = count, shape, 0
+    def __init__(self, count=6, shape=(72, 96, 3), error=None):
+        self.count, self.shape, self.n, self.error = count, shape, 0, error
         self.released = False
 
-    def read(self):
+    # grab/retrieve only, like GstRtspCapture (it has no read())
+    def grab(self):
+        if self.error is not None and self.n == 2:
+            raise self.error
         if self.n >= self.count:
-            return False, None
+            return False
         self.n += 1
-        frame = np.random.default_rng(self.n).integers(0, 256, self.shape, dtype=np.uint8)
-        return True, frame
+        return True
+
+    def retrieve(self):
+        return True, np.random.default_rng(self.n).integers(0, 256, self.shape, dtype=np.uint8)
 
     def get(self, prop):
         if prop == cv2.CAP_PROP_POS_MSEC:
@@ -86,6 +91,21 @@ class RtspCheckTests(WatchdogTestCase):
         self.assertIn('401', joined)
         self.assertNotIn('secretpass', joined)
         self.assertNotIn('ABCDEF0123456789SECRET', joined)
+
+    def test_a_read_error_is_reported_masked_with_its_own_exit_code(self):
+        capture = FakeCapture(error=cv2.error('decoder broke on ' + URL))
+        code, report, lines, _seen = self.run_check(lambda worker: capture, seconds=5)
+        self.assertEqual(code, 4)
+        self.assertEqual(report['frames'], 2)
+        self.assertTrue(capture.released)
+        joined = ' | '.join(lines)
+        self.assertIn('STREAM ERROR', joined)
+        self.assertNotIn('secretpass', joined)
+
+    def test_non_positive_seconds_are_rejected(self):
+        from tools import rtsp_check
+        with self.assertRaises(SystemExit):
+            rtsp_check.build_parser().parse_args([URL, '--seconds', '0'])
 
     def test_the_url_comes_from_the_argument_or_the_environment(self):
         from tools import rtsp_check
