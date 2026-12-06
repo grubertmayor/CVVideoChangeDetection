@@ -1,19 +1,8 @@
-import cv2
+"""Kept for old habits: runs tools/rtsp_check.py (URL from the argument or FRAMEGUARD_RTSP_URL)."""
 
-url = "rtsp://rtsp.rtsplink.com/live/test?token=89038d5044f3d1b4c4414cea90bbe9213cc34393db472db3b03eb67826766325"
+import sys
 
-cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+from tools.rtsp_check import main
 
-while True:
-    ret, frame = cap.read()
-
-    if not ret:
-        break
-
-    cv2.imshow("IP Camera", frame)
-
-    if cv2.waitKey(1) == 27:
-        break
-
-cap.release()
-cv2.destroyAllWindows()
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))
