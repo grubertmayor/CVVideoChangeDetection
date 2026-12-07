@@ -46,9 +46,20 @@ class StatustextTest(JournalCase):
         for severity in range(8):
             link.feed(statustext('text {}'.format(severity), severity))
         levels = [e.level for e in journal.entries()]
-        self.assertEqual(levels, ['АВАРІЯ', 'АВАРІЯ', 'АВАРІЯ', 'ПОМИЛКА', 'ПОПЕРЕДЖЕННЯ', 'ІНФО', 'ІНФО',
+        self.assertEqual(levels, ['АВАРІЯ', 'АВАРІЯ', 'КРИТИЧНО', 'ПОМИЛКА', 'ПОПЕРЕДЖЕННЯ', 'ІНФО', 'ІНФО',
                                   'НАЛАГОДЖЕННЯ'])
+        self.assertEqual([e.severity for e in journal.entries()], list(range(8)))
+        self.assertEqual(json.loads(journal.entries()[2].to_json())['severity'], 2)
         self.assertEqual(journal.entries()[4].source, 'autopilot')
+
+    def test_arming_refusals_are_errors_with_their_severity_kept(self):
+        link, journal = self.journal()
+        link.feed(statustext('PreArm: Need Position Estimate', 2))       # ArduPilot: CRITICAL
+        link.feed(statustext('Arm: Gyros inconsistent', 6))
+        link.feed(statustext('Arming motors', 6))                         # not a refusal
+        link.feed(statustext('Throttle armed', 2))
+        self.assertEqual([(e.level, e.severity) for e in journal.entries()],
+                         [('ПОМИЛКА', 2), ('ПОМИЛКА', 6), ('ІНФО', 6), ('КРИТИЧНО', 2)])
 
     def test_chunked_statustext_is_reassembled(self):
         link, journal = self.journal()
@@ -59,7 +70,7 @@ class StatustextTest(JournalCase):
         for seq in reversed(range(len(chunks))):                            # out of order
             link.feed(statustext(chunks[seq], 4, text_id=7, seq=seq))
         self.assertEqual(self.texts(journal), [text])
-        self.assertEqual(journal.entries()[0].level, 'ПОПЕРЕДЖЕННЯ')
+        self.assertEqual((journal.entries()[0].level, journal.entries()[0].severity), ('ПОМИЛКА', 4))  # arming refusal
 
     def test_chunk_lost_is_flushed_with_a_mark(self):
         link, journal = self.journal()
@@ -88,8 +99,8 @@ class VehicleTest(JournalCase):
         link.feed(heartbeat(True, 4))
         link.feed(heartbeat(False, 4))
         self.assertEqual(self.texts(journal, 'vehicle'), [
-            'Стан: не озброєно, режим MANUAL', 'Озброєно', 'Режим MANUAL → HOLD (змінено автопілотом)',
-            'Роззброєно'])
+            'Стан: не озброєно, режим MANUAL', 'Озброєно (змінено не нами)', 'Режим MANUAL → HOLD (змінено не нами)',
+            'Роззброєно (змінено не нами)'])
 
     def test_expected_mode_change_is_not_external(self):
         link, journal = self.journal()
@@ -98,7 +109,16 @@ class VehicleTest(JournalCase):
         link.feed(heartbeat(False, 15))
         link.feed(heartbeat(False, 4))
         self.assertEqual(self.texts(journal, 'vehicle')[1:], [
-            'Режим MANUAL → GUIDED', 'Режим GUIDED → HOLD (змінено автопілотом)'])
+            'Режим MANUAL → GUIDED (нашою командою)', 'Режим GUIDED → HOLD (змінено не нами)'])
+
+    def test_expected_arming_is_ours(self):
+        link, journal = self.journal()
+        link.feed(heartbeat(False, 0))
+        journal.expect_armed(True)
+        link.feed(heartbeat(True, 0))
+        link.feed(heartbeat(False, 0))
+        self.assertEqual(self.texts(journal, 'vehicle')[1:], ['Озброєно (нашою командою)',
+                                                              'Роззброєно (змінено не нами)'])
 
 
 class CommandTest(JournalCase):
@@ -153,6 +173,93 @@ class LinkEventsTest(JournalCase):
         self.assertIn('REQUEST_DATA_STREAM', texts[0])
         self.assertIn('UNSUPPORTED', texts[0])
         self.assertIn('BATTERY_STATUS', texts[1])
+
+
+class FlapTest(JournalCase):
+    """CONNECTED <-> DEGRADED flaps: a state is journaled once it lasted 1 s; short flaps are collapsed
+    into one entry per 10 s window. LOST and recovery from LOST at once."""
+    def setUp(self):
+        super().setUp()
+        from robot.journal import Journal
+        self.now = [0.0]
+        self.link = FakeLink('ArduPilot')
+        self.journal_ = Journal(self.link, monotonic=lambda: self.now[0])
+        self.addCleanup(self.journal_.close)
+
+    def state(self, t, old, new, hb_max=1.0):
+        import dataclasses
+        from robot.link import LinkState
+        self.now[0] = t
+        status = dataclasses.replace(self.link.status(), hb_interval_max_window_s=hb_max)
+        self.emit(self.link, 'state', LinkState[old], LinkState[new], status)
+
+    def tick(self, t):
+        self.now[0] = t
+        self.link.feed(statustext('tick', 7))
+
+    def links(self):
+        return [(round(e.t, 2), e.text) for e in self.journal_.entries() if e.source == 'link']
+
+    def test_short_flaps_are_one_entry_per_10_s(self):
+        self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
+        for t, hb in ((1.0, 1.6), (3.0, 2.0), (5.0, 1.7)):
+            self.state(t, 'CONNECTED', 'DEGRADED')
+            self.state(t + 0.4, 'DEGRADED', 'CONNECTED', hb_max=hb)
+        self.tick(9.0)
+        self.assertEqual(self.links(), [(0.0, "Зв'язок: WAITING_HEARTBEAT → CONNECTED")])
+        self.tick(11.5)
+        self.assertEqual(self.links()[1:], [(1.0, "Зв'язок нестабільний: 6 перемикань за 10 с, макс. вік HB 2.0 с")])
+        self.assertEqual(self.journal_.entries()[-2].level, 'ПОПЕРЕДЖЕННЯ')
+
+    def test_a_state_that_lasted_1_s_is_journaled(self):
+        self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
+        self.state(1.0, 'CONNECTED', 'DEGRADED')
+        self.tick(1.9)
+        self.assertEqual(len(self.links()), 1)
+        self.tick(2.1)
+        self.state(4.0, 'DEGRADED', 'CONNECTED')
+        self.tick(4.9)
+        self.assertEqual(self.links()[1:], [(1.0, "Зв'язок: CONNECTED → DEGRADED")])
+        self.tick(5.0)
+        self.assertEqual(self.links()[2:], [(4.0, "Зв'язок: DEGRADED → CONNECTED")])
+        self.assertEqual(self.journal_.entries()[-1].text, 'tick')            # in time order of journaling
+
+    def test_lost_and_its_recovery_at_once(self):
+        self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
+        self.state(1.0, 'CONNECTED', 'DEGRADED')
+        self.state(1.3, 'DEGRADED', 'CONNECTED', hb_max=1.6)               # a flap, then a real outage
+        self.state(5.0, 'CONNECTED', 'DEGRADED')
+        self.state(6.5, 'DEGRADED', 'LOST')
+        self.state(9.0, 'LOST', 'CONNECTED')
+        self.assertEqual(self.links()[1:], [
+            (1.0, "Зв'язок нестабільний: 2 перемикання за 10 с, макс. вік HB 1.6 с"),
+            (5.0, "Зв'язок: CONNECTED → DEGRADED"), (6.5, "Зв'язок: DEGRADED → LOST"),
+            (9.0, "Зв'язок: LOST → CONNECTED")])
+
+    def test_pending_flaps_are_written_on_close(self):
+        self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
+        self.state(1.0, 'CONNECTED', 'DEGRADED')
+        self.state(1.2, 'DEGRADED', 'CONNECTED')
+        self.journal_.close()
+        self.assertEqual(self.links()[1:], [(1.0, "Зв'язок нестабільний: 2 перемикання за 10 с, макс. вік HB 1.0 с")])
+
+
+class LossyRobotFlapTest(LinkCase):
+    def test_lossy_link_journals_far_fewer_entries_than_state_changes(self):
+        from robot.journal import Journal
+        robot = self.robot('--loss', '0.35', '--seed', '3')
+        link, _rec = self.open_link('udp_client', '127.0.0.1', robot.port, degraded_after_s=1.2)
+        changes = []
+        link.subscribe('state', lambda old, new, status: changes.append(new.value))
+        journal = Journal(link)
+        time.sleep(14.0)
+        journal.close()
+        texts = [e.text for e in journal.entries() if e.source == 'link' and ('DEGRADED' in e.text or
+                                                                             'нестабільний' in e.text)]
+        flaps = sum(1 for a, b in zip(changes, changes[1:]) if {a, b} == {'CONNECTED', 'DEGRADED'})
+        self.assertGreaterEqual(flaps, 4, changes)
+        self.assertLess(len(texts), flaps, (changes, texts))
+        self.assertTrue(any(t.startswith("Зв'язок нестабільний") for t in texts), texts)
 
 
 class StorageTest(JournalCase):

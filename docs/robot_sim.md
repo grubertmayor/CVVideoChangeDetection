@@ -86,7 +86,7 @@ ArduPilot Rover SITL 4.7.3, our link on 5762 (measured 2026-12-07): every SET_ME
 the IMU message is HIGHRES_IMU; measured SYS_STATUS 1.00, BATTERY_STATUS 1.00, ATTITUDE 9.96, VFR_HUD
 1.99, HIGHRES_IMU 4.96 Hz.
 
-`trim_streams` (default off) also sends SET_MESSAGE_INTERVAL −1 for every other periodic message the
+`trim_streams` (default on since S3.0; it was off in S2) also sends SET_MESSAGE_INTERVAL −1 for every other periodic message the
 vehicle sends us (with REQUEST_DATA_STREAM: stops RAW_CONTROLLER, RC_CHANNELS, POSITION, EXTRA3), 1.5 s
 and again 3 s after the requests. ArduPilot applies it per channel: a second client on 5763 that
 requested its own streams (like Mission Planner) kept them.
@@ -96,18 +96,23 @@ requested its own streams (like Mission Planner) kept them.
 | trim off | 1616 B/s, 31 message types | 2912 B/s, 27 types (ATTITUDE 9.9, VFR_HUD 9.9, AHRS2 9.9, SIMSTATE 9.9, others 2–3 Hz) |
 | trim on | 1030 B/s (−36 %), 18 types turned off (AHRS, AHRS2, EKF_STATUS_REPORT, GLOBAL_POSITION_INT, GPS_RAW_INT, LOCAL_POSITION_NED, MEMINFO, MISSION_CURRENT, POWER_STATUS, RAW_IMU, RC_CHANNELS, SCALED_IMU2/3, SCALED_PRESSURE/2, SERVO_OUTPUT_RAW, SIMSTATE, VIBRATION), the requested ones at their rates | 3019 B/s, 26 types, the same rates |
 
-### Event journal: `robot/journal.py` (S2.4)
+### Event journal: `robot/journal.py` (S2.4, levels / marks / debounce S3.0)
 
-One list the operator reads later ("why did it not arm?"): time, level (АВАРІЯ / ПОМИЛКА /
-ПОПЕРЕДЖЕННЯ / ІНФО / НАЛАГОДЖЕННЯ), source, text.
+One list the operator reads later ("why did it not arm?"): time, level (АВАРІЯ / КРИТИЧНО / ПОМИЛКА /
+ПОПЕРЕДЖЕННЯ / ІНФО / НАЛАГОДЖЕННЯ), source, text; a STATUSTEXT entry keeps its MAV_SEVERITY.
 
-- STATUSTEXT of the target system: MAV_SEVERITY 0–2 АВАРІЯ, 3 ПОМИЛКА, 4 ПОПЕРЕДЖЕННЯ, 5–6 ІНФО,
-  7 НАЛАГОДЖЕННЯ; MAVLink 2 chunks (`id`, `chunk_seq`) joined in order once the NUL-terminated last one
+- STATUSTEXT of the target system: EMERGENCY / ALERT АВАРІЯ, CRITICAL КРИТИЧНО, ERROR ПОМИЛКА, WARNING
+  ПОПЕРЕДЖЕННЯ, NOTICE / INFO ІНФО, DEBUG НАЛАГОДЖЕННЯ; an arming refusal (`PreArm:` / `Arm:`, any
+  severity; ArduPilot sends them CRITICAL) is ПОМИЛКА. MAVLink 2 chunks (`id`, `chunk_seq`) joined in order once the NUL-terminated last one
   and all before it are in (else flushed after 2 s marked "[…частину втрачено]"); the text is decoded from
   the raw bytes (pymavlink's `text` replaces every non-ASCII byte), UTF-8 with bad bytes replaced.
-- Link: state changes, hints, TCP reconnect attempts (the first 3, then one per 30 s).
-- Vehicle: armed / disarmed, mode changes; a change not announced with `expect_mode()` (stage 4) is
-  "змінено автопілотом".
+- Link: state changes, hints, TCP reconnect attempts (the first 3, then one per 30 s). CONNECTED ↔
+  DEGRADED is debounced in the journal only (the link state is unchanged): a DEGRADED or a recovery is
+  journaled once it lasted 1 s (with the time it started); shorter flaps become one entry per 10 s window,
+  "Зв'язок нестабільний: N перемикань за 10 с, макс. вік HB X с". LOST and leaving LOST at once.
+- Vehicle: armed / disarmed, mode changes; one announced with `expect_mode()` / `expect_armed()` (stage 4)
+  is "нашою командою", any other "змінено не нами" (the autopilot, e.g. a failsafe, or another GCS such as
+  Mission Planner "Fly To Here").
 - Stream request results and missing messages.
 - `command(name, result, text)` (stage 4): DENIED / FAILED pairs with the target's STATUSTEXT from 1 s
   before to 1 s after it (fake_robot and ArduPilot send "PreArm: …" just before the COMMAND_ACK).
@@ -141,8 +146,15 @@ One list the operator reads later ("why did it not arm?"): time, level (АВАР
 | `lossy_relay --profile bad`, 90 s | no field stale (0 of 88 s); measured 0.7–0.87 × requested; journal 29 entries, 26 of them link (12 CONNECTED ↔ DEGRADED flaps) |
 | `trim_streams` off/on (S2.3) | our rx 1616 → 1030 B/s; the 5763 client 2912 → 3019 B/s, same message rates |
 
-ArduPilot sends arming refusals as MAV_SEVERITY_CRITICAL, so they read АВАРІЯ in the journal. A mode change by
-another GCS is marked "змінено автопілотом" (the journal cannot tell the two apart).
+In S2 ArduPilot's arming refusals (MAV_SEVERITY_CRITICAL) read АВАРІЯ and a mode change by another GCS
+"змінено автопілотом"; since S3.0 they are ПОМИЛКА and "змінено не нами", and the 12 bad-link flaps are
+collapsed (see the journal section).
+
+S3.0 re-check with `trim_streams` on by default (Rover 4.7.3, 10 s each): our rx 1605 B/s (trim off) →
+1068 B/s (default, 18 types off); the 5763 client 2901 → 2994 B/s, 25 → 27 types (LOCAL_POSITION_NED and
+one more appeared there once the EKF had GPS), same rates for the common types. LOCAL_POSITION_NED also
+started on our channel after the trim pass (1.1 Hz): a stream that begins later than 3 s after the
+request is not trimmed.
 
 ### mav_probe results, measured 2026-12-07
 

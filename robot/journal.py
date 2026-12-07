@@ -7,13 +7,17 @@
     journal.expect_mode(custom_mode)            # stage 4: the next change to it is ours, not external
     journal.close()
 
-Entries: time, level (АВАРІЯ / ПОМИЛКА / ПОПЕРЕДЖЕННЯ / ІНФО / НАЛАГОДЖЕННЯ), source (autopilot, link,
-vehicle, streams, command), text.
-- STATUSTEXT of the target system, severity mapped to the levels; MAVLink 2 chunks (id, chunk_seq)
-  reassembled; the text decoded from the raw bytes (UTF-8, bad bytes replaced, control chars dropped).
+Entries: time, level (АВАРІЯ / КРИТИЧНО / ПОМИЛКА / ПОПЕРЕДЖЕННЯ / ІНФО / НАЛАГОДЖЕННЯ), source (autopilot,
+link, vehicle, streams, command), text; STATUSTEXT entries keep their MAV_SEVERITY.
+- STATUSTEXT of the target system: EMERGENCY / ALERT АВАРІЯ, CRITICAL КРИТИЧНО, ERROR ПОМИЛКА, WARNING
+  ПОПЕРЕДЖЕННЯ, NOTICE / INFO ІНФО, DEBUG НАЛАГОДЖЕННЯ; an arming refusal ("PreArm:" / "Arm:", any
+  severity; ArduPilot sends them CRITICAL) is ПОМИЛКА. MAVLink 2 chunks (id, chunk_seq) reassembled; the
+  text decoded from the raw bytes (UTF-8, bad bytes replaced, control chars dropped).
 - Link: state changes, hints, reconnect attempts (the first REPEAT_FIRST, then one per REPEAT_EVERY_S).
-- Vehicle: armed / disarmed, mode changes; a change nobody announced with expect_mode() is marked
-  "змінено автопілотом" (every change, until stage 4 sends commands).
+  CONNECTED <-> DEGRADED is debounced (the link state itself is not): a state is journaled once it lasted
+  STABLE_S, shorter flaps are collapsed into one entry per FLAP_WINDOW_S. LOST and leaving LOST at once.
+- Vehicle: armed / disarmed, mode changes; one announced with expect_mode() / expect_armed() (stage 4) is
+  "нашою командою", any other "змінено не нами" (the autopilot, e.g. a failsafe, or another GCS).
 - Stream request results and missing messages (robot/streams.py).
 - command(name, result, text): a DENIED / FAILED result is paired with the target's STATUSTEXT from
   PAIR_BEFORE_S before to PAIR_AFTER_S after it (ArduPilot sends "PreArm: ..." just before its
@@ -35,15 +39,21 @@ from robot.settings import JournalSettings
 
 log = logging.getLogger(__name__)
 
-EMERGENCY, ERROR, WARNING, INFO, DEBUG = 'АВАРІЯ', 'ПОМИЛКА', 'ПОПЕРЕДЖЕННЯ', 'ІНФО', 'НАЛАГОДЖЕННЯ'
+EMERGENCY, CRITICAL, ERROR, WARNING, INFO, DEBUG = (
+    'АВАРІЯ', 'КРИТИЧНО', 'ПОМИЛКА', 'ПОПЕРЕДЖЕННЯ', 'ІНФО', 'НАЛАГОДЖЕННЯ')
 # MAV_SEVERITY 0 EMERGENCY, 1 ALERT, 2 CRITICAL, 3 ERROR, 4 WARNING, 5 NOTICE, 6 INFO, 7 DEBUG
-SEVERITY_LEVEL = {0: EMERGENCY, 1: EMERGENCY, 2: EMERGENCY, 3: ERROR, 4: WARNING, 5: INFO, 6: INFO, 7: DEBUG}
+SEVERITY_LEVEL = {0: EMERGENCY, 1: EMERGENCY, 2: CRITICAL, 3: ERROR, 4: WARNING, 5: INFO, 6: INFO, 7: DEBUG}
+ARMING_REFUSAL = ('PreArm:', 'Arm:')     # ArduPilot / PX4 arming refusals: ПОМИЛКА whatever the severity
+OURS, NOT_OURS = ' (нашою командою)', ' (змінено не нами)'
+STABLE_S = 1.0                    # a DEGRADED / recovery is journaled once it lasted this long
+FLAP_WINDOW_S = 10.0              # shorter flaps: one entry per this long
+FLAPPING = (LinkState.CONNECTED, LinkState.DEGRADED)
 STATE_LEVEL = {LinkState.LOST: ERROR, LinkState.DEGRADED: WARNING, LinkState.CONNECTED: INFO}
 FAILED_RESULTS = ('DENIED', 'FAILED')
 PAIR_BEFORE_S = 1.0
 PAIR_AFTER_S = 1.0
 CHUNK_TIMEOUT_S = 2.0             # an unfinished chunked STATUSTEXT is flushed after this
-EXPECT_MODE_S = 5.0               # expect_mode(): how long our mode change is awaited
+EXPECT_MODE_S = 5.0               # expect_mode() / expect_armed(): how long our change is awaited
 REPEAT_FIRST = 3                  # reconnect attempts journaled one by one
 REPEAT_EVERY_S = 30.0             # ... then one entry per this long
 TEXT_LEN = 50                     # STATUSTEXT.text bytes
@@ -60,6 +70,7 @@ class Entry:
     source: str
     text: str
     related: list = dataclasses.field(default_factory=list)     # paired texts (command <-> STATUSTEXT)
+    severity: int = None              # MAV_SEVERITY of a STATUSTEXT entry
 
     def line(self):
         extra = ' | ' + ' | '.join(self.related) if self.related else ''
@@ -69,7 +80,14 @@ class Entry:
     def to_json(self):
         return json.dumps({'seq': self.seq, 'time': self.time.isoformat(timespec='milliseconds'),
                            'level': self.level, 'source': self.source, 'text': self.text,
-                           'related': self.related}, ensure_ascii=False)
+                           'related': self.related, 'severity': self.severity}, ensure_ascii=False)
+
+
+def plural(n, one, few, many):
+    """Ukrainian plural: 1 перемикання, 2 перемикання, 5 перемикань."""
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    return few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many
 
 
 def clean_text(raw):
@@ -91,11 +109,13 @@ def statustext_bytes(msg):
 
 
 class Journal:
-    def __init__(self, link, streams=None, settings=None, robot_name=None, clock=datetime.datetime.now):
+    def __init__(self, link, streams=None, settings=None, robot_name=None, clock=datetime.datetime.now,
+                 monotonic=time.perf_counter):
         self.link = link
         self.settings = (settings or JournalSettings()).validate()
         self.robot_name = robot_name
         self.clock = clock
+        self._monotonic = monotonic       # the link-state debounce and expect_*() deadlines
         self._lock = threading.RLock()
         self._entries = collections.deque(maxlen=self.settings.journal_size)
         self._seq = 0
@@ -106,6 +126,8 @@ class Journal:
         self._commands = collections.deque(maxlen=16)    # (t, entry) failed commands awaiting texts
         self._vehicle = None              # (armed, custom_mode) last seen
         self._expected_mode = None        # (custom_mode, until)
+        self._expected_armed = None       # (armed, until)
+        self._flaps = None                # (window start, switches, max HB interval) not journaled one by one
         self._reconnects = (0, 0.0)       # (attempts journaled one by one, last entry t)
         self._file = None
         self._file_path = None
@@ -114,6 +136,8 @@ class Journal:
         self._closed = False
         status = link.status()
         self._target = status.target
+        self._shown = status.state        # the link state the journal last showed
+        self._actual = (status.state, status.state, monotonic())    # (state, previous, since)
         self._unsubscribe = [link.subscribe('message', self._on_message), link.subscribe('target', self._on_target),
                              link.subscribe('state', self._on_state), link.subscribe('hint', self._on_hint),
                              link.subscribe('reconnect', self._on_reconnect)]
@@ -128,6 +152,8 @@ class Journal:
         self._unsubscribe = []
         with self._lock:
             self._flush_chunks(force=True)
+            self._link_tick(self._monotonic())
+            self._flush_flaps()
         self._drain()
         with self._lock:
             self._closed = True                   # late events (a source without unsubscribe) are ignored
@@ -175,9 +201,14 @@ class Journal:
         return entry
 
     def expect_mode(self, custom_mode, within_s=EXPECT_MODE_S):
-        """Stage 4: we asked for this mode; the next change to it is not "змінено автопілотом"."""
+        """Stage 4: we asked for this mode; the next change to it is "нашою командою"."""
         with self._lock:
-            self._expected_mode = (custom_mode, time.perf_counter() + within_s)
+            self._expected_mode = (custom_mode, self._monotonic() + within_s)
+
+    def expect_armed(self, armed, within_s=EXPECT_MODE_S):
+        """Stage 4: we sent ARM / DISARM; the next change to it is "нашою командою"."""
+        with self._lock:
+            self._expected_armed = (bool(armed), self._monotonic() + within_s)
 
     def add(self, level, source, text):
         """Any other entry (tools)."""
@@ -191,15 +222,49 @@ class Journal:
             self._target = ident
 
     def _on_state(self, old, new, status):
-        level = STATE_LEVEL.get(new, INFO)
-        extra = ''
-        if status.reconnecting:
-            extra = ' (перепідключення)'
-        self._add(level, 'link', "Зв'язок: {} → {}{}".format(old.value, new.value, extra), time.perf_counter())
-        if new == LinkState.CONNECTED:
-            with self._lock:
+        now = self._monotonic()
+        with self._lock:
+            if new == LinkState.CONNECTED:
                 self._reconnects = (0, 0.0)
+            if old in FLAPPING and new in FLAPPING and self._shown in FLAPPING:
+                self._flap_change(old, new, now, status)
+            else:                                    # LOST, leaving LOST, connecting: at once
+                self._flush_flaps()
+                self._link_tick(now)
+                extra = ' (перепідключення)' if status.reconnecting else ''
+                self._add(STATE_LEVEL.get(new, INFO), 'link', "Зв'язок: {} → {}{}".format(
+                    old.value, new.value, extra), now)
+                self._shown, self._actual = new, (new, old, now)
         self._drain()
+
+    # -- CONNECTED <-> DEGRADED debounce (under the lock) ------------------------------------------
+    def _flap_change(self, old, new, now, status):
+        self._link_tick(now)                          # the state that is ending may have lasted STABLE_S
+        state, _from, since = self._actual
+        if state != self._shown:                     # a deviation shorter than STABLE_S ended: a flap
+            start, count, hb_max = self._flaps or (since, 0, 0.0)
+            hb = status.hb_interval_max_window_s or status.heartbeat_age_s or 0.0
+            self._flaps = (start, count + 2, max(hb_max, hb))
+        self._actual = (new, old, now)
+
+    def _link_tick(self, now):
+        state, old, since = self._actual
+        if state is not None and state != self._shown and now - since >= STABLE_S:
+            self._add(STATE_LEVEL.get(state, INFO), 'link', "Зв'язок: {} → {}".format(old.value, state.value),
+                      since, back_s=now - since)
+            self._shown = state
+        if self._flaps is not None and now - self._flaps[0] >= FLAP_WINDOW_S:
+            self._flush_flaps()
+
+    def _flush_flaps(self):
+        if self._flaps is None:
+            return
+        now = self._monotonic()
+        start, count, hb_max = self._flaps
+        self._flaps = None
+        self._add(WARNING, 'link', "Зв'язок нестабільний: {} {} за {:g} с, макс. вік HB {:.1f} с".format(
+            count, plural(count, 'перемикання', 'перемикання', 'перемикань'), FLAP_WINDOW_S, hb_max), start,
+            back_s=max(0.0, now - start))
 
     def _on_hint(self, code, text):
         if code is not None:
@@ -234,7 +299,10 @@ class Journal:
 
     def _on_message(self, msg, now):
         mtype = msg.get_type()
+        with self._lock:
+            self._link_tick(self._monotonic())
         if mtype not in ('STATUSTEXT', 'HEARTBEAT'):
+            self._drain()
             return
         with self._lock:
             target = self._target
@@ -283,7 +351,8 @@ class Journal:
         text = clean_text(raw) + suffix
         source = 'autopilot' if self._target and src == (self._target.sysid, self._target.compid) else \
             'компонент {}/{}'.format(*src)
-        entry = self._add(SEVERITY_LEVEL.get(severity, INFO), source, text, t)
+        level = ERROR if text.startswith(ARMING_REFUSAL) else SEVERITY_LEVEL.get(severity, INFO)
+        entry = self._add(level, source, text, t, severity=severity)
         self._texts.append((t, entry))
         for t_cmd, command in self._commands:          # a failed command just before: pair them
             if 0 <= t - t_cmd <= PAIR_AFTER_S:
@@ -300,24 +369,32 @@ class Journal:
             self._add(INFO, 'vehicle', 'Стан: {}, режим {}'.format('озброєно' if armed else 'не озброєно', name),
                       now)
             return
+        mono = self._monotonic()
         if armed != previous[0]:
-            self._add(WARNING if armed else INFO, 'vehicle', 'Озброєно' if armed else 'Роззброєно', now)
+            expected = self._expected_armed
+            ours = expected is not None and expected[0] == armed and mono <= expected[1]
+            if ours:
+                self._expected_armed = None
+            self._add(WARNING if armed else INFO, 'vehicle', '{}{}'.format(
+                'Озброєно' if armed else 'Роззброєно', OURS if ours else NOT_OURS), now)
         if mode != previous[1]:
             expected = self._expected_mode
-            ours = expected is not None and expected[0] == mode and now <= expected[1]
+            ours = expected is not None and expected[0] == mode and mono <= expected[1]
             if ours:
                 self._expected_mode = None
             self._add(INFO if ours else WARNING, 'vehicle', 'Режим {} → {}{}'.format(
-                target.profile.mode_name(previous[1]), name, '' if ours else ' (змінено автопілотом)'), now)
+                target.profile.mode_name(previous[1]), name, OURS if ours else NOT_OURS), now)
 
     # -- entries and the file ---------------------------------------------------------------------
-    def _add(self, level, source, text, t):
-        """A new entry; listeners get it from _drain(), after the caller released the lock."""
+    def _add(self, level, source, text, t, severity=None, back_s=0.0):
+        """A new entry; listeners get it from _drain(), after the caller released the lock. A debounced
+        link state is journaled late: back_s moves its wall time back to when it happened."""
         with self._lock:
+            wall = self.clock() - datetime.timedelta(seconds=back_s)
             if self._closed:
-                return Entry(0, self.clock(), t, level, source, text)     # not kept, not written
+                return Entry(0, wall, t, level, source, text, severity=severity)     # not kept, not written
             self._seq += 1
-            entry = Entry(self._seq, self.clock(), t, level, source, text)
+            entry = Entry(self._seq, wall, t, level, source, text, severity=severity)
             self._entries.append(entry)
             self._outbox.append(entry)
         return entry
