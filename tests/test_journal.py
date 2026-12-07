@@ -180,6 +180,40 @@ class StorageTest(JournalCase):
                          [('after midnight — північ', 'ІНФО', 'autopilot')])
         self.assertEqual(rows[0]['time'], '2026-12-08T00:00:01.000')
 
+    def test_entries_before_the_vehicle_is_known_go_to_its_file(self):
+        from robot.journal import Journal
+        from robot.link import LinkState
+        from robot.settings import JournalSettings
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        link = FakeLink('ArduPilot')
+        target, link.target = link.target, None
+        journal = Journal(link, settings=JournalSettings(journal_file=os.path.join(folder, '{robot}.jsonl')))
+        self.addCleanup(journal.close)
+        self.emit(link, 'state', LinkState.DISCONNECTED, LinkState.CONNECTING, link.status())
+        self.assertEqual(os.listdir(folder), [])                  # held until the vehicle is known
+        link.target = target
+        self.emit(link, 'target', target)
+        link.feed(statustext('hello'))
+        self.assertEqual(os.listdir(folder), ['ArduPilot-1.jsonl'])
+        with open(os.path.join(folder, 'ArduPilot-1.jsonl'), encoding='utf-8') as f:
+            texts = [json.loads(line)['text'] for line in f]
+        self.assertEqual(texts[0], "Зв'язок: DISCONNECTED → CONNECTING")
+        self.assertEqual(texts[-1], 'hello')
+
+    def test_never_found_vehicle_entries_are_written_on_close(self):
+        from robot.journal import Journal
+        from robot.link import LinkState
+        from robot.settings import JournalSettings
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        link = FakeLink('ArduPilot')
+        link.target = None
+        journal = Journal(link, settings=JournalSettings(journal_file=os.path.join(folder, '{robot}.jsonl')))
+        self.emit(link, 'state', LinkState.DISCONNECTED, LinkState.CONNECTING, link.status())
+        journal.close()
+        self.assertEqual(os.listdir(folder), ['robot.jsonl'])
+
     def test_file_error_does_not_stop_the_journal(self):
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)

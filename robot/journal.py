@@ -110,6 +110,7 @@ class Journal:
         self._file = None
         self._file_path = None
         self._outbox = []                 # entries to hand to listeners once the lock is released
+        self._unwritten = collections.deque(maxlen=self.settings.journal_size)    # before {robot} is known
         self._closed = False
         status = link.status()
         self._target = status.target
@@ -130,6 +131,7 @@ class Journal:
         self._drain()
         with self._lock:
             self._closed = True                   # late events (a source without unsubscribe) are ignored
+            self._write_held()                    # the vehicle was never found: under the generic name
             self._close_file()
 
     def _close_file(self):
@@ -339,11 +341,24 @@ class Journal:
             name = 'robot'
         return ''.join(ch if ch.isalnum() or ch in '-_' else '_' for ch in name)
 
+    def _robot_unknown(self):
+        return '{robot}' in self.settings.journal_file and not self.robot_name and self._target is None
+
     def _write(self, entry):
-        pattern = self.settings.journal_file
-        if not pattern:
+        if not self.settings.journal_file:
             return
-        path = pattern.format(date=entry.time.strftime('%Y-%m-%d'), robot=self._robot())
+        if self._robot_unknown() and not self._closed:
+            self._unwritten.append(entry)       # its file is named after the vehicle: wait for it
+            return
+        self._write_held()
+        self._write_file(entry)
+
+    def _write_held(self):
+        while self._unwritten:
+            self._write_file(self._unwritten.popleft())
+
+    def _write_file(self, entry):
+        path = self.settings.journal_file.format(date=entry.time.strftime('%Y-%m-%d'), robot=self._robot())
         try:
             if path != self._file_path:
                 self._close_file()

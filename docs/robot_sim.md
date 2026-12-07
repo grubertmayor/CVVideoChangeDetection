@@ -114,6 +114,22 @@ One list the operator reads later ("why did it not arm?"): time, level (АВАР
 - Ring buffer `journal_size` (1000); JSON Lines file `journal_file` (e.g. `logs/robot/{date}_{robot}.jsonl`,
   a new file when the date changes; `logs/` is git-ignored).
 
+### mav_probe `--telemetry` / `--journal` (S2.5)
+
+    pixi run mav_probe tcp_client 127.0.0.1 5762 --seconds 60 --telemetry --journal
+
+- `--telemetry` requests the streams (robot/streams.py; read-only: no control, no arming) and adds a
+  second line per second: `BAT 11.8 V 4.2 A 76% 3S(est) ok | ROLL 3.1 PITCH -1.0 YAW 128 | ACC 0.1 -0.2 9.8 |
+  SPD 1.8 m/s`. A stale value reads `11.8?(5 s)` (last value, its age), a missing one `--`; `3S(est)` = the
+  cell count is estimated from the pack voltage; the level is `?` without fresh voltage.
+- Journal entries (except link ones, which have their own lines) are printed as they arrive:
+  `HH:MM:SS.mmm [ПОПЕРЕДЖЕННЯ] autopilot: PreArm: ...`.
+- The summary adds: battery source and cell count (and where it came from), IMU source, |a| at rest
+  (mean over the seconds with ground speed < 0.05 m/s), stream method, problems, trimming, mean rx B/s,
+  reboots, and per field: source message, requested Hz, measured Hz over the last 3 s, seconds stale.
+- `--journal [FILE]` writes JSON Lines (default `logs/robot/{date}_{robot}.jsonl`); entries made before
+  the vehicle is identified wait for its name.
+
 ### mav_probe results, measured 2026-12-07
 
 `pixi run mav_probe ...`, ArduPilot Rover 4.7.3 SITL with Mission Planner's traffic (replayed from its
