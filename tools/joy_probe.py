@@ -1,0 +1,308 @@
+"""Console view of a joystick (the RadioMaster TX12 in "USB Joystick (HID)" mode): raw input, the mapped
+ControlInput, and the learn / calibrate flows. Nothing is sent to a robot.
+
+    pixi run joy_probe --list                      # devices: name, GUID, axes, buttons, hats
+    pixi run joy_probe --seconds 30                # live view, 10 lines/s: raw axes (bars), buttons, hats
+                                                   # and the mapped line THR / STR / ARM / MODE / ESTOP / conn
+    pixi run joy_probe --learn                     # assign throttle, steering, arm, mode, estop, spare
+    pixi run joy_probe --learn --with-deadman      # ... and a dead-man control
+    pixi run joy_probe --calibrate                 # centre (hands off) and full range per axis
+    pixi run joy_probe --device TX12               # a name part or a GUID ('' = the first device)
+
+Mappings are saved per device GUID as joystick_<GUID>.json in the robot settings folder
+(robot.settings.default_robot_settings_dir(), or --mapping-dir). Disconnects and reconnects are printed
+with timestamps. Exit codes: 0 done, 2 no joystick found, 6 pysdl2 missing / bad arguments.
+"""
+if __name__ == '__main__':      # before sdl2 is imported: one clear line if it is missing
+    from tools.robot_deps import require_sdl2
+    require_sdl2()
+
+import argparse  # noqa: E402
+import datetime  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from robot.control_input import ControlMapper, DeviceMapping, MappingStore  # noqa: E402
+from robot.joystick import JoystickPoller  # noqa: E402
+from robot.joystick_learn import (DEADMAN, DEFAULT_MODES, FUNCTIONS, calibrate, learn_analog,  # noqa: E402
+                                  learn_switch, pick_control)
+from robot.settings import JoystickSettings  # noqa: E402
+
+EXIT_OK, EXIT_NO_DEVICE, EXIT_SETUP = 0, 2, 6
+VIEW_HZ = 10
+BAR = 11                          # characters per axis bar
+YES = ('', 'т', 'так', 'y', 'yes', 'д')
+
+
+def stamp():
+    return datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]
+
+
+def bar(value):
+    """[-----|##   ] style: the centre mark, filled from the centre towards the value."""
+    half = BAR // 2
+    cells = [' '] * BAR
+    cells[half] = '|'
+    n = int(round(abs(value) * half))
+    for i in range(1, n + 1):
+        cells[half + i if value > 0 else half - i] = '#'
+    return '[' + ''.join(cells) + ']'
+
+
+def raw_line(state):
+    parts = ['A{} {} {:+.2f}'.format(i, bar(v), v) for i, v in enumerate(state.axes)]
+    pressed = [str(i) for i, b in enumerate(state.buttons) if b]
+    parts.append('B ' + (','.join(pressed) if pressed else '-'))
+    if state.hats:
+        parts.append('H ' + ','.join(str(h) for h in state.hats))
+    return '  '.join(parts)
+
+
+def control_line(c, deadman_mapped=False):
+    arm = ('on' if c.arm_switch else 'off') + ('(reset needed)' if c.arm_switch_needs_reset else '')
+    mode = '--' if c.mode_position is None else '{}({})'.format(c.mode_position, c.mode_name or 'spare')
+    dm = 'DM {} '.format('on' if c.deadman else 'off') if deadman_mapped else ''
+    line = 'THR {:+.2f} STR {:+.2f} ARM {} MODE {} {}ESTOP {}  conn {}'.format(
+        c.throttle, c.steering, arm, mode, dm, 'ON' if c.estop else 'off', 'yes' if c.connected else 'no')
+    if c.aux:
+        line += '  ' + ' '.join('{} {}'.format(k, 'on' if v else 'off') for k, v in sorted(c.aux.items()))
+    if c.throttle_blocked:
+        line += '  throttle: ' + c.throttle_blocked
+    return line
+
+
+class Probe:
+    def __init__(self, args, out, ask, source_factory):
+        self.args, self.out, self.ask = args, out, ask
+        self.settings = JoystickSettings(joystick_device=args.device or '',
+                                         joystick_mapping_dir=args.mapping_dir or '').validate()
+        self.store = MappingStore(self.settings.mapping_dir())
+        self.factory = source_factory
+        self.poller = JoystickPoller(source_factory, self.settings)
+        self.mapper = ControlMapper(self.settings, self.store)
+        self.mapper.attach(self.poller)
+        self._rec_lock = threading.Lock()
+        self._recording = None
+        self.poller.subscribe('connected', self._on_connected)
+        self.poller.subscribe('disconnected', self._on_disconnected)
+        self.poller.subscribe('state', self._on_state)
+
+    def _on_connected(self, info):
+        self.out('{} connected: {} ({}), {} axes, {} buttons, {} hats'.format(
+            stamp(), info.name, info.guid, info.axes, info.buttons, info.hats))
+
+    def _on_disconnected(self, info, reason):
+        self.out('{} disconnected: {} ({})'.format(stamp(), info.name, reason))
+
+    def _on_state(self, state):
+        with self._rec_lock:
+            if self._recording is not None:
+                self._recording.append(state)
+
+    def record(self, seconds):
+        with self._rec_lock:
+            self._recording = []
+        time.sleep(seconds)
+        with self._rec_lock:
+            states, self._recording = self._recording, None
+        return states
+
+    def wait_connected(self, seconds):
+        end = time.perf_counter() + seconds
+        while time.perf_counter() < end:
+            if self.poller.connected:
+                return True
+            time.sleep(0.02)
+        return self.poller.connected
+
+    # -- modes -------------------------------------------------------------------------------------
+    def list_devices(self):
+        source = self.factory()
+        try:
+            devices = source.devices()
+        finally:
+            source.close()
+        if not devices:
+            self.out('пульт не знайдено: підключіть TX12 кабелем і виберіть "USB Joystick (HID)"')
+            return EXIT_NO_DEVICE
+        rows = [(d.name, d.guid, d.axes, d.buttons, d.hats) for d in devices]
+        self.table(('name', 'GUID', 'axes', 'buttons', 'hats'), rows)
+        return EXIT_OK
+
+    def run(self):
+        if self.args.list:
+            return self.list_devices()
+        self.poller.start()
+        try:
+            wait = min(self.args.seconds, 2.0) if self.args.seconds and not (self.args.learn or self.args.calibrate) \
+                else 3.0
+            if not self.wait_connected(wait):
+                self.out('пульт не знайдено{}: підключіть TX12 кабелем і виберіть "USB Joystick (HID)"'.format(
+                    ' ({})'.format(self.args.device) if self.args.device else ''))
+                return EXIT_NO_DEVICE
+            if self.args.learn:
+                return self.learn()
+            if self.args.calibrate:
+                return self.calibrate()
+            return self.live()
+        except KeyboardInterrupt:
+            self.out('{} interrupted'.format(stamp()))
+            return EXIT_OK
+        finally:
+            self.poller.close()
+
+    def live(self):
+        end = time.perf_counter() + self.args.seconds if self.args.seconds else None
+        ready = time.perf_counter() + 1.0                 # the mapper has the device's mapping after a read
+        while not self.mapper.snapshot().connected and time.perf_counter() < ready:
+            time.sleep(0.01)
+        mapping, device = self.mapper.mapping, self.poller.device
+        if device is None:
+            where = '(пульт відключився)'
+        else:
+            where = self.store.path(device.guid) if mapping else 'немає (pixi run joy_probe --learn)'
+        self.out('mapping: {}'.format(where))
+        while end is None or time.perf_counter() < end:
+            state = self.poller.state()
+            if state is not None:
+                self.out('{} {}'.format(stamp(), raw_line(state)))
+            mapping = self.mapper.mapping
+            self.out('{} {}'.format(stamp(), control_line(self.mapper.snapshot(),
+                                                          mapping is not None and mapping.deadman is not None)))
+            time.sleep(1.0 / VIEW_HZ)
+        return EXIT_OK
+
+    def learn(self):
+        device = self.poller.device
+        if device is None:
+            self.out('пульт відключився; підключіть і запустіть ще раз')
+            return EXIT_NO_DEVICE
+        mapping = self.store.load(device.guid) or DeviceMapping(device.guid, device.name)
+        mapping.name = device.name
+        functions = list(FUNCTIONS)
+        if self.args.with_deadman:
+            functions.insert(5, DEADMAN)
+        assigned = []
+        for key, label, kind, recommended in functions:
+            entry = self.learn_one(key, label, kind, recommended, assigned)
+            if entry is None:
+                self.out('{}: пропущено'.format(label))
+                continue
+            assigned.append(entry.source.describe())
+            if key in ('throttle', 'steering', 'arm', 'deadman', 'mode', 'estop'):
+                setattr(mapping, key, entry)
+            else:
+                mapping.aux[key] = entry
+        if self.ask('Зберегти налаштування пульта? [Т/н] ').strip().lower() not in YES:
+            self.out('Не збережено.')
+            return EXIT_OK
+        path = self.store.save(mapping)
+        self.mapper.set_mapping(mapping)
+        self.out('Збережено: {}'.format(path))
+        return EXIT_OK
+
+    def learn_one(self, key, label, kind, recommended, assigned):
+        how = {'throttle': 'штовхніть стік ВПЕРЕД до упору і відпустіть',
+               'steering': 'поверніть стік ВПРАВО до упору і відпустіть',
+               'arm': 'перемкніть кілька разів і залиште в положенні «озброїти»',
+               'mode': 'пройдіть усі положення, у кожному ~1 с, і залиште в положенні MANUAL',
+               'deadman': 'натисніть і відпустіть'}.get(key, 'натисніть / перемкніть і поверніть назад')
+        for _attempt in range(3):
+            self.out('Не торкайтесь пульта…')
+            rest = self.record(self.args.rest_seconds)
+            self.out('Рухніть контролом для {}… ({}; рекомендовано: {})'.format(label, how, recommended))
+            moved = self.record(self.args.learn_seconds)
+            pick = pick_control(rest, moved, exclude=assigned)
+            if pick is None:
+                self.out('Не помітив руху жодного вільного контролу; ще раз.')
+                continue
+            try:
+                if kind == 'analog':
+                    far = max(pick.values, key=lambda v: abs(v - rest[-1].axes[pick.source.index]))
+                    entry = learn_analog(pick, invert=far < rest[-1].axes[pick.source.index])
+                else:
+                    entry = learn_switch(pick, final_state=moved[-1], rest_state=rest[-1],
+                                         modes=DEFAULT_MODES if kind == 'mode' else None)
+            except ValueError as exc:
+                self.out('Не вийшло: {}; ще раз.'.format(exc))
+                continue
+            text = entry.source.describe()
+            if kind == 'analog':
+                text += ', інверсія' if entry.invert else ''
+            elif kind == 'mode':
+                text += ', положення → режим: ' + ', '.join('{}={}'.format(i, m or 'запасне')
+                                                         for i, m in enumerate(entry.modes))
+            else:
+                text += ', увімкнено в положенні {}'.format(','.join(str(p) for p in entry.on))
+            answer = self.ask('{}: {}. Так? [Т/н/п(ропустити)] '.format(label, text)).strip().lower()
+            if answer in YES:
+                return entry
+            if answer in ('п', 's', 'skip'):
+                return None
+        return None
+
+    def calibrate(self):
+        device = self.poller.device
+        if device is None:
+            self.out('пульт відключився; підключіть і запустіть ще раз')
+            return EXIT_NO_DEVICE
+        self.out('Відпустіть стіки (руки геть), не торкайтесь пульта…')
+        rest = self.record(self.args.rest_seconds)
+        self.out('Рухайте стіки й повзунки до упорів по колу…')
+        moved = self.record(self.args.learn_seconds)
+        cal = calibrate(rest, moved)
+        if not cal:
+            self.out('Жодна вісь не пройшла діапазон; нічого не змінено.')
+            return EXIT_OK
+        self.table(('axis', 'min', 'center', 'max'), [(k, *('{:+.4f}'.format(v) for v in vals))
+                                                       for k, vals in sorted(cal.items(), key=lambda kv: int(kv[0]))])
+        if self.ask('Зберегти калібрування? [Т/н] ').strip().lower() not in YES:
+            self.out('Не збережено.')
+            return EXIT_OK
+        mapping = self.store.load(device.guid) or DeviceMapping(device.guid, device.name)
+        mapping.calibration.update(cal)
+        path = self.store.save(mapping)
+        self.mapper.set_mapping(mapping)
+        self.out('Збережено: {}'.format(path))
+        return EXIT_OK
+
+    def table(self, header, rows):
+        rows = [tuple(str(c) for c in r) for r in rows]
+        widths = [max([len(str(h))] + [len(r[i]) for r in rows]) for i, h in enumerate(header)]
+        self.out('  '.join(str(h).ljust(w) for h, w in zip(header, widths)).rstrip())
+        self.out('  '.join('-' * w for w in widths))
+        for r in rows:
+            self.out('  '.join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(prog='pixi run joy_probe', description=__doc__.split('\n\n')[0],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog='Exit codes: 0 done, 2 no joystick found, 6 pysdl2 missing / bad arguments.')
+    parser.add_argument('--list', action='store_true', help='list the devices and exit')
+    parser.add_argument('--device', default='', help="a name part or a GUID ('' = the first device)")
+    parser.add_argument('--learn', action='store_true', help='assign the functions to controls, then save')
+    parser.add_argument('--with-deadman', action='store_true', help='--learn also asks for a dead-man control')
+    parser.add_argument('--calibrate', action='store_true', help='centre and range per axis, then save')
+    parser.add_argument('--seconds', type=float, default=30.0, help='live view time, s (default 30; 0 = until Ctrl+C)')
+    parser.add_argument('--mapping-dir', default='', help='where joystick_<GUID>.json live (default: the robot '
+                                                          'settings folder)')
+    parser.add_argument('--learn-seconds', type=float, default=4.0, help='--learn / --calibrate: time to move, s')
+    parser.add_argument('--rest-seconds', type=float, default=1.5, help='--learn / --calibrate: hands-off time, s')
+    return parser.parse_args(argv)
+
+
+def main(argv=None, out=print, ask=input, source_factory=None):
+    try:
+        args = parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_SETUP if exc.code else EXIT_OK
+    if source_factory is None:
+        from robot.joystick import SdlJoystickSource
+        source_factory = SdlJoystickSource
+    return Probe(args, out, ask, source_factory).run()
+
+
+if __name__ == '__main__':
+    import sys
+    sys.exit(main(out=lambda line: print(line, flush=True)))

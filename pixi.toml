@@ -23,6 +23,7 @@ robot_deps = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m pi
 fake_robot = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.fake_robot"
 sim_smoke = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim_smoke"
 mav_probe = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.mav_probe"
+joy_probe = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.joy_probe"
 lossy_relay = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.lossy_relay"
 # ArduPilot Rover SITL (Windows, Cygwin build from Mission Planner); no Python env needed
 sim_rover = "cmd /c tools\\sim\\run_ardupilot_rover.bat"

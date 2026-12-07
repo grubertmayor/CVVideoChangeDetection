@@ -17,7 +17,9 @@ TOOL_TASKS = {
     'sim_smoke': 'tools.sim_smoke',
     'lossy_relay': 'tools.sim.lossy_relay',
     'mav_probe': 'tools.mav_probe',
+    'joy_probe': 'tools.joy_probe',
 }
+SDL_TOOLS = ('tools.joy_probe',)          # need pysdl2, not pymavlink
 
 
 def pinned(package='pymavlink'):
@@ -76,7 +78,7 @@ class MissingPymavlinkTest(WatchdogTestCase):
                               capture_output=True, timeout=60, encoding='utf-8', errors='replace')
 
     def test_every_entry_point_exits_6_with_the_fix(self):
-        for module in TOOL_TASKS.values():
+        for module in (m for m in TOOL_TASKS.values() if m not in SDL_TOOLS):
             with self.subTest(module=module):
                 result = self.run_tool(module, '--help')
                 output = result.stdout + result.stderr
@@ -100,6 +102,31 @@ class RunDocumentTest(WatchdogTestCase):
         for needle in ('pixi run robot_deps', 'pixi run sim_smoke', 'pixi run sim_rover',
                        'bgslibrary\\.pixi\\envs\\default\\python.exe -m tools.'):
             self.assertIn(needle, body)
+
+
+class MissingSdl2Test(MissingPymavlinkTest):
+    """joy_probe, started where `import sdl2` fails, prints one Ukrainian line with the fix and exits 6."""
+
+    def setUp(self):
+        WatchdogTestCase.setUp(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.mkdir(os.path.join(tmp.name, 'sdl2'))
+        with open(os.path.join(tmp.name, 'sdl2', '__init__.py'), 'w') as fh:
+            fh.write("raise ImportError('No module named sdl2 (test)')\n")
+        self.env = dict(os.environ, PYTHONPATH=os.pathsep.join([tmp.name, ROOT]), PYTHONIOENCODING='utf-8')
+
+    def test_every_entry_point_exits_6_with_the_fix(self):
+        for module in SDL_TOOLS:
+            with self.subTest(module=module):
+                result = self.run_tool(module, '--help')
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 6, output)
+                self.assertNotIn('Traceback', output)
+                lines = [ln for ln in output.splitlines() if ln.strip()]
+                self.assertEqual(len(lines), 1, output)
+                self.assertIn('pixi run robot_deps', lines[0])
+                self.assertIn('pysdl2', lines[0])
 
 
 if __name__ == '__main__':
