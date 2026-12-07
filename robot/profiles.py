@@ -3,6 +3,7 @@
 Minimal identification only (stage 1); full profiles (axis mapping, limits) come in stages 2 and 4.
 """
 import dataclasses
+import math
 
 from robot.mavlink_v2 import mavlink
 
@@ -25,6 +26,8 @@ class Profile:
     modes: dict                     # custom_mode -> name; empty = numbers shown as they are
     manual_mode: int = None         # custom_mode of the manual (MANUAL_CONTROL) mode, None if unknown
     hold_mode: int = None
+    # RAW_IMU is "raw units" in MAVLink: (m/s^2, deg/s) per unit where verified, None = shown raw
+    raw_imu_scale: tuple = None
 
     def mode_name(self, custom_mode):
         if custom_mode is None:
@@ -38,8 +41,11 @@ class Profile:
         return (mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, custom_mode)
 
 
-ARDUPILOT_ROVER = Profile('ArduPilot', ARDUPILOT_ROVER_MODES, manual_mode=0, hold_mode=4)
-ARDUPILOT_OTHER = Profile('ArduPilot', {})       # not a rover/boat: mode numbers as they are
+# ArduPilot RAW_IMU: accel in mG (|a| = 1001 at rest on Rover SITL 4.7.3), gyro in mrad/s (its sources)
+ARDUPILOT_RAW_IMU_SCALE = (9.80665 / 1000.0, 0.001 * 180.0 / math.pi)
+ARDUPILOT_ROVER = Profile('ArduPilot', ARDUPILOT_ROVER_MODES, manual_mode=0, hold_mode=4,
+                          raw_imu_scale=ARDUPILOT_RAW_IMU_SCALE)
+ARDUPILOT_OTHER = Profile('ArduPilot', {}, raw_imu_scale=ARDUPILOT_RAW_IMU_SCALE)   # mode numbers as they are
 # PX4: mode numbers are shown as they are; manual MANUAL (main 1) and hold AUTO.LOITER (main 4, sub 3)
 # from the PX4 sources, not checked on a PX4 SITL yet (docs/robot_sim.md)
 PX4 = Profile('PX4', {}, manual_mode=px4_mode(1), hold_mode=px4_mode(4, 3))

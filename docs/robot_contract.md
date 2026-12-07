@@ -41,8 +41,10 @@ NED yaw grows). ArduPilot and PX4 use their own conventions: see `docs/robot_sim
 | ARM prerequisite | last `MANUAL_CONTROL.x` within the control timeout is in -50..50; else `MAV_RESULT_DENIED` and `STATUSTEXT` "Arm denied: throttle not neutral" |
 | Pre-arm delay | `--prearm-seconds N`: ARM denied with "PreArm: initialising (N s left)" for N s after start (default 0), like an autopilot whose checks are not ready |
 | Unknown command | `MAV_RESULT_UNSUPPORTED` |
-| Telemetry, default rates | `HEARTBEAT` 1 Hz, `SYS_STATUS` 1 Hz (3S battery), `ATTITUDE` 10 Hz, `SCALED_IMU` 5 Hz, `LOCAL_POSITION_NED` 5 Hz |
-| Rate control | `MAV_CMD_SET_MESSAGE_INTERVAL` (param2 µs, 0 = default, -1 = off), `REQUEST_DATA_STREAM` (RAW_SENSORS → SCALED_IMU, EXTENDED_STATUS → SYS_STATUS, POSITION → LOCAL_POSITION_NED, EXTRA1 → ATTITUDE, ALL), `MAV_CMD_REQUEST_MESSAGE` |
+| Telemetry, default rates | `HEARTBEAT` 1 Hz, `SYS_STATUS` 1 Hz (3S battery), `ATTITUDE` 10 Hz, the IMU message 5 Hz (`--imu scaled` = `SCALED_IMU` mG/mrad/s, `highres` = `HIGHRES_IMU` SI, `raw` = `RAW_IMU` mG/mrad/s), `LOCAL_POSITION_NED` 5 Hz |
+| On request only | `BATTERY_STATUS` (id 0, `--cells` per-cell voltages, default 3; `--battery-pack-only`: voltages[0] = pack as ArduPilot; `--no-battery-status`: none), `VFR_HUD`, `SYSTEM_TIME`; `--rate NAME=HZ` sets any initial rate |
+| Test options | `--battery-unknown` (UINT16_MAX / -1 battery values), `--stop-message NAME:S` (one message stops after S s), `--reboot-at S` (boot clock restarts, rates back to the defaults), `--reject-message-interval` (SET_MESSAGE_INTERVAL → UNSUPPORTED) |
+| Rate control | `MAV_CMD_SET_MESSAGE_INTERVAL` (param2 µs, 0 = default, -1 = off; a message the robot does not have → DENIED), `REQUEST_DATA_STREAM` (RAW_SENSORS → the IMU message, EXTENDED_STATUS → SYS_STATUS, BATTERY_STATUS, SYSTEM_TIME, POSITION → LOCAL_POSITION_NED, EXTRA1 → ATTITUDE, EXTRA2 → VFR_HUD, ALL), `MAV_CMD_REQUEST_MESSAGE` |
 | Control failsafe | armed in MANUAL and no `MANUAL_CONTROL` for `--control-timeout` (0.7 s) → outputs 0, mode HOLD, `STATUSTEXT` "Failsafe: control timeout" |
 | GCS failsafe | armed in MANUAL and no GCS `HEARTBEAT` for 3 s (`--gcs-timeout`) → same, "Failsafe: GCS lost" |
 | TIMESYNC | a request (`tc1` = 0) is answered with the robot's clock and the request's `ts1`, through the link impairment (the client's RTT probe); `--no-timesync` turns it off |

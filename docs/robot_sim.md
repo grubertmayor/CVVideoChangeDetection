@@ -49,6 +49,29 @@ over the last second ending now, RTT is n/a without a sample in the last 10 s or
 armed / mode keep their last value with `vehicle_state_age_s` / `vehicle_state_stale`. Defaults: `robot/settings.py`; mode names: `robot/profiles.py`;
 console view: `pixi run mav_probe`.
 
+### Telemetry: `robot/telemetry.py` (S2.2)
+
+`Telemetry(link)` reads the target vehicle only (other sources ignored). Every value is a `Field`
+(value, unit, updated_at, source message, age, stale); stale = older than 3 × the expected period of
+its message (requested rate; at least 1.5 s) or the link not CONNECTED / DEGRADED. MAVLink "unknown"
+values (UINT16_MAX, -1, INT16_MAX, NaN) are None.
+
+| Field | Source message | Conversion | Verified |
+|---|---|---|---|
+| Battery V, A, %, mAh | `BATTERY_STATUS` id 0 (preferred while fresh), else `SYS_STATUS` | V = sum of `voltages` + `voltages_ext` (mV), A = cA / 100; SYS_STATUS: mV, cA, % (no mAh) | ArduPilot SITL 4.7.3: BATTERY_STATUS 1 Hz, voltages[0] = 12600 (the pack), others UINT16_MAX, temperature INT16_MAX; SYS_STATUS 12600 mV |
+| Cells, cell min/avg | `BATTERY_STATUS` when every value is 1–5 V (real cells); else `battery_cells`; else ceil(V / 4.25), "estimated" | cell = pack / cells unless per cell | SITL: estimated 3S (12.6 V) |
+| Battery level | cell min (per cell) or avg vs `battery_cell_low_v` 3.5 / `battery_cell_crit_v` 3.3; worsened by remaining ≤ 20 / 10 % | None when stale (never "ok" from old data) | unit tests |
+| Roll, pitch, yaw, rates | `ATTITUDE` | rad → deg, yaw 0..360 | SITL: yaw −4.5° = VFR_HUD heading 355 |
+| Accel, gyro | `HIGHRES_IMU` > `SCALED_IMU` > `SCALED_IMU2` > `SCALED_IMU3` > `RAW_IMU` (the best fresh one) | HIGHRES: SI, gyro rad/s → deg/s; SCALED: mG × 9.80665 / 1000, mrad/s → deg/s; RAW: profile scale, else unit "raw"; all-zero samples = no sensor | SITL: RAW_IMU and SCALED_IMU2 \|a\| = 1000–1001 mG at rest (9.82 m/s²); SCALED_IMU3 all zeros (no third IMU) |
+| Ground speed, heading | `VFR_HUD` | m/s, deg | SITL: 2 Hz, heading 355 at rest |
+| Armed, mode | link HEARTBEAT | stale with the link's `vehicle_state_stale` | – |
+| System status, time since boot | `HEARTBEAT.system_status`; `SYSTEM_TIME` / `ATTITUDE.time_boot_ms` | MAV_STATE name; boot clock going back > 2 s = reboot | fake_robot `--reboot-at` |
+
+ArduPilot Rover SITL telemetry on SERIAL1 at rest after REQUEST_DATA_STREAM (Hz, measured): ATTITUDE 10,
+AHRS2 10, SIMSTATE 10, RAW_IMU 5, SCALED_IMU2 5, SCALED_IMU3 5, SCALED_PRESSURE/2 5, VFR_HUD 2,
+BATTERY_STATUS 1, SYS_STATUS 1, SYSTEM_TIME 1, POWER_STATUS 1, GPS_RAW_INT 1, GLOBAL_POSITION_INT 1, and
+other 1 Hz messages.
+
 ### mav_probe results, measured 2026-12-07
 
 `pixi run mav_probe ...`, ArduPilot Rover 4.7.3 SITL with Mission Planner's traffic (replayed from its

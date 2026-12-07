@@ -1,4 +1,4 @@
-"""Settings of one robot link (robot.link.MavLink). Defaults live here only.
+"""Settings of one robot link (robot.link.MavLink) and its telemetry. Defaults live here only.
 
 They are not in params.py / the UI yet: the UI stage registers them in PARAM_SPECS.
 """
@@ -68,6 +68,42 @@ class LinkSettings:
     @property
     def address(self):
         return '{}:{}'.format(self.host, self.port)
+
+
+@dataclasses.dataclass
+class TelemetrySettings:
+    """robot.telemetry / robot.streams: what we ask the vehicle for and how old a value may be."""
+    rate_sys_status_hz: float = 1.0     # requested rates (robot/streams.py); also the expected periods
+    rate_battery_hz: float = 1.0        # BATTERY_STATUS
+    rate_attitude_hz: float = 10.0
+    rate_imu_hz: float = 5.0            # the IMU message (HIGHRES_IMU / SCALED_IMU* / RAW_IMU)
+    rate_vfr_hud_hz: float = 2.0
+    trim_streams: bool = False          # weak links: turn off the autopilot's default streams we do not use
+    battery_cells: int = 0              # 0 = per-cell values from BATTERY_STATUS, else ceil(V / 4.25)
+    battery_cell_low_v: float = 3.5
+    battery_cell_crit_v: float = 3.3
+    battery_remaining_low_pct: float = 20.0     # the autopilot's own remaining %: worsens the level
+    battery_remaining_crit_pct: float = 10.0
+    stale_factor: float = 3.0           # a value is stale after this many expected periods of its message
+    stale_min_s: float = 1.5            # ... and never sooner than this
+    stats_window_s: float = 10.0        # measured message rates
+
+    RATES = ('rate_sys_status_hz', 'rate_battery_hz', 'rate_attitude_hz', 'rate_imu_hz', 'rate_vfr_hud_hz')
+
+    def validate(self):
+        for name in self.RATES:
+            if not 0 <= getattr(self, name) <= 50:
+                raise ValueError('{} must be 0..50 Hz, got {}'.format(name, getattr(self, name)))
+        if not 0 <= self.battery_cells <= 24:
+            raise ValueError('battery_cells must be 0..24, got {}'.format(self.battery_cells))
+        if not 0 < self.battery_cell_crit_v < self.battery_cell_low_v <= 4.5:
+            raise ValueError('need 0 < battery_cell_crit_v < battery_cell_low_v <= 4.5, got {} / {}'.format(
+                self.battery_cell_crit_v, self.battery_cell_low_v))
+        if not 0 <= self.battery_remaining_crit_pct <= self.battery_remaining_low_pct <= 100:
+            raise ValueError('need 0 <= battery_remaining_crit_pct <= battery_remaining_low_pct <= 100')
+        if self.stale_factor < 1 or self.stale_min_s <= 0 or self.stats_window_s <= 0:
+            raise ValueError('need stale_factor >= 1, stale_min_s > 0, stats_window_s > 0')
+        return self
 
 
 def parse_connection(spec, **overrides):

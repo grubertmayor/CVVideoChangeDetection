@@ -17,6 +17,13 @@ Axis convention (Generic): MANUAL_CONTROL x = throttle (-1000 reverse .. +1000 f
 y = steering (-1000 left .. +1000 right); z, r and buttons are ignored.
 Modes (HEARTBEAT custom_mode): 0 = MANUAL, 1 = HOLD, 2 = GUIDED (straight on at --initial-speed;
 `--initial-speed V` starts the robot armed in GUIDED at V m/s, as a rover a GCS sent somewhere). TIMESYNC requests are answered (RTT probe).
+
+Telemetry (S2.2): HEARTBEAT, SYS_STATUS, ATTITUDE, the IMU message (`--imu scaled|highres|raw`) and
+LOCAL_POSITION_NED by default; BATTERY_STATUS (3 cells, `--cells`, `--battery-pack-only`), VFR_HUD and
+SYSTEM_TIME on request (SET_MESSAGE_INTERVAL, REQUEST_DATA_STREAM) or `--rate NAME=HZ`.
+`--no-battery-status` (SYS_STATUS only), `--battery-unknown` (MAVLink "unknown" values),
+`--stop-message NAME:S` (stops one message after S s), `--reboot-at S` (the boot clock restarts and the
+rates go back to the defaults, like an autopilot reboot).
 """
 import argparse
 import math
@@ -43,29 +50,30 @@ TICK_HZ = 50
 ARM_THROTTLE_LIMIT = 50          # |x| above this (of 1000) denies ARM
 BATTERY_FULL_V = 12.6            # 3S
 BATTERY_EMPTY_V = 10.5
+UINT16_MAX = 65535              # MAVLink "unknown" for uint16 fields
 
 # telemetry messages and their default rates, Hz
 DEFAULT_RATES = {
     'HEARTBEAT': 1.0,
     'SYS_STATUS': 1.0,
     'ATTITUDE': 10.0,
-    'SCALED_IMU': 5.0,
+    'SCALED_IMU': 5.0,           # the IMU message chosen by --imu
     'LOCAL_POSITION_NED': 5.0,
 }
-MSG_IDS = {
-    'HEARTBEAT': mavlink.MAVLINK_MSG_ID_HEARTBEAT,
-    'SYS_STATUS': mavlink.MAVLINK_MSG_ID_SYS_STATUS,
-    'ATTITUDE': mavlink.MAVLINK_MSG_ID_ATTITUDE,
-    'SCALED_IMU': mavlink.MAVLINK_MSG_ID_SCALED_IMU,
-    'LOCAL_POSITION_NED': mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED,
-}
+# messages sent on request only (rate 0 until asked for, or --rate NAME=HZ)
+ON_REQUEST = ('BATTERY_STATUS', 'VFR_HUD', 'SYSTEM_TIME')
+IMU_MESSAGES = {'scaled': 'SCALED_IMU', 'highres': 'HIGHRES_IMU', 'raw': 'RAW_IMU'}
+MSG_IDS = {name: getattr(mavlink, 'MAVLINK_MSG_ID_' + name) for name in (
+    'HEARTBEAT', 'SYS_STATUS', 'ATTITUDE', 'SCALED_IMU', 'HIGHRES_IMU', 'RAW_IMU', 'LOCAL_POSITION_NED',
+    'BATTERY_STATUS', 'VFR_HUD', 'SYSTEM_TIME')}
 MSG_NAMES = {v: k for k, v in MSG_IDS.items()}
-# REQUEST_DATA_STREAM stream id -> messages it controls
+# REQUEST_DATA_STREAM stream id -> messages it controls (ArduPilot grouping; only the ones the robot has)
 DATA_STREAMS = {
-    mavlink.MAV_DATA_STREAM_RAW_SENSORS: ('SCALED_IMU',),
-    mavlink.MAV_DATA_STREAM_EXTENDED_STATUS: ('SYS_STATUS',),
+    mavlink.MAV_DATA_STREAM_RAW_SENSORS: ('SCALED_IMU', 'HIGHRES_IMU', 'RAW_IMU'),
+    mavlink.MAV_DATA_STREAM_EXTENDED_STATUS: ('SYS_STATUS', 'BATTERY_STATUS', 'SYSTEM_TIME'),
     mavlink.MAV_DATA_STREAM_POSITION: ('LOCAL_POSITION_NED',),
     mavlink.MAV_DATA_STREAM_EXTRA1: ('ATTITUDE',),
+    mavlink.MAV_DATA_STREAM_EXTRA2: ('VFR_HUD',),
 }
 DATA_STREAMS[mavlink.MAV_DATA_STREAM_ALL] = tuple(n for names in DATA_STREAMS.values() for n in names)
 
@@ -277,8 +285,24 @@ class FakeRobot:
         self.yaw_rate = 0.0
         self.accel_fwd = 0.0
         # telemetry schedule
-        self.intervals = {name: 1.0 / hz for name, hz in DEFAULT_RATES.items()}
-        self.next_send = {name: now for name in self.intervals}
+        self.t_start = now
+        imu = IMU_MESSAGES[args.imu]
+        self.messages = set(DEFAULT_RATES) - {'SCALED_IMU'} | {imu} | set(ON_REQUEST)
+        if not args.battery_status:
+            self.messages.discard('BATTERY_STATUS')
+        self.default_rates = {name: 0.0 for name in self.messages}
+        self.default_rates.update({n: hz for n, hz in DEFAULT_RATES.items() if n in self.messages})
+        self.default_rates[imu] = DEFAULT_RATES['SCALED_IMU']
+        for name, hz in args.rate:
+            if name not in self.messages:
+                raise ValueError('--rate {}: this robot does not send it (has {})'.format(
+                    name, ', '.join(sorted(self.messages))))
+            self.default_rates[name] = hz
+        self.intervals = {}
+        self.next_send = {}
+        for name, hz in self.default_rates.items():
+            self._set_rate(name, hz, now)
+        self.rebooted = False
         # statistics
         self.rx_counts = {}
         self.tx_counts = {}
@@ -379,7 +403,7 @@ class FakeRobot:
         elif mtype == 'REQUEST_DATA_STREAM':
             hz = msg.req_message_rate if msg.start_stop else 0
             for name in DATA_STREAMS.get(msg.req_stream_id, ()):
-                self._set_rate(name, hz, now)
+                self._set_rate(name, hz, now)          # only the messages this robot has
 
     def _command(self, msg, now):
         cmd = msg.command
@@ -388,12 +412,15 @@ class FakeRobot:
             result = self._arm(msg.param1 >= 0.5, now)
         elif cmd == mavlink.MAV_CMD_DO_SET_MODE:
             result = self._set_mode(int(msg.param2), now)
+        elif cmd == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL and not self.args.message_interval:
+            result = mavlink.MAV_RESULT_UNSUPPORTED     # --reject-message-interval: REQUEST_DATA_STREAM only
         elif cmd == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL:
             name = MSG_NAMES.get(int(msg.param1))
-            if name is not None:
+            result = mavlink.MAV_RESULT_DENIED
+            if name is not None and name in self.messages:
                 interval_us = msg.param2
                 if interval_us == 0:
-                    hz = DEFAULT_RATES[name]
+                    hz = self.default_rates[name]
                 elif interval_us < 0:
                     hz = 0
                 else:
@@ -402,7 +429,7 @@ class FakeRobot:
                 result = mavlink.MAV_RESULT_ACCEPTED
         elif cmd == mavlink.MAV_CMD_REQUEST_MESSAGE:
             name = MSG_NAMES.get(int(msg.param1))
-            if name is not None:
+            if name is not None and name in self.messages:
                 self._send(self._telemetry(name, now))
                 result = mavlink.MAV_RESULT_ACCEPTED
         self._send(mavlink.MAVLink_command_ack_message(
@@ -444,8 +471,19 @@ class FakeRobot:
         return mavlink.MAV_RESULT_ACCEPTED
 
     def _set_rate(self, name, hz, now):
+        if name not in self.messages:
+            return False
         self.intervals[name] = 1.0 / hz if hz > 0 else None
         self.next_send[name] = now
+        return True
+
+    def _reboot(self, now):
+        """--reboot-at: the boot clock restarts and requested rates are forgotten, like an autopilot."""
+        self.rebooted = True
+        self.t_boot = now
+        self._mav.seq = 0
+        for name, hz in self.default_rates.items():
+            self._set_rate(name, hz, now)
 
     # -- model --------------------------------------------------------------------------------
     def _check_failsafe(self, now):
@@ -485,6 +523,13 @@ class FakeRobot:
         self.north += self.speed * math.cos(self.yaw) * dt
         self.east += self.speed * math.sin(self.yaw) * dt
 
+    def _battery(self, now):
+        """(pack V, current cA, remaining %)."""
+        volts = self.battery_voltage(now)
+        remaining = int(clamp((volts - BATTERY_EMPTY_V) / (BATTERY_FULL_V - BATTERY_EMPTY_V) * 100, 0, 100))
+        current_ca = int((0.3 + 8.0 * max(abs(self.throttle_out), abs(self.steer_out))) * 100)
+        return volts, current_ca, remaining
+
     def battery_voltage(self, now):
         rest = max(BATTERY_EMPTY_V, BATTERY_FULL_V - self.args.battery_drain * (now - self.t_boot))
         sag = 0.8 * max(abs(self.throttle_out), abs(self.steer_out))
@@ -504,10 +549,15 @@ class FakeRobot:
         self._send(mavlink.MAVLink_statustext_message(severity, text.encode('ascii')[:50]))
 
     def _send_telemetry(self, now):
+        if self.args.reboot_at is not None and not self.rebooted and now - self.t_start >= self.args.reboot_at:
+            self._reboot(now)
         if not self.transport.connected:
             return
         for name, interval in self.intervals.items():
             if interval is None or now < self.next_send[name]:
+                continue
+            stop_at = self.args.stop_message.get(name)
+            if stop_at is not None and now - self.t_start >= stop_at:
                 continue
             self._send(self._telemetry(name, now))
             self.next_send[name] += interval
@@ -529,11 +579,45 @@ class FakeRobot:
         if name == 'SYS_STATUS':
             sensors = (mavlink.MAV_SYS_STATUS_SENSOR_3D_GYRO | mavlink.MAV_SYS_STATUS_SENSOR_3D_ACCEL
                        | mavlink.MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS | mavlink.MAV_SYS_STATUS_SENSOR_BATTERY)
-            volts = self.battery_voltage(now)
-            remaining = int(clamp((volts - BATTERY_EMPTY_V) / (BATTERY_FULL_V - BATTERY_EMPTY_V) * 100, 0, 100))
-            current_ca = int((0.3 + 8.0 * max(abs(self.throttle_out), abs(self.steer_out))) * 100)
+            volts, current_ca, remaining = self._battery(now)
+            if self.args.battery_unknown:
+                volts_mv, current_ca, remaining = UINT16_MAX, -1, -1
+            else:
+                volts_mv = int(volts * 1000)
             return mavlink.MAVLink_sys_status_message(
-                sensors, sensors, sensors, 100, int(volts * 1000), current_ca, remaining, 0, 0, 0, 0, 0, 0)
+                sensors, sensors, sensors, 100, volts_mv, current_ca, remaining, 0, 0, 0, 0, 0, 0)
+        if name == 'BATTERY_STATUS':
+            volts, current_ca, remaining = self._battery(now)
+            consumed = int((now - self.t_boot) / 3600.0 * current_ca * 10)       # cA * h -> mAh
+            cells = [UINT16_MAX] * 10
+            if self.args.battery_unknown:
+                current_ca, consumed, remaining = -1, -1, -1
+            elif self.args.battery_pack_only:
+                cells[0] = int(volts * 1000)                 # ArduPilot style: the pack, no cells
+            else:
+                for i in range(self.args.cells):
+                    cells[i] = int(volts / self.args.cells * 1000) - 10 * i
+            return mavlink.MAVLink_battery_status_message(
+                0, mavlink.MAV_BATTERY_FUNCTION_ALL, mavlink.MAV_BATTERY_TYPE_LIPO, 32767, cells, current_ca,
+                consumed, -1, remaining, 0, 0, [0, 0, 0, 0], 0, 0)
+        if name == 'VFR_HUD':
+            return mavlink.MAVLink_vfr_hud_message(
+                0.0, abs(self.speed), int(round(math.degrees(self.yaw))) % 360,
+                int(abs(self.throttle_out) * 100), 0.0, 0.0)
+        if name == 'SYSTEM_TIME':
+            return mavlink.MAVLink_system_time_message(int(time.time() * 1e6), t_ms)
+        if name in ('HIGHRES_IMU', 'RAW_IMU'):
+            g = 9.80665
+            ax = self.accel_fwd + noise(0, 0.05)
+            ay = self.speed * self.yaw_rate + noise(0, 0.05)
+            az = -g + noise(0, 0.05)
+            if name == 'HIGHRES_IMU':
+                return mavlink.MAVLink_highres_imu_message(
+                    int((now - self.t_boot) * 1e6), ax, ay, az, noise(0, 0.002), noise(0, 0.002), self.yaw_rate,
+                    0.2, -0.0, -0.4, 1013.0, 0.0, 0.0, 25.0, 0x1FF, 0)
+            return mavlink.MAVLink_raw_imu_message(                         # mG, mrad/s like ArduPilot
+                int((now - self.t_boot) * 1e6), int(ax / g * 1000), int(ay / g * 1000), int(az / g * 1000),
+                0, 0, int(self.yaw_rate * 1000), 200, 0, -400, 0, 0)
         if name == 'ATTITUDE':
             return mavlink.MAVLink_attitude_message(
                 t_ms, noise(0, 0.005), noise(0, 0.005), self.yaw, noise(0, 0.002), noise(0, 0.002), self.yaw_rate)
@@ -592,12 +676,55 @@ def parse_args(argv=None):
     parser.add_argument('--initial-speed', type=float, default=0.0,
                         help='start armed in GUIDED, driving straight on at this speed, m/s (default 0: '
                              'disarmed in MANUAL); a mode change ends it, braking at --max-accel')
+    parser.add_argument('--imu', choices=sorted(IMU_MESSAGES), default='scaled',
+                        help='the IMU message: scaled = SCALED_IMU (mG, mrad/s), highres = HIGHRES_IMU (SI), '
+                             'raw = RAW_IMU (mG, mrad/s like ArduPilot) (default scaled)')
+    parser.add_argument('--rate', action='append', default=[], type=_rate_arg, metavar='NAME=HZ',
+                        help='initial rate of a message (0 = off); repeatable, e.g. --rate BATTERY_STATUS=1')
+    parser.add_argument('--no-battery-status', dest='battery_status', action='store_false',
+                        help='no BATTERY_STATUS at all (the battery from SYS_STATUS only)')
+    parser.add_argument('--cells', type=int, default=3, help='BATTERY_STATUS cell count (default 3)')
+    parser.add_argument('--battery-pack-only', action='store_true',
+                        help='BATTERY_STATUS voltages[0] = the pack, no cells (as ArduPilot does)')
+    parser.add_argument('--battery-unknown', action='store_true',
+                        help='battery values "unknown" (UINT16_MAX / -1) in SYS_STATUS and BATTERY_STATUS')
+    parser.add_argument('--stop-message', action='append', default=[], type=_stop_arg, metavar='NAME:S',
+                        help='stop sending NAME S seconds after the start (others continue); repeatable')
+    parser.add_argument('--reboot-at', type=float, default=None, metavar='S',
+                        help='S seconds after the start the boot clock restarts and the rates go back to the '
+                             'defaults, like an autopilot reboot')
+    parser.add_argument('--reject-message-interval', dest='message_interval', action='store_false',
+                        help='answer SET_MESSAGE_INTERVAL with UNSUPPORTED (REQUEST_DATA_STREAM still works)')
     parser.add_argument('--quiet', action='store_true', help='no status line')
     add_impairment_arguments(parser)
     args = parser.parse_args(argv)
     if args.listen is None and args.push is None:
         args.listen = 'udp:14560'
+    args.stop_message = dict(args.stop_message)
+    if not 1 <= args.cells <= 10:
+        parser.error('--cells must be 1..10')
     return args
+
+
+def _rate_arg(text):
+    name, sep, hz = text.partition('=')
+    try:
+        if not sep or name not in MSG_IDS or float(hz) < 0:
+            raise ValueError
+        return name, float(hz)
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected NAME=HZ with NAME one of {}, got {!r}'.format(
+            ', '.join(sorted(MSG_IDS)), text)) from None
+
+
+def _stop_arg(text):
+    name, sep, seconds = text.partition(':')
+    try:
+        if not sep or name not in MSG_IDS:
+            raise ValueError
+        return name, float(seconds)
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected NAME:SECONDS, got {!r}'.format(text)) from None
 
 
 def main(argv=None):
