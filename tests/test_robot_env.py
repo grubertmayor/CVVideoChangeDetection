@@ -20,9 +20,12 @@ TOOL_TASKS = {
 }
 
 
-def pinned_pymavlink():
+def pinned(package='pymavlink'):
     with open(os.path.join(ROOT, 'requirements.txt'), encoding='utf-8') as fh:
-        return re.search(r'^pymavlink==([\w.]+)\s*$', fh.read(), re.MULTILINE).group(1)
+        return re.search(r'^{}==([\w.]+)\s*$'.format(re.escape(package)), fh.read(), re.MULTILINE).group(1)
+
+
+pinned_pymavlink = pinned
 
 
 def pixi_tasks():
@@ -39,7 +42,13 @@ class PixiTasksTest(WatchdogTestCase):
 
     def test_robot_deps_installs_the_pinned_pymavlink_into_that_env(self):
         self.assertEqual(pixi_tasks().get('robot_deps'),
-                         '{} -m pip install pymavlink=={}'.format(ENV_PREFIX, pinned_pymavlink()))
+                         '{} -m pip install pymavlink=={} pysdl2=={} pysdl2-dll=={}'.format(
+                             ENV_PREFIX, pinned('pymavlink'), pinned('pysdl2'), pinned('pysdl2-dll')))
+
+    def test_robot_deps_pins_match_the_sdl_fix_hint(self):
+        from tools import robot_deps
+        self.assertEqual((robot_deps.PYSDL2_VERSION, robot_deps.PYSDL2_DLL_VERSION),
+                         (pinned('pysdl2'), pinned('pysdl2-dll')))
 
     def test_sim_rover_runs_the_sitl_script(self):
         self.assertIn('tools\\sim\\run_ardupilot_rover.bat', pixi_tasks().get('sim_rover', ''))

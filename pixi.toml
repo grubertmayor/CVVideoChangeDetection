@@ -19,7 +19,7 @@ rtsp_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m to
 # Robot tools (docs/robot_sim.md, "Як запускати"). pymavlink is pip-installed into the bgslibrary env
 # (not on conda-forge; a `pixi install` there may drop it): robot_deps puts the pinned version back.
 # Extra arguments are appended, e.g.  pixi run sim_smoke tcp:127.0.0.1:5762
-robot_deps = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m pip install pymavlink==2.4.50"
+robot_deps = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m pip install pymavlink==2.4.50 pysdl2==0.9.17 pysdl2-dll==2.32.10"
 fake_robot = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.fake_robot"
 sim_smoke = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim_smoke"
 mav_probe = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.mav_probe"

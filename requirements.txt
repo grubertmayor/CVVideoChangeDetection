@@ -15,3 +15,7 @@ scipy==1.18.1
 # installed with pip inside the pixi env (python -m pip install pymavlink==2.4.50); it pulls
 # lxml and fastcrc. MAVLink 2 framing is selected in tools/mavlink_v2.py (MAVLINK20=1).
 pymavlink==2.4.50
+# Joystick input (robot/joystick.py, tools/joy_probe.py): SDL2 game-controller input through pysdl2;
+# pysdl2-dll ships SDL2.dll. pip-installed in the pixi env by `pixi run robot_deps`.
+pysdl2==0.9.17
+pysdl2-dll==2.32.10

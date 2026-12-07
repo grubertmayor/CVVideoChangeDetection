@@ -128,6 +128,24 @@ class JournalSettings:
         return self
 
 
+@dataclasses.dataclass
+class JoystickSettings:
+    """robot.joystick / robot.control_input: the TX12 (or any game controller) as a ControlInput stream."""
+    joystick_device: str = ''           # name (part of it) or SDL GUID; '' = the first device
+    joystick_poll_hz: float = 100.0     # reads per second, on the poll thread
+    joystick_disconnect_s: float = 0.5  # no successful read this long = disconnected (neutral output)
+    joystick_rescan_s: float = 0.5      # while disconnected: how often to look for the device again
+
+    def validate(self):
+        if not 10 <= self.joystick_poll_hz <= 1000:
+            raise ValueError('joystick_poll_hz must be 10..1000, got {}'.format(self.joystick_poll_hz))
+        if not 0.05 <= self.joystick_disconnect_s <= 5:
+            raise ValueError('joystick_disconnect_s must be 0.05..5, got {}'.format(self.joystick_disconnect_s))
+        if not 0.05 <= self.joystick_rescan_s <= 10:
+            raise ValueError('joystick_rescan_s must be 0.05..10, got {}'.format(self.joystick_rescan_s))
+        return self
+
+
 def parse_connection(spec, **overrides):
     """LinkSettings from 'TRANSPORT HOST PORT' or a pymavlink string.
 
