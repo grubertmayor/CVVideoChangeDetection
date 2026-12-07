@@ -32,7 +32,7 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     from tools.robot_deps import require_pymavlink
     require_pymavlink()
 
-from tools.gcs_link import AckTimeout, GcsLink
+from tools.gcs_link import GCS_COMPID, GCS_SYSID, AckTimeout, GcsLink
 from tools.mavlink_v2 import mavlink
 
 EXIT_OK, EXIT_NO_HEARTBEAT, EXIT_ARM, EXIT_MAPPING, EXIT_NO_MOTION, EXIT_SETUP = 0, 2, 3, 4, 5, 6
@@ -515,16 +515,26 @@ class Smoke:
         beats = [t for t, _m in self.heartbeats()]
         gaps = [b - a for a, b in zip(beats, beats[1:])]
         age = self.link.now() - beats[-1] if beats else None
+        received, lost, bad_data, bad_ids = self.link.counters()
+        loss = lost / (lost + received) if lost + received else 0.0
         self.result.update(heartbeat_max_gap_s=max(gaps) if gaps else None, heartbeat_age_s=age,
-                           downlink_loss=self.link.measured_loss)
+                           downlink_loss=loss)
         self.out('== Link')
         self.table(('item', 'value'), [
             ('vehicle heartbeats', str(len(beats))),
             ('heartbeat interval max', '{:.2f} s'.format(max(gaps)) if gaps else '-'),
             ('heartbeat age at end', '{:.2f} s'.format(age) if age is not None else '-'),
-            ('downlink loss (seq gaps)', '{:.1%} of {}'.format(self.link.measured_loss,
-                                                               self.link.seq_lost + self.link.seq_received)),
+            ('vehicle downlink loss (seq gaps)', '{:.1%} of {}'.format(loss, lost + received)),
+            ('BAD_DATA', '{}{}'.format(bad_data, ' (msg ids {})'.format(
+                ', '.join('{}: {}'.format(k, v) for k, v in sorted(bad_ids.items()))) if bad_ids else '')),
         ])
+        others = self.link.other_sources()
+        self.result['other_sources'] = {key: stats.received for key, stats in others.items()}
+        if others:
+            self.out('Other sources on the link (not the vehicle; their sequence gaps are packets the autopilot '
+                     'did not forward, not loss):')
+            self.table(('sysid/compid', 'packets', 'seq gaps', 'type'), [
+                ('{}/{}'.format(*key), s.received, s.lost, s.describe()) for key, s in sorted(others.items())])
 
     def table(self, header, rows):
         rows = [tuple(str(c) for c in r) for r in rows]
@@ -537,7 +547,7 @@ class Smoke:
 
     def run(self):
         try:
-            self.link = GcsLink(self.args.connection)
+            self.link = GcsLink(self.args.connection, sysid=self.args.gcs_sysid, compid=self.args.gcs_compid)
         except (OSError, ValueError) as exc:
             raise SmokeFailure(EXIT_SETUP, 'cannot open {}: {}'.format(self.args.connection, exc))
         try:
@@ -576,6 +586,11 @@ def parse_args(argv=None):
     parser.add_argument('--control-loss-timeout', type=float, default=6.0,
                         help='max wait for the stop after MANUAL_CONTROL ends, s (default 6)')
     parser.add_argument('--skip-control-loss', action='store_true', help='skip step 6')
+    parser.add_argument('--gcs-sysid', type=int, default=GCS_SYSID,
+                        help='our system id (default {}: ArduPilot takes MANUAL_CONTROL only from its MAV_GCS_SYSID)'
+                        .format(GCS_SYSID))
+    parser.add_argument('--gcs-compid', type=int, default=GCS_COMPID,
+                        help='our component id (default {}; Mission Planner uses 190)'.format(GCS_COMPID))
     return parser.parse_args(argv)
 
 

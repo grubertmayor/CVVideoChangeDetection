@@ -13,8 +13,11 @@ A robot that the client must support:
    `HIGHRES_IMU`.
 5. Stops by itself when `MANUAL_CONTROL` has not arrived for longer than its timeout (0.5–1 s).
 
-MAVLink 2 framing. The client is system 255, component 190 (`MAV_COMP_ID_MISSIONPLANNER`):
-ArduPilot accepts manual control only from `SYSID_MYGCS` (default 255).
+MAVLink 2 framing. The client is system 255, component 25 (`MAV_COMP_ID_USER1`), both configurable
+(`--gcs-sysid`, `--gcs-compid` in the tools): ArduPilot accepts manual control only from its GCS
+system id (`MAV_GCS_SYSID` in Rover 4.7, `SYSID_MYGCS` before; default 255), whatever the component.
+Component 25 rather than Mission Planner's 190, so that two GCS on one robot tell each other's
+packets apart (docs/robot_sim.md, "Two GCS on one autopilot").
 
 ## Generic axis convention (custom firmware only)
 

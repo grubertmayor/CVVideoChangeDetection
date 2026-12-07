@@ -89,8 +89,33 @@ SITL serves MAVLink on three TCP ports (instance 0). Checked: two clients at the
 Telemetry rates are per link: what one client requests (SET_MESSAGE_INTERVAL) applies to its port only.
 Mission Planner can also forward its link (Ctrl+F → "MAVLink Mirror"); not used and not checked here.
 
-Both clients use system id 255 (ArduPilot accepts MANUAL_CONTROL only from its GCS id: parameter
-`MAV_GCS_SYSID` in 4.7.3, `SYSID_MYGCS` in older versions; 255 by default).
+### Two GCS on one autopilot (Mission Planner + our client), measured 2026-12-07
+
+ArduPilot routes MAVLink between its channels. Measured on Rover 4.7.3 SITL, a client on 5762 and
+another GCS on 5760/5763 (Mission Planner's own traffic replayed from its tlog, 255/190):
+
+- Forwarded to our channel: the other GCS's broadcasts (no target or target 0/0): `TIMESYNC`
+  requests (Mission Planner: ~1 per 10 s), `COMMAND_LONG` to 0/0, `REQUEST_DATA_STREAM` to 0/0,
+  `STATUSTEXT`, `SYSTEM_TIME`. Not forwarded: packets targeted at 1/1. The other GCS's `HEARTBEAT`
+  was not forwarded to a channel whose client has the same sysid 255 (but 254/190 and a companion
+  1/191 were forwarded to it).
+- Forwarded packets keep the sender's sequence numbers. Counting their gaps as loss gave the
+  "2.1 % downlink loss" on TCP localhost: in a 90 s replay 11–12 forwarded MP packets carried
+  90–92 gaps (the MP packets in between, not forwarded): 3.9–4.0 % over all sources, 0 gaps from
+  the vehicle 1/1. Loss is now counted for the vehicle only; other sources are listed apart
+  (`tools.gcs_link`, sim_smoke "Other sources", mav_probe), BAD_DATA apart by message id.
+- COMMAND_ACK goes back on the channel the command came from: two clients both 255/190 each got
+  20/20 of their own ACKs and 0 of the other's.
+- `MANUAL_CONTROL` is accepted by sysid only: parameter **`MAV_GCS_SYSID`** (255; `SYSID_MYGCS` does
+  not exist in 4.7.3, there is also `MAV_GCS_SYSID_HI` = 0). From 255/25 and 255/190 the rover
+  drove (2.3 m/s); from 254/190 it did not move (0.01 m/s).
+- GCS failsafe (`FS_GCS_ENABLE`, 0 = off by default) watches HEARTBEATs of sysid 255 from any
+  channel: while Mission Planner is connected, losing our client does not trigger it. The stop
+  when our MANUAL_CONTROL ends is `RC_OVERRIDE_TIME` (0.7 s here), independent of that.
+
+Our client: **sysid 255, compid 25** (`MAV_COMP_ID_USER1`), both configurable (`--gcs-sysid`,
+`--gcs-compid`). 255 because ArduPilot takes MANUAL_CONTROL only from `MAV_GCS_SYSID`; a component
+other than Mission Planner's 190 so that each GCS can tell the other's forwarded packets from its own.
 
 ## sim_smoke findings per autopilot
 
