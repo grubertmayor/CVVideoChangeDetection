@@ -14,9 +14,17 @@ and moves the state:
     DISCONNECTED -> CONNECTING (socket, address, TCP connect) -> WAITING_HEARTBEAT
       -> CONNECTED <-> DEGRADED (HEARTBEAT age > degraded_after_s) <-> LOST (> lost_after_s)
 
-TCP: when the socket closes the link goes back to CONNECTING and reconnects with backoff
-(reconnect_min_s doubling to reconnect_max_s) on the same transport. No transport is ever switched
-automatically: a hint says what to check instead.
+Once the target has been heard the state follows its HEARTBEAT age only, whatever the socket does:
+the operator sees LOST, never CONNECTING, when the vehicle is gone. TCP: when the socket closes the
+link is DEGRADED at once (the transport is known to be gone; no need to wait degraded_after_s), LOST
+after lost_after_s, and reconnects meanwhile with backoff (reconnect_min_s doubling to
+reconnect_max_s) on the same transport; LinkStatus.reconnecting / reconnect_attempts / reconnect_in_s
+tell that apart. After a reconnect the state stays DEGRADED/LOST until a fresh HEARTBEAT. No
+transport is ever switched automatically: a hint says what to check instead.
+
+Rates (rx/tx) are over the last second ending now, RTT over the last stats_window_s and n/a when LOST:
+nothing is frozen at its last value. armed / mode keep their last known value with
+vehicle_state_age_s and vehicle_state_stale.
 
 Target: the first component whose HEARTBEAT is a vehicle autopilot (autopilot field set, type not a
 GCS / companion / camera / ...), restricted to `target_sysid` when that is set. Other sources are
@@ -48,6 +56,7 @@ log = logging.getLogger(__name__)
 
 EVENTS = ('state', 'target', 'statustext', 'hint', 'message')
 _TICK_S = 0.05
+RATE_WINDOW_S = 1.0          # rx/tx rates: the last second, ending now
 
 # HEARTBEAT types that are never the vehicle we drive, even with an autopilot field set
 NON_VEHICLE_TYPES = frozenset(
@@ -187,9 +196,11 @@ class LinkStatus:
     address: str
     target: Identity = None
     vehicles: tuple = ()               # Identity of every vehicle heard (several answer: choose by target_sysid)
-    armed: bool = None
+    armed: bool = None                         # last known (see vehicle_state_stale)
     custom_mode: int = None
     mode_name: str = None
+    vehicle_state_age_s: float = None          # age of the HEARTBEAT armed / mode come from
+    vehicle_state_stale: bool = True           # True unless CONNECTED / DEGRADED: armed / mode may be old
     heartbeat_age_s: float = None
     hb_interval_max_window_s: float = None    # longest gap between target HEARTBEATs, last stats_window_s
     hb_interval_max_s: float = None           # the same since the start
@@ -199,11 +210,11 @@ class LinkStatus:
     lost: int = 0
     bad_data: int = 0
     bad_data_ids: dict = dataclasses.field(default_factory=dict)
-    rx_msgs_per_s: float = 0.0
+    rx_msgs_per_s: float = 0.0                 # last RATE_WINDOW_S, ending now
     rx_bytes_per_s: float = 0.0
     tx_bytes_per_s: float = 0.0
     rtt_source: str = None                     # 'TIMESYNC', 'COMMAND_ACK' or None (n/a)
-    rtt_last_s: float = None
+    rtt_last_s: float = None                   # None: no sample in the last stats_window_s, or LOST
     rtt_median_s: float = None                 # last stats_window_s
     rtt_max_s: float = None
     other_sources: tuple = ()                  # OtherSource
@@ -211,6 +222,9 @@ class LinkStatus:
     hint: str = None
     send_errors: int = 0
     connects: int = 0
+    reconnecting: bool = False                 # the socket closed after a connection; reopening it
+    reconnect_attempts: int = 0                # attempts to reopen since it closed
+    reconnect_in_s: float = None               # seconds to the next attempt (0 while one runs)
 
 
 # --- hints (Ukrainian, shown to the operator) ----------------------------------------------------
@@ -298,7 +312,7 @@ class _Udp:
 
 
 class _TcpClient:
-    def __init__(self, settings, stop):
+    def __init__(self, settings, stop, tick=None):
         addr = _resolve(settings.host, settings.port, socket.SOCK_STREAM)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setblocking(False)
@@ -312,6 +326,8 @@ class _TcpClient:
                 sock.close()
                 raise _OpenError('stopped')
             _r, writable, failed = select.select([], [sock], [sock], _TICK_S)
+            if tick is not None:
+                tick()
             if writable or failed:
                 err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 if err:
@@ -390,8 +406,11 @@ class MavLink:
         self._timesync_pending = {}           # ts1 -> send time
         self._rtt = collections.deque()       # (time, rtt_s, source)
         self._rtt_sources = set()
-        self._rate_window = {'msgs': 0, 'rx': 0, 'tx': 0}
-        self._rates = (0.0, 0.0, 0.0)
+        self._traffic = {'msgs': collections.deque(), 'rx': collections.deque(), 'tx': collections.deque()}
+        self._hb_this_connection = False      # a target HEARTBEAT arrived on the current socket
+        self._reconnecting = False
+        self._reconnect_attempts = 0
+        self._next_retry_at = None
         self._send_errors = 0
         self._received_since_connect = False
 
@@ -446,7 +465,7 @@ class MavLink:
                 sent = transport.send(data)
             if sent:
                 with self._lock:
-                    self._rate_window['tx'] += len(data)
+                    self._count_traffic('tx', len(data), time.perf_counter())
             return sent
         except OSError as exc:
             self._send_error('send failed: %s', exc)
@@ -525,8 +544,13 @@ class MavLink:
             intervals = [i for t, i in self._hb_intervals if t >= now - window]
             rtt_source = 'TIMESYNC' if 'TIMESYNC' in self._rtt_sources else (
                 'COMMAND_ACK' if 'COMMAND_ACK' in self._rtt_sources else None)
-            rtts = [(t, r) for t, r, s in self._rtt if s == rtt_source]
-            recent = [r for t, r in rtts if t >= now - window]
+            lost = self._state == LinkState.LOST
+            recent = [r for t, r, s in self._rtt if s == rtt_source and t >= now - window and not lost]
+            rates = {kind: sum(n for t, n in dq if t >= now - RATE_WINDOW_S) / RATE_WINDOW_S
+                     for kind, dq in self._traffic.items()}
+            reconnect_in = None
+            if self._reconnecting:
+                reconnect_in = max(0.0, self._next_retry_at - now) if self._next_retry_at else 0.0
             others = tuple(
                 OtherSource(key[0], key[1], s.describe(), s.mav_type, s.received, s.lost,
                             now - s.last_seen if s.last_seen else None, dict(s.msg_types))
@@ -539,27 +563,33 @@ class MavLink:
                 armed=profiles.is_armed(last_hb.base_mode) if last_hb else None,
                 custom_mode=last_hb.custom_mode if last_hb else None,
                 mode_name=profile.mode_name(last_hb.custom_mode) if last_hb else None,
+                vehicle_state_age_s=now - self._last_hb[0] if self._last_hb else None,
+                # stale unless CONNECTED / DEGRADED, and also while no socket delivers HEARTBEATs
+                vehicle_state_stale=(self._state not in (LinkState.CONNECTED, LinkState.DEGRADED)
+                                     or self._transport is None or not self._hb_this_connection),
                 heartbeat_age_s=now - self._last_hb[0] if self._last_hb else None,
                 hb_interval_max_window_s=max(intervals) if intervals else None,
                 hb_interval_max_s=self._hb_interval_max,
                 loss_window=loss_window, loss_total=stats.loss if stats else None,
                 received=stats.received if stats else 0, lost=stats.lost if stats else 0,
                 bad_data=self._bad_data, bad_data_ids=dict(self._bad_data_ids),
-                rx_msgs_per_s=self._rates[0], rx_bytes_per_s=self._rates[1], tx_bytes_per_s=self._rates[2],
-                rtt_source=rtt_source, rtt_last_s=rtts[-1][1] if rtts else None,
+                rx_msgs_per_s=rates['msgs'], rx_bytes_per_s=rates['rx'], tx_bytes_per_s=rates['tx'],
+                rtt_source=rtt_source, rtt_last_s=recent[-1] if recent else None,
                 rtt_median_s=statistics.median(recent) if recent else None,
                 rtt_max_s=max(recent) if recent else None,
                 other_sources=others, hint_code=self._hint[0], hint=self._hint[1],
-                send_errors=self._send_errors, connects=self._connects)
+                send_errors=self._send_errors, connects=self._connects, reconnecting=self._reconnecting,
+                reconnect_attempts=self._reconnect_attempts, reconnect_in_s=reconnect_in)
 
     # -- the link thread --------------------------------------------------------------------------
     def _run(self):
         backoff = self.settings.reconnect_min_s
         while not self._stop.is_set():
-            now = time.perf_counter()
+            self._tick()                               # CONNECTING, or the HEARTBEAT age once heard
             with self._lock:
-                self._set_state(LinkState.CONNECTING, now)
-            self._deliver()
+                if self._reconnecting:
+                    self._reconnect_attempts += 1
+                    self._next_retry_at = None
             try:
                 transport = self._open()
             except _OpenError as exc:
@@ -568,7 +598,7 @@ class MavLink:
                 self._set_hint_from(exc.code, exc.fmt, backoff)
                 self._errors(exc.code, 'cannot open %s %s: %s', self.settings.transport, self.settings.address,
                              exc.fmt.get('error', exc.code))
-                if self._stop.wait(backoff):
+                if self._wait(backoff):
                     break
                 backoff = min(backoff * 2, self.settings.reconnect_max_s)
                 continue
@@ -576,10 +606,11 @@ class MavLink:
                 self._transport = transport
                 self._connected_at = time.perf_counter()
                 self._connects += 1
+                self._reconnecting, self._reconnect_attempts, self._next_retry_at = False, 0, None
                 for stats in self._sources.values():        # a new stream: sequence numbers restart
                     stats.last_seq = None
-                # and a fresh HEARTBEAT is awaited (WAITING_HEARTBEAT); the outage is not an interval
-                self._last_hb = None
+                # a fresh HEARTBEAT is awaited; the outage is not a heartbeat interval
+                self._hb_this_connection = False
                 self._update_state(self._connected_at)
             self._deliver()
             failure = self._serve(transport)
@@ -591,11 +622,12 @@ class MavLink:
             code, reason = failure
             self._errors(code, '%s %s closed: %s', self.settings.transport, self.settings.address, reason)
             with self._lock:
-                self._set_state(LinkState.CONNECTING, time.perf_counter())
+                self._reconnecting, self._reconnect_attempts = True, 0
                 if self._received_since_connect:
                     backoff = self.settings.reconnect_min_s
+            self._tick()                               # DEGRADED at once once heard, else CONNECTING
             self._set_hint_from(code, {'error': reason}, backoff)
-            if self._stop.wait(backoff):
+            if self._wait(backoff):
                 break
             backoff = min(backoff * 2, self.settings.reconnect_max_s)
         with self._lock:
@@ -603,10 +635,30 @@ class MavLink:
             self._set_state(LinkState.DISCONNECTED, time.perf_counter())
         self._deliver()
 
+    def _tick(self):
+        """Move the state by the HEARTBEAT age while there is no socket to serve."""
+        with self._lock:
+            self._update_state(time.perf_counter())
+        self._deliver()
+
+    def _wait(self, seconds):
+        """The reconnect backoff, ticking the state; True when stopped."""
+        end = time.perf_counter() + seconds
+        with self._lock:
+            if self._reconnecting:
+                self._next_retry_at = end
+        while True:
+            left = end - time.perf_counter()
+            if left <= 0:
+                return False
+            if self._stop.wait(min(left, 0.1)):
+                return True
+            self._tick()
+
     def _open(self):
         transport = self.settings.transport
         if transport == 'tcp_client':
-            return _TcpClient(self.settings, self._stop)
+            return _TcpClient(self.settings, self._stop, tick=self._tick)
         return _Udp(self.settings, listen=transport == 'udp_listen')
 
     def _close_transport(self):
@@ -625,7 +677,6 @@ class MavLink:
             self._received_since_connect = False
         next_hb = time.perf_counter()                 # the first HEARTBEAT at once
         next_sync = next_hb + 0.2
-        next_rate = next_hb + 1.0
         while not self._stop.is_set():
             now = time.perf_counter()
             wait = max(0.0, min(_TICK_S, next_hb - now, next_sync - now))
@@ -657,13 +708,6 @@ class MavLink:
                 self._send_timesync(now)
                 next_sync = now + self.settings.timesync_interval_s
             with self._lock:
-                if now >= next_rate:
-                    w = self._rate_window
-                    self._rates = (float(w['msgs']), float(w['rx']), float(w['tx']))
-                    self._rate_window = {'msgs': 0, 'rx': 0, 'tx': 0}
-                    next_rate += 1.0
-                    if next_rate < now:
-                        next_rate = now + 1.0
                 self._update_state(now)
                 self._update_hint(now, transport)
             self._deliver()
@@ -684,7 +728,7 @@ class MavLink:
     def _parse(self, parser, chunks, now):
         for data in chunks:
             with self._lock:
-                self._rate_window['rx'] += len(data)
+                self._count_traffic('rx', len(data), now)
             try:
                 msgs = parser.parse_buffer(data) or []
             except mavlink.MAVError as exc:
@@ -708,7 +752,7 @@ class MavLink:
         key = (msg.get_srcSystem(), msg.get_srcComponent())
         with self._lock:
             self._received_since_connect = True
-            self._rate_window['msgs'] += 1
+            self._count_traffic('msgs', 1, now)
             stats = self._sources.get(key)
             if stats is None:
                 stats = self._sources[key] = SourceStats()
@@ -748,12 +792,14 @@ class MavLink:
             self._target = self._vehicles[key]
             self._events.append(('target', (self._target,)))
         if self._target is not None and key == (self._target.sysid, self._target.compid):
-            if self._last_hb is not None:
+            # an outage (LOST, or a new socket) is reported as such, not as one long heartbeat interval
+            if self._last_hb is not None and self._hb_this_connection and self._state != LinkState.LOST:
                 interval = now - self._last_hb[0]
                 self._hb_intervals.append((now, interval))
                 self._trim(self._hb_intervals, now)
                 self._hb_interval_max = max(self._hb_interval_max or 0.0, interval)
             self._last_hb = (now, msg)
+            self._hb_this_connection = True
             self._update_state(now)
 
     def _add_rtt(self, now, rtt, source):
@@ -761,6 +807,12 @@ class MavLink:
             self._rtt.append((now, rtt, source))
             self._rtt_sources.add(source)
             self._trim(self._rtt, now)
+
+    def _count_traffic(self, kind, n, now):
+        dq = self._traffic[kind]
+        dq.append((now, n))
+        while dq and dq[0][0] < now - RATE_WINDOW_S:
+            dq.popleft()
 
     def _trim(self, dq, now):
         horizon = now - self.settings.stats_window_s
@@ -775,14 +827,14 @@ class MavLink:
             self._events.append(('state', (old, state)))
 
     def _update_state(self, now):
-        if self._transport is None:
-            return
-        if self._last_hb is None:
-            self._set_state(LinkState.WAITING_HEARTBEAT, now)
+        if self._last_hb is None:                  # the vehicle was never heard: the socket's progress
+            self._set_state(LinkState.CONNECTING if self._transport is None else LinkState.WAITING_HEARTBEAT, now)
             return
         age = now - self._last_hb[0]
         if age > self.settings.lost_after_s:
             self._set_state(LinkState.LOST, now)
+        elif self._transport is None or not self._hb_this_connection:
+            self._set_state(LinkState.DEGRADED, now)     # the socket is gone or not heard on yet
         elif age > self.settings.degraded_after_s:
             self._set_state(LinkState.DEGRADED, now)
         else:

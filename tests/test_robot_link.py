@@ -208,9 +208,10 @@ class HeartbeatTimeoutTest(LinkCase):
         link, rec = self.open_link('tcp_client', '127.0.0.1', port)
         self.wait_state(link, LinkState.CONNECTED)
         t_stop = time.perf_counter()
-        robot.stop()                                   # the socket closes: CONNECTING on the same transport
-        self.wait_state(link, LinkState.CONNECTING, timeout=1)
-        self.assertLess(rec.state_time(LinkState.CONNECTING, after=t_stop) - t_stop, 0.5)
+        robot.stop()                                   # the socket closes: DEGRADED at once, reconnecting (S2.1)
+        self.wait_state(link, LinkState.DEGRADED, timeout=1)
+        self.assertLess(rec.state_time(LinkState.DEGRADED, after=t_stop) - t_stop, 0.5)
+        self.assertTrue(link.status().reconnecting)
         self.assertTrue(wait_for(lambda: 'tcp_refused' in rec.hint_codes(), 3))
         self.assertIn('tcp_reset', rec.hint_codes())
         time.sleep(2.0)                                # backoff 0.5, 1, 2 s ...
@@ -219,10 +220,14 @@ class HeartbeatTimeoutTest(LinkCase):
         self.wait_state(link, LinkState.CONNECTED, timeout=7)
         back = rec.state_time(LinkState.CONNECTED, after=t_restart) - t_restart
         self.assertLess(back, 5.0 + 1.5)               # at most one max backoff plus a heartbeat
-        # the new connection waits for a fresh HEARTBEAT; the old one does not count for it
-        waiting = rec.state_time(LinkState.WAITING_HEARTBEAT, after=t_restart)
-        self.assertIsNotNone(waiting)
-        self.assertLessEqual(waiting, rec.state_time(LinkState.CONNECTED, after=t_restart))
+        # the vehicle was heard before: LOST until the new socket brings a fresh HEARTBEAT, never
+        # CONNECTING / WAITING_HEARTBEAT again
+        with rec.lock:
+            after = [new for t, (_old, new) in rec.states if t >= t_stop]
+        self.assertEqual(after[:2], [LinkState.DEGRADED, LinkState.LOST])
+        self.assertEqual(after[-1], LinkState.CONNECTED)
+        self.assertNotIn(LinkState.CONNECTING, after)
+        self.assertNotIn(LinkState.WAITING_HEARTBEAT, after)
         time.sleep(1.3)                                # a second heartbeat on the new connection
         status = link.status()
         self.assertLess(status.hb_interval_max_s, 1.5)  # the outage is not one long heartbeat interval

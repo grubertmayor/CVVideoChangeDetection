@@ -42,7 +42,11 @@ strictly (`udp_client` / `udp_listen` / `tcp_client`, no automatic fallback), GC
 the start, target = the first vehicle autopilot (other GCS and companions listed, never chosen),
 states `DISCONNECTED → CONNECTING → WAITING_HEARTBEAT → CONNECTED ↔ DEGRADED (1.5 s) ↔ LOST (3 s)`,
 TCP reconnect with backoff 0.5 → 5 s, loss of the vehicle only, RTT from TIMESYNC (else
-COMMAND_ACK), Ukrainian hints. Defaults: `robot/settings.py`; mode names: `robot/profiles.py`;
+COMMAND_ACK), Ukrainian hints. Once the vehicle has been heard the state follows its HEARTBEAT age
+only (S2.1): a closed TCP socket is DEGRADED at once and LOST after 3 s while it reconnects
+(`reconnecting`, attempt count and next retry in `LinkStatus`), never CONNECTING again; rx/tx rates are
+over the last second ending now, RTT is n/a without a sample in the last 10 s or when LOST, and
+armed / mode keep their last value with `vehicle_state_age_s` / `vehicle_state_stale`. Defaults: `robot/settings.py`; mode names: `robot/profiles.py`;
 console view: `pixi run mav_probe`.
 
 ### mav_probe results, measured 2026-12-07
@@ -56,7 +60,7 @@ tlog) on 5760; relay = `tools/sim/lossy_relay.py` on 5763, the probe on UDP 1457
 | relay `mid`, 60 s | 1.8 % of 1483 | 316 / 398 ms | 2.00 s | 1 × DEGRADED (0.5 s) | 0 |
 | relay `bad`, 60 s | 9.5 % of 1481 | 763 / 1018 ms | 2.78 s | 11 × DEGRADED (0.3–1.2 s), no LOST | 0 |
 | SITL killed, restarted 16 s later: UDP via relay | 0.0 % | – | – | DEGRADED 1.55 s and LOST 3.00 s after the last HEARTBEAT; CONNECTED 0.66 s after the relay was back | 3 |
-| same, tcp_client 5762 | – | – | 1.04 s | CONNECTING 0.22 s after the kill (hints "розірвано", then "відхилено"); CONNECTED 4.5 s after the restart (backoff up to 5 s), 2 connections | 3 |
+| same, tcp_client 5762 (before S2.1) | – | – | 1.04 s | CONNECTING 0.22 s after the kill (hints "розірвано", then "відхилено"); CONNECTED 4.5 s after the restart (backoff up to 5 s), 2 connections | 3 |
 | fake_robot udp_client / tcp_client / udp_listen | 0.0 % | 1 / 1–2 ms | – | CONNECTED | 0 |
 
 ## ArduPilot Rover SITL (primary)

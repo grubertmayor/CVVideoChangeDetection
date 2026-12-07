@@ -67,13 +67,21 @@ class ProbeTest(WatchdogTestCase):
         self.assertIn('Result: connected, but the link was lost at some point', text)
         self.assertIn('HINT:', text)
 
-    def test_tcp_connection_closed_counts_as_lost(self):
-        # TCP goes back to CONNECTING when the socket closes, never through LOST: still a lost link
+    def test_tcp_killed_robot_shows_lost_reconnecting_and_stale_values(self):
+        # S2.1: the user saw 42 s of "CONNECTING ... RTT 2 ms  rx 25 msg/s  armed no  mode MANUAL"
         robot = start_robot(listen='tcp:127.0.0.1:0')
-        threading.Timer(1.0, robot.stop).start()
-        code, text = self.run_probe('tcp_client', '127.0.0.1', str(robot.port), '--seconds', '2.5')
+        threading.Timer(1.5, robot.stop).start()
+        code, text = self.run_probe('tcp_client', '127.0.0.1', str(robot.port), '--seconds', '6.2')
         self.assertEqual(code, 3, text)
-        self.assertIn('CONNECTED -> CONNECTING', text)
+        self.assertIn('CONNECTED -> DEGRADED', text)
+        self.assertIn('DEGRADED -> LOST', text)
+        self.assertNotIn('-> CONNECTING', text.split('CONNECTED -> DEGRADED')[1])
+        last = [line for line in text.splitlines() if 'HB age' in line][-1]
+        self.assertRegex(last, r'LOST \(reconnecting, attempt \d+\)')
+        self.assertRegex(last, r'RTT +n/a')
+        self.assertRegex(last, r'rx +0 msg/s')
+        self.assertRegex(last, r'armed no\? \(\d+ s ago\)')
+        self.assertRegex(last, r'mode MANUAL\? \(\d+ s ago\)')
         self.assertIn('Result: connected, but the link was lost at some point', text)
 
     def test_bad_arguments(self):

@@ -10,7 +10,7 @@ Prints the vehicle identity once, every state change with its time, one status l
 hint, and a summary table at the end (also on Ctrl+C). Addresses are printed without credentials.
 
 Exit codes: 0 connected for the whole run (DEGRADED allowed), 2 never connected, 3 connected but
-lost at some point (LOST, or the TCP connection closed), 6 bad arguments / pymavlink missing.
+LOST at some point (also while TCP reconnects), 6 bad arguments / pymavlink missing.
 """
 if __name__ == '__main__':      # before pymavlink is imported: one clear line if it is missing
     from tools.robot_deps import require_pymavlink
@@ -72,8 +72,7 @@ class Probe:
             self.state_log.append((self.clock() - self.t0, old, new))
             if new in _CONNECTED_STATES:
                 self.was_connected = True
-            # LOST, or a TCP socket that closed after connecting (back to CONNECTING)
-            if new == LinkState.LOST or (new == LinkState.CONNECTING and self.was_connected):
+            if new == LinkState.LOST:
                 self.was_lost = True
         age = ' (heartbeat age {})'.format(fmt_s(status.heartbeat_age_s)) if new in _CONNECTED_STATES else ''
         self.out('{} state {} -> {}{}'.format(self.stamp(), old.value, new.value, age))
@@ -97,11 +96,27 @@ class Probe:
     def _on_statustext(self, severity, text, src):
         self.out('{} STATUSTEXT {}/{} [{}]: {}'.format(self.stamp(), src[0], src[1], severity, text))
 
+    @staticmethod
+    def state_text(s):
+        if s.reconnecting:
+            return '{} (reconnecting, attempt {})'.format(s.state.value, max(1, s.reconnect_attempts))
+        return s.state.value
+
+    @staticmethod
+    def vehicle_value(s, text):
+        """armed / mode: the last known value, marked with '?' and its age when stale."""
+        if text is None:
+            return '-'
+        if s.vehicle_state_stale and s.vehicle_state_age_s is not None:
+            return '{}? ({:.0f} s ago)'.format(text, s.vehicle_state_age_s)
+        return text
+
     def status_line(self, s):
         return ('{:<17} HB age {:>8}  loss10s {:>6}  RTT {:>9}  rx {:>4.0f} msg/s  armed {:<3}  mode {}'.format(
-            s.state.value, fmt_s(s.heartbeat_age_s), fmt_pct(s.loss_window),
+            self.state_text(s), fmt_s(s.heartbeat_age_s), fmt_pct(s.loss_window),
             fmt_s(s.rtt_last_s, 'ms', 1000, 0), s.rx_msgs_per_s,
-            {True: 'yes', False: 'no', None: '-'}[s.armed], s.mode_name or '-'))
+            self.vehicle_value(s, {True: 'yes', False: 'no', None: None}[s.armed]),
+            self.vehicle_value(s, s.mode_name)))
 
     def run(self):
         self.t0 = self.clock()
@@ -183,7 +198,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog='pixi run mav_probe', description=__doc__.split('\n\n')[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
                                      epilog='Exit codes: 0 connected the whole run, 2 never connected, '
-                                            '3 lost at some point (LOST or TCP closed), 6 bad arguments.')
+                                            '3 LOST at some point, 6 bad arguments.')
     parser.add_argument('connection', nargs='+',
                         help='TRANSPORT HOST PORT ({}) or a pymavlink string tcp:HOST:PORT, '
                              'udpout:HOST:PORT, udpin:[HOST:]PORT'.format(' | '.join(TRANSPORTS)))
