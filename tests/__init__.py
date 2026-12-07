@@ -15,6 +15,8 @@ import mkl_compat  # noqa: E402,F401  (must precede numpy import in test modules
 # user's real store (the registry on Windows): see app.open_settings_store.
 _SETTINGS_DIR = tempfile.mkdtemp(prefix='frameguard_test_settings_')
 os.environ['FRAMEGUARD_SETTINGS_FILE'] = os.path.join(_SETTINGS_DIR, 'settings.ini')
+# ... and robot settings (joystick mappings) go to a throw-away folder too: robot.settings.default_robot_settings_dir
+os.environ['FRAMEGUARD_ROBOT_SETTINGS_DIR'] = os.path.join(_SETTINGS_DIR, 'robot')
 atexit.register(shutil.rmtree, _SETTINGS_DIR, True)
 
 

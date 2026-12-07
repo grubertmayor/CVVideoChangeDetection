@@ -3,6 +3,7 @@
 They are not in params.py / the UI yet: the UI stage registers them in PARAM_SPECS.
 """
 import dataclasses
+import os
 
 # Transport, chosen strictly (no automatic fallback, the same policy as RTSP TCP/UDP):
 #   udp_client - we send to HOST:PORT, the robot replies to our address (the "enter the IP" mode)
@@ -135,6 +136,12 @@ class JoystickSettings:
     joystick_poll_hz: float = 100.0     # reads per second, on the poll thread
     joystick_disconnect_s: float = 0.5  # no successful read this long = disconnected (neutral output)
     joystick_rescan_s: float = 0.5      # while disconnected: how often to look for the device again
+    dead_zone: float = 0.05             # analog functions: |input| below this is 0 (per-function override)
+    expo: float = 0.0                   # 0 linear .. 1 cubic: finer control near the centre
+    deadman_required: bool = False      # throttle only while a mapped dead-man is held (off: self-centring gimbals)
+    throttle_scale: float = 1.0         # max |throttle| sent (stage 4)
+    steering_scale: float = 1.0         # max |steering|
+    joystick_mapping_dir: str = ''      # where joystick_<GUID>.json mappings live; '' = default_robot_settings_dir()
 
     def validate(self):
         if not 10 <= self.joystick_poll_hz <= 1000:
@@ -143,7 +150,27 @@ class JoystickSettings:
             raise ValueError('joystick_disconnect_s must be 0.05..5, got {}'.format(self.joystick_disconnect_s))
         if not 0.05 <= self.joystick_rescan_s <= 10:
             raise ValueError('joystick_rescan_s must be 0.05..10, got {}'.format(self.joystick_rescan_s))
+        if not 0 <= self.dead_zone <= 0.5:
+            raise ValueError('dead_zone must be 0..0.5, got {}'.format(self.dead_zone))
+        if not 0 <= self.expo <= 1:
+            raise ValueError('expo must be 0..1, got {}'.format(self.expo))
+        for name in ('throttle_scale', 'steering_scale'):
+            if not 0 < getattr(self, name) <= 1:
+                raise ValueError('{} must be > 0 and <= 1, got {}'.format(name, getattr(self, name)))
         return self
+
+    def mapping_dir(self):
+        return self.joystick_mapping_dir or default_robot_settings_dir()
+
+
+def default_robot_settings_dir():
+    """Per-user robot settings (joystick mappings): %APPDATA%\CVVideoChangeDetection\robot on Windows,
+    ~/.config/CVVideoChangeDetection/robot elsewhere. FRAMEGUARD_ROBOT_SETTINGS_DIR overrides it (tests)."""
+    override = os.environ.get('FRAMEGUARD_ROBOT_SETTINGS_DIR', '').strip()
+    if override:
+        return override
+    base = os.environ.get('APPDATA') or os.path.join(os.path.expanduser('~'), '.config')
+    return os.path.join(base, 'CVVideoChangeDetection', 'robot')
 
 
 def parse_connection(spec, **overrides):

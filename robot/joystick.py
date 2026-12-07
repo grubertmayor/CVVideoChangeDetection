@@ -3,6 +3,7 @@
     poller = JoystickPoller(SdlJoystickSource, JoystickSettings())
     poller.subscribe('connected', lambda info: ...)          # DeviceInfo
     poller.subscribe('disconnected', lambda info, reason: ...)
+    poller.subscribe('state', lambda state: ...)              # every successful read (poll thread)
     poller.start()
     poller.state()                                           # the last JoystickState (raw axes -1..1), or None
     poller.close()
@@ -29,7 +30,7 @@ from robot.settings import JoystickSettings
 
 log = logging.getLogger(__name__)
 AXIS_MAX = 32767.0                # SDL axis range -32768..32767
-EVENTS = ('connected', 'disconnected')
+EVENTS = ('connected', 'disconnected', 'state')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -377,6 +378,7 @@ class JoystickPoller:
             if came_back:
                 log.info('joystick: %s sends data again', info.name)
                 self._emit('connected', info)
+            self._emit('state', state)
         elif self._connected and now - self._last_ok >= self.settings.joystick_disconnect_s:
             self._disconnect(info, 'no data for {:g} s'.format(self.settings.joystick_disconnect_s), forget=False)
 
