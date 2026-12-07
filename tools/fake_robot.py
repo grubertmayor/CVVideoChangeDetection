@@ -15,7 +15,8 @@ MAVLink message (over TCP a "lost" message is one the robot did not send or did 
 
 Axis convention (Generic): MANUAL_CONTROL x = throttle (-1000 reverse .. +1000 forward),
 y = steering (-1000 left .. +1000 right); z, r and buttons are ignored.
-Modes (HEARTBEAT custom_mode): 0 = MANUAL, 1 = HOLD. TIMESYNC requests are answered (RTT probe).
+Modes (HEARTBEAT custom_mode): 0 = MANUAL, 1 = HOLD, 2 = GUIDED (straight on at --initial-speed;
+`--initial-speed V` starts the robot armed in GUIDED at V m/s, as a rover a GCS sent somewhere). TIMESYNC requests are answered (RTT probe).
 """
 import argparse
 import math
@@ -35,7 +36,8 @@ from robot.mavlink_v2 import disable_udp_connreset, mavlink
 
 MODE_MANUAL = 0
 MODE_HOLD = 1
-MODE_NAMES = {MODE_MANUAL: 'MANUAL', MODE_HOLD: 'HOLD'}
+MODE_GUIDED = 2          # drives straight on at --initial-speed (like a GCS "fly to here")
+MODE_NAMES = {MODE_MANUAL: 'MANUAL', MODE_HOLD: 'HOLD', MODE_GUIDED: 'GUIDED'}
 
 TICK_HZ = 50
 ARM_THROTTLE_LIMIT = 50          # |x| above this (of 1000) denies ARM
@@ -257,8 +259,8 @@ class FakeRobot:
 
         now = time.perf_counter()
         self.t_boot = now
-        self.armed = False
-        self.mode = MODE_MANUAL
+        self.armed = args.initial_speed > 0
+        self.mode = MODE_GUIDED if args.initial_speed > 0 else MODE_MANUAL
         self.failsafe = None                      # None or the reason text
         self.manual_x = 0
         self.manual_y = 0
@@ -271,7 +273,7 @@ class FakeRobot:
         self.north = 0.0
         self.east = 0.0
         self.yaw = 0.0
-        self.speed = 0.0
+        self.speed = args.initial_speed
         self.yaw_rate = 0.0
         self.accel_fwd = 0.0
         # telemetry schedule
@@ -465,6 +467,9 @@ class FakeRobot:
         if driving:
             self.throttle_out = self.manual_x / 1000.0
             self.steer_out = self.manual_y / 1000.0
+        elif self.armed and self.mode == MODE_GUIDED and self.args.max_speed > 0:
+            self.throttle_out = clamp(self.args.initial_speed / self.args.max_speed, -1.0, 1.0)
+            self.steer_out = 0.0
         else:
             self.throttle_out = self.steer_out = 0.0
         # skid steer: left/right sides, steering +right speeds up the left side
@@ -584,6 +589,9 @@ def parse_args(argv=None):
                              'like an autopilot whose pre-arm checks are not ready yet (default 0)')
     parser.add_argument('--no-timesync', dest='timesync', action='store_false',
                         help='do not answer TIMESYNC requests (a robot without it; RTT then from COMMAND_ACK)')
+    parser.add_argument('--initial-speed', type=float, default=0.0,
+                        help='start armed in GUIDED, driving straight on at this speed, m/s (default 0: '
+                             'disarmed in MANUAL); a mode change ends it, braking at --max-accel')
     parser.add_argument('--quiet', action='store_true', help='no status line')
     add_impairment_arguments(parser)
     args = parser.parse_args(argv)

@@ -163,10 +163,22 @@ fake_robot `udpout:127.0.0.1:14560`, ArduPilot SITL `tcp:127.0.0.1:5762` (fresh 
 | Stop after MANUAL_CONTROL ends | HOLD + "Failsafe: control timeout"; stopped 0.91 s after the last packet (0.7 s timeout + braking, 5 Hz position) | stays in MANUAL, no STATUSTEXT; outputs neutral after 1.16 s (`RC_OVERRIDE_TIME` 0.7, then the throttle ramp), stopped after 2.06–2.57 s from 1.8 m/s (default `RC_OVERRIDE_TIME` 3 s: 4.23 s) | pending |
 | GCS failsafe | 3 s without GCS HEARTBEAT → HOLD | `FS_GCS_ENABLE` 0 (off) by default; `FS_THR_ENABLE` 1, `FS_ACTION` 2, `FS_TIMEOUT` 1.5 s | pending |
 
-The mapping is found by experiment: neutral first (all zeros; if that moves, `z` = 500, the 0..1000
-style), then each field ±500 from neutral for 1.5 s, measuring forward displacement and the heading
-change summed over every ATTITUDE (a pivot turns more than 180° in 1.5 s on ArduPilot SITL, so
-end-minus-start would fold it back).
+The mapping is found by experiment: neutral first, then each field ±500 from neutral for 1.5 s,
+measuring forward displacement and the heading change summed over every ATTITUDE (a pivot turns more
+than 180° in 1.5 s on ArduPilot SITL, so end-minus-start would fold it back). Every probe starts from
+a full stop (< 0.05 m/s for 0.3 s).
+
+- ArduPilot (known profile): only the documented neutral (all zeros) is sent; the documented mapping
+  (throttle `z`, steering `y`, ±1000) is verified, and a vehicle that moves at neutral or a different
+  measured mapping is a failure (exit 4). No non-zero neutral is ever tried: `z` = 500 is half
+  throttle on ArduPilot.
+- Generic / unknown: neutral is all zeros, or `z` = 500 (the 0..1000 style) if zeros move.
+
+Start state (S1.5): a vehicle that is armed or moving is first switched to its hold mode and must stay
+below 0.05 m/s for 1 s within `--stop-timeout` (15 s), else exit 7. Measured 2026-12-07, ArduPilot
+SITL driving in GUIDED to a point 300 m away, Mission Planner's traffic on 5760: "armed, GUIDED,
+moving 2.98 m/s -> switched to HOLD (ACCEPTED in 0.03 s), still for 1 s after 5.4 s"; neutral moved
+0.01 m; documented mapping confirmed; a warning named the other GCS 255/190; exit 0.
 
 ## Weak link
 

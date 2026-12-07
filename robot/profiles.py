@@ -11,7 +11,7 @@ ARDUPILOT_ROVER_MODES = {
     0: 'MANUAL', 1: 'ACRO', 3: 'STEERING', 4: 'HOLD', 5: 'LOITER', 6: 'FOLLOW', 7: 'SIMPLE', 8: 'DOCK',
     9: 'CIRCLE', 10: 'AUTO', 11: 'RTL', 12: 'SMART_RTL', 15: 'GUIDED', 16: 'INITIALISING',
 }
-GENERIC_MODES = {0: 'MANUAL', 1: 'HOLD'}         # tools/fake_robot.py, docs/robot_contract.md
+GENERIC_MODES = {0: 'MANUAL', 1: 'HOLD', 2: 'GUIDED'}        # tools/fake_robot.py, docs/robot_contract.md
 
 
 def px4_mode(main, sub=0):

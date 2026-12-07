@@ -36,7 +36,7 @@ NED yaw grows). ArduPilot and PX4 use their own conventions: see `docs/robot_sim
 | Item | fake_robot |
 |------|-----------|
 | Identity | sysid 1, compid 1, `MAV_TYPE_GROUND_ROVER`, `MAV_AUTOPILOT_GENERIC` |
-| Modes (`HEARTBEAT.custom_mode`) | 0 = MANUAL, 1 = HOLD; `MAV_CMD_DO_SET_MODE` (param2) or `SET_MODE` switches |
+| Modes (`HEARTBEAT.custom_mode`) | 0 = MANUAL, 1 = HOLD, 2 = GUIDED (only with `--initial-speed`: starts armed, driving straight on); `MAV_CMD_DO_SET_MODE` (param2) or `SET_MODE` switches |
 | Armed flag | `MAV_MODE_FLAG_SAFETY_ARMED` in `base_mode` |
 | ARM prerequisite | last `MANUAL_CONTROL.x` within the control timeout is in -50..50; else `MAV_RESULT_DENIED` and `STATUSTEXT` "Arm denied: throttle not neutral" |
 | Pre-arm delay | `--prearm-seconds N`: ARM denied with "PreArm: initialising (N s left)" for N s after start (default 0), like an autopilot whose checks are not ready |

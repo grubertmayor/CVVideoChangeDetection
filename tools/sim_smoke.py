@@ -4,38 +4,54 @@
     python -m tools.sim_smoke udpout:127.0.0.1:14560         # tools/fake_robot.py (UDP server)
     python -m tools.sim_smoke udpin:0.0.0.0:14550            # a robot that pushes to us
 
-Steps (a GCS HEARTBEAT goes out at 1 Hz throughout):
+The link is robot.link.MavLink (GCS HEARTBEAT 1 Hz throughout). Steps:
  1. waits for the vehicle HEARTBEAT; prints autopilot, type, sysid/compid, mode, armed;
  2. requests SYS_STATUS 1 Hz, ATTITUDE 10 Hz, an IMU message 5 Hz and a position message 5 Hz
     (SET_MESSAGE_INTERVAL, fallback REQUEST_DATA_STREAM) and measures the rate of every message
     type for --seconds;
- 3. switches to the autopilot's manual mode and ARMs (retrying while pre-arm checks fail), with
-    neutral MANUAL_CONTROL streamed at 25 Hz from here on;
- 4. finds the MANUAL_CONTROL axis mapping by experiment: each field (x, y, z, r) is pushed up
-    and down from neutral and the motion and turn are measured;
+ 3. start state: a vehicle that is armed or moving (e.g. driving in GUIDED) is switched to HOLD
+    and must stand still (< 0.05 m/s) for 1 s within --stop-timeout; then it switches to the
+    autopilot's manual mode and ARMs (retrying while pre-arm checks fail), with neutral
+    MANUAL_CONTROL streamed at 25 Hz from here on;
+ 4. the MANUAL_CONTROL axis mapping, by experiment: each field (x, y, z, r) is pushed up and down
+    from neutral and the motion and turn are measured; every probe starts from a full stop.
+    ArduPilot: its documented neutral (all zeros) and mapping (z throttle, y steering) are
+    verified, no other neutral is ever tried; Generic / unknown: neutral is all zeros, or z = 500
+    (the 0..1000 style) if zeros move;
  5. drives forward, reverse, left, right (--step-seconds each, neutral between) with that
     mapping and records speed / heading / position changes;
  6. stops sending MANUAL_CONTROL while driving forward and measures how long the vehicle takes
     to stop by itself (contract item 5), then DISARMs.
 The mapping (4) is found before the drive (5), because the drive needs it.
 
+A warning is printed when another GCS (e.g. Mission Planner) is on the link.
+
 Exit codes: 0 ok, 2 no heartbeat, 3 ARM failed, 4 no axis mapping, 5 no motion in the drive,
-6 bad arguments or connection.
+6 bad arguments or connection, 7 the vehicle did not stop in HOLD at the start.
 """
 import argparse
 import logging
 import math
 import sys
+import threading
 import time
 
 if __name__ == '__main__':      # before pymavlink is imported: one clear line if it is missing
     from tools.robot_deps import require_pymavlink
     require_pymavlink()
 
-from tools.gcs_link import GCS_COMPID, GCS_SYSID, AckTimeout, GcsLink
-from robot.mavlink_v2 import mavlink
+from robot import profiles  # noqa: E402
+from robot.link import CommandTimeout, MavLink  # noqa: E402
+from robot.mavlink_v2 import mavlink  # noqa: E402
+from robot.messages import MessageLog, MessageTimeout  # noqa: E402
+from robot.settings import LinkSettings, parse_connection  # noqa: E402
 
 EXIT_OK, EXIT_NO_HEARTBEAT, EXIT_ARM, EXIT_MAPPING, EXIT_NO_MOTION, EXIT_SETUP = 0, 2, 3, 4, 5, 6
+EXIT_NOT_STOPPED = 7
+GCS_SYSID = LinkSettings.gcs_sysid
+GCS_COMPID = LinkSettings.gcs_compid
+MANUAL_HZ = 25.0
+AckTimeout = MessageTimeout          # no COMMAND_ACK / no awaited message in time
 
 AXES = ('x', 'y', 'z', 'r')
 PROBE_AMPLITUDE = 500
@@ -58,45 +74,94 @@ DATA_STREAM_OF = {
     'SERVO_OUTPUT_RAW': mavlink.MAV_DATA_STREAM_RC_CHANNELS,
 }
 
-ROVER_MODES = {0: 'MANUAL', 1: 'ACRO', 3: 'STEERING', 4: 'HOLD', 5: 'LOITER', 6: 'FOLLOW', 7: 'SIMPLE',
-               8: 'DOCK', 9: 'CIRCLE', 10: 'AUTO', 11: 'RTL', 12: 'SMART_RTL', 15: 'GUIDED',
-               16: 'INITIALISING'}
-PX4_MAIN = {1: 'MANUAL', 2: 'ALTCTL', 3: 'POSCTL', 4: 'AUTO', 5: 'ACRO', 6: 'OFFBOARD', 7: 'STABILIZED'}
-PX4_AUTO_SUB = {2: 'TAKEOFF', 3: 'LOITER', 4: 'MISSION', 5: 'RTL', 6: 'LAND'}
-
-
-def px4_mode(main, sub=0):
-    return (main << 16) | (sub << 24)
-
-
-class Profile:
-    """Per-autopilot mode numbers and how to set them."""
-
-    def __init__(self, name, manual, hold, mode_names):
-        self.name, self.manual, self.hold, self._names = name, manual, hold, mode_names
-
-    def mode_name(self, custom_mode):
-        return self._names(custom_mode)
-
-    def set_mode_params(self, custom_mode):
-        """param1.. of MAV_CMD_DO_SET_MODE."""
-        if self.name == 'PX4':
-            return (mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, (custom_mode >> 16) & 0xFF,
-                    (custom_mode >> 24) & 0xFF)
-        return (mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, custom_mode)
-
-
-def _px4_name(custom_mode):
-    main, sub = (custom_mode >> 16) & 0xFF, (custom_mode >> 24) & 0xFF
-    name = PX4_MAIN.get(main, 'main{}'.format(main))
-    return name + ('.' + PX4_AUTO_SUB.get(sub, str(sub)) if main == 4 else '')
-
-
-PROFILES = {
-    mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA: Profile('ArduPilot', 0, 4, lambda m: ROVER_MODES.get(m, str(m))),
-    mavlink.MAV_AUTOPILOT_PX4: Profile('PX4', px4_mode(1), px4_mode(4, 3), _px4_name),
-    mavlink.MAV_AUTOPILOT_GENERIC: Profile('Generic', 0, 1, lambda m: {0: 'MANUAL', 1: 'HOLD'}.get(m, str(m))),
+# documented MANUAL_CONTROL mapping per profile, verified by experiment (docs/robot_sim.md)
+DOCUMENTED_MAPPING = {
+    'ArduPilot': dict(throttle='z', forward_sign=1, steering='y', right_sign=1, neutral=(0, 0, 0, 0)),
 }
+STOP_HOLD_S = 1.0                    # the start state: still for this long
+PROBE_STILL_S = 0.3                  # every probe starts after this long still
+
+
+class SmokeLink:
+    """robot.link.MavLink with what the smoke test needs: the message log, MANUAL_CONTROL streamed
+    at 25 Hz while `manual_stream` is set, and command retries that raise AckTimeout."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.link = MavLink(settings)
+        self.log = MessageLog(self.link)
+        self.target = None                     # (sysid, compid) for commands; None = the link's target
+        self.ack_times = []
+        self.manual_stream = None
+        self._stop = threading.Event()
+        self.link.start()
+        self._manual_thread = threading.Thread(target=self._manual_loop, name='smoke-manual', daemon=True)
+        self._manual_thread.start()
+
+    def close(self):
+        self._stop.set()
+        self._manual_thread.join(1)
+        self.link.close()
+
+    @staticmethod
+    def now():
+        return time.perf_counter()
+
+    def status(self):
+        return self.link.status()
+
+    def send(self, msg):
+        return self.link.send(msg)
+
+    def manual(self, x=0, y=0, z=0, r=0):
+        sysid = (self.target or self.link.target_ids())[0]
+        self.send(mavlink.MAVLink_manual_control_message(sysid, x, y, z, r, 0))
+
+    def _manual_loop(self):
+        period = 1.0 / MANUAL_HZ
+        next_t = time.perf_counter()
+        while not self._stop.is_set():
+            stream = self.manual_stream
+            if stream is not None:
+                self.manual(*stream)
+            next_t += period
+            delay = next_t - time.perf_counter()
+            if delay < -0.5:
+                next_t = time.perf_counter()
+            if self._stop.wait(max(0.0, delay)):
+                return
+
+    def since(self, t0, mtype=None, src=None):
+        return self.log.since(t0, mtype, src)
+
+    def wait(self, mtype, cond=lambda m: True, timeout=3.0, since=None):
+        return self.log.wait(mtype, cond, timeout=timeout, since=since)
+
+    def latest(self, mtype, src=None):
+        return self.log.latest(mtype, src)
+
+    def command(self, command, *params, timeout=3.0):
+        """One attempt; the COMMAND_ACK, or AckTimeout."""
+        return self.command_retry(command, *params, timeout=timeout, attempts=1)[0]
+
+    def command_retry(self, command, *params, timeout=1.5, attempts=4):
+        """(ack, seconds from the last send to its ACK, attempts used); a lost command or ACK is
+        sent again. Raises AckTimeout when every attempt timed out."""
+        for attempt in range(1, attempts + 1):
+            t0 = time.perf_counter()
+            try:
+                ack = self.link.command(command, *params, timeout=timeout, attempts=1, target=self.target)
+            except CommandTimeout:
+                continue
+            dt = time.perf_counter() - t0
+            self.ack_times.append(dt)
+            return ack, dt, attempt
+        raise AckTimeout('no COMMAND_ACK for command {} after {} attempts'.format(command, attempts))
+
+    @property
+    def max_round_trip(self):
+        """The longest command -> COMMAND_ACK time seen so far, s (0 before any ACK)."""
+        return max(self.ack_times, default=0.0)
 
 
 def servo_values(msg):
@@ -161,6 +226,7 @@ class Smoke:
         self.result = {}
         self.armed = False
         self.started = 0.0
+        self.warned_other_gcs = False
 
     # -- helpers ------------------------------------------------------------------------------
     def control(self, values):
@@ -189,6 +255,35 @@ class Smoke:
             time.sleep(0.02)
         raise SmokeFailure(EXIT_NO_MOTION, 'no ATTITUDE + position telemetry to measure motion')
 
+    def wait_full_stop(self, hold_s=PROBE_STILL_S, timeout=None):
+        """Wait until the speed stays below STOPPED_MPS for hold_s; the seconds it took, or None."""
+        timeout = self.args.settle_timeout if timeout is None else timeout
+        t0 = time.perf_counter()
+        still_since = None
+        while time.perf_counter() - t0 < timeout:
+            speed = self.telemetry.speed()
+            now = time.perf_counter()
+            if speed is not None and speed < STOPPED_MPS:
+                still_since = still_since or now
+                if now - still_since >= hold_s:
+                    return now - t0
+            else:
+                still_since = None
+            time.sleep(0.05)
+        return None
+
+    def check_other_gcs(self):
+        """Warn once when another GCS (e.g. Mission Planner) is on the link."""
+        if self.warned_other_gcs:
+            return
+        gcs = [o for o in self.link.status().other_sources if o.is_gcs]
+        if gcs:
+            self.warned_other_gcs = True
+            self.result['other_gcs'] = ['{}/{}'.format(o.sysid, o.compid) for o in gcs]
+            self.out('WARNING: another GCS on the link: {} (e.g. Mission Planner): its commands can change the '
+                     'mode or disarm during the test'.format(', '.join(
+                         '{}/{} ({})'.format(o.sysid, o.compid, o.kind) for o in gcs)))
+
     def wait_stopped(self, timeout):
         deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
@@ -201,6 +296,10 @@ class Smoke:
     def measure(self, values, seconds):
         """Hold `values` for `seconds`, then neutral until stopped; (forward displacement m, heading change
         deg, displacement / seconds m/s, (dN, dE) m)."""
+        if self.wait_full_stop() is None:      # every probe starts from a full stop
+            raise SmokeFailure(EXIT_NOT_STOPPED, 'the vehicle did not stop before the probe x,y,z,r={} within {} s '
+                               '(speed {:.2f} m/s)'.format(tuple(values), self.args.settle_timeout,
+                                                         self.telemetry.speed() or 0.0))
         start = self.wait_pose()
         t0 = self.link.now()
         self.control(values)
@@ -224,7 +323,7 @@ class Smoke:
             return
         hb = beats[-1][1]
         armed = bool(hb.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-        if hb.custom_mode != self.profile.manual or not armed:
+        if hb.custom_mode != self.profile.manual_mode or not armed:
             texts = self.statustexts_since(self.started)
             raise SmokeFailure(EXIT_NO_MOTION, 'the vehicle left manual control during the test: mode {}, {}; '
                                'STATUSTEXT: {}'.format(self.profile.mode_name(hb.custom_mode),
@@ -257,8 +356,8 @@ class Smoke:
             raise SmokeFailure(EXIT_NO_HEARTBEAT, 'no vehicle HEARTBEAT within {} s on {}'.format(
                 self.args.heartbeat_timeout, self.args.connection))
         self.vehicle = (hb.get_srcSystem(), hb.get_srcComponent())
-        self.link.target_system, self.link.target_component = self.vehicle
-        self.profile = PROFILES.get(hb.autopilot, PROFILES[mavlink.MAV_AUTOPILOT_GENERIC])
+        self.link.target = self.vehicle
+        self.profile = profiles.identify(hb.autopilot, hb.type)
         self.telemetry = Telemetry(self.link, self.vehicle)
         armed = bool(hb.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
         self.result.update(autopilot=enum_name('MAV_AUTOPILOT', hb.autopilot), type=enum_name('MAV_TYPE', hb.type),
@@ -299,13 +398,14 @@ class Smoke:
         requested = dict(requests)
         time.sleep(0.5)
         t0 = self.link.now()
-        lost0, recv0 = self.link.seq_lost, self.link.seq_received
+        st0 = self.link.status()
         time.sleep(self.args.seconds)
         counts = {}
         for _t, m in self.link.since(t0, src=self.vehicle):
             counts[m.get_type()] = counts.get(m.get_type(), 0) + 1
         rates = {name: n / self.args.seconds for name, n in counts.items()}
-        lost, recv = self.link.seq_lost - lost0, self.link.seq_received - recv0
+        st1 = self.link.status()
+        lost, recv = st1.lost - st0.lost, st1.received - st0.received
         self.result.update(rates=rates, imu=imu, position=position,
                            rate_window_loss=lost / (lost + recv) if lost + recv else 0.0)
         rows = []
@@ -320,18 +420,61 @@ class Smoke:
         missing = [n for n in ('HEARTBEAT', 'SYS_STATUS', 'ATTITUDE') if n not in rates]
         if missing:
             self.out('WARNING: contract messages not received: ' + ', '.join(missing))
+        self.check_other_gcs()
+
+    def step_start_state(self):
+        """An armed or moving vehicle (e.g. driving in GUIDED) goes to HOLD and must stop first:
+        switching a coasting rover to MANUAL makes it move at neutral."""
+        self.out('== 3. Start state')
+        self.wait_pose()
+        hb = self.current_heartbeat()
+        armed = bool(hb and profiles.is_armed(hb.base_mode))
+        mode = self.profile.mode_name(hb.custom_mode) if hb else '?'
+        speed = self.telemetry.speed() or 0.0
+        moving = speed >= STOPPED_MPS
+        state = dict(armed=armed, mode=mode, speed=speed, action='none', stopped_after_s=None)
+        self.result['start_state'] = state
+        found = '{}, {}, {} {:.2f} m/s'.format('armed' if armed else 'disarmed', mode,
+                                               'moving' if moving else 'still', speed)
+        if not armed and not moving:
+            self.out('start state: {} -> nothing to do'.format(found))
+            return
+        if self.profile.hold_mode is None:
+            raise SmokeFailure(EXIT_NOT_STOPPED, 'start state {}: no hold mode known for profile {}'.format(
+                found, self.profile.name))
+        hold = self.profile.mode_name(self.profile.hold_mode)
+        try:
+            ack, dt, _n = self.link.command_retry(mavlink.MAV_CMD_DO_SET_MODE,
+                                                  *self.profile.set_mode_params(self.profile.hold_mode),
+                                                  timeout=self.args.ack_timeout)
+            how = '{} in {:.2f} s'.format(enum_name('MAV_RESULT', ack.result), dt)
+        except AckTimeout as exc:
+            how = str(exc)
+        state['action'] = hold
+        stopped = self.wait_full_stop(STOP_HOLD_S, timeout=self.args.stop_timeout)
+        if stopped is None:
+            raise SmokeFailure(EXIT_NOT_STOPPED, 'the vehicle did not stop within {} s in {} (start state: {}; '
+                               'set mode: {}; speed now {:.2f} m/s)'.format(
+                                   self.args.stop_timeout, hold, found, how, self.telemetry.speed() or 0.0))
+        state['stopped_after_s'] = stopped
+        self.out('start state: {} -> switched to {} ({}), still for {:.0f} s after {:.1f} s'.format(
+            found, hold, how, STOP_HOLD_S, stopped))
+        self.check_other_gcs()
 
     def step_arm(self):
-        self.out('== 3. Manual mode and ARM')
+        self.out('== 3b. Manual mode and ARM')
+        if self.profile.manual_mode is None:
+            raise SmokeFailure(EXIT_ARM, 'no manual mode known for profile {} (not a rover): MANUAL_CONTROL '
+                               'cannot be tested'.format(self.profile.name))
         self.neutral = (0, 0, 0, 0)
         self.control(self.neutral)
         t0 = self.link.now()
-        mode_params = self.profile.set_mode_params(self.profile.manual)
+        mode_params = self.profile.set_mode_params(self.profile.manual_mode)
         try:
             ack, dt, _n = self.link.command_retry(mavlink.MAV_CMD_DO_SET_MODE, *mode_params,
                                                   timeout=self.args.ack_timeout)
             self.out('set mode {} ({}): {} in {:.2f} s'.format(
-                self.profile.mode_name(self.profile.manual), self.profile.manual,
+                self.profile.mode_name(self.profile.manual_mode), self.profile.manual_mode,
                 enum_name('MAV_RESULT', ack.result), dt))
         except AckTimeout as exc:
             self.out('set mode: {}'.format(exc))
@@ -377,17 +520,31 @@ class Smoke:
     def step_mapping(self):
         self.out('== 4. MANUAL_CONTROL axis mapping (experiment)')
         self.wait_pose()
-        for candidate in ((0, 0, 0, 0), (0, 0, 500, 0)):
-            self.neutral = candidate
-            forward, turn, _s, _d = self.measure(candidate, self.args.probe_seconds)
+        documented = DOCUMENTED_MAPPING.get(self.profile.name) if self.profile.manual_mode is not None else None
+        if documented is not None:
+            # a known profile: its documented neutral only; never a non-zero "neutral candidate"
+            self.neutral = documented['neutral']
+            forward, turn, _s, _d = self.measure(self.neutral, self.args.probe_seconds)
             still = abs(forward) < MOVE_M and abs(turn) < TURN_DEG
-            self.out('neutral candidate x,y,z,r={}: moved {:+.2f} m, turned {:+.1f} deg -> {}'.format(
-                candidate, forward, turn, 'still' if still else 'moves'))
+            self.out('documented {} neutral x,y,z,r={}: moved {:+.2f} m, turned {:+.1f} deg -> {}'.format(
+                self.profile.name, self.neutral, forward, turn, 'still' if still else 'moves'))
+            if not still:
+                raise SmokeFailure(EXIT_MAPPING, 'the vehicle moved at the documented neutral {} of {} ({:+.2f} m, '
+                                   '{:+.1f} deg); no other neutral is tried for this profile'.format(
+                                       self.neutral, self.profile.name, forward, turn))
             self.settle()
-            if still:
-                break
         else:
-            raise SmokeFailure(EXIT_MAPPING, 'no neutral MANUAL_CONTROL found (all zeros and z=500 both move)')
+            for candidate in ((0, 0, 0, 0), (0, 0, 500, 0)):
+                self.neutral = candidate
+                forward, turn, _s, _d = self.measure(candidate, self.args.probe_seconds)
+                still = abs(forward) < MOVE_M and abs(turn) < TURN_DEG
+                self.out('neutral candidate x,y,z,r={}: moved {:+.2f} m, turned {:+.1f} deg -> {}'.format(
+                    candidate, forward, turn, 'still' if still else 'moves'))
+                self.settle()
+                if still:
+                    break
+            else:
+                raise SmokeFailure(EXIT_MAPPING, 'no neutral MANUAL_CONTROL found (all zeros and z=500 both move)')
         rows = []
         response = {}
         for field in AXES:
@@ -419,6 +576,14 @@ class Smoke:
         self.mapping = dict(throttle=throttle, forward_sign=forward_sign, reverse=reverse, steering=steering,
                             right_sign=right_sign, throttle_range=value_range, neutral=self.neutral)
         self.result['mapping'] = self.mapping
+        if documented is not None:
+            measured = {k: self.mapping[k] for k in ('throttle', 'forward_sign', 'steering', 'right_sign')}
+            expected = {k: documented[k] for k in measured}
+            if measured != expected:
+                raise SmokeFailure(EXIT_MAPPING, 'the measured mapping {} does not match the documented {} mapping '
+                                   '{}'.format(measured, self.profile.name, expected))
+            self.out('documented {} mapping confirmed by experiment: throttle {}, steering {}'.format(
+                self.profile.name, throttle, steering))
         self.table(('role', 'field', 'direction', 'range'), [
             ('throttle', throttle, '{} = forward; reverse {}'.format('+' if forward_sign > 0 else '-',
                                                                      'yes' if reverse else 'NO'), value_range),
@@ -493,9 +658,10 @@ class Smoke:
             moving, 'stopped' if stopped else 'STILL MOVING', dt, mode, '; '.join(texts) or 'none'))
         # back to manual for the disarm and the next run
         self.control(self.neutral)
-        if hb and hb.custom_mode != self.profile.manual:
+        if hb and self.profile.manual_mode is not None and hb.custom_mode != self.profile.manual_mode:
             try:
-                self.link.command_retry(mavlink.MAV_CMD_DO_SET_MODE, *self.profile.set_mode_params(self.profile.manual),
+                self.link.command_retry(mavlink.MAV_CMD_DO_SET_MODE,
+                                        *self.profile.set_mode_params(self.profile.manual_mode),
                                         timeout=self.args.ack_timeout)
             except AckTimeout as exc:
                 self.out('set mode back: {}'.format(exc))
@@ -515,7 +681,8 @@ class Smoke:
         beats = [t for t, _m in self.heartbeats()]
         gaps = [b - a for a, b in zip(beats, beats[1:])]
         age = self.link.now() - beats[-1] if beats else None
-        received, lost, bad_data, bad_ids = self.link.counters()
+        status = self.link.status()
+        received, lost, bad_data, bad_ids = status.received, status.lost, status.bad_data, status.bad_data_ids
         loss = lost / (lost + received) if lost + received else 0.0
         self.result.update(heartbeat_max_gap_s=max(gaps) if gaps else None, heartbeat_age_s=age,
                            downlink_loss=loss)
@@ -528,7 +695,7 @@ class Smoke:
             ('BAD_DATA', '{}{}'.format(bad_data, ' (msg ids {})'.format(
                 ', '.join('{}: {}'.format(k, v) for k, v in sorted(bad_ids.items()))) if bad_ids else '')),
         ])
-        others = self.link.other_sources()
+        others = {(o.sysid, o.compid): o for o in status.other_sources}
         self.result['other_sources'] = {key: o.received for key, o in others.items()}
         if others:
             self.out('Other sources on the link (not the vehicle; their sequence gaps are packets the autopilot '
@@ -547,12 +714,14 @@ class Smoke:
 
     def run(self):
         try:
-            self.link = GcsLink(self.args.connection, sysid=self.args.gcs_sysid, compid=self.args.gcs_compid)
+            self.link = SmokeLink(parse_connection(self.args.connection, gcs_sysid=self.args.gcs_sysid,
+                                                   gcs_compid=self.args.gcs_compid))
         except (OSError, ValueError) as exc:
             raise SmokeFailure(EXIT_SETUP, 'cannot open {}: {}'.format(self.args.connection, exc))
         try:
             self.step_heartbeat()
             self.step_rates()
+            self.step_start_state()
             self.step_arm()
             self.step_mapping()
             self.step_drive()
@@ -563,6 +732,7 @@ class Smoke:
                 self.disarm()
             self.control(None)
             if self.vehicle:
+                self.check_other_gcs()
                 self.link_summary()
             self.link.close()
         return self.result
@@ -572,7 +742,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog='python -m tools.sim_smoke',
                                      description=__doc__.split('\n\n')[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('connection', help='tcp:HOST:PORT, udpout:HOST:PORT or udpin:HOST:PORT')
+    parser.add_argument('connection', help='tcp:HOST:PORT, udpout:HOST:PORT, udpin:HOST:PORT '
+                        'or "udp_client|udp_listen|tcp_client HOST PORT" in quotes')
     parser.add_argument('--seconds', type=float, default=5.0, help='rate measurement window, s (default 5)')
     parser.add_argument('--step-seconds', type=float, default=2.0, help='each drive step, s (default 2)')
     parser.add_argument('--probe-seconds', type=float, default=1.5, help='each axis probe, s (default 1.5)')
@@ -585,6 +756,8 @@ def parse_args(argv=None):
                         help='max wait for the vehicle to stop between steps, s (default 4)')
     parser.add_argument('--control-loss-timeout', type=float, default=6.0,
                         help='max wait for the stop after MANUAL_CONTROL ends, s (default 6)')
+    parser.add_argument('--stop-timeout', type=float, default=15.0,
+                        help='an armed or moving vehicle at the start must stop in HOLD within this, s (default 15)')
     parser.add_argument('--skip-control-loss', action='store_true', help='skip step 6')
     parser.add_argument('--gcs-sysid', type=int, default=GCS_SYSID,
                         help='our system id (default {}: ArduPilot takes MANUAL_CONTROL only from its MAV_GCS_SYSID)'
