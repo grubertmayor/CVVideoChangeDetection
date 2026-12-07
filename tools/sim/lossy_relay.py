@@ -21,7 +21,7 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     require_pymavlink()
 
 from tools.link_impairment import add_impairment_arguments, impairment_pair
-from tools.mavlink_v2 import disable_udp_connreset
+from robot.mavlink_v2 import disable_udp_connreset
 
 PROFILES = {                         # delay_ms, jitter_ms, loss (as the netem profiles)
     'good': (0.0, 0.0, 0.0),

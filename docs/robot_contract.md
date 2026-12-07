@@ -44,5 +44,6 @@ NED yaw grows). ArduPilot and PX4 use their own conventions: see `docs/robot_sim
 | Telemetry, default rates | `HEARTBEAT` 1 Hz, `SYS_STATUS` 1 Hz (3S battery), `ATTITUDE` 10 Hz, `SCALED_IMU` 5 Hz, `LOCAL_POSITION_NED` 5 Hz |
 | Rate control | `MAV_CMD_SET_MESSAGE_INTERVAL` (param2 µs, 0 = default, -1 = off), `REQUEST_DATA_STREAM` (RAW_SENSORS → SCALED_IMU, EXTENDED_STATUS → SYS_STATUS, POSITION → LOCAL_POSITION_NED, EXTRA1 → ATTITUDE, ALL), `MAV_CMD_REQUEST_MESSAGE` |
 | Control failsafe | armed in MANUAL and no `MANUAL_CONTROL` for `--control-timeout` (0.7 s) → outputs 0, mode HOLD, `STATUSTEXT` "Failsafe: control timeout" |
-| GCS failsafe | armed in MANUAL and no GCS `HEARTBEAT` for 3 s → same, "Failsafe: GCS lost" |
+| GCS failsafe | armed in MANUAL and no GCS `HEARTBEAT` for 3 s (`--gcs-timeout`) → same, "Failsafe: GCS lost" |
+| TIMESYNC | a request (`tc1` = 0) is answered with the robot's clock and the request's `ts1`, through the link impairment (the client's RTT probe); `--no-timesync` turns it off |
 | Leaving HOLD | only by an explicit mode change to MANUAL; the robot stays armed |

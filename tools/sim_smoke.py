@@ -33,7 +33,7 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     require_pymavlink()
 
 from tools.gcs_link import GCS_COMPID, GCS_SYSID, AckTimeout, GcsLink
-from tools.mavlink_v2 import mavlink
+from robot.mavlink_v2 import mavlink
 
 EXIT_OK, EXIT_NO_HEARTBEAT, EXIT_ARM, EXIT_MAPPING, EXIT_NO_MOTION, EXIT_SETUP = 0, 2, 3, 4, 5, 6
 
@@ -529,12 +529,12 @@ class Smoke:
                 ', '.join('{}: {}'.format(k, v) for k, v in sorted(bad_ids.items()))) if bad_ids else '')),
         ])
         others = self.link.other_sources()
-        self.result['other_sources'] = {key: stats.received for key, stats in others.items()}
+        self.result['other_sources'] = {key: o.received for key, o in others.items()}
         if others:
             self.out('Other sources on the link (not the vehicle; their sequence gaps are packets the autopilot '
                      'did not forward, not loss):')
             self.table(('sysid/compid', 'packets', 'seq gaps', 'type'), [
-                ('{}/{}'.format(*key), s.received, s.lost, s.describe()) for key, s in sorted(others.items())])
+                ('{}/{}'.format(*key), o.received, o.seq_gaps, o.kind) for key, o in sorted(others.items())])
 
     def table(self, header, rows):
         rows = [tuple(str(c) for c in r) for r in rows]

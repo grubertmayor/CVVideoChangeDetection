@@ -66,7 +66,7 @@ class SourcesTest(WatchdogTestCase):
         self.assertEqual(others[(255, 190)].received, 10)
         self.assertEqual(others[(255, 190)].mav_type, mavlink.MAV_TYPE_GCS)
         self.assertEqual(others[(1, 191)].mav_type, mavlink.MAV_TYPE_ONBOARD_CONTROLLER)
-        self.assertGreater(others[(255, 190)].lost, 0)          # reported per source, not hidden
+        self.assertGreater(others[(255, 190)].seq_gaps, 0)          # reported per source, not hidden
         self.assertEqual(others[(255, 190)].msg_types, {'HEARTBEAT': 10})
 
     def test_forwarded_packets_without_heartbeat_show_their_types(self):
@@ -99,7 +99,7 @@ class GcsIdsTest(WatchdogTestCase):
         # Mission Planner's 190, so each GCS can tell the other's forwarded packets from its own
         gcs = Gcs('udpout:127.0.0.1:{}'.format(free_udp_port()))
         self.addCleanup(gcs.close)
-        self.assertEqual((gcs.conn.mav.srcSystem, gcs.conn.mav.srcComponent), (255, 25))
+        self.assertEqual((gcs.settings.gcs_sysid, gcs.settings.gcs_compid), (255, 25))
 
     def test_sim_smoke_ids_are_configurable(self):
         from tools import sim_smoke

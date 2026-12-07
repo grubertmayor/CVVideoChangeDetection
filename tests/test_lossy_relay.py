@@ -111,7 +111,10 @@ class SmokeOnSlowLinkTest(WatchdogTestCase):
     def test_mapping_and_drive_survive_a_bad_link(self):
         # a probe's effect arrives one round trip late; it must not spill into the next probe
         from tools import sim_smoke
-        robot = start_robot('--delay-ms', '400', '--jitter-ms', '150', '--loss', '0.1', '--seed', '5')
+        # 10 % loss drops two 1 Hz GCS HEARTBEATs in a row in ~1 of 3 runs: 3 +- 0.3 s without one, at
+        # fake_robot's default 3 s GCS failsafe. This test is about the mapping, not that failsafe: 5 s.
+        robot = start_robot('--delay-ms', '400', '--jitter-ms', '150', '--loss', '0.1', '--seed', '5',
+                            '--gcs-timeout', '5')
         self.addCleanup(robot.stop)
         lines = []
         args = sim_smoke.parse_args(['udpout:127.0.0.1:{}'.format(robot.port), '--seconds', '1',

@@ -1,0 +1,853 @@
+"""MavLink: one MAVLink connection to a robot, Qt-free (tools and tests use it; the UI adapts it).
+
+    link = MavLink(LinkSettings(transport='udp_client', host='10.0.0.5', port=14550))
+    link.subscribe('state', lambda old, new, status: ...)
+    link.start()
+    status = link.status()             # LinkStatus snapshot, thread-safe
+    ack = link.command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
+    link.close()
+
+One link thread owns the socket: it receives and parses, sends the GCS HEARTBEAT (1 Hz from the
+start: a robot that listens on UDP answers only after our first packet) and the TIMESYNC RTT probe,
+and moves the state:
+
+    DISCONNECTED -> CONNECTING (socket, address, TCP connect) -> WAITING_HEARTBEAT
+      -> CONNECTED <-> DEGRADED (HEARTBEAT age > degraded_after_s) <-> LOST (> lost_after_s)
+
+TCP: when the socket closes the link goes back to CONNECTING and reconnects with backoff
+(reconnect_min_s doubling to reconnect_max_s) on the same transport. No transport is ever switched
+automatically: a hint says what to check instead.
+
+Target: the first component whose HEARTBEAT is a vehicle autopilot (autopilot field set, type not a
+GCS / companion / camera / ...), restricted to `target_sysid` when that is set. Other sources are
+listed, never chosen. Loss counts the target's sequence gaps only: an autopilot forwards packets
+of other GCS from its other channels with their own sequence numbers (docs/robot_sim.md).
+
+Events (subscribe(event, fn)) are called from the link thread, without the link's lock held; the
+consumer marshals them (Qt later). 'state' (old, new, status), 'target' (Identity), 'statustext'
+(severity, text, src), 'hint' (code, text), 'message' (msg, t). Times are time.perf_counter().
+"""
+import collections
+import dataclasses
+import enum
+import errno
+import logging
+import re
+import select
+import socket
+import statistics
+import struct
+import threading
+import time
+
+from robot import profiles
+from robot.mavlink_v2 import disable_udp_connreset, mavlink
+from robot.settings import LinkSettings
+
+log = logging.getLogger(__name__)
+
+EVENTS = ('state', 'target', 'statustext', 'hint', 'message')
+_TICK_S = 0.05
+
+# HEARTBEAT types that are never the vehicle we drive, even with an autopilot field set
+NON_VEHICLE_TYPES = frozenset(
+    getattr(mavlink, name) for name in (
+        'MAV_TYPE_GCS', 'MAV_TYPE_ADSB', 'MAV_TYPE_ONBOARD_CONTROLLER', 'MAV_TYPE_GIMBAL', 'MAV_TYPE_CAMERA',
+        'MAV_TYPE_ANTENNA_TRACKER', 'MAV_TYPE_FLARM', 'MAV_TYPE_SERVO', 'MAV_TYPE_ODID', 'MAV_TYPE_BATTERY',
+        'MAV_TYPE_CHARGING_STATION', 'MAV_TYPE_LOG', 'MAV_TYPE_OSD', 'MAV_TYPE_IMU', 'MAV_TYPE_GPS',
+        'MAV_TYPE_WINCH')
+    if hasattr(mavlink, name))
+_BAD_MSGID = re.compile(r'msgID (\d+)')
+
+
+def is_vehicle_heartbeat(msg):
+    """A HEARTBEAT from an autopilot of a vehicle (not a GCS, companion, camera, gimbal, ...)."""
+    return msg.autopilot != mavlink.MAV_AUTOPILOT_INVALID and msg.type not in NON_VEHICLE_TYPES
+
+
+def enum_name(enum_type, value):
+    entry = mavlink.enums[enum_type].get(value)
+    return entry.name if entry else str(value)
+
+
+class LinkState(str, enum.Enum):
+    DISCONNECTED = 'DISCONNECTED'
+    CONNECTING = 'CONNECTING'
+    WAITING_HEARTBEAT = 'WAITING_HEARTBEAT'
+    CONNECTED = 'CONNECTED'
+    DEGRADED = 'DEGRADED'
+    LOST = 'LOST'
+
+
+class CommandTimeout(TimeoutError):
+    """No COMMAND_ACK for a command after every attempt."""
+
+
+class _RateLimitedLog:
+    """Logs the 1st, 10th, 100th and every 1000th occurrence of each kind of error."""
+
+    def __init__(self):
+        self.counts = collections.Counter()
+
+    def __call__(self, kind, text, *args):
+        self.counts[kind] += 1
+        n = self.counts[kind]
+        if n in (1, 10, 100) or n % 1000 == 0:
+            log.warning('MAVLink link: ' + text + ' (%d so far)', *args, n)
+
+
+@dataclasses.dataclass
+class SourceStats:
+    """What one (sysid, compid) sent on this link."""
+    received: int = 0
+    lost: int = 0                     # sequence gaps (for a forwarded source: packets not forwarded)
+    last_seq: int = None
+    last_seen: float = None
+    mav_type: int = None              # from its HEARTBEAT, None before one
+    autopilot: int = None
+    msg_types: dict = dataclasses.field(default_factory=dict)    # message type -> count
+
+    def count(self, seq):
+        """Count a packet; return the packets newly counted lost (negative for a late one)."""
+        gap = (seq - self.last_seq - 1) % 256 if self.last_seq is not None else 0
+        self.received += 1
+        if gap < 128:
+            self.lost += gap
+            self.last_seq = seq
+            return gap
+        if gap != 255 and self.lost > 0:
+            # a late (reordered) packet: it was counted lost when its number was skipped
+            self.lost -= 1
+            return -1
+        return 0                       # gap == 255: a duplicate of the last packet, nothing lost
+
+    @property
+    def loss(self):
+        total = self.lost + self.received
+        return self.lost / total if total else 0.0
+
+    def describe(self):
+        """Its HEARTBEAT type, else the message types seen (a GCS whose HEARTBEAT is not forwarded)."""
+        if self.mav_type is not None:
+            return enum_name('MAV_TYPE', self.mav_type)
+        return 'no HEARTBEAT: ' + ', '.join('{} {}'.format(k, v) for k, v in sorted(self.msg_types.items()))
+
+
+@dataclasses.dataclass(frozen=True)
+class Identity:
+    """A vehicle from its HEARTBEAT."""
+    sysid: int
+    compid: int
+    autopilot: int
+    mav_type: int
+    mavlink_version: int
+    profile: profiles.Profile
+
+    @property
+    def autopilot_name(self):
+        return enum_name('MAV_AUTOPILOT', self.autopilot)
+
+    @property
+    def type_name(self):
+        return enum_name('MAV_TYPE', self.mav_type)
+
+
+@dataclasses.dataclass(frozen=True)
+class OtherSource:
+    """A source on the link that is not the target (another GCS, a companion, another vehicle)."""
+    sysid: int
+    compid: int
+    kind: str                         # HEARTBEAT type name, or 'no HEARTBEAT: <message types>'
+    mav_type: int
+    received: int
+    seq_gaps: int
+    last_seen_age_s: float
+    msg_types: dict
+
+    @property
+    def is_gcs(self):
+        """A GCS: by its HEARTBEAT, or (no HEARTBEAT forwarded, as ArduPilot does between GCS of one
+        sysid) a source with only GCS broadcasts."""
+        if self.mav_type is not None:
+            return self.mav_type == mavlink.MAV_TYPE_GCS
+        return bool(self.msg_types) and set(self.msg_types) <= _GCS_BROADCASTS
+
+
+_GCS_BROADCASTS = frozenset({'TIMESYNC', 'COMMAND_LONG', 'COMMAND_INT', 'REQUEST_DATA_STREAM', 'SYSTEM_TIME',
+                             'STATUSTEXT', 'FILE_TRANSFER_PROTOCOL', 'PARAM_REQUEST_LIST', 'MANUAL_CONTROL',
+                             'RC_CHANNELS_OVERRIDE'})
+
+
+@dataclasses.dataclass(frozen=True)
+class LinkStatus:
+    """A snapshot of the link (all times in seconds; None = not known yet)."""
+    state: LinkState
+    state_age_s: float
+    transport: str
+    address: str
+    target: Identity = None
+    vehicles: tuple = ()               # Identity of every vehicle heard (several answer: choose by target_sysid)
+    armed: bool = None
+    custom_mode: int = None
+    mode_name: str = None
+    heartbeat_age_s: float = None
+    hb_interval_max_window_s: float = None    # longest gap between target HEARTBEATs, last stats_window_s
+    hb_interval_max_s: float = None           # the same since the start
+    loss_window: float = None                 # target sequence-gap loss 0..1, last stats_window_s
+    loss_total: float = None
+    received: int = 0                          # target packets
+    lost: int = 0
+    bad_data: int = 0
+    bad_data_ids: dict = dataclasses.field(default_factory=dict)
+    rx_msgs_per_s: float = 0.0
+    rx_bytes_per_s: float = 0.0
+    tx_bytes_per_s: float = 0.0
+    rtt_source: str = None                     # 'TIMESYNC', 'COMMAND_ACK' or None (n/a)
+    rtt_last_s: float = None
+    rtt_median_s: float = None                 # last stats_window_s
+    rtt_max_s: float = None
+    other_sources: tuple = ()                  # OtherSource
+    hint_code: str = None
+    hint: str = None
+    send_errors: int = 0
+    connects: int = 0
+
+
+# --- hints (Ukrainian, shown to the operator) ----------------------------------------------------
+HINTS = {
+    'udp_no_heartbeat': 'Немає HEARTBEAT від робота {s:.0f} с на {addr} (UDP): перевірте IP і порт робота, що '
+                        'робот слухає UDP на цьому порту, брандмауер (Windows і робота); через Tailscale: '
+                        'tailscale ping {host}.',
+    'udp_listen_silent': 'Жодного пакета на UDP-порту {addr} за {s:.0f} с: робот має надсилати на IP цього '
+                         "комп'ютера і цей порт; перевірте брандмауер Windows.",
+    'tcp_no_heartbeat': "TCP {addr} з'єднано, але немає HEARTBEAT {s:.0f} с: на цьому порту не MAVLink "
+                        'або робот не надсилає телеметрію.',
+    'tcp_refused': "TCP {addr}: з'єднання відхилено (на порту ніхто не слухає): перевірте, що робот / SITL "
+                   'запущено і порт правильний. Повтор кожні до {backoff:.0f} с.',
+    'tcp_timeout': "TCP {addr}: немає відповіді за {timeout:.0f} с: перевірте IP, мережу, брандмауер; через "
+                   'Tailscale: tailscale ping {host}.',
+    'tcp_reset': "TCP {addr}: з'єднання розірвано віддаленою стороною; перепідключення.",
+    'resolve_failed': "Не вдається знайти адресу '{host}': перевірте ім'я або IP (для імені Tailscale — що "
+                      'Tailscale запущено).',
+    'socket_error': 'Помилка сокета для {addr}: {error}.',
+    'only_other_sources': 'Чути лише {who} ({ids}), але не робота: перевірте, що автопілот увімкнено і '
+                          'під\'єднано до цього каналу.',
+    'heartbeat_lost': 'Втрачено HEARTBEAT робота: {s:.1f} с без нього. Перевірте живлення робота і мережу.',
+}
+
+
+class _OpenError(Exception):
+    def __init__(self, code, **fmt):
+        super().__init__(code)
+        self.code, self.fmt = code, fmt
+
+
+class _Closed(Exception):
+    """The TCP peer closed the connection."""
+
+
+# --- transports ------------------------------------------------------------------------------------
+def _resolve(host, port, socktype):
+    try:
+        info = socket.getaddrinfo(host, port, socket.AF_INET, socktype)
+    except socket.gaierror as exc:
+        raise _OpenError('resolve_failed', error=exc) from None
+    return info[0][4]
+
+
+class _Udp:
+    def __init__(self, settings, listen):
+        self.listen = listen
+        self.peer = None
+        self.rx_packets = 0
+        bind = ((settings.host or '0.0.0.0', settings.port) if listen else ('0.0.0.0', settings.local_port))
+        if not listen:
+            self.peer = _resolve(settings.host, settings.port, socket.SOCK_DGRAM)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind(bind)
+            sock.setblocking(False)
+            disable_udp_connreset(sock)
+        except OSError as exc:
+            sock.close()
+            raise _OpenError('socket_error', error=exc) from None
+        self.sock = sock
+
+    def receive(self):
+        chunks = []
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                return chunks
+            except ConnectionResetError:          # Windows: ICMP port unreachable of an earlier send
+                continue
+            if self.listen:
+                self.peer = addr                  # reply to where the robot sends from
+            self.rx_packets += 1
+            chunks.append(data)
+
+    def send(self, data):
+        if self.peer is None:
+            return False                          # udp_listen before the robot's first packet
+        self.sock.sendto(data, self.peer)
+        return True
+
+    def close(self):
+        self.sock.close()
+
+
+class _TcpClient:
+    def __init__(self, settings, stop):
+        addr = _resolve(settings.host, settings.port, socket.SOCK_STREAM)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        err = sock.connect_ex(addr)
+        if err not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, 'WSAEWOULDBLOCK', -1)):
+            sock.close()
+            raise _OpenError(self._code(err), error=errno.errorcode.get(err, err))
+        deadline = time.perf_counter() + settings.tcp_connect_timeout_s
+        while err != 0:
+            if stop.is_set():
+                sock.close()
+                raise _OpenError('stopped')
+            _r, writable, failed = select.select([], [sock], [sock], _TICK_S)
+            if writable or failed:
+                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err:
+                    sock.close()
+                    raise _OpenError(self._code(err), error=errno.errorcode.get(err, err))
+                break
+            if time.perf_counter() > deadline:
+                sock.close()
+                raise _OpenError('tcp_timeout')
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock = sock
+        self.listen = False
+        self.rx_packets = 0
+
+    @staticmethod
+    def _code(err):
+        refused = {errno.ECONNREFUSED, getattr(errno, 'WSAECONNREFUSED', -1)}
+        timed_out = {errno.ETIMEDOUT, getattr(errno, 'WSAETIMEDOUT', -1)}
+        return 'tcp_refused' if err in refused else 'tcp_timeout' if err in timed_out else 'socket_error'
+
+    def receive(self):
+        chunks = []
+        while True:
+            try:
+                data = self.sock.recv(65535)
+            except (BlockingIOError, InterruptedError):
+                return chunks
+            except OSError as exc:
+                raise _Closed(exc) from None
+            if not data:
+                if chunks:
+                    return chunks + [None]        # deliver what came, then report the close
+                raise _Closed('closed by peer')
+            self.rx_packets += 1
+            chunks.append(data)
+
+    def send(self, data):
+        self.sock.sendall(data)
+        return True
+
+    def close(self):
+        self.sock.close()
+
+
+# --- the link --------------------------------------------------------------------------------------
+class MavLink:
+    def __init__(self, settings=None):
+        self.settings = (settings or LinkSettings()).validate()
+        self.heartbeat_enabled = True         # tests turn our HEARTBEAT off to trigger a robot failsafe
+        self._lock = threading.RLock()
+        self._send_lock = threading.Lock()
+        self._ack_cond = threading.Condition(self._lock)
+        self._stop = threading.Event()
+        self._thread = None
+        self._listeners = {name: [] for name in EVENTS}
+        self._errors = _RateLimitedLog()
+        self._tx = mavlink.MAVLink(None, srcSystem=self.settings.gcs_sysid, srcComponent=self.settings.gcs_compid)
+        self._transport = None
+        self._events = []                     # queued under the lock, delivered after it is released
+        now = time.perf_counter()
+        self._state = LinkState.DISCONNECTED
+        self._state_since = now
+        self._connected_at = None             # transport up since (perf_counter)
+        self._connects = 0
+        self._hint = (None, None)
+        self._sources = {}                    # (sysid, compid) -> SourceStats
+        self._vehicles = {}                   # (sysid, compid) -> Identity
+        self._target = None                   # Identity
+        self._last_hb = None                  # (time, msg) of the target
+        self._hb_intervals = collections.deque()   # (time, interval) of the target
+        self._hb_interval_max = None
+        self._loss_events = collections.deque()    # (time, gap) per target packet
+        self._bad_data = 0
+        self._bad_data_ids = {}
+        self._acks = collections.deque(maxlen=256)  # (time, COMMAND_ACK)
+        self._timesync_pending = {}           # ts1 -> send time
+        self._rtt = collections.deque()       # (time, rtt_s, source)
+        self._rtt_sources = set()
+        self._rate_window = {'msgs': 0, 'rx': 0, 'tx': 0}
+        self._rates = (0.0, 0.0, 0.0)
+        self._send_errors = 0
+        self._received_since_connect = False
+
+    # -- lifecycle --------------------------------------------------------------------------------
+    def start(self):
+        if self._thread is not None:
+            raise RuntimeError('MavLink already started')
+        self._thread = threading.Thread(target=self._run, name='mavlink-link', daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self, timeout=1.0):
+        """Stop the link thread (within `timeout`) and close the socket; state DISCONNECTED."""
+        self._stop.set()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout)
+            if self._thread.is_alive():
+                log.warning('MAVLink link thread did not stop within %.1f s (address lookup?)', timeout)
+        with self._lock:
+            self._close_transport()
+            self._set_state(LinkState.DISCONNECTED, time.perf_counter())
+        self._deliver()
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def subscribe(self, event, fn):
+        """Call fn on `event` (see the module docstring) from the link thread; returns an unsubscribe."""
+        if event not in self._listeners:
+            raise ValueError('unknown event {!r}, expected one of {}'.format(event, EVENTS))
+        with self._lock:
+            self._listeners[event] = self._listeners[event] + [fn]
+
+        def unsubscribe():
+            with self._lock:
+                self._listeners[event] = [f for f in self._listeners[event] if f is not fn]
+        return unsubscribe
+
+    # -- sending ----------------------------------------------------------------------------------
+    def send(self, msg):
+        """Send a MAVLink message; never raises: False when it could not be sent (counted, logged)."""
+        try:
+            with self._send_lock:
+                data = msg.pack(self._tx)
+                self._tx.seq = (self._tx.seq + 1) % 256
+                transport = self._transport
+                if transport is None:
+                    return False
+                sent = transport.send(data)
+            if sent:
+                with self._lock:
+                    self._rate_window['tx'] += len(data)
+            return sent
+        except OSError as exc:
+            self._send_error('send failed: %s', exc)
+        except (mavlink.MAVError, struct.error, ValueError, TypeError, AttributeError) as exc:  # malformed
+            self._send_error('cannot pack %s: %s', getattr(msg, 'get_type', lambda: '?')(), exc)
+        return False
+
+    def _send_error(self, text, *args):
+        with self._lock:
+            self._send_errors += 1
+        self._errors('send', text, *args)
+
+    def target_ids(self):
+        """(sysid, compid) of the target, else (target_sysid or 1, 1)."""
+        with self._lock:
+            if self._target is not None:
+                return self._target.sysid, self._target.compid
+        return self.settings.target_sysid or 1, 1
+
+    def command(self, cmd, *params, timeout=None, attempts=None, target=None):
+        """COMMAND_LONG with COMMAND_ACK matching; resent (confirmation + 1) when no ACK comes.
+
+        Returns the COMMAND_ACK (any result); raises CommandTimeout after the last attempt. A
+        MAV_RESULT_IN_PROGRESS ACK extends the wait for the final one.
+        """
+        timeout = self.settings.command_timeout_s if timeout is None else timeout
+        attempts = self.settings.command_attempts if attempts is None else attempts
+        sysid, compid = target or self.target_ids()
+        values = list(params) + [0] * (7 - len(params))
+        for attempt in range(attempts):
+            t0 = time.perf_counter()
+            self.send(mavlink.MAVLink_command_long_message(sysid, compid, cmd, attempt, *values))
+            ack = self._wait_ack(cmd, sysid, t0, timeout)
+            if ack is not None:
+                if attempt == 0:          # a later attempt's ACK may answer an earlier send: no RTT from it
+                    self._add_rtt(time.perf_counter(), time.perf_counter() - t0, 'COMMAND_ACK')
+                return ack
+        raise CommandTimeout('no COMMAND_ACK for command {} after {} attempt(s) of {} s'.format(
+            cmd, attempts, timeout))
+
+    def _wait_ack(self, cmd, sysid, t0, timeout):
+        deadline = t0 + timeout
+        with self._ack_cond:
+            while True:
+                final = None
+                for t, ack in self._acks:
+                    if t >= t0 and ack.command == cmd and ack.get_srcSystem() == sysid:
+                        if ack.result == mavlink.MAV_RESULT_IN_PROGRESS:
+                            deadline = max(deadline, t + timeout)
+                        else:
+                            final = ack
+                if final is not None:
+                    return final
+                left = deadline - time.perf_counter()
+                if left <= 0 or self._stop.is_set():
+                    return None
+                self._ack_cond.wait(min(left, 0.1))
+
+    # -- status -----------------------------------------------------------------------------------
+    @property
+    def state(self):
+        with self._lock:
+            return self._state
+
+    def status(self):
+        """A LinkStatus snapshot."""
+        now = time.perf_counter()
+        window = self.settings.stats_window_s
+        with self._lock:
+            target = self._target
+            stats = self._sources.get((target.sysid, target.compid)) if target else None
+            last_hb = self._last_hb[1] if self._last_hb else None
+            recent_gaps = [g for t, g in self._loss_events if t >= now - window]
+            lost_w = sum(recent_gaps)
+            loss_window = max(0.0, lost_w / (len(recent_gaps) + lost_w)) if recent_gaps else None
+            intervals = [i for t, i in self._hb_intervals if t >= now - window]
+            rtt_source = 'TIMESYNC' if 'TIMESYNC' in self._rtt_sources else (
+                'COMMAND_ACK' if 'COMMAND_ACK' in self._rtt_sources else None)
+            rtts = [(t, r) for t, r, s in self._rtt if s == rtt_source]
+            recent = [r for t, r in rtts if t >= now - window]
+            others = tuple(
+                OtherSource(key[0], key[1], s.describe(), s.mav_type, s.received, s.lost,
+                            now - s.last_seen if s.last_seen else None, dict(s.msg_types))
+                for key, s in sorted(self._sources.items())
+                if not (target and key == (target.sysid, target.compid)))
+            profile = target.profile if target else None
+            return LinkStatus(
+                state=self._state, state_age_s=now - self._state_since, transport=self.settings.transport,
+                address=self.settings.address, target=target, vehicles=tuple(self._vehicles.values()),
+                armed=profiles.is_armed(last_hb.base_mode) if last_hb else None,
+                custom_mode=last_hb.custom_mode if last_hb else None,
+                mode_name=profile.mode_name(last_hb.custom_mode) if last_hb else None,
+                heartbeat_age_s=now - self._last_hb[0] if self._last_hb else None,
+                hb_interval_max_window_s=max(intervals) if intervals else None,
+                hb_interval_max_s=self._hb_interval_max,
+                loss_window=loss_window, loss_total=stats.loss if stats else None,
+                received=stats.received if stats else 0, lost=stats.lost if stats else 0,
+                bad_data=self._bad_data, bad_data_ids=dict(self._bad_data_ids),
+                rx_msgs_per_s=self._rates[0], rx_bytes_per_s=self._rates[1], tx_bytes_per_s=self._rates[2],
+                rtt_source=rtt_source, rtt_last_s=rtts[-1][1] if rtts else None,
+                rtt_median_s=statistics.median(recent) if recent else None,
+                rtt_max_s=max(recent) if recent else None,
+                other_sources=others, hint_code=self._hint[0], hint=self._hint[1],
+                send_errors=self._send_errors, connects=self._connects)
+
+    # -- the link thread --------------------------------------------------------------------------
+    def _run(self):
+        backoff = self.settings.reconnect_min_s
+        while not self._stop.is_set():
+            now = time.perf_counter()
+            with self._lock:
+                self._set_state(LinkState.CONNECTING, now)
+            self._deliver()
+            try:
+                transport = self._open()
+            except _OpenError as exc:
+                if exc.code == 'stopped':
+                    break
+                self._set_hint_from(exc.code, exc.fmt, backoff)
+                self._errors(exc.code, 'cannot open %s %s: %s', self.settings.transport, self.settings.address,
+                             exc.fmt.get('error', exc.code))
+                if self._stop.wait(backoff):
+                    break
+                backoff = min(backoff * 2, self.settings.reconnect_max_s)
+                continue
+            with self._lock:
+                self._transport = transport
+                self._connected_at = time.perf_counter()
+                self._connects += 1
+                for stats in self._sources.values():        # a new stream: sequence numbers restart
+                    stats.last_seq = None
+                # and a fresh HEARTBEAT is awaited (WAITING_HEARTBEAT); the outage is not an interval
+                self._last_hb = None
+                self._update_state(self._connected_at)
+            self._deliver()
+            failure = self._serve(transport)
+            with self._lock:
+                self._close_transport()
+            if self._stop.is_set() or failure is None:
+                break
+            # the socket closed or failed: reopen the same transport after the backoff
+            code, reason = failure
+            self._errors(code, '%s %s closed: %s', self.settings.transport, self.settings.address, reason)
+            with self._lock:
+                self._set_state(LinkState.CONNECTING, time.perf_counter())
+                if self._received_since_connect:
+                    backoff = self.settings.reconnect_min_s
+            self._set_hint_from(code, {'error': reason}, backoff)
+            if self._stop.wait(backoff):
+                break
+            backoff = min(backoff * 2, self.settings.reconnect_max_s)
+        with self._lock:
+            self._close_transport()
+            self._set_state(LinkState.DISCONNECTED, time.perf_counter())
+        self._deliver()
+
+    def _open(self):
+        transport = self.settings.transport
+        if transport == 'tcp_client':
+            return _TcpClient(self.settings, self._stop)
+        return _Udp(self.settings, listen=transport == 'udp_listen')
+
+    def _close_transport(self):
+        if self._transport is not None:
+            try:
+                self._transport.close()
+            except OSError as exc:
+                self._errors('close', 'close failed: %s', exc)
+            self._transport = None
+
+    def _serve(self, transport):
+        """Receive and run the timers until stopped (None) or the socket fails: (hint code, reason)."""
+        parser = mavlink.MAVLink(None)
+        parser.robust_parsing = True
+        with self._lock:
+            self._received_since_connect = False
+        next_hb = time.perf_counter()                 # the first HEARTBEAT at once
+        next_sync = next_hb + 0.2
+        next_rate = next_hb + 1.0
+        while not self._stop.is_set():
+            now = time.perf_counter()
+            wait = max(0.0, min(_TICK_S, next_hb - now, next_sync - now))
+            try:
+                ready, _w, _x = select.select([transport.sock], [], [], wait)
+            except (OSError, ValueError) as exc:
+                if self._stop.is_set():
+                    return None
+                self._errors('select', 'select failed: %s', exc)
+                return 'socket_error', str(exc)
+            closed = None
+            if ready:
+                try:
+                    chunks = transport.receive()
+                except _Closed as exc:
+                    chunks, closed = [], str(exc)
+                if chunks and chunks[-1] is None:
+                    chunks, closed = chunks[:-1], 'closed by peer'
+                self._parse(parser, chunks, time.perf_counter())
+            now = time.perf_counter()
+            if self.heartbeat_enabled and now >= next_hb:
+                self.send(mavlink.MAVLink_heartbeat_message(
+                    mavlink.MAV_TYPE_GCS, mavlink.MAV_AUTOPILOT_INVALID, 0, 0, mavlink.MAV_STATE_ACTIVE, 3))
+            if now >= next_hb:
+                next_hb += self.settings.heartbeat_interval_s
+                if next_hb < now:
+                    next_hb = now + self.settings.heartbeat_interval_s
+            if now >= next_sync:
+                self._send_timesync(now)
+                next_sync = now + self.settings.timesync_interval_s
+            with self._lock:
+                if now >= next_rate:
+                    w = self._rate_window
+                    self._rates = (float(w['msgs']), float(w['rx']), float(w['tx']))
+                    self._rate_window = {'msgs': 0, 'rx': 0, 'tx': 0}
+                    next_rate += 1.0
+                    if next_rate < now:
+                        next_rate = now + 1.0
+                self._update_state(now)
+                self._update_hint(now, transport)
+            self._deliver()
+            if closed is not None:
+                return 'tcp_reset', closed
+        return None
+
+    def _send_timesync(self, now):
+        with self._lock:
+            if self._target is None:
+                return
+            ts1 = time.perf_counter_ns()
+            self._timesync_pending[ts1] = now
+            for key in [k for k, t in self._timesync_pending.items() if now - t > self.settings.stats_window_s]:
+                del self._timesync_pending[key]
+        self.send(mavlink.MAVLink_timesync_message(0, ts1))
+
+    def _parse(self, parser, chunks, now):
+        for data in chunks:
+            with self._lock:
+                self._rate_window['rx'] += len(data)
+            try:
+                msgs = parser.parse_buffer(data) or []
+            except mavlink.MAVError as exc:
+                msgs = []
+                with self._lock:
+                    self._bad_data += 1
+                self._errors('parse', 'bad MAVLink data: %s', exc)
+            for msg in msgs:
+                self._handle(msg, now)
+
+    def _handle(self, msg, now):
+        mtype = msg.get_type()
+        if mtype == 'BAD_DATA':
+            match = _BAD_MSGID.search(getattr(msg, 'reason', '') or '')
+            with self._lock:
+                self._bad_data += 1
+                if match:
+                    msg_id = int(match.group(1))
+                    self._bad_data_ids[msg_id] = self._bad_data_ids.get(msg_id, 0) + 1
+            return
+        key = (msg.get_srcSystem(), msg.get_srcComponent())
+        with self._lock:
+            self._received_since_connect = True
+            self._rate_window['msgs'] += 1
+            stats = self._sources.get(key)
+            if stats is None:
+                stats = self._sources[key] = SourceStats()
+            elif stats.last_seen is not None and now - stats.last_seen > self.settings.lost_after_s:
+                stats.last_seq = None          # silent longer than LOST: the sender restarted or was gone
+            gap = stats.count(msg.get_seq())
+            stats.last_seen = now
+            stats.msg_types[mtype] = stats.msg_types.get(mtype, 0) + 1
+            if mtype == 'HEARTBEAT':
+                self._on_heartbeat(msg, key, stats, now)         # may choose this source as the target
+            target = self._target
+            is_target = target is not None and key == (target.sysid, target.compid)
+            if is_target:
+                self._loss_events.append((now, gap))
+                self._trim(self._loss_events, now)
+            if mtype == 'COMMAND_ACK':
+                self._acks.append((now, msg))
+                self._ack_cond.notify_all()
+            elif mtype == 'TIMESYNC' and is_target and msg.tc1 != 0:
+                sent = self._timesync_pending.pop(msg.ts1, None)
+                if sent is not None:
+                    self._add_rtt(now, now - sent, 'TIMESYNC')
+            elif mtype == 'STATUSTEXT' and target is not None and key[0] == target.sysid:
+                self._events.append(('statustext', (msg.severity, msg.text, key)))
+            self._events.append(('message', (msg, now)))
+        self._deliver()
+
+    def _on_heartbeat(self, msg, key, stats, now):
+        stats.mav_type, stats.autopilot = msg.type, msg.autopilot
+        if not is_vehicle_heartbeat(msg):
+            return
+        if key not in self._vehicles:
+            version = 2 if msg.get_msgbuf()[:1] == bytes([mavlink.PROTOCOL_MARKER_V2]) else 1
+            self._vehicles[key] = Identity(key[0], key[1], msg.autopilot, msg.type, version,
+                                           profiles.identify(msg.autopilot, msg.type))
+        if self._target is None and self.settings.target_sysid in (0, key[0]):
+            self._target = self._vehicles[key]
+            self._events.append(('target', (self._target,)))
+        if self._target is not None and key == (self._target.sysid, self._target.compid):
+            if self._last_hb is not None:
+                interval = now - self._last_hb[0]
+                self._hb_intervals.append((now, interval))
+                self._trim(self._hb_intervals, now)
+                self._hb_interval_max = max(self._hb_interval_max or 0.0, interval)
+            self._last_hb = (now, msg)
+            self._update_state(now)
+
+    def _add_rtt(self, now, rtt, source):
+        with self._lock:
+            self._rtt.append((now, rtt, source))
+            self._rtt_sources.add(source)
+            self._trim(self._rtt, now)
+
+    def _trim(self, dq, now):
+        horizon = now - self.settings.stats_window_s
+        while dq and dq[0][0] < horizon:
+            dq.popleft()
+
+    # -- state and hints (called with the lock held) ---------------------------------------------
+    def _set_state(self, state, now):
+        if state != self._state:
+            old = self._state
+            self._state, self._state_since = state, now
+            self._events.append(('state', (old, state)))
+
+    def _update_state(self, now):
+        if self._transport is None:
+            return
+        if self._last_hb is None:
+            self._set_state(LinkState.WAITING_HEARTBEAT, now)
+            return
+        age = now - self._last_hb[0]
+        if age > self.settings.lost_after_s:
+            self._set_state(LinkState.LOST, now)
+        elif age > self.settings.degraded_after_s:
+            self._set_state(LinkState.DEGRADED, now)
+        else:
+            self._set_state(LinkState.CONNECTED, now)
+
+    def _update_hint(self, now, transport):
+        s = self.settings
+        if self._state == LinkState.CONNECTED:
+            self._set_hint(None, None)
+            return
+        if self._state == LinkState.LOST:
+            self._set_hint('heartbeat_lost', HINTS['heartbeat_lost'].format(s=now - self._last_hb[0]))
+            return
+        if self._state != LinkState.WAITING_HEARTBEAT or now - self._connected_at < s.no_heartbeat_hint_s:
+            return
+        waited = now - self._connected_at
+        others = [k for k in self._sources]
+        fmt = dict(addr=s.address, host=s.host, s=waited)
+        if others:
+            gcs = [k for k in others if self._sources[k].mav_type in (None, mavlink.MAV_TYPE_GCS)]
+            who = 'іншу наземну станцію' if len(gcs) == len(others) else 'інші компоненти, не автопілот'
+            ids = ', '.join('{}/{} {}'.format(k[0], k[1], self._sources[k].describe()) for k in others)
+            self._set_hint('only_other_sources', HINTS['only_other_sources'].format(who=who, ids=ids))
+        elif s.transport == 'udp_client':
+            self._set_hint('udp_no_heartbeat', HINTS['udp_no_heartbeat'].format(**fmt))
+        elif s.transport == 'udp_listen':
+            if not transport.rx_packets:
+                self._set_hint('udp_listen_silent', HINTS['udp_listen_silent'].format(**fmt))
+        else:
+            self._set_hint('tcp_no_heartbeat', HINTS['tcp_no_heartbeat'].format(**fmt))
+
+    def _set_hint(self, code, text):
+        """The current hint; an event when its code changes (the text of one may update, e.g. seconds)."""
+        if (code, text) == self._hint:
+            return
+        changed = code != self._hint[0]
+        self._hint = (code, text)
+        if changed:
+            self._events.append(('hint', (code, text)))
+
+    def _set_hint_from(self, code, fmt, backoff):
+        s = self.settings
+        values = dict(addr=s.address, host=s.host, backoff=s.reconnect_max_s, timeout=s.tcp_connect_timeout_s,
+                      error=fmt.get('error', ''))
+        with self._lock:
+            self._set_hint(code, HINTS[code].format(**values))
+        self._deliver()
+
+    # -- events -----------------------------------------------------------------------------------
+    def _deliver(self):
+        with self._lock:
+            if not self._events:
+                return
+            events, self._events = self._events, []
+            listeners = {name: list(fns) for name, fns in self._listeners.items()}
+        status = None
+        for name, args in events:
+            fns = listeners[name]
+            if not fns:
+                continue
+            if name == 'state':
+                status = status or self.status()
+                args = args + (status,)
+            for fn in fns:
+                try:
+                    fn(*args)
+                except Exception as exc:     # a consumer's bug must not stop the link thread
+                    self._errors('listener', 'listener for %s raised %r', name, exc)

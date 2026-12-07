@@ -35,6 +35,16 @@ bgslibrary\.pixi\envs\default\python.exe -m tools.sim_smoke tcp:127.0.0.1:5762
 Якщо pymavlink не імпортується, інструмент друкує один рядок з виправленням (`pixi run robot_deps`) і
 виходить з кодом 6.
 
+## Link core: `robot/` (Qt-free)
+
+`robot.link.MavLink` is one robot connection for the tools now and the UI later: transport chosen
+strictly (`udp_client` / `udp_listen` / `tcp_client`, no automatic fallback), GCS HEARTBEAT 1 Hz from
+the start, target = the first vehicle autopilot (other GCS and companions listed, never chosen),
+states `DISCONNECTED → CONNECTING → WAITING_HEARTBEAT → CONNECTED ↔ DEGRADED (1.5 s) ↔ LOST (3 s)`,
+TCP reconnect with backoff 0.5 → 5 s, loss of the vehicle only, RTT from TIMESYNC (else
+COMMAND_ACK), Ukrainian hints. Defaults: `robot/settings.py`; mode names: `robot/profiles.py`;
+console view: `pixi run mav_probe`.
+
 ## ArduPilot Rover SITL (primary)
 
 Version: ArduRover V4.7.3 (git `7881f752`, `AUTOPILOT_VERSION`), the "RoverStable" build that

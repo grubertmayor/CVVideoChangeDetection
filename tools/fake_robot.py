@@ -15,7 +15,7 @@ MAVLink message (over TCP a "lost" message is one the robot did not send or did 
 
 Axis convention (Generic): MANUAL_CONTROL x = throttle (-1000 reverse .. +1000 forward),
 y = steering (-1000 left .. +1000 right); z, r and buttons are ignored.
-Modes (HEARTBEAT custom_mode): 0 = MANUAL, 1 = HOLD.
+Modes (HEARTBEAT custom_mode): 0 = MANUAL, 1 = HOLD. TIMESYNC requests are answered (RTT probe).
 """
 import argparse
 import math
@@ -31,14 +31,13 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     require_pymavlink()
 
 from tools.link_impairment import add_impairment_arguments, impairment_pair
-from tools.mavlink_v2 import disable_udp_connreset, mavlink
+from robot.mavlink_v2 import disable_udp_connreset, mavlink
 
 MODE_MANUAL = 0
 MODE_HOLD = 1
 MODE_NAMES = {MODE_MANUAL: 'MANUAL', MODE_HOLD: 'HOLD'}
 
 TICK_HZ = 50
-GCS_LOST_S = 3.0
 ARM_THROTTLE_LIMIT = 50          # |x| above this (of 1000) denies ARM
 BATTERY_FULL_V = 12.6            # 3S
 BATTERY_EMPTY_V = 10.5
@@ -360,7 +359,12 @@ class FakeRobot:
         target = getattr(msg, 'target_system', None)
         if target not in (None, 0, 1):
             return
-        if mtype == 'MANUAL_CONTROL':
+        if mtype == 'TIMESYNC':
+            # a GCS measures the round trip with it: answer a request (tc1 == 0) with our clock,
+            # its ts1 echoed; the impairment applies both ways, so the RTT is 2 x the delay
+            if msg.tc1 == 0 and self.args.timesync:
+                self._send(mavlink.MAVLink_timesync_message(int((now - self.t_boot) * 1e9) + 1, msg.ts1))
+        elif mtype == 'MANUAL_CONTROL':
             self.manual_x = clamp(msg.x, -1000, 1000)
             self.manual_y = clamp(msg.y, -1000, 1000)
             self.last_manual = now
@@ -448,7 +452,7 @@ class FakeRobot:
         reason = None
         if now - self.control_ref > self.args.control_timeout:
             reason = 'Failsafe: control timeout'
-        elif self.last_gcs_heartbeat is None or now - self.last_gcs_heartbeat > GCS_LOST_S:
+        elif self.last_gcs_heartbeat is None or now - self.last_gcs_heartbeat > self.args.gcs_timeout:
             reason = 'Failsafe: GCS lost'
         if reason:
             self.failsafe = reason
@@ -571,11 +575,15 @@ def parse_args(argv=None):
     parser.add_argument('--max-turn-accel', type=float, default=720.0, help='deg/s^2 (default 720)')
     parser.add_argument('--control-timeout', type=float, default=0.7,
                         help='s without MANUAL_CONTROL before the failsafe stops the robot (default 0.7)')
+    parser.add_argument('--gcs-timeout', type=float, default=3.0,
+                        help='s without a GCS HEARTBEAT before the failsafe stops the robot (default 3)')
     parser.add_argument('--battery-drain', type=float, default=0.0005,
                         help='resting battery voltage drop, V/s (default 0.0005)')
     parser.add_argument('--prearm-seconds', type=float, default=0.0,
                         help='ARM is denied ("PreArm: initialising") for this long after start, '
                              'like an autopilot whose pre-arm checks are not ready yet (default 0)')
+    parser.add_argument('--no-timesync', dest='timesync', action='store_false',
+                        help='do not answer TIMESYNC requests (a robot without it; RTT then from COMMAND_ACK)')
     parser.add_argument('--quiet', action='store_true', help='no status line')
     add_impairment_arguments(parser)
     args = parser.parse_args(argv)
