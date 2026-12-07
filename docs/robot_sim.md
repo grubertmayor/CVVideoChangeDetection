@@ -72,6 +72,30 @@ AHRS2 10, SIMSTATE 10, RAW_IMU 5, SCALED_IMU2 5, SCALED_IMU3 5, SCALED_PRESSURE/
 BATTERY_STATUS 1, SYS_STATUS 1, SYSTEM_TIME 1, POWER_STATUS 1, GPS_RAW_INT 1, GLOBAL_POSITION_INT 1, and
 other 1 Hz messages.
 
+### Stream requests: `robot/streams.py` (S2.3)
+
+On CONNECTED (first time, after LOST → CONNECTED, after an autopilot reboot seen by the telemetry; a
+reboot seen while LOST is covered by the reconnect request) it requests SYS_STATUS 1 Hz, BATTERY_STATUS
+1 Hz, ATTITUDE 10 Hz, the IMU message 5 Hz (the best of HIGHRES_IMU > SCALED_IMU > SCALED_IMU2 >
+SCALED_IMU3 > RAW_IMU that is ACCEPTED) and VFR_HUD 2 Hz with `MAV_CMD_SET_MESSAGE_INTERVAL`; if the first
+one is not ACCEPTED, `REQUEST_DATA_STREAM` (EXTENDED_STATUS, EXTRA1, RAW_SENSORS, EXTRA2). 3 s after the
+last request the rates (from the intervals between messages) are compared with the requested ones
+(±20 %); a missing or far-off message is reported once. Commands run on the streams thread.
+
+ArduPilot Rover SITL 4.7.3, our link on 5762 (measured 2026-12-07): every SET_MESSAGE_INTERVAL ACCEPTED,
+the IMU message is HIGHRES_IMU; measured SYS_STATUS 1.00, BATTERY_STATUS 1.00, ATTITUDE 9.96, VFR_HUD
+1.99, HIGHRES_IMU 4.96 Hz.
+
+`trim_streams` (default off) also sends SET_MESSAGE_INTERVAL −1 for every other periodic message the
+vehicle sends us (with REQUEST_DATA_STREAM: stops RAW_CONTROLLER, RC_CHANNELS, POSITION, EXTRA3), 1.5 s
+and again 3 s after the requests. ArduPilot applies it per channel: a second client on 5763 that
+requested its own streams (like Mission Planner) kept them.
+
+| | our rx on 5762 | other client on 5763 |
+|---|---|---|
+| trim off | 1616 B/s, 31 message types | 2912 B/s, 27 types (ATTITUDE 9.9, VFR_HUD 9.9, AHRS2 9.9, SIMSTATE 9.9, others 2–3 Hz) |
+| trim on | 1030 B/s (−36 %), 18 types turned off (AHRS, AHRS2, EKF_STATUS_REPORT, GLOBAL_POSITION_INT, GPS_RAW_INT, LOCAL_POSITION_NED, MEMINFO, MISSION_CURRENT, POWER_STATUS, RAW_IMU, RC_CHANNELS, SCALED_IMU2/3, SCALED_PRESSURE/2, SERVO_OUTPUT_RAW, SIMSTATE, VIBRATION), the requested ones at their rates | 3019 B/s, 26 types, the same rates |
+
 ### mav_probe results, measured 2026-12-07
 
 `pixi run mav_probe ...`, ArduPilot Rover 4.7.3 SITL with Mission Planner's traffic (replayed from its

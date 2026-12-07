@@ -262,17 +262,24 @@ class Telemetry:
                   'deg', now, 'VFR_HUD')
 
     # -- output -----------------------------------------------------------------------------------
-    def rate(self, mtype, now=None):
-        """Measured Hz of a message type from the target over the stats window (None before any)."""
+    def rate(self, mtype, now=None, window=None):
+        """Measured Hz of a message type from the target over `window` s (default the stats window;
+        at most the stats window); 0.0 when it stopped, None before any."""
         now = time.perf_counter() if now is None else now
         with self._lock:
-            return self._rate(mtype, now)
+            return self._rate(mtype, now, window)
 
-    def _rate(self, mtype, now):
-        times = [t for t in self._times.get(mtype, ()) if t >= now - self.settings.stats_window_s]
+    def times(self, mtype, since):
+        """Receive times of a message type from the target since `since` (within the stats window)."""
+        with self._lock:
+            return [t for t in self._times.get(mtype, ()) if t >= since]
+
+    def _rate(self, mtype, now, window=None):
+        window = self.settings.stats_window_s if window is None else min(window, self.settings.stats_window_s)
+        times = [t for t in self._times.get(mtype, ()) if t >= now - window]
         if not times:
             return 0.0 if mtype in self._first_seen else None
-        span = min(self.settings.stats_window_s, now - self._first_seen[mtype])
+        span = min(window, now - self._first_seen[mtype])
         return len(times) / span if span > 0.5 else None
 
     def _stale_after(self, source, now):
