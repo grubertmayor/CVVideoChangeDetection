@@ -17,7 +17,7 @@ CHECK_AFTER_S after the last request the measured rates (from the intervals betw
 1 Hz stream is measured right in a 3 s check) are compared with the requested ones (+-RATE_TOLERANCE); a
 message that does not arrive or is far off is reported once per request.
 
-trim_streams (off by default): also turn off, on our channel, every other stream the vehicle sends
+trim_streams (on by default since S3.0): also turn off, on our channel, every other stream the vehicle sends
 us (SET_MESSAGE_INTERVAL -1 per message type seen; with REQUEST_DATA_STREAM, the groups we do not
 use). ArduPilot applies both per channel (docs/robot_sim.md: measured with Mission Planner on
 another port). The commands run on this module's own thread, never on the link thread.

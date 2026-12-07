@@ -45,7 +45,7 @@ class ProbeTelemetryTest(WatchdogTestCase):
         self.assertNotIn('?', last.group(0))
         for needle in ('== Telemetry summary', 'battery source', 'BATTERY_STATUS, 3 cells (BATTERY_STATUS)',
                        'IMU source', 'SCALED_IMU', '|a| at rest', 'stream method', 'SET_MESSAGE_INTERVAL',
-                       'trim streams', 'off', 'rx bytes/s'):
+                       'trim streams', 'on (', 'turned off)', 'rx bytes/s'):
             self.assertIn(needle, text)
         self.assertRegex(text, r'(?m)^roll +ATTITUDE +10 +(9|10)\.\d +0 of [3-5]$')
         self.assertRegex(text, r'(?m)^ground_speed +VFR_HUD +2 +[12]\.\d +0 of')

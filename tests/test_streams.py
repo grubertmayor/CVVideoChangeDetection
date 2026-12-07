@@ -145,10 +145,18 @@ class TrimTest(StreamsCase):
         time.sleep(1.0)                                          # the last ones in flight
         self.assertEqual(tel.rate('LOCAL_POSITION_NED', window=1.5), 0.0)
 
-    def test_trim_is_off_by_default(self):
+    def test_trim_is_on_by_default(self):
+        # user decision after S2 (our rx 1616 -> 1030 B/s on SITL, the other GCS unaffected)
         from robot.settings import TelemetrySettings
-        self.assertFalse(TelemetrySettings().trim_streams)
+        self.assertTrue(TelemetrySettings().trim_streams)
         _robot, _link, tel, _streams = self.setup_streams()
+        report = self.checked('connected')
+        self.assertIn('LOCAL_POSITION_NED (ACCEPTED)', report.trimmed)
+        time.sleep(1.0)                                          # the last ones in flight
+        self.assertEqual(tel.rate('LOCAL_POSITION_NED', window=1.5), 0.0)
+
+    def test_trim_off_keeps_the_default_streams(self):
+        _robot, _link, tel, _streams = self.setup_streams(trim_streams=False)
         report = self.checked('connected')
         self.assertEqual(report.trimmed, [])
         self.assertGreater(tel.rate('LOCAL_POSITION_NED', window=2.0), 3.0)

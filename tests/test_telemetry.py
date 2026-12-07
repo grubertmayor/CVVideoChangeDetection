@@ -289,7 +289,7 @@ class TelemetrySettingsTest(WatchdogTestCase):
         self.assertEqual((s.rate_sys_status_hz, s.rate_battery_hz, s.rate_attitude_hz, s.rate_imu_hz,
                           s.rate_vfr_hud_hz), (1.0, 1.0, 10.0, 5.0, 2.0))
         self.assertEqual((s.trim_streams, s.battery_cells, s.battery_cell_low_v, s.battery_cell_crit_v),
-                         (False, 0, 3.5, 3.3))
+                         (True, 0, 3.5, 3.3))
         for bad in (dict(rate_imu_hz=-1), dict(battery_cells=30), dict(battery_cell_crit_v=3.6),
                     dict(stale_factor=0.5)):
             with self.assertRaises(ValueError):

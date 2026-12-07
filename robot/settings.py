@@ -78,7 +78,8 @@ class TelemetrySettings:
     rate_attitude_hz: float = 10.0
     rate_imu_hz: float = 5.0            # the IMU message (HIGHRES_IMU / SCALED_IMU* / RAW_IMU)
     rate_vfr_hud_hz: float = 2.0
-    trim_streams: bool = False          # weak links: turn off the autopilot's default streams we do not use
+    trim_streams: bool = True           # turn off, on our channel only, the autopilot's streams we do not use
+                                        # (on by default: SITL 1616 -> 1030 B/s, another GCS unaffected)
     battery_cells: int = 0              # 0 = per-cell values from BATTERY_STATUS, else ceil(V / 4.25)
     battery_cell_low_v: float = 3.5
     battery_cell_crit_v: float = 3.3
