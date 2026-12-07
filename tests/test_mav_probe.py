@@ -1,0 +1,96 @@
+"""S1.4: tools/mav_probe.py, the console view of robot.link, against the in-process fake_robot."""
+import socket
+import threading
+import time
+import unittest
+
+from tests import WatchdogTestCase
+from tests.robot_helpers import start_robot
+
+
+def free_port(kind=socket.SOCK_DGRAM):
+    with socket.socket(socket.AF_INET, kind) as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+class ProbeTest(WatchdogTestCase):
+    def run_probe(self, *argv):
+        from tools import mav_probe
+        lines = []
+        code = mav_probe.main(list(argv), out=lines.append)
+        return code, '\n'.join(lines)
+
+    def test_connected_whole_run(self):
+        robot = start_robot()
+        self.addCleanup(robot.stop)
+        code, text = self.run_probe('udp_client', '127.0.0.1', str(robot.port), '--seconds', '3.2')
+        self.assertEqual(code, 0, text)
+        for needle in ('vehicle found', 'MAV_AUTOPILOT_GENERIC (profile Generic)', 'MAV_TYPE_GROUND_ROVER',
+                       'sysid/compid  1/1', 'state CONNECTING -> WAITING_HEARTBEAT',
+                       'state WAITING_HEARTBEAT -> CONNECTED', '== Link summary', 'vehicle loss (seq gaps)',
+                       'RTT (TIMESYNC)', 'BAD_DATA', 'Other sources: none', 'Result: connected for the whole run'):
+            self.assertIn(needle, text)
+        status_lines = [ln for ln in text.splitlines() if 'HB age' in ln and 'loss10s' in ln]
+        self.assertGreaterEqual(len(status_lines), 3)
+        self.assertIn('mode MANUAL', status_lines[-1])
+        self.assertIn('armed no', status_lines[-1])
+        self.assertIn('0.0%', status_lines[-1])
+
+    def test_pymavlink_strings_tcp(self):
+        robot = start_robot(listen='tcp:127.0.0.1:0')
+        self.addCleanup(robot.stop)
+        code, text = self.run_probe('tcp:127.0.0.1:{}'.format(robot.port), '--seconds', '1.5')
+        self.assertEqual(code, 0, text)
+        self.assertRegex(text, r'transport +tcp_client 127.0.0.1:')
+
+    def test_udp_listen(self):
+        port = free_port()
+        threading.Timer(0.3, lambda: self.addCleanup(
+            start_robot('--push', 'udp:127.0.0.1:{}'.format(port), listen=None).stop)).start()
+        code, text = self.run_probe('udp_listen', '127.0.0.1', str(port), '--seconds', '2')
+        self.assertEqual(code, 0, text)
+
+    def test_never_connected(self):
+        code, text = self.run_probe('udp_client', '127.0.0.1', str(free_port()), '--seconds', '1.2')
+        self.assertEqual(code, 2)
+        self.assertIn('Result: never connected', text)
+
+    def test_lost_at_some_point(self):
+        robot = start_robot()
+        port = robot.port
+        threading.Timer(1.0, robot.stop).start()
+        code, text = self.run_probe('udp_client', '127.0.0.1', str(port), '--seconds', '5')
+        self.assertEqual(code, 3, text)
+        self.assertIn('-> DEGRADED', text)
+        self.assertIn('-> LOST', text)
+        self.assertIn('Result: connected, but the link was lost at some point', text)
+        self.assertIn('HINT:', text)
+
+    def test_tcp_connection_closed_counts_as_lost(self):
+        # TCP goes back to CONNECTING when the socket closes, never through LOST: still a lost link
+        robot = start_robot(listen='tcp:127.0.0.1:0')
+        threading.Timer(1.0, robot.stop).start()
+        code, text = self.run_probe('tcp_client', '127.0.0.1', str(robot.port), '--seconds', '2.5')
+        self.assertEqual(code, 3, text)
+        self.assertIn('CONNECTED -> CONNECTING', text)
+        self.assertIn('Result: connected, but the link was lost at some point', text)
+
+    def test_bad_arguments(self):
+        for argv in ([], ['serial', 'COM3', '57600'], ['udp_client', 'h'], ['tcp:host:port']):
+            with self.subTest(argv=argv):
+                code, _text = self.run_probe(*argv)
+                self.assertEqual(code, 6)
+
+    def test_credentials_are_never_printed(self):
+        from tools import mav_probe
+        self.assertEqual(mav_probe.redact('user:secret@10.0.0.5:14550'), '***@10.0.0.5:14550')
+        self.assertEqual(mav_probe.redact('tskey-auth-abc123-XYZ'), 'tskey-***')
+        self.assertEqual(mav_probe.redact('http://x/?token=abc&y=1'), 'http://x/?token=***&y=1')
+        code, text = self.run_probe('udp_client', 'admin:hunter2@127.0.0.1', '9', '--seconds', '0.5')
+        self.assertNotIn('hunter2', text)
+        self.assertNotIn('admin', text)
+
+
+if __name__ == '__main__':
+    unittest.main()

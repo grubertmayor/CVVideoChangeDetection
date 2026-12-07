@@ -45,6 +45,20 @@ TCP reconnect with backoff 0.5 → 5 s, loss of the vehicle only, RTT from TIMES
 COMMAND_ACK), Ukrainian hints. Defaults: `robot/settings.py`; mode names: `robot/profiles.py`;
 console view: `pixi run mav_probe`.
 
+### mav_probe results, measured 2026-12-07
+
+`pixi run mav_probe ...`, ArduPilot Rover 4.7.3 SITL with Mission Planner's traffic (replayed from its
+tlog) on 5760; relay = `tools/sim/lossy_relay.py` on 5763, the probe on UDP 14570.
+
+| Run | Loss (vehicle) | RTT median / max (TIMESYNC) | HB interval max | States | Exit |
+|---|---|---|---|---|---|
+| tcp_client 5762, 60 s | 0.0 % of 1490 | 1 / 2 ms | 1.02 s | CONNECTED all along; MP 255/190 listed apart | 0 |
+| relay `mid`, 60 s | 1.8 % of 1483 | 316 / 398 ms | 2.00 s | 1 × DEGRADED (0.5 s) | 0 |
+| relay `bad`, 60 s | 9.5 % of 1481 | 763 / 1018 ms | 2.78 s | 11 × DEGRADED (0.3–1.2 s), no LOST | 0 |
+| SITL killed, restarted 16 s later: UDP via relay | 0.0 % | – | – | DEGRADED 1.55 s and LOST 3.00 s after the last HEARTBEAT; CONNECTED 0.66 s after the relay was back | 3 |
+| same, tcp_client 5762 | – | – | 1.04 s | CONNECTING 0.22 s after the kill (hints "розірвано", then "відхилено"); CONNECTED 4.5 s after the restart (backoff up to 5 s), 2 connections | 3 |
+| fake_robot udp_client / tcp_client / udp_listen | 0.0 % | 1 / 1–2 ms | – | CONNECTED | 0 |
+
 ## ArduPilot Rover SITL (primary)
 
 Version: ArduRover V4.7.3 (git `7881f752`, `AUTOPILOT_VERSION`), the "RoverStable" build that

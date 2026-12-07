@@ -16,6 +16,7 @@ TOOL_TASKS = {
     'fake_robot': 'tools.fake_robot',
     'sim_smoke': 'tools.sim_smoke',
     'lossy_relay': 'tools.sim.lossy_relay',
+    'mav_probe': 'tools.mav_probe',
 }
 
 
