@@ -130,6 +130,20 @@ One list the operator reads later ("why did it not arm?"): time, level (АВАР
 - `--journal [FILE]` writes JSON Lines (default `logs/robot/{date}_{robot}.jsonl`); entries made before
   the vehicle is identified wait for its name.
 
+### S2 telemetry on SITL, measured 2026-12-07 (Rover 4.7.3; MP stand-in, not the MP GUI)
+
+| Run | Result |
+|---|---|
+| GUIDED drive, our 5762 vs the HUD values (ATTITUDE, VFR_HUD) on 5763 | north 3.0 m/s: ours ROLL 0.2 PITCH 0.1 YAW 2 SPD 3.0 / HUD 0.1 0.1 2 3.00; turn: ours YAW 47 SPD 2.6 / HUD 46 2.65; hold: ours YAW 53 SPD 0.0 / HUD 53 0.05 |
+| IMU | HIGHRES_IMU accepted; \|a\| at rest 9.82 m/s² (75 s); RAW_IMU zgyro × 0.001 / ATTITUDE.yawspeed = 0.995 (28 samples, up to 22.7°/s): the mrad/s scale holds |
+| Battery | BATTERY_STATUS, 12.1–12.6 V, 0–37.5 A, 98→90 %; cells "3S(est)": SITL reports only the pack voltage |
+| ARM from the MP stand-in in the first seconds | all 22 refusals in our journal ("Arm: System not initialised", "Arm: Accels inconsistent", "Arm: Gyros inconsistent"), the first 1 ms after CONNECTED; ACK result FAILED (4); STATUSTEXT before or after the ACK, 1–2 ms apart |
+| `lossy_relay --profile bad`, 90 s | no field stale (0 of 88 s); measured 0.7–0.87 × requested; journal 29 entries, 26 of them link (12 CONNECTED ↔ DEGRADED flaps) |
+| `trim_streams` off/on (S2.3) | our rx 1616 → 1030 B/s; the 5763 client 2912 → 3019 B/s, same message rates |
+
+ArduPilot sends arming refusals as MAV_SEVERITY_CRITICAL, so they read АВАРІЯ in the journal. A mode change by
+another GCS is marked "змінено автопілотом" (the journal cannot tell the two apart).
+
 ### mav_probe results, measured 2026-12-07
 
 `pixi run mav_probe ...`, ArduPilot Rover 4.7.3 SITL with Mission Planner's traffic (replayed from its

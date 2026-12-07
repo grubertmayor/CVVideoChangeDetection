@@ -101,5 +101,22 @@ class DeadLinkTest(DeadLinkCase):
         self.assertNotIn(LinkState.LOST, [new for _t, (_o, new) in rec.states])
 
 
+class ReorderedOnlyWindowTest(DeadLinkCase):
+    def test_window_with_only_late_packets_has_no_loss(self):
+        # lossy_relay --profile bad (jitter): a late packet gives gap -1; when the window holds only such
+        # packets (their skip was counted before the window), status() divided by zero (seen on SITL)
+        from robot.link import MavLink
+        from robot.settings import LinkSettings
+        link = MavLink(LinkSettings(transport='udp_client', host='127.0.0.1', port=9))
+        self.addCleanup(link.close)
+        now = time.perf_counter()
+        link._loss_events.append((now - 30.0, 1))        # the skip, outside the window
+        link._loss_events.append((now, -1))              # the late packet itself
+        self.assertEqual(link.status().loss_window, 0.0)
+        link._loss_events.append((now, -1))
+        link._loss_events.append((now, 0))
+        self.assertEqual(link.status().loss_window, 0.0)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -540,8 +540,10 @@ class MavLink:
             stats = self._sources.get((target.sysid, target.compid)) if target else None
             last_hb = self._last_hb[1] if self._last_hb else None
             recent_gaps = [g for t, g in self._loss_events if t >= now - window]
-            lost_w = sum(recent_gaps)
-            loss_window = max(0.0, lost_w / (len(recent_gaps) + lost_w)) if recent_gaps else None
+            # a late (reordered) packet counts -1: its skip may be older than the window, so the sum
+            # can be <= 0 (no loss in the window), never a share below 0
+            lost_w = max(0, sum(recent_gaps))
+            loss_window = lost_w / (len(recent_gaps) + lost_w) if recent_gaps else None
             intervals = [i for t, i in self._hb_intervals if t >= now - window]
             rtt_source = 'TIMESYNC' if 'TIMESYNC' in self._rtt_sources else (
                 'COMMAND_ACK' if 'COMMAND_ACK' in self._rtt_sources else None)
