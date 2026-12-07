@@ -16,8 +16,19 @@ run_webcam = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python app.p
 # RTSP check with the app's open code; URL as an argument or in FRAMEGUARD_RTSP_URL
 rtsp_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.rtsp_check"
 
+# Robot tools (docs/robot_sim.md, "Як запускати"). pymavlink is pip-installed into the bgslibrary env
+# (not on conda-forge; a `pixi install` there may drop it): robot_deps puts the pinned version back.
+# Extra arguments are appended, e.g.  pixi run sim_smoke tcp:127.0.0.1:5762
+robot_deps = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m pip install pymavlink==2.4.50"
+fake_robot = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.fake_robot"
+sim_smoke = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim_smoke"
+mav_probe = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.mav_probe"
+lossy_relay = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.lossy_relay"
+# ArduPilot Rover SITL (Windows, Cygwin build from Mission Planner); no Python env needed
+sim_rover = "cmd /c tools\\sim\\run_ardupilot_rover.bat"
+
 # Development
-test = { cmd = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m unittest discover tests", env = { QT_QPA_PLATFORM = "offscreen", PYTHONPATH = "." } }
+test ={ cmd = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m unittest discover tests", env = { QT_QPA_PLATFORM = "offscreen", PYTHONPATH = "." } }
 test_frame_processor = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m unittest tests.test_frame_processor -v"
 
 # Build (delegates to bgslibrary)

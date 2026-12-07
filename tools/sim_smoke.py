@@ -28,6 +28,10 @@ import math
 import sys
 import time
 
+if __name__ == '__main__':      # before pymavlink is imported: one clear line if it is missing
+    from tools.robot_deps import require_pymavlink
+    require_pymavlink()
+
 from tools.gcs_link import AckTimeout, GcsLink
 from tools.mavlink_v2 import mavlink
 

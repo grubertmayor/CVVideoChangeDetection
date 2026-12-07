@@ -26,6 +26,10 @@ import sys
 import threading
 import time
 
+if __name__ == '__main__':      # before pymavlink is imported: one clear line if it is missing
+    from tools.robot_deps import require_pymavlink
+    require_pymavlink()
+
 from tools.link_impairment import add_impairment_arguments, impairment_pair
 from tools.mavlink_v2 import disable_udp_connreset, mavlink
 

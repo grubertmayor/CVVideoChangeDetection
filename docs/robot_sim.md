@@ -9,7 +9,31 @@ Every robot-control stage is checked against three robots that speak MAVLink 2:
 | PX4 rover SITL | **pending**: needs WSL2 or Docker, not installed (see below) | – |
 
 The contract the client relies on: `docs/robot_contract.md`. The automated check of any of them:
-`python -m tools.sim_smoke <connection>`.
+`pixi run sim_smoke <connection>`.
+
+## Як запускати
+
+Інструменти робота працюють лише в середовищі bgslibrary (там стоїть pymavlink), ніколи не звичайним `python`.
+Два рівноцінні способи (з кореня репозиторію; додаткові аргументи передаються як є):
+
+```
+pixi run robot_deps                       :: один раз, і після pixi install у bgslibrary
+pixi run sim_rover                        :: ArduPilot SITL, Ctrl+C зупиняє
+pixi run sim_smoke tcp:127.0.0.1:5762
+bgslibrary\.pixi\envs\default\python.exe -m tools.sim_smoke tcp:127.0.0.1:5762
+```
+
+| Задача `pixi run …` | Що робить | Модуль |
+|---|---|---|
+| `robot_deps` | ставить pymavlink 2.4.50 у середовище bgslibrary (після `pixi install` там) | `pip install pymavlink==2.4.50` |
+| `sim_rover` | ArduPilot Rover SITL (`tools\sim\run_ardupilot_rover.bat`) | – |
+| `fake_robot` | еталонний робот | `tools.fake_robot` |
+| `sim_smoke` | автоматична перевірка робота / симулятора | `tools.sim_smoke` |
+| `mav_probe` | консольний перегляд з'єднання (стан, втрати, RTT) | `tools.mav_probe` |
+| `lossy_relay` | затримка / втрати між клієнтом і SITL | `tools.sim.lossy_relay` |
+
+Якщо pymavlink не імпортується, інструмент друкує один рядок з виправленням (`pixi run robot_deps`) і
+виходить з кодом 6.
 
 ## ArduPilot Rover SITL (primary)
 
