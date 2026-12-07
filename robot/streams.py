@@ -113,6 +113,11 @@ class Streams:
             raise ValueError('unknown event {!r}; one of {}'.format(event, ', '.join(EVENTS)))
         self._listeners[event].append(fn)
 
+        def unsubscribe():
+            if fn in self._listeners[event]:
+                self._listeners[event].remove(fn)
+        return unsubscribe
+
     def report(self):
         with self._lock:
             return copy.deepcopy(self._report) if self._report else None

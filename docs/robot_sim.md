@@ -96,6 +96,24 @@ requested its own streams (like Mission Planner) kept them.
 | trim off | 1616 B/s, 31 message types | 2912 B/s, 27 types (ATTITUDE 9.9, VFR_HUD 9.9, AHRS2 9.9, SIMSTATE 9.9, others 2–3 Hz) |
 | trim on | 1030 B/s (−36 %), 18 types turned off (AHRS, AHRS2, EKF_STATUS_REPORT, GLOBAL_POSITION_INT, GPS_RAW_INT, LOCAL_POSITION_NED, MEMINFO, MISSION_CURRENT, POWER_STATUS, RAW_IMU, RC_CHANNELS, SCALED_IMU2/3, SCALED_PRESSURE/2, SERVO_OUTPUT_RAW, SIMSTATE, VIBRATION), the requested ones at their rates | 3019 B/s, 26 types, the same rates |
 
+### Event journal: `robot/journal.py` (S2.4)
+
+One list the operator reads later ("why did it not arm?"): time, level (АВАРІЯ / ПОМИЛКА /
+ПОПЕРЕДЖЕННЯ / ІНФО / НАЛАГОДЖЕННЯ), source, text.
+
+- STATUSTEXT of the target system: MAV_SEVERITY 0–2 АВАРІЯ, 3 ПОМИЛКА, 4 ПОПЕРЕДЖЕННЯ, 5–6 ІНФО,
+  7 НАЛАГОДЖЕННЯ; MAVLink 2 chunks (`id`, `chunk_seq`) joined in order once the NUL-terminated last one
+  and all before it are in (else flushed after 2 s marked "[…частину втрачено]"); the text is decoded from
+  the raw bytes (pymavlink's `text` replaces every non-ASCII byte), UTF-8 with bad bytes replaced.
+- Link: state changes, hints, TCP reconnect attempts (the first 3, then one per 30 s).
+- Vehicle: armed / disarmed, mode changes; a change not announced with `expect_mode()` (stage 4) is
+  "змінено автопілотом".
+- Stream request results and missing messages.
+- `command(name, result, text)` (stage 4): DENIED / FAILED pairs with the target's STATUSTEXT from 1 s
+  before to 1 s after it (fake_robot and ArduPilot send "PreArm: …" just before the COMMAND_ACK).
+- Ring buffer `journal_size` (1000); JSON Lines file `journal_file` (e.g. `logs/robot/{date}_{robot}.jsonl`,
+  a new file when the date changes; `logs/` is git-ignored).
+
 ### mav_probe results, measured 2026-12-07
 
 `pixi run mav_probe ...`, ArduPilot Rover 4.7.3 SITL with Mission Planner's traffic (replayed from its

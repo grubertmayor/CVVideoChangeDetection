@@ -157,6 +157,11 @@ class Telemetry:
             raise ValueError('unknown event {!r}; one of {}'.format(event, ', '.join(EVENTS)))
         self._listeners[event].append(fn)
 
+        def unsubscribe():
+            if fn in self._listeners[event]:
+                self._listeners[event].remove(fn)
+        return unsubscribe
+
     # -- input ------------------------------------------------------------------------------------
     def _on_target(self, ident):
         with self._lock:

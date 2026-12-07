@@ -12,7 +12,10 @@ SIM = os.path.join(ROOT, 'tools', 'sim')
 
 
 def read(path, mode='r'):
-    with open(path, mode) as fh:
+    if 'b' in mode:
+        with open(path, mode) as fh:
+            return fh.read()
+    with open(path, mode, encoding='utf-8') as fh:       # the docs are UTF-8 (Ukrainian text)
         return fh.read()
 
 

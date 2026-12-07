@@ -196,3 +196,6 @@ auto.key
 
 # Simulator run folders (SITL eeprom.bin, logs): tools/sim scripts, docs/robot_sim.md
 .sim/
+
+# robot event journal (robot/journal.py)
+logs/

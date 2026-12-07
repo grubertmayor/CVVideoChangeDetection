@@ -33,7 +33,8 @@ of other GCS from its other channels with their own sequence numbers (docs/robot
 
 Events (subscribe(event, fn)) are called from the link thread, without the link's lock held; the
 consumer marshals them (Qt later). 'state' (old, new, status), 'target' (Identity), 'statustext'
-(severity, text, src), 'hint' (code, text), 'message' (msg, t). Times are time.perf_counter().
+(severity, text, src), 'hint' (code, text), 'message' (msg, t), 'reconnect' (attempt, error: a failed
+attempt to reopen a closed TCP socket). Times are time.perf_counter().
 """
 import collections
 import dataclasses
@@ -54,7 +55,7 @@ from robot.settings import LinkSettings
 
 log = logging.getLogger(__name__)
 
-EVENTS = ('state', 'target', 'statustext', 'hint', 'message')
+EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect')
 _TICK_S = 0.05
 RATE_WINDOW_S = 1.0          # rx/tx rates: the last second, ending now
 
@@ -598,6 +599,11 @@ class MavLink:
                 self._set_hint_from(exc.code, exc.fmt, backoff)
                 self._errors(exc.code, 'cannot open %s %s: %s', self.settings.transport, self.settings.address,
                              exc.fmt.get('error', exc.code))
+                with self._lock:
+                    if self._reconnecting:
+                        self._events.append(('reconnect', (self._reconnect_attempts,
+                                                           str(exc.fmt.get('error', exc.code)))))
+                self._deliver()
                 if self._wait(backoff):
                     break
                 backoff = min(backoff * 2, self.settings.reconnect_max_s)
