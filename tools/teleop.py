@@ -180,6 +180,7 @@ class TeleopTool:
         self._quit = threading.Event()
         self._teleop_closed = False
         self._recorder = None
+        self._journal_path = None
         self.t0 = None
 
     def _on_state(self, old, new, status):
@@ -328,6 +329,7 @@ class TeleopTool:
                 for part in (self.streams, self.telemetry):
                     part.close()
                 self.link.close()
+                self._journal_path = self.journal.file_path      # close() forgets it
                 self.journal.close()
                 self.poller.close()
         self.summary(summary)
@@ -349,8 +351,8 @@ class TeleopTool:
                     tp.rate_hz, tp.interval_p50_s * 1000, tp.interval_p95_s * 1000, tp.interval_max_s * 1000))
             if tp.last_command:
                 lines.append('last command {}: {}'.format(tp.last_command, tp.last_result))
-        if self.journal.file_path:
-            lines.append('journal file {}'.format(self.journal.file_path))
+        if self._journal_path:
+            lines.append('journal file {}'.format(self._journal_path))
         if self.args.record:
             lines.append('record file {}'.format(self.args.record))
         lines.append('Result: {}'.format({EXIT_OK: 'connected for the whole run',

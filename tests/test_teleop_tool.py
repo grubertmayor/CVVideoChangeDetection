@@ -69,8 +69,9 @@ class TeleopToolTest(WatchdogTestCase):
     def test_drive_estop_key_and_quit_without_disarm(self):
         rig = ToolRig(self)
         record = os.path.join(rig.folder, 'run.csv')
+        journal = os.path.join(rig.folder, 'journal.jsonl')
         keys = ScriptedKeys([])
-        thread, result = rig.run(keys, '--record', record, '--observe-after-quit', '1')
+        thread, result = rig.run(keys, '--record', record, '--observe-after-quit', '1', '--journal', journal)
         self.assertTrue(wait_for(lambda: 'надсилаю' in rig.text(), 5), rig.text())
         rig.fake.set_axis(GUID, ARM, 1.0)                               # SF down: arm (sticks centred)
         self.assertTrue(wait_for(lambda: rig.robot.armed, 5), rig.text())
@@ -92,6 +93,7 @@ class TeleopToolTest(WatchdogTestCase):
         self.assertEqual(result.get('code'), 0, rig.text())
         self.assertTrue(rig.robot.armed)                                # quit does not disarm
         text = rig.text()
+        self.assertIn('journal file ' + journal, text)                  # S4.5: the summary lost it
         for expected in ('LINK CONNECTED', 'ESTOP ON', 'Space: аварійна зупинка УВІМКНЕНА', 'Команда ARM: ACCEPTED',
                          'Команда DISARM: ACCEPTED', 'q: вихід', '== Teleop summary', 'rate '):
             self.assertIn(expected, text)

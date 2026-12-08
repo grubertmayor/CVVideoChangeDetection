@@ -22,7 +22,9 @@ Commands (thread 'teleop-cmd', so a COMMAND_LONG waiting for its ACK never delay
 - ARM request (an edge from ControlInput.take_requests()): executed only with the link CONNECTED or
   DEGRADED, the joystick connected, estop OFF and throttle and steering output 0 with the sticks centred
   (a stick held at 0 until it passes through zero, e.g. after estop OFF, counts as off centre); otherwise rejected
-  locally («Арм відхилено: ...» in the journal) and the switch needs a fresh OFF -> ON edge.
+  locally («Арм відхилено: ...» in the journal) and the switch needs a fresh OFF -> ON edge. The checks
+  run again when the ARM leaves the command queue (it may wait behind a slow command on a bad link), and
+  an ARM that waited longer than ARM_REQUEST_MAX_AGE_S is dropped.
 - DISARM request: sent at once, never blocked locally; it drops a pending ARM.
 - Estop ON edge: neutral at once (send loop), then DISARM and mode HOLD (each with ACK; DISARM first so a
   HOLD without an ACK cannot delay it); a DENIED / FAILED DISARM is retried once with the force magic
@@ -77,6 +79,7 @@ UNVERIFIED_SPEED = 0.05               # m/s
 CHECK_EVERY = 5                       # the unverified-profile check runs every this many ticks
 
 ARM_REJECTED = 'Арм відхилено: {}'
+ARM_REQUEST_MAX_AGE_S = 1.0           # an ARM that waited longer in the command queue is not sent
 # a held output is 0 but the stick is still off centre (it has not passed through zero yet): no ARM
 THROTTLE_HOLDS = (HOLD_CONNECT, HOLD_ESTOP, HOLD_DEADMAN)
 STEERING_HOLDS = (HOLD_STEER_CONNECT, HOLD_STEER_ESTOP)
@@ -351,7 +354,7 @@ class Teleop:
                                                                            profile.manual.note))
 
     # -- requests -------------------------------------------------------------------------------
-    def _arm_request(self, c, state):
+    def _arm_block_reason(self, c, state):
         reason = None
         if state not in LIVE:
             reason = NO_LINK
@@ -363,15 +366,22 @@ class Teleop:
             reason = THROTTLE_NOT_ZERO
         elif c.steering != 0.0 or c.steering_blocked in STEERING_HOLDS:
             reason = STEERING_NOT_ZERO
+        return reason
+
+    def _reject_arm(self, reason, suffix=''):
+        text = ARM_REJECTED.format(reason)
+        with self._lock:
+            self._arm_blocked = text
+        self.journal.add(ERROR, 'teleop', text + suffix + NEEDS_EDGE)
+
+    def _arm_request(self, c, state):
+        reason = self._arm_block_reason(c, state)
         if reason is not None:
-            text = ARM_REJECTED.format(reason)
-            with self._lock:
-                self._arm_blocked = text
-            self.journal.add(ERROR, 'teleop', text + NEEDS_EDGE)
+            self._reject_arm(reason)
             return
         with self._lock:
             self._arm_blocked = None
-        self._enqueue(('arm',))
+        self._enqueue(('arm', time.perf_counter()))
 
     def _mode_switch(self, c, profile, now):
         if not c.connected or c.mode_position is None:
@@ -424,7 +434,15 @@ class Teleop:
     def _execute(self, item):
         kind = item[0]
         if kind == 'arm':
-            self._arm(True)
+            # checked again when it leaves the queue: it may have waited behind a slow command (S4.5)
+            age = time.perf_counter() - item[1]
+            reason = self._arm_block_reason(self.control.snapshot(), self.link.state)
+            if age > ARM_REQUEST_MAX_AGE_S:
+                self._reject_arm('запит застарів ({:.1f} с у черзі)'.format(age))
+            elif reason is not None:
+                self._reject_arm(reason, ' (поки команда чекала в черзі)')
+            else:
+                self._arm(True)
         elif kind == 'disarm':
             self._arm(False)
         elif kind == 'mode':

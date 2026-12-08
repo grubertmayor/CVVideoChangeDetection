@@ -330,6 +330,30 @@ class ArmTest(Base):
                 self.assertIn(reason, self.teleop.status().arm_blocked)
                 self.teleop.close()
 
+    def test_arm_rechecked_when_it_leaves_the_queue(self):
+        # S4.5 (lossy_relay bad): ARM accepted locally with centred sticks waited behind a DISARM's retries;
+        # by the time it was sent the throttle was up and ArduPilot refused it ("Throttle (RC3) is not neutral")
+        self.rig()
+        self.link.command_delay_s = 0.4
+        self.control.request('disarm')
+        time.sleep(0.1)
+        self.control.request('arm')                                    # sticks centred: accepted locally
+        time.sleep(0.1)
+        self.control.set(throttle=0.5)                                 # ... then throttle up while it waits
+        self.assertTrue(wait_for(lambda: any('черзі' in t for t in self.journal.texts()), 2), self.journal.texts())
+        time.sleep(0.2)
+        self.assertEqual([p for _c, p in self.arm_cmds() if p[:1] == (1,)], [])
+        self.assertIn('Арм відхилено: газ не в нулі', self.teleop.status().arm_blocked)
+
+    def test_arm_too_old_in_the_queue_is_dropped(self):
+        self.rig()
+        self.link.command_delay_s = 1.3
+        self.control.request('disarm')
+        time.sleep(0.1)
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: any('застарів' in t for t in self.journal.texts()), 3), self.journal.texts())
+        self.assertEqual([p for _c, p in self.arm_cmds() if p[:1] == (1,)], [])
+
     def test_denied_arm_goes_to_the_journal(self):
         self.rig()
         m = self.link.mavlink
