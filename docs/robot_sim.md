@@ -253,6 +253,31 @@ Our client: **sysid 255, compid 25** (`MAV_COMP_ID_USER1`), both configurable (`
 `--gcs-compid`). 255 because ArduPilot takes MANUAL_CONTROL only from `MAV_GCS_SYSID`; a component
 other than Mission Planner's 190 so that each GCS can tell the other's forwarded packets from its own.
 
+### Teleop with the real TX12 on ArduPilot Rover SITL 4.7.3 (S4.5, measured 2026-12-08)
+
+`pixi run teleop tcp_client 127.0.0.1 5762 --record ... --journal ... --observe-after-quit 6`, Mission Planner on
+5760; the user drove with the TX12 (SC pulled towards the operator = MANUAL, middle = HOLD, away = spare).
+Times from the `--record` CSV (samples every 50 ms, speed from VFR_HUD at 10 Hz).
+
+| What | Direct (TCP 5762, 35 min) | `lossy_relay --profile mid` (150±50 ms, 2 %) | `--profile bad` (400±150 ms, 10 %) |
+|---|---|---|---|
+| ARM | ACCEPTED, "Озброєно (нашою командою)" 0.3–0.8 s later (HEARTBEAT 1 Hz) | ACCEPTED | one FAILED "Arm: Throttle (RC3) is not neutral" (see below), then ACCEPTED |
+| Driving: forward / back / turns in place / figure eight | right directions, turns in place, no visible lag | "керувати нормально" | "в принципі керовано", no jumps seen |
+| Stick leaves centre -> speed > 0.1 m/s | median 0.25–0.30 s (18 starts, 0.20–0.60) | median 0.60 s (4 starts, max 0.75) | 1.15 s (3 starts) |
+| Estop (SD) while driving -> speed 0 | 1.10–1.20 s from 3.7–4.0 m/s (4 runs) | 1.45 s from 2.65 m/s | 2.05 s from 3.62 m/s |
+| Estop ON + throttle held / after OFF before a fresh SF edge | did not move | – | – |
+| SC to HOLD while driving | stopped, MANUAL again on the switch | – | – |
+| TX12 unplugged while driving | neutral at once, silence after 0.55 s, speed 0 after 1.55 s; stays armed, MANUAL | – | – |
+| `q` while driving -> speed 0 | 1.70 s; stays armed | 1.80 s | 2.30 s |
+| Send rate / p95 interval (10 s windows) | 25.0 Hz, p95 40.5 ms; 97.9 % of windows p95 <= 45 ms; dips to 17.5 Hz / 113 ms only at 61–449 s, while the full test suite (incl. a 10 s all-cores load test) ran on the same PC | 25.0–25.4 Hz, p95 <= 41.7 ms | 25.0–25.2 Hz, p95 <= 40.7 ms |
+| Link | CONNECTED all along | 3 short DEGRADED (0.5–0.6 s), no LOST | 23 state changes incl. one LOST (1.6 s, robot kept its state) |
+| Unexpected journal entries | none: every mode / arm change "нашою командою", no failsafe | none | the ARM FAILED |
+
+The `bad` ARM failure: the ARM was accepted locally with centred sticks but waited in the command queue behind a
+DISARM retrying on the bad link; when it was sent the throttle was already at 0.66. Fixed after S4.5: the ARM is
+checked again when it leaves the queue and dropped after 1 s (`robot/teleop.py`, ARM_REQUEST_MAX_AGE_S).
+SITL's simulated battery ran from 100 % to 0 % during the run; no battery failsafe is configured there.
+
 ## sim_smoke findings per autopilot
 
 `python -m tools.sim_smoke <connection>` (S0.4; exit codes and steps in its `--help`). Measured
