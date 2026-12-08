@@ -4,14 +4,18 @@
     mapper = ControlMapper(JoystickSettings(), store)
     mapper.attach(poller)                         # robot.joystick.JoystickPoller
     c = mapper.snapshot()                         # ControlInput, thread-safe
-    mapper.take_requests()                        # [('arm' | 'disarm', t)] switch edges since the last call
-    mapper.reset_estop()                          # stage 4: clear a latched estop once it is released
+    mapper.take_requests()                        # [('arm' | 'disarm' | 'camera_swap_request', t)] since the last call
 
 Mapping (DeviceMapping, per device GUID): each function has a Source: `axis N`, `button N`, `hat N dir`,
 or `axis N as switch` (2 or 3 positions, thresholds). Analog functions (throttle, steering): invert,
 per-axis calibration (min, center, max), dead zone, expo, output scale (None = the JoystickSettings
 default). Switch functions (arm, deadman, estop, aux): which positions mean ON; the mode switch: position ->
-robot mode name (stage 4).
+robot mode name (stage 4). Estop and aux functions also have button_mode: 'toggle' (each OFF -> ON edge flips
+the function; release and holding change nothing) or 'hold' (ON while the control is ON). Defaults
+(DEFAULT_BUTTON_MODE): toggle for estop and camera_swap on a button / hat (momentary SD / SA on the TX12), hold
+on an axis switch (it latches by itself: switch ON = stopped stays true) and for other aux; files without the
+key load with these defaults. If the mapping has no estop (or the device lacks its control), a toggled estop is
+cleared with a warning, with the usual holds: otherwise nothing could ever clear it.
 
 Safety semantics:
 - Disconnected (device removed, or no read for joystick_disconnect_s; also judged by the snapshot's own
@@ -21,9 +25,15 @@ Safety semantics:
   ON -> OFF always gives a disarm request (the robot may still be armed from before a reconnect).
 - Dead-man off by default (deadman_required False: the TX12 gimbals self-centre). With deadman_required,
   a released (or unmapped) dead-man forces throttle 0; steering stays.
-- Throttle passes through 0: after connect, after an estop reset and after the dead-man is pressed again,
-  throttle stays 0 until the stick was inside the dead zone once.
-- Estop latches: on while pressed and afterwards, until released and reset_estop() (stage 4).
+- Throttle passes through 0: after connect, after estop OFF and after the dead-man is pressed again,
+  throttle stays 0 until the stick was inside the dead zone once. After estop OFF steering does the same
+  (a skid-steer robot turns in place on steering alone).
+- Estop (toggle: first press ON, next press OFF): while ON throttle = 0 AND steering = 0 (blocked flags say
+  why); turning ON gives a disarm request (stage 4: HOLD + DISARM) and makes the arm switch need a reset, so
+  after OFF only a fresh OFF -> ON edge of the arm switch arms again. Estop survives a reconnect.
+- Toggles never flip on (re)connect: the first read after a connect only records the control's position.
+- Camera swap (toggle): each press flips camera_swapped and gives one camera_swap_request; it survives a
+  reconnect.
 """
 import dataclasses
 import json
@@ -41,9 +51,14 @@ HAT_BITS = {'up': 1, 'right': 2, 'down': 4, 'left': 8}
 DEFAULT_THRESHOLDS = {2: [0.0], 3: [-0.5, 0.5]}
 ANALOG = ('throttle', 'steering')
 SWITCHES = ('arm', 'deadman', 'estop')
+BUTTON_MODES = ('toggle', 'hold')
+DEFAULT_BUTTON_MODE = {'estop': 'toggle', 'camera_swap': 'toggle'}     # any other estop / aux function: hold
+CAMERA_SWAP = 'camera_swap'
+CAMERA_SWAP_REQUEST = 'camera_swap_request'
 HOLD_CONNECT = 'чекаю газ 0 після підключення'
 HOLD_ESTOP = 'чекаю газ 0 після аварійної зупинки'
 HOLD_DEADMAN = 'чекаю газ 0 після dead-man'
+HOLD_STEER_ESTOP = 'чекаю кермо 0 після аварійної зупинки'
 BLOCK_DEADMAN = 'dead-man відпущено'
 BLOCK_DEADMAN_UNMAPPED = 'dead-man не призначено'
 BLOCK_UNMAPPED = 'пульт не налаштовано'
@@ -118,6 +133,13 @@ class SwitchMap:
     source: Source
     on: list = dataclasses.field(default_factory=lambda: [1])   # positions meaning ON
     modes: list = None                # the mode switch: position -> robot mode name ('' = spare)
+    button_mode: str = None           # estop / aux: 'toggle' | 'hold'; None = DEFAULT_BUTTON_MODE for the function
+
+    def validate(self):
+        if self.button_mode is not None and self.button_mode not in BUTTON_MODES:
+            raise ValueError('button_mode must be one of {}, got {!r}'.format(', '.join(BUTTON_MODES),
+                                                                           self.button_mode))
+        return self
 
 
 @dataclasses.dataclass
@@ -152,7 +174,8 @@ class DeviceMapping:
         def switch(d):
             if not d:
                 return None
-            return SwitchMap(source(d.get('source')), [int(p) for p in d.get('on', [1])], d.get('modes'))
+            return SwitchMap(source(d.get('source')), [int(p) for p in d.get('on', [1])], d.get('modes'),
+                             d.get('button_mode')).validate()
 
         calibration = {}
         for axis, values in (data.get('calibration') or {}).items():
@@ -167,9 +190,26 @@ class DeviceMapping:
                    aux={str(k): switch(v) for k, v in (data.get('aux') or {}).items() if v},
                    calibration=calibration, version=int(data.get('version', MAPPING_VERSION)))
 
+    def switch(self, key):
+        """The SwitchMap of 'estop' or an aux function (None when not mapped)."""
+        return self.estop if key == 'estop' else self.aux.get(key)
+
+    def button_mode(self, key):
+        """'toggle' or 'hold' for 'estop' or an aux function: its own button_mode, else the default."""
+        sw = self.switch(key)
+        if sw is not None and sw.button_mode:
+            return sw.button_mode
+        if sw is not None and sw.source.kind == 'axis_switch':
+            return 'hold'
+        return DEFAULT_BUTTON_MODE.get(key, 'hold')
+
     def to_dict(self):
         out = dataclasses.asdict(self)
         out['version'] = MAPPING_VERSION
+        for key in ['estop'] + list(self.aux):               # written explicitly, so the user can change it
+            entry = out['estop'] if key == 'estop' else out['aux'][key]
+            if entry is not None:
+                entry['button_mode'] = self.button_mode(key)
         return out
 
 
@@ -233,6 +273,7 @@ class ControlInput:
     throttle: float = 0.0             # -1..1
     steering: float = 0.0             # -1..1
     throttle_blocked: str = None      # why throttle is held at 0 (None = it follows the stick)
+    steering_blocked: str = None      # why steering is held at 0 (estop, after estop OFF)
     arm_switch: bool = False
     arm_switch_needs_reset: bool = False
     arm_requests: int = 0             # counters of arm / disarm edges (take_requests() gives the events)
@@ -241,7 +282,9 @@ class ControlInput:
     mode_position: int = None
     mode_name: str = None             # None for a spare position
     estop: bool = False
-    aux: dict = dataclasses.field(default_factory=dict)
+    aux: dict = dataclasses.field(default_factory=dict)       # name -> state (a toggle: its flipped state)
+    camera_swapped: bool = False
+    camera_swap_requests: int = 0
     connected: bool = False
     device: str = None
     age_s: float = None
@@ -263,8 +306,10 @@ class ControlMapper:
         self._arm_requests = self._disarm_requests = 0
         self._requests = []
         self._hold = None                 # HOLD_* until the throttle stick was within the dead zone
-        self._estop_latched = False
-        self._estop_pressed = False
+        self._steer_hold = None           # HOLD_STEER_ESTOP until the steering stick was within the dead zone
+        self._toggles = {}                # 'estop' / aux name -> state; survives reconnects and new mappings
+        self._pressed_prev = {}           # ... -> control ON at the previous read (cleared on connect)
+        self._camera_swap_requests = 0
         self._deadman_prev = None
 
     def attach(self, poller):
@@ -282,6 +327,7 @@ class ControlMapper:
         with self._lock:
             self._mapping = mapping
             self._arm_prev = None
+            self._pressed_prev = {}
             self._hold = HOLD_CONNECT
 
     # -- poll thread -------------------------------------------------------------------------------
@@ -294,6 +340,7 @@ class ControlMapper:
                 mapping = self._mapping
             self._mapping, self._device, self._connected = mapping, info, True
             self._arm_prev = None
+            self._pressed_prev = {}
             self._deadman_prev = None
             self._hold = HOLD_CONNECT
 
@@ -301,7 +348,8 @@ class ControlMapper:
         with self._lock:
             self._connected = False
             self._last = dataclasses.replace(self._last, throttle=0.0, steering=0.0, deadman=False,
-                                             connected=False, throttle_blocked=BLOCK_DISCONNECTED)
+                                             connected=False, throttle_blocked=BLOCK_DISCONNECTED,
+                                             steering_blocked=BLOCK_DISCONNECTED)
 
     def on_state(self, state):
         with self._lock:
@@ -313,31 +361,60 @@ class ControlMapper:
         position = sw.source.position(state)
         return None if position is None else position in sw.on
 
+    def _button(self, m, key, state):
+        """Update a toggle / hold function ('estop' or an aux name) from this read; returns its state.
+        The first read after a connect only records the position, so a reconnect never flips a toggle."""
+        sw = m.switch(key)
+        state_before = self._toggles.get(key, False)
+        on = None if sw is None else self._switch_on(sw, state)
+        if on is None:                                     # not mapped, or the device has no such control
+            if key == 'estop' and state_before:
+                log.warning('estop cleared: the mapping has no usable estop control (%s)',
+                            'not mapped' if sw is None else sw.source.describe())
+                self._toggles[key] = False
+                return False
+            return state_before
+        prev = self._pressed_prev.get(key)
+        self._pressed_prev[key] = on
+        if m.button_mode(key) == 'hold':
+            new = on
+        else:
+            new = not state_before if (on and prev is False) else state_before
+        self._toggles[key] = new
+        return new
+
     def _compute(self, state):
         m, s = self._mapping, self.settings
         device = self._device.name if self._device else None
         if m is None:
             return ControlInput(t=state.t, connected=self._connected, device=device, throttle_blocked=BLOCK_UNMAPPED,
-                                arm_requests=self._arm_requests, disarm_requests=self._disarm_requests)
-        # arm: requests on edges only; ON at the first read needs a reset
+                                steering_blocked=BLOCK_UNMAPPED, arm_requests=self._arm_requests,
+                                disarm_requests=self._disarm_requests, estop=self._toggles.get('estop', False),
+                                camera_swapped=self._toggles.get(CAMERA_SWAP, False),
+                                camera_swap_requests=self._camera_swap_requests)
+        # estop first: turning it ON disarms and makes the arm switch need a reset
+        was_estop = self._toggles.get('estop', False)
+        estop = self._button(m, 'estop', state)
+        if estop and not was_estop:
+            self._disarm_requests += 1
+            self._requests.append(('disarm', state.t))
+            self._needs_reset = True
+        elif was_estop and not estop:
+            self._hold, self._steer_hold = HOLD_ESTOP, HOLD_STEER_ESTOP
+        # arm: requests on edges only; ON at the first read needs a reset; no arm while estop is ON
         arm = self._switch_on(m.arm, state)
         if arm is not None:
             if self._arm_prev is None:
-                self._needs_reset = arm
+                self._needs_reset = arm or estop
             elif arm and not self._arm_prev and not self._needs_reset:
                 self._arm_requests += 1
                 self._requests.append(('arm', state.t))
             elif not arm and self._arm_prev:          # disarm on every ON -> OFF edge, reset or not
                 self._disarm_requests += 1
                 self._requests.append(('disarm', state.t))
-            if not arm:
+            if not arm and not estop:
                 self._needs_reset = False
             self._arm_prev = arm
-        # estop latches
-        pressed = bool(self._switch_on(m.estop, state))
-        self._estop_pressed = pressed
-        if pressed:
-            self._estop_latched = True
         # analog
         def analog(am, scale):
             if am is None:
@@ -348,7 +425,7 @@ class ControlMapper:
             cal = m.calibration.get(str(am.source.index)) if am.source.kind == 'axis' else None
             return shape(raw, am, cal, s.dead_zone, s.expo, scale)
         throttle = analog(m.throttle, s.throttle_scale)
-        steering = analog(m.steering, s.steering_scale)
+        steering = analog(m.steering, s.steering_scale) or 0.0
         deadman = self._switch_on(m.deadman, state)
         blocked = None
         if throttle is None:
@@ -363,24 +440,38 @@ class ControlMapper:
                     blocked = BLOCK_DEADMAN
                 elif self._deadman_prev is False and throttle != 0.0:
                     self._hold = HOLD_DEADMAN
-            if self._estop_latched:
+            if estop:
                 blocked = BLOCK_ESTOP
             blocked = blocked or self._hold
             if blocked:
                 throttle = 0.0
         self._deadman_prev = deadman
+        if steering == 0.0 and self._steer_hold is not None:
+            self._steer_hold = None
+        steering_blocked = BLOCK_ESTOP if estop else self._steer_hold
+        if steering_blocked:
+            steering = 0.0
         mode_position = mode_name = None
         if m.mode is not None:
             mode_position = m.mode.source.position(state)
             names = m.mode.modes or []
             if mode_position is not None and mode_position < len(names):
                 mode_name = names[mode_position] or None
-        aux = {name: bool(self._switch_on(sw, state)) for name, sw in m.aux.items()}
-        return ControlInput(t=state.t, throttle=throttle, steering=steering or 0.0, throttle_blocked=blocked,
+        aux = {}
+        for name in m.aux:
+            before = self._toggles.get(name, False)
+            aux[name] = self._button(m, name, state)
+            if name == CAMERA_SWAP and aux[name] != before:
+                self._camera_swap_requests += 1
+                self._requests.append((CAMERA_SWAP_REQUEST, state.t))
+        return ControlInput(t=state.t, throttle=throttle, steering=steering, throttle_blocked=blocked,
+                            steering_blocked=steering_blocked,
                             arm_switch=bool(arm), arm_switch_needs_reset=bool(self._needs_reset),
                             arm_requests=self._arm_requests, disarm_requests=self._disarm_requests,
                             deadman=deadman, mode_position=mode_position, mode_name=mode_name,
-                            estop=self._estop_latched, aux=aux, connected=self._connected, device=device)
+                            estop=estop, aux=aux, camera_swapped=self._toggles.get(CAMERA_SWAP, False),
+                            camera_swap_requests=self._camera_swap_requests, connected=self._connected,
+                            device=device)
 
     # -- any thread --------------------------------------------------------------------------------
     def snapshot(self, now=None):
@@ -393,19 +484,9 @@ class ControlMapper:
         if c.connected and not stale:
             return dataclasses.replace(c, age_s=age)
         return dataclasses.replace(c, throttle=0.0, steering=0.0, connected=False, age_s=age, deadman=False,
-                                   throttle_blocked=BLOCK_DISCONNECTED)
+                                   throttle_blocked=BLOCK_DISCONNECTED, steering_blocked=BLOCK_DISCONNECTED)
 
     def take_requests(self):
         with self._lock:
             requests, self._requests = self._requests, []
             return requests
-
-    def reset_estop(self):
-        """Stage 4: clear the latched estop; refused (False) while it is still pressed."""
-        with self._lock:
-            if self._estop_pressed:
-                return False
-            if self._estop_latched:
-                self._estop_latched = False
-                self._hold = HOLD_ESTOP
-            return True

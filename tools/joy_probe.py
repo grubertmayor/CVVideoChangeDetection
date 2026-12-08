@@ -4,6 +4,7 @@ ControlInput, and the learn / calibrate flows. Nothing is sent to a robot.
     pixi run joy_probe --list                      # devices: name, GUID, axes, buttons, hats
     pixi run joy_probe --seconds 30                # live view, 10 lines/s: raw axes (bars), buttons, hats
                                                    # and the mapped line THR / STR / ARM / MODE / ESTOP / conn
+                                                   # / CAM main|swapped
     pixi run joy_probe --learn                     # assign throttle, steering, arm, mode, estop, spare
     pixi run joy_probe --learn --with-deadman      # ... and a dead-man control
     pixi run joy_probe --calibrate                 # centre (hands off) and full range per axis
@@ -22,7 +23,7 @@ import datetime  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
-from robot.control_input import ControlMapper, DeviceMapping, MappingStore  # noqa: E402
+from robot.control_input import CAMERA_SWAP, ControlMapper, DeviceMapping, MappingStore  # noqa: E402
 from robot.joystick import JoystickPoller  # noqa: E402
 from robot.joystick_learn import (DEADMAN, DEFAULT_MODES, FUNCTIONS, calibrate, learn_analog,  # noqa: E402
                                   learn_switch, pick_control)
@@ -64,10 +65,15 @@ def control_line(c, deadman_mapped=False):
     dm = 'DM {} '.format('on' if c.deadman else 'off') if deadman_mapped else ''
     line = 'THR {:+.2f} STR {:+.2f} ARM {} MODE {} {}ESTOP {}  conn {}'.format(
         c.throttle, c.steering, arm, mode, dm, 'ON' if c.estop else 'off', 'yes' if c.connected else 'no')
-    if c.aux:
-        line += '  ' + ' '.join('{} {}'.format(k, 'on' if v else 'off') for k, v in sorted(c.aux.items()))
+    if CAMERA_SWAP in c.aux:
+        line += '  CAM ' + ('swapped' if c.camera_swapped else 'main')
+    other = sorted((k, v) for k, v in c.aux.items() if k != CAMERA_SWAP)
+    if other:
+        line += '  ' + ' '.join('{} {}'.format(k, 'on' if v else 'off') for k, v in other)
     if c.throttle_blocked:
         line += '  throttle: ' + c.throttle_blocked
+    if c.steering_blocked:
+        line += '  steering: ' + c.steering_blocked
     return line
 
 
@@ -189,6 +195,9 @@ class Probe:
                 self.out('{}: пропущено'.format(label))
                 continue
             assigned.append(entry.source.describe())
+            before = mapping.estop if key == 'estop' else mapping.aux.get(key)
+            if before is not None and hasattr(entry, 'button_mode'):
+                entry.button_mode = before.button_mode       # keep a toggle / hold the user set in the file
             if key in ('throttle', 'steering', 'arm', 'deadman', 'mode', 'estop'):
                 setattr(mapping, key, entry)
             else:

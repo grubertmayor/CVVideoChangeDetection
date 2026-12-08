@@ -159,6 +159,18 @@ class ProbeTest(ProbeCase):
         self.assertRegex(text, r'A1 \[[ #|-]+\] [+-]\d\.\d\d')       # raw axis bars with values
         self.assertIn('connected: Radiomaster TX12 Joystick', text)
 
+    def test_control_line_shows_camera_and_steering_block(self):
+        from robot.control_input import ControlInput
+        from tools.joy_probe import control_line
+        c = ControlInput(connected=True, aux={'camera_swap': True}, camera_swapped=True, estop=True,
+                         throttle_blocked='аварійна зупинка', steering_blocked='аварійна зупинка')
+        line = control_line(c)
+        self.assertIn('ESTOP ON  conn yes  CAM swapped', line)
+        self.assertNotIn('camera_swap', line)
+        self.assertIn('throttle: аварійна зупинка  steering: аварійна зупинка', line)
+        self.assertIn('CAM main', control_line(ControlInput(aux={'camera_swap': False})))
+        self.assertNotIn('CAM', control_line(ControlInput()))     # not mapped
+
     def test_disconnect_and_reconnect_are_printed(self):
         def replug():
             time.sleep(0.4)
@@ -208,6 +220,28 @@ class ProbeTest(ProbeCase):
         self.assertEqual((saved['estop']['source']['positions'], saved['estop']['on']), (3, [1, 2]))
         self.assertEqual(saved['aux']['camera_swap']['source']['index'], 7)
         self.assertIsNone(saved['deadman'])
+
+    def test_relearn_keeps_the_button_mode_set_in_the_file(self):
+        # review: --learn replaced the entry and dropped a user's "button_mode": "hold"
+        from robot.control_input import DeviceMapping, MappingStore
+        store = MappingStore(self.folder)
+        store.save(DeviceMapping.from_dict({'guid': GUID, 'estop': {
+            'source': {'kind': 'button', 'index': 1}, 'button_mode': 'hold'}}))
+
+        def on_line(line):
+            if line.startswith('Рухніть') and 'АВАРІЙНА' in line:
+                def play():
+                    time.sleep(0.15)
+                    self.fake.set_button(GUID, 1, True)
+                    time.sleep(0.25)
+                    self.fake.set_button(GUID, 1, False)
+                threading.Thread(target=play, daemon=True).start()
+        # nothing else is moved: the other functions are skipped after 3 silent attempts (no question)
+        code, lines = self.run_probe('--learn', '--learn-seconds', '0.4', '--rest-seconds', '0.2',
+                                     answers=['т', 'т'], on_line=on_line)
+        self.assertEqual(code, 0, '\n'.join(lines))
+        m = store.load(GUID)
+        self.assertEqual((m.estop.source.kind, m.estop.source.index, m.button_mode('estop')), ('button', 1, 'hold'))
 
     def test_calibrate_stores_per_axis(self):
         def on_line(line):

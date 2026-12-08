@@ -182,29 +182,6 @@ class ThrottleTest(WatchdogTestCase):
         self.assertGreater(c.throttle, 0.4)
         self.assertIsNone(c.throttle_blocked)
 
-    def test_estop_latches_and_then_needs_zero(self):
-        rig = Rig(self, mapping())
-        rig.connect()
-        c = rig.push(thr=0.5)
-        self.assertGreater(c.throttle, 0.4)
-        c = rig.push(estop=1.0)
-        self.assertEqual((c.estop, c.throttle), (True, 0.0))
-        c = rig.push(estop=-1.0)                                  # released: still latched
-        self.assertEqual((c.estop, c.throttle), (True, 0.0))
-        self.assertFalse(rig.mapper.reset_estop() is False)       # released: may be reset (stage 4)
-        c = rig.push()
-        self.assertEqual((c.estop, c.throttle, c.throttle_blocked), (False, 0.0, 'чекаю газ 0 після аварійної зупинки'))
-        rig.push(thr=0.0)
-        c = rig.push(thr=0.5)
-        self.assertGreater(c.throttle, 0.4)
-
-    def test_estop_cannot_be_reset_while_pressed(self):
-        rig = Rig(self, mapping())
-        rig.connect()
-        rig.push(estop=1.0)
-        self.assertFalse(rig.mapper.reset_estop())
-        self.assertTrue(rig.push().estop)
-
     def test_optional_deadman_forces_throttle_zero(self):
         dm = {'source': {'kind': 'button', 'index': 0}, 'on': [1]}
         rig = Rig(self, mapping(deadman=dm), deadman_required=True)
@@ -231,6 +208,178 @@ class ThrottleTest(WatchdogTestCase):
         rig.connect()
         c = rig.push(thr=0.5)
         self.assertEqual((c.throttle, c.throttle_blocked), (0.0, 'dead-man не призначено'))
+
+
+SD, SA = 1, 0                     # the user's TX12: estop = SD button 1, camera swap = SA button 0
+ESTOP_ON, STEER_HOLD = 'аварійна зупинка', 'чекаю кермо 0 після аварійної зупинки'
+THR_HOLD = 'чекаю газ 0 після аварійної зупинки'
+
+
+def buttons_mapping(estop_mode=None, camera_mode=None):
+    """mapping() with SD / SA as momentary buttons, as on the user's TX12 (button_mode None = the default)."""
+    estop = {'source': {'kind': 'button', 'index': SD}, 'on': [1]}
+    camera = {'source': {'kind': 'button', 'index': SA}, 'on': [1]}
+    if estop_mode:
+        estop['button_mode'] = estop_mode
+    if camera_mode:
+        camera['button_mode'] = camera_mode
+    return mapping(estop=estop, aux={'camera_swap': camera})
+
+
+def press(rig, button, reads=3):
+    """Press a momentary button (held for `reads` reads), then release it: (ControlInput while held, after)."""
+    rig.buttons[button] = True
+    for _ in range(reads):
+        held = rig.push()
+    rig.buttons[button] = False
+    return held, rig.push()
+
+
+class EstopToggleTest(WatchdogTestCase):
+    def moving(self, rig):
+        rig.connect()
+        rig.push(thr=0.0)
+        c = rig.push(thr=0.5, str=0.5)
+        self.assertGreater(c.throttle, 0.4)
+        self.assertGreater(c.steering, 0.4)
+
+    def test_estop_toggles_on_press_edges_only(self):
+        rig = Rig(self, buttons_mapping())
+        self.moving(rig)
+        held, released = press(rig, SD)
+        for c in (held, released):                                # on at the press edge; release changes nothing
+            self.assertEqual((c.estop, c.throttle, c.steering, c.throttle_blocked, c.steering_blocked),
+                             (True, 0.0, 0.0, ESTOP_ON, ESTOP_ON))
+        c = rig.push(thr=1.0, str=-1.0)                           # sticks moved while estop ON
+        self.assertEqual((c.estop, c.throttle, c.steering), (True, 0.0, 0.0))
+        held, released = press(rig, SD)                           # second press: off
+        self.assertEqual((held.estop, released.estop), (False, False))
+
+    def test_after_estop_off_both_sticks_must_pass_zero(self):
+        rig = Rig(self, buttons_mapping())
+        self.moving(rig)
+        press(rig, SD)
+        _held, c = press(rig, SD)                                 # off with both sticks still deflected
+        self.assertEqual((c.estop, c.throttle, c.steering, c.throttle_blocked, c.steering_blocked),
+                         (False, 0.0, 0.0, THR_HOLD, STEER_HOLD))
+        rig.push(str=0.0)                                         # steering passes zero; throttle still held
+        c = rig.push(str=0.5)
+        self.assertGreater(c.steering, 0.4)
+        self.assertEqual((c.throttle, c.throttle_blocked, c.steering_blocked), (0.0, THR_HOLD, None))
+        rig.push(thr=0.02)
+        c = rig.push(thr=0.5)
+        self.assertGreater(c.throttle, 0.4)
+        self.assertIsNone(c.throttle_blocked)
+
+    def test_estop_disarms_and_arm_needs_a_fresh_switch_edge(self):
+        rig = Rig(self, buttons_mapping())
+        rig.connect()
+        c = rig.push(arm=1.0)
+        self.assertEqual((c.arm_requests, c.disarm_requests), (1, 0))
+        held, _ = press(rig, SD)                                  # estop ON: a disarm request
+        self.assertEqual((held.disarm_requests, held.arm_switch_needs_reset), (1, True))
+        rig.push(arm=-1.0)                                        # ON -> OFF always disarms
+        c = rig.push(arm=1.0)                                     # OFF -> ON while estop ON: no arm
+        self.assertEqual((c.arm_requests, c.arm_switch_needs_reset), (1, True))
+        _held, c = press(rig, SD)                                 # estop OFF with SF still ON: no arm
+        self.assertEqual((c.estop, c.arm_switch, c.arm_switch_needs_reset, c.arm_requests), (False, True, True, 1))
+        c = rig.push(arm=1.0)
+        self.assertEqual(c.arm_requests, 1)
+        rig.push(arm=-1.0)
+        c = rig.push(arm=1.0)                                     # the fresh OFF -> ON edge
+        self.assertEqual((c.arm_switch_needs_reset, c.arm_requests), (False, 2))
+        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['arm', 'disarm', 'disarm', 'disarm', 'arm'])
+
+    def test_estop_off_with_arm_switch_off_then_on_arms(self):
+        rig = Rig(self, buttons_mapping())
+        rig.connect()
+        press(rig, SD)
+        _held, c = press(rig, SD)
+        self.assertEqual((c.arm_switch, c.arm_switch_needs_reset), (False, False))
+        self.assertEqual(rig.push(arm=1.0).arm_requests, 1)
+
+    def test_estop_kept_across_a_reconnect(self):
+        rig = Rig(self, buttons_mapping())
+        rig.connect()
+        press(rig, SD)
+        rig.mapper.on_disconnected(rig.info(), 'removed')
+        c = rig.mapper.snapshot()
+        self.assertEqual((c.connected, c.estop), (False, True))
+        rig.buttons[SD] = True                                    # reconnect with SD held: no toggle
+        c = rig.connect()
+        self.assertEqual((c.estop, c.throttle_blocked), (True, ESTOP_ON))
+        rig.buttons[SD] = False
+        self.assertTrue(rig.push().estop)
+        rig.mapper.on_disconnected(rig.info(), 'removed')
+        self.assertTrue(rig.connect().estop)                     # released at reconnect: still ON
+        _held, c = press(rig, SD)
+        self.assertFalse(c.estop)
+
+    def test_estop_cleared_when_the_new_mapping_has_no_estop(self):
+        # review: a toggled-ON estop must not stay ON for good when nothing can toggle it off any more
+        rig = Rig(self, buttons_mapping())
+        self.moving(rig)
+        press(rig, SD)
+        unmapped = buttons_mapping()
+        unmapped.estop = None
+        with self.assertLogs('robot.control_input', 'WARNING'):
+            rig.mapper.set_mapping(unmapped)
+            c = rig.push(thr=0.5, str=0.5)
+        self.assertEqual((c.estop, c.throttle, c.steering, c.steering_blocked), (False, 0.0, 0.0, STEER_HOLD))
+
+    def test_latching_switch_estop_defaults_to_hold(self):
+        # review: an S3 file with estop on a latching switch (axis_switch) keeps "switch ON = stopped"
+        m = mapping()
+        self.assertEqual((m.estop.source.kind, m.button_mode('estop')), ('axis_switch', 'hold'))
+        self.assertEqual(buttons_mapping().button_mode('estop'), 'toggle')
+        rig = Rig(self, m)
+        rig.connect()
+        self.assertTrue(rig.push(estop=1.0).estop)
+        self.assertTrue(rig.push(estop=1.0).estop)
+        self.assertFalse(rig.push(estop=-1.0).estop)
+
+    def test_hold_mode_estop_follows_the_switch(self):
+        rig = Rig(self, buttons_mapping(estop_mode='hold'))
+        self.moving(rig)
+        held, released = press(rig, SD)
+        self.assertEqual((held.estop, held.throttle, held.steering), (True, 0.0, 0.0))
+        self.assertEqual((released.estop, released.throttle, released.throttle_blocked), (False, 0.0, THR_HOLD))
+        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['disarm'])
+
+
+class CameraToggleTest(WatchdogTestCase):
+    def test_camera_swap_flips_once_per_press(self):
+        rig = Rig(self, buttons_mapping())
+        c = rig.connect()
+        self.assertFalse(c.camera_swapped)
+        held, released = press(rig, SA, reads=5)
+        self.assertEqual((held.camera_swapped, released.camera_swapped), (True, True))
+        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['camera_swap_request'])
+        held, released = press(rig, SA)
+        self.assertEqual((held.camera_swapped, released.camera_swapped), (False, False))
+        self.assertEqual(len(rig.mapper.take_requests()), 1)
+        self.assertEqual(released.estop, False)                   # SA is not SD
+
+    def test_camera_swap_not_flipped_by_a_reconnect(self):
+        rig = Rig(self, buttons_mapping())
+        rig.connect()
+        press(rig, SA)
+        rig.mapper.take_requests()
+        rig.buttons[SA] = True                                    # unplugged and back with SA held
+        rig.mapper.on_disconnected(rig.info(), 'removed')
+        self.assertTrue(rig.mapper.snapshot().camera_swapped)
+        c = rig.connect()
+        rig.buttons[SA] = False
+        c = rig.push()
+        self.assertTrue(c.camera_swapped)
+        self.assertEqual(rig.mapper.take_requests(), [])
+
+    def test_hold_mode_camera_follows_the_button(self):
+        rig = Rig(self, buttons_mapping(camera_mode='hold'))
+        rig.connect()
+        held, released = press(rig, SA)
+        self.assertEqual((held.camera_swapped, released.camera_swapped), (True, False))
+        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['camera_swap_request'] * 2)
 
 
 class ModeAuxTest(WatchdogTestCase):
@@ -349,6 +498,43 @@ class MappingFileTest(WatchdogTestCase):
         self.assertEqual((m.throttle.source.index, m.steering.source.index, m.arm, m.estop, m.aux, m.calibration),
                          (1, 0, None, None, {}, {}))
         self.assertIsNone(m.throttle.dead_zone)                  # = the setting
+
+    def test_s3_mapping_file_without_button_mode_loads_with_toggle_defaults(self):
+        # the user's TX12 file as saved by S3 (no button_mode anywhere)
+        from robot.control_input import MappingStore
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        src = {'direction': None, 'positions': None, 'thresholds': None}
+        data = {
+            'guid': GUID, 'name': TX12['name'],
+            'throttle': {'source': dict(src, kind='axis', index=1), 'invert': False, 'dead_zone': None, 'expo': None,
+                         'scale': None},
+            'steering': {'source': dict(src, kind='axis', index=3), 'invert': False, 'dead_zone': None, 'expo': None,
+                         'scale': None},
+            'arm': {'source': dict(src, kind='axis_switch', index=5, positions=2, thresholds=[-0.5]), 'on': [0],
+                    'modes': None},
+            'deadman': None,
+            'mode': {'source': dict(src, kind='axis_switch', index=6, positions=3, thresholds=[-0.5, 0.5]),
+                     'on': [0, 1, 2], 'modes': ['', 'HOLD', 'MANUAL']},
+            'estop': {'source': dict(src, kind='button', index=1), 'on': [1], 'modes': None},
+            'aux': {'camera_swap': {'source': dict(src, kind='button', index=0), 'on': [1], 'modes': None}},
+            'calibration': {'1': [-1.0, 0.0, 1.0]}, 'version': 1}
+        with open(os.path.join(folder, 'joystick_{}.json'.format(GUID)), 'w', encoding='utf-8') as f:
+            json.dump(data, f)
+        m = MappingStore(folder).load(GUID)
+        self.assertEqual((m.button_mode('estop'), m.button_mode('camera_swap')), ('toggle', 'toggle'))
+        saved = m.to_dict()                                       # written out explicitly from now on
+        self.assertEqual((saved['estop']['button_mode'], saved['aux']['camera_swap']['button_mode']),
+                         ('toggle', 'toggle'))
+        m.estop.button_mode = 'hold'
+        MappingStore(folder).save(m)
+        self.assertEqual(MappingStore(folder).load(GUID).button_mode('estop'), 'hold')
+
+    def test_bad_button_mode_is_rejected(self):
+        from robot.control_input import DeviceMapping
+        with self.assertRaises(ValueError):
+            DeviceMapping.from_dict({'guid': GUID, 'estop': {'source': {'kind': 'button', 'index': 1},
+                                                             'button_mode': 'latch'}})
 
     def test_broken_file_is_logged_and_ignored(self):
         from robot.control_input import MappingStore
