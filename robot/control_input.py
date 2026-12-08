@@ -26,8 +26,9 @@ Safety semantics:
 - Dead-man off by default (deadman_required False: the TX12 gimbals self-centre). With deadman_required,
   a released (or unmapped) dead-man forces throttle 0; steering stays.
 - Throttle passes through 0: after connect, after estop OFF and after the dead-man is pressed again,
-  throttle stays 0 until the stick was inside the dead zone once. After estop OFF steering does the same
-  (a skid-steer robot turns in place on steering alone).
+  throttle stays 0 until the stick was inside the dead zone once. After connect / reconnect / a new mapping
+  and after estop OFF steering does the same (a skid-steer robot turns in place on steering alone);
+  steering_blocked says why.
 - Estop (toggle: first press ON, next press OFF): while ON throttle = 0 AND steering = 0 (blocked flags say
   why); turning ON gives a disarm request (stage 4: HOLD + DISARM) and makes the arm switch need a reset, so
   after OFF only a fresh OFF -> ON edge of the arm switch arms again. Estop survives a reconnect.
@@ -59,6 +60,7 @@ HOLD_CONNECT = 'чекаю газ 0 після підключення'
 HOLD_ESTOP = 'чекаю газ 0 після аварійної зупинки'
 HOLD_DEADMAN = 'чекаю газ 0 після dead-man'
 HOLD_STEER_ESTOP = 'чекаю кермо 0 після аварійної зупинки'
+HOLD_STEER_CONNECT = 'чекаю кермо 0 після підключення'
 BLOCK_DEADMAN = 'dead-man відпущено'
 BLOCK_DEADMAN_UNMAPPED = 'dead-man не призначено'
 BLOCK_UNMAPPED = 'пульт не налаштовано'
@@ -306,7 +308,7 @@ class ControlMapper:
         self._arm_requests = self._disarm_requests = 0
         self._requests = []
         self._hold = None                 # HOLD_* until the throttle stick was within the dead zone
-        self._steer_hold = None           # HOLD_STEER_ESTOP until the steering stick was within the dead zone
+        self._steer_hold = None           # HOLD_STEER_CONNECT / _ESTOP until the steering stick was within the dead zone
         self._toggles = {}                # 'estop' / aux name -> state; survives reconnects and new mappings
         self._pressed_prev = {}           # ... -> control ON at the previous read (cleared on connect)
         self._camera_swap_requests = 0
@@ -328,7 +330,7 @@ class ControlMapper:
             self._mapping = mapping
             self._arm_prev = None
             self._pressed_prev = {}
-            self._hold = HOLD_CONNECT
+            self._hold, self._steer_hold = HOLD_CONNECT, HOLD_STEER_CONNECT
 
     # -- poll thread -------------------------------------------------------------------------------
     def on_connected(self, info):
@@ -342,7 +344,7 @@ class ControlMapper:
             self._arm_prev = None
             self._pressed_prev = {}
             self._deadman_prev = None
-            self._hold = HOLD_CONNECT
+            self._hold, self._steer_hold = HOLD_CONNECT, HOLD_STEER_CONNECT
 
     def on_disconnected(self, info, reason):
         with self._lock:

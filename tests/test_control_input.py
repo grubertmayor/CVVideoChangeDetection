@@ -174,13 +174,41 @@ class ThrottleTest(WatchdogTestCase):
         rig.axes[THR] = 0.8
         c = rig.connect()
         self.assertEqual((c.throttle, c.throttle_blocked), (0.0, 'чекаю газ 0 після підключення'))
-        c = rig.push(thr=0.5, str=0.5)
+        c = rig.push(thr=0.5, str=0.0)
         self.assertEqual(c.throttle, 0.0)
-        self.assertGreater(c.steering, 0.4)                       # steering is never held
+        c = rig.push(str=0.5)
+        self.assertGreater(c.steering, 0.4)                       # steering was centred at connect: free
         rig.push(thr=0.03)                                        # within the dead zone once
         c = rig.push(thr=0.5)
         self.assertGreater(c.throttle, 0.4)
         self.assertIsNone(c.throttle_blocked)
+
+    def test_steering_deflected_at_connect_waits_for_zero(self):
+        # S4.0: steering alone turns a skid-steer robot in place, so it passes through zero too
+        rig = Rig(self, mapping())
+        rig.axes[STR] = 0.8
+        c = rig.connect()
+        self.assertEqual((c.steering, c.steering_blocked), (0.0, 'чекаю кермо 0 після підключення'))
+        c = rig.push(thr=0.0, str=-0.7)                           # throttle passes zero, steering does not
+        self.assertEqual((c.throttle_blocked, c.steering, c.steering_blocked),
+                         (None, 0.0, 'чекаю кермо 0 після підключення'))
+        rig.push(str=0.04)
+        c = rig.push(str=-0.7)
+        self.assertLess(c.steering, -0.6)
+        self.assertIsNone(c.steering_blocked)
+
+    def test_steering_waits_for_zero_after_a_reconnect_and_a_new_mapping(self):
+        rig = Rig(self, mapping())
+        rig.connect()
+        self.assertGreater(rig.push(str=0.5).steering, 0.4)
+        rig.mapper.on_disconnected(rig.info(), 'removed')
+        c = rig.connect()                                         # plugged back with the stick deflected
+        self.assertEqual((c.steering, c.steering_blocked), (0.0, 'чекаю кермо 0 після підключення'))
+        rig.push(str=0.0)
+        self.assertGreater(rig.push(str=0.5).steering, 0.4)
+        rig.mapper.set_mapping(mapping())                          # learn / calibrate: same reset
+        c = rig.push(str=0.5)
+        self.assertEqual((c.steering, c.steering_blocked), (0.0, 'чекаю кермо 0 після підключення'))
 
     def test_optional_deadman_forces_throttle_zero(self):
         dm = {'source': {'kind': 'button', 'index': 0}, 'on': [1]}
