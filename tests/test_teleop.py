@@ -308,6 +308,8 @@ class ArmTest(Base):
     def test_arm_rejected_locally(self):
         from robot.link import LinkState
         cases = [(dict(throttle=0.3), None, 'Арм відхилено: газ не в нулі'),
+                 (dict(throttle_blocked='чекаю газ 0 після аварійної зупинки'), None, 'Арм відхилено: газ не в нулі'),
+                 (dict(steering_blocked='чекаю кермо 0 після підключення'), None, 'Арм відхилено: кермо не в нулі'),
                  (dict(steering=-0.3), None, 'Арм відхилено: кермо не в нулі'),
                  (dict(estop=True), None, 'Арм відхилено: аварійна зупинка'),
                  (dict(connected=False), None, 'Арм відхилено: пульт відключено'),
@@ -363,6 +365,7 @@ class ArmTest(Base):
         n = len(self.link.sent)
         time.sleep(0.2)
         self.assertEqual(len(self.link.sent), n)
+        self.assertAlmostEqual(self.teleop.status().rate_hz, 25.0, delta=2.5)     # the burst is not in the rate
         self.assertEqual(self.arm_cmds(), [])
         self.assertEqual(self.link.cmds(), [])
 

@@ -69,6 +69,16 @@ class ContractTest(FakeRobotCase):
         self.assertEqual(self.gcs.arm(False).result, mavlink.MAV_RESULT_ACCEPTED)
         self.gcs.wait('HEARTBEAT', lambda m: not m.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED, timeout=2.5)
 
+    def test_nan_param2_does_not_stop_the_robot(self):
+        # review (S4.4): MAVLink allows NaN in unused params; the force check must not raise
+        self.gcs.manual(x=0)
+        ack = self.gcs.command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1, float('nan'))
+        self.assertEqual(ack.result, mavlink.MAV_RESULT_ACCEPTED)
+        self.assertEqual(self.gcs.command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, float('nan')).result,
+                         mavlink.MAV_RESULT_ACCEPTED)
+        t0 = time.perf_counter()
+        self.gcs.wait('HEARTBEAT', timeout=2.5, since=t0)                 # still alive
+
     def test_unknown_command_is_unsupported(self):
         ack = self.gcs.command(mavlink.MAV_CMD_NAV_TAKEOFF)
         self.assertEqual(ack.result, mavlink.MAV_RESULT_UNSUPPORTED)

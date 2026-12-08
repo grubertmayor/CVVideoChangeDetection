@@ -20,7 +20,8 @@ When it sends:
 
 Commands (thread 'teleop-cmd', so a COMMAND_LONG waiting for its ACK never delays MANUAL_CONTROL):
 - ARM request (an edge from ControlInput.take_requests()): executed only with the link CONNECTED or
-  DEGRADED, the joystick connected, estop OFF and throttle and steering output 0; otherwise rejected
+  DEGRADED, the joystick connected, estop OFF and throttle and steering output 0 with the sticks centred
+  (a stick held at 0 until it passes through zero, e.g. after estop OFF, counts as off centre); otherwise rejected
   locally («Арм відхилено: ...» in the journal) and the switch needs a fresh OFF -> ON edge.
 - DISARM request: sent at once, never blocked locally; it drops a pending ARM.
 - Estop ON edge: neutral at once (send loop), then DISARM and mode HOLD (each with ACK; DISARM first so a
@@ -54,6 +55,8 @@ import threading
 import time
 
 from robot import profiles
+from robot.control_input import (HOLD_CONNECT, HOLD_DEADMAN, HOLD_ESTOP, HOLD_STEER_CONNECT,
+                                 HOLD_STEER_ESTOP)
 from robot.journal import ERROR, WARNING
 from robot.link import CommandTimeout, LinkState, _RateLimitedLog, enum_name
 from robot.mavlink_v2 import mavlink
@@ -74,6 +77,9 @@ UNVERIFIED_SPEED = 0.05               # m/s
 CHECK_EVERY = 5                       # the unverified-profile check runs every this many ticks
 
 ARM_REJECTED = 'Арм відхилено: {}'
+# a held output is 0 but the stick is still off centre (it has not passed through zero yet): no ARM
+THROTTLE_HOLDS = (HOLD_CONNECT, HOLD_ESTOP, HOLD_DEADMAN)
+STEERING_HOLDS = (HOLD_STEER_CONNECT, HOLD_STEER_ESTOP)
 NO_LINK = 'немає зв’язку з роботом'
 JOYSTICK_OFF = 'пульт відключено'
 ESTOP = 'аварійна зупинка'
@@ -192,7 +198,7 @@ class Teleop:
         profile = self._profile()
         if self._target is not None and profile is not None and profile.manual is not None:
             for _ in range(CLOSE_NEUTRAL_COUNT):
-                self._send_fields(profiles.neutral_fields(profile))
+                self._send_fields(profiles.neutral_fields(profile), stats=False)
         if self._cmd_thread is not None and self._cmd_thread is not threading.current_thread():
             self._cmd_thread.join(max(0.0, CLOSE_BUDGET_S - 0.05 - (time.perf_counter() - t0)))
         for unsubscribe in self._unsubscribe:
@@ -238,8 +244,12 @@ class Teleop:
                     self._skipped += missed
 
     def _tick(self, now):
-        requests = self.control.take_requests()
-        c = self.control.snapshot()
+        both = getattr(self.control, 'snapshot_and_requests', None)
+        if both is not None:                       # one lock: an estop edge never splits across two ticks
+            c, requests = both()
+        else:
+            requests = self.control.take_requests()
+            c = self.control.snapshot()
         state = self.link.state
         target = self._target
         profile = target.profile if target is not None else None
@@ -287,7 +297,8 @@ class Teleop:
             self._input = c
             self._sending, self._not_sending, self._output_note = fields is not None, why_not, note
 
-    def _send_fields(self, fields, target=None):
+    def _send_fields(self, fields, target=None, stats=True):
+        """One MANUAL_CONTROL; stats=False (close()'s neutral burst) keeps it out of `sent` and the rate."""
         target = target or self._target
         msg = mavlink.MAVLink_manual_control_message(target.sysid, fields['x'], fields['y'], fields['z'],
                                                      fields['r'], 0)
@@ -297,8 +308,10 @@ class Teleop:
             if not ok:                             # not sent (no socket): not counted as sent
                 self._send_failures += 1
                 return False
-            self._sent += 1
             self._last_fields, self._last_sent_t = dict(fields), t
+            if not stats:
+                return ok
+            self._sent += 1
             self._sent_times.append(t)
             while self._sent_times and self._sent_times[0] < t - STATS_WINDOW_S:
                 self._sent_times.popleft()
@@ -346,9 +359,9 @@ class Teleop:
             reason = JOYSTICK_OFF
         elif c.estop:
             reason = ESTOP
-        elif c.throttle != 0.0:
+        elif c.throttle != 0.0 or c.throttle_blocked in THROTTLE_HOLDS:
             reason = THROTTLE_NOT_ZERO
-        elif c.steering != 0.0:
+        elif c.steering != 0.0 or c.steering_blocked in STEERING_HOLDS:
             reason = STEERING_NOT_ZERO
         if reason is not None:
             text = ARM_REJECTED.format(reason)

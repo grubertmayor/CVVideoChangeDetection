@@ -23,7 +23,8 @@ LOCAL_POSITION_NED by default; BATTERY_STATUS (3 cells, `--cells`, `--battery-pa
 SYSTEM_TIME on request (SET_MESSAGE_INTERVAL, REQUEST_DATA_STREAM) or `--rate NAME=HZ`.
 `--no-battery-status` (SYS_STATUS only), `--battery-unknown` (MAVLink "unknown" values),
 `--stop-message NAME:S` (stops one message after S s), `--reboot-at S` (the boot clock restarts and the
-rates go back to the defaults, like an autopilot reboot).
+rates go back to the defaults, like an autopilot reboot). `--deny-disarm-moving` (S4.4): DISARM is DENIED
+while moving unless forced (param2 21196), as some autopilots do.
 """
 import argparse
 import math
@@ -48,6 +49,9 @@ MODE_NAMES = {MODE_MANUAL: 'MANUAL', MODE_HOLD: 'HOLD', MODE_GUIDED: 'GUIDED'}
 
 TICK_HZ = 50
 ARM_THROTTLE_LIMIT = 50          # |x| above this (of 1000) denies ARM
+FORCE_DISARM = 21196             # COMMAND_LONG ARM_DISARM param2: disarm even when refused otherwise
+MOVING_SPEED = 0.1               # m/s: --deny-disarm-moving refuses DISARM above it
+MOVING_YAW_RATE = 0.1            # rad/s: ... or turning in place faster than this
 BATTERY_FULL_V = 12.6            # 3S
 BATTERY_EMPTY_V = 10.5
 UINT16_MAX = 65535              # MAVLink "unknown" for uint16 fields
@@ -409,7 +413,7 @@ class FakeRobot:
         cmd = msg.command
         result = mavlink.MAV_RESULT_UNSUPPORTED
         if cmd == mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
-            result = self._arm(msg.param1 >= 0.5, now)
+            result = self._arm(msg.param1 >= 0.5, now, force=msg.param2 == FORCE_DISARM)    # NaN: not forced
         elif cmd == mavlink.MAV_CMD_DO_SET_MODE:
             result = self._set_mode(int(msg.param2), now)
         elif cmd == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL and not self.args.message_interval:
@@ -439,8 +443,12 @@ class FakeRobot:
         fresh = self.last_manual is not None and now - self.last_manual <= self.args.control_timeout
         return self.manual_x if fresh else 0
 
-    def _arm(self, arm, now):
+    def _arm(self, arm, now, force=False):
         if not arm:
+            moving = abs(self.speed) > MOVING_SPEED or abs(self.yaw_rate) > MOVING_YAW_RATE
+            if self.armed and self.args.deny_disarm_moving and not force and moving:
+                self._statustext('Disarm denied: moving', mavlink.MAV_SEVERITY_CRITICAL)
+                return mavlink.MAV_RESULT_DENIED
             if self.armed:
                 self.armed = False
                 self._statustext('Disarmed', mavlink.MAV_SEVERITY_INFO)
@@ -671,6 +679,9 @@ def parse_args(argv=None):
     parser.add_argument('--prearm-seconds', type=float, default=0.0,
                         help='ARM is denied ("PreArm: initialising") for this long after start, '
                              'like an autopilot whose pre-arm checks are not ready yet (default 0)')
+    parser.add_argument('--deny-disarm-moving', action='store_true',
+                        help='DISARM is DENIED ("Disarm denied: moving") above {} m/s or turning, unless forced with '
+                             'param2 = {} (the estop force-disarm path)'.format(MOVING_SPEED, FORCE_DISARM))
     parser.add_argument('--no-timesync', dest='timesync', action='store_false',
                         help='do not answer TIMESYNC requests (a robot without it; RTT then from COMMAND_ACK)')
     parser.add_argument('--initial-speed', type=float, default=0.0,
