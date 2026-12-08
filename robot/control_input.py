@@ -33,6 +33,9 @@ Safety semantics:
   why); turning ON gives a disarm request (stage 4: HOLD + DISARM) and makes the arm switch need a reset, so
   after OFF only a fresh OFF -> ON edge of the arm switch arms again. Estop survives a reconnect.
 - Toggles never flip on (re)connect: the first read after a connect only records the control's position.
+- Software estop (toggle_estop(), the console's Space key), applied at once (also while the joystick is
+  unplugged): ON sets a latch of its own, OR-ed with the control; OFF (the key, or an SD toggle press)
+  clears both; a hold-mode switch held ON keeps the estop ON.
 - Camera swap (toggle): each press flips camera_swapped and gives one camera_swap_request; it survives a
   reconnect.
 """
@@ -313,6 +316,9 @@ class ControlMapper:
         self._pressed_prev = {}           # ... -> control ON at the previous read (cleared on connect)
         self._camera_swap_requests = 0
         self._deadman_prev = None
+        self._soft_estop = False          # toggle_estop() latch when the mapped estop is not a toggle (or none)
+        self._estop_button = False        # the mapped estop control's own state at the last read
+        self._estop_on = False            # the effective estop (control or software) at the last read
 
     def attach(self, poller):
         poller.subscribe('connected', self.on_connected)
@@ -380,6 +386,11 @@ class ControlMapper:
         self._pressed_prev[key] = on
         if m.button_mode(key) == 'hold':
             new = on
+        elif key == 'estop' and on and prev is False:
+            # an SD press flips the effective estop: OFF clears the key's latch too (one estop, two buttons)
+            new = not self._estop_on
+            if not new:
+                self._soft_estop = False
         else:
             new = not state_before if (on and prev is False) else state_before
         self._toggles[key] = new
@@ -391,18 +402,13 @@ class ControlMapper:
         if m is None:
             return ControlInput(t=state.t, connected=self._connected, device=device, throttle_blocked=BLOCK_UNMAPPED,
                                 steering_blocked=BLOCK_UNMAPPED, arm_requests=self._arm_requests,
-                                disarm_requests=self._disarm_requests, estop=self._toggles.get('estop', False),
+                                disarm_requests=self._disarm_requests, estop=self._estop_on,
                                 camera_swapped=self._toggles.get(CAMERA_SWAP, False),
                                 camera_swap_requests=self._camera_swap_requests)
         # estop first: turning it ON disarms and makes the arm switch need a reset
-        was_estop = self._toggles.get('estop', False)
-        estop = self._button(m, 'estop', state)
-        if estop and not was_estop:
-            self._disarm_requests += 1
-            self._requests.append(('disarm', state.t))
-            self._needs_reset = True
-        elif was_estop and not estop:
-            self._hold, self._steer_hold = HOLD_ESTOP, HOLD_STEER_ESTOP
+        self._estop_button = self._button(m, 'estop', state)
+        estop = self._estop_button or self._soft_estop
+        self._apply_estop(estop, state.t)
         # arm: requests on edges only; ON at the first read needs a reset; no arm while estop is ON
         arm = self._switch_on(m.arm, state)
         if arm is not None:
@@ -475,18 +481,66 @@ class ControlMapper:
                             camera_swap_requests=self._camera_swap_requests, connected=self._connected,
                             device=device)
 
+    def _apply_estop(self, estop, t):
+        """Edges of the effective estop: ON gives a disarm request and makes the arm switch need a reset;
+        OFF makes throttle and steering pass through zero. Called with the lock held."""
+        if estop and not self._estop_on:
+            self._disarm_requests += 1
+            self._requests.append(('disarm', t))
+            self._needs_reset = True
+        elif self._estop_on and not estop:
+            self._hold, self._steer_hold = HOLD_ESTOP, HOLD_STEER_ESTOP
+        self._estop_on = estop
+
     # -- any thread --------------------------------------------------------------------------------
+    def toggle_estop(self):
+        """The software estop key (S4.3), at once, also while the joystick is unplugged. Estop OFF -> ON: a
+        latch of its own (no mapping, a mapping change or a missing control can clear it). Estop ON -> OFF:
+        clears the latch and a toggled SD; a hold-mode switch held ON keeps it ON. An SD press likewise
+        turns off an estop the key set. Returns the new snapshot."""
+        now = time.perf_counter()
+        with self._lock:
+            m = self._mapping
+            if self._estop_on:
+                self._soft_estop = False
+                if m is None or m.button_mode('estop') == 'toggle':
+                    self._toggles['estop'] = False
+                    self._estop_button = False
+            else:
+                self._soft_estop = True
+            estop = self._estop_button or self._soft_estop
+            self._apply_estop(estop, now)
+            if estop:
+                self._last = dataclasses.replace(self._last, estop=True, throttle=0.0, steering=0.0,
+                                                 throttle_blocked=BLOCK_ESTOP, steering_blocked=BLOCK_ESTOP,
+                                                 arm_switch_needs_reset=True, disarm_requests=self._disarm_requests)
+            else:
+                blocked = (BLOCK_UNMAPPED, BLOCK_UNMAPPED) if m is None else (self._hold, self._steer_hold)
+                self._last = dataclasses.replace(self._last, estop=False, throttle=0.0, steering=0.0,
+                                                 throttle_blocked=blocked[0], steering_blocked=blocked[1])
+        return self.snapshot(now)
+
     def snapshot(self, now=None):
         """The last ControlInput with its age; neutral when disconnected or older than joystick_disconnect_s."""
-        now = time.perf_counter() if now is None else now
         with self._lock:
             c = self._last
+        return self._fresh(c, now)
+
+    def _fresh(self, c, now=None):
+        now = time.perf_counter() if now is None else now
         age = None if not c.t else max(0.0, now - c.t)
         stale = age is None or age > self.settings.joystick_disconnect_s
         if c.connected and not stale:
             return dataclasses.replace(c, age_s=age)
         return dataclasses.replace(c, throttle=0.0, steering=0.0, connected=False, age_s=age, deadman=False,
                                    throttle_blocked=BLOCK_DISCONNECTED, steering_blocked=BLOCK_DISCONNECTED)
+
+    def snapshot_and_requests(self, now=None):
+        """(snapshot, requests) taken together: an edge in the requests is always in the snapshot too."""
+        with self._lock:
+            requests, self._requests = self._requests, []
+            c = self._last
+        return self._fresh(c, now), requests
 
     def take_requests(self):
         with self._lock:

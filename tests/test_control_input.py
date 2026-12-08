@@ -375,6 +375,111 @@ class EstopToggleTest(WatchdogTestCase):
         self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['disarm'])
 
 
+class SoftwareEstopTest(WatchdogTestCase):
+    """S4.3: the console's Space key toggles the estop exactly like SD (ControlMapper.toggle_estop)."""
+
+    def moving(self, rig):
+        rig.connect()
+        rig.push(thr=0.0, str=0.0)
+        c = rig.push(thr=0.5, str=0.5)
+        self.assertGreater(c.throttle, 0.4)
+
+    def test_key_and_sd_share_one_toggle(self):
+        rig = Rig(self, buttons_mapping())
+        self.moving(rig)
+        rig.mapper.take_requests()
+        c = rig.mapper.toggle_estop()
+        self.assertEqual((c.estop, c.throttle, c.steering, c.throttle_blocked), (True, 0.0, 0.0, ESTOP_ON))
+        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['disarm'])
+        c = rig.push(thr=0.5, str=0.5)
+        self.assertEqual((c.estop, c.throttle, c.steering), (True, 0.0, 0.0))
+        self.assertEqual(rig.mapper.take_requests(), [])                  # no second disarm from the read
+        _held, c = press(rig, SD)                                         # SD turns the key's estop off
+        self.assertEqual((c.estop, c.throttle_blocked, c.steering_blocked), (False, THR_HOLD, STEER_HOLD))
+        press(rig, SD)                                                    # SD on, the key turns it off
+        c = rig.mapper.toggle_estop()
+        self.assertFalse(c.estop)
+        self.assertFalse(rig.push().estop)
+
+    def test_key_works_while_the_joystick_is_unplugged(self):
+        rig = Rig(self, buttons_mapping())
+        self.moving(rig)
+        rig.mapper.take_requests()
+        rig.mapper.on_disconnected(rig.info(), 'removed')
+        rig.mapper.toggle_estop()
+        c = rig.mapper.snapshot()
+        self.assertEqual((c.connected, c.estop), (False, True))
+        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['disarm'])
+        c = rig.connect()
+        self.assertTrue(c.estop)
+        self.assertTrue(c.arm_switch_needs_reset)
+
+    def test_key_with_a_latching_switch_estop(self):
+        rig = Rig(self, mapping())                                        # estop = a hold-mode axis switch
+        self.moving(rig)
+        self.assertTrue(rig.mapper.toggle_estop().estop)
+        self.assertTrue(rig.push(thr=0.5).estop)                           # the switch (off) does not clear it
+        self.assertFalse(rig.mapper.toggle_estop().estop)
+        c = rig.push(thr=0.5, str=0.5)
+        self.assertEqual((c.estop, c.throttle, c.throttle_blocked), (False, 0.0, THR_HOLD))
+
+    def test_key_before_the_mapping_loads_is_cleared_by_sd(self):
+        # review: a key latch set with no mapping yet must not stay on for good once a toggle SD exists
+        rig = Rig(self, buttons_mapping())
+        self.assertTrue(rig.mapper.toggle_estop().estop)
+        c = rig.connect()
+        self.assertTrue(c.estop)
+        _held, c = press(rig, SD)
+        self.assertFalse(c.estop)
+        _held, c = press(rig, SD)
+        self.assertTrue(c.estop)
+        self.assertFalse(rig.mapper.toggle_estop().estop)
+
+    def test_key_estop_survives_a_missing_control_and_a_hold_mode_mapping(self):
+        rig = Rig(self, buttons_mapping())
+        rig.connect()
+        self.assertTrue(rig.mapper.toggle_estop().estop)
+        missing = buttons_mapping()
+        missing.estop.source.index = 99                              # the device has no button 99
+        rig.mapper.set_mapping(missing)
+        self.assertTrue(rig.push().estop)
+        rig.mapper.set_mapping(mapping())                            # a hold-mode axis switch, released
+        self.assertTrue(rig.push().estop)
+        self.assertFalse(rig.mapper.toggle_estop().estop)
+
+    def test_key_cannot_clear_a_held_switch(self):
+        rig = Rig(self, mapping())
+        rig.connect()
+        self.assertTrue(rig.push(estop=1.0).estop)                    # hold-mode switch ON
+        self.assertTrue(rig.mapper.toggle_estop().estop)              # still ON: the switch holds it
+        self.assertFalse(rig.push(estop=-1.0).estop)                  # released: off, no hidden latch
+
+    def test_snapshot_and_requests_are_taken_together(self):
+        rig = Rig(self, buttons_mapping())
+        rig.connect()
+        rig.mapper.take_requests()
+        rig.mapper.toggle_estop()
+        c, requests = rig.mapper.snapshot_and_requests()
+        self.assertTrue(c.estop)
+        self.assertEqual([k for k, _t in requests], ['disarm'])
+        self.assertEqual(rig.mapper.take_requests(), [])
+
+    def test_key_off_without_a_mapping_says_unmapped(self):
+        rig = Rig(self)                                                # no mapping file
+        rig.connect()
+        rig.mapper.toggle_estop()
+        c = rig.mapper.toggle_estop()
+        self.assertEqual((c.estop, c.throttle_blocked, c.steering_blocked),
+                         (False, 'пульт не налаштовано', 'пульт не налаштовано'))
+
+    def test_key_without_a_mapping(self):
+        from robot.control_input import ControlMapper
+        mapper = ControlMapper()
+        self.assertTrue(mapper.toggle_estop().estop)
+        self.assertTrue(mapper.snapshot().estop)
+        self.assertFalse(mapper.toggle_estop().estop)
+
+
 class CameraToggleTest(WatchdogTestCase):
     def test_camera_swap_flips_once_per_press(self):
         rig = Rig(self, buttons_mapping())

@@ -1,0 +1,448 @@
+"""Console teleoperation: the TX12 drives the robot (robot.teleop) with a live status block and the journal.
+
+    pixi run teleop tcp_client 127.0.0.1 5762                   # ArduPilot SITL, SERIAL1
+    pixi run teleop udp_client 10.0.0.5 14550 --device TX12 --seconds 600 --journal
+    pixi run teleop tcp:127.0.0.1:5762 --record logs/robot/run.csv --observe-after-quit 5
+
+Joystick (robot.joystick + robot.control_input, mapping from `pixi run joy_probe --learn`), link,
+telemetry, streams, journal and teleop together. A status block 5 times a second (overwritten in place
+when the console supports it, else appended):
+
+    LINK CONNECTED  RTT 3 ms  loss 0.0%  | ARMED MANUAL | ESTOP off
+    THR +0.50 STR -0.20 -> z 500 y -200 | 25.0 Hz p95 41 ms | надсилаю
+    BAT 12.3 V 80% | SPD 1.20 m/s | HDG 123
+
+Journal lines are printed as they arrive. Keys (Windows console): Space = estop toggle (the same as SD),
+q = quit: neutral 3 times and stop sending; the robot is NOT disarmed (its own timeout stops it).
+
+--record FILE writes a CSV sample every 50 ms (input, sent fields, armed, mode, speed, heading, ...) for
+measurements; --observe-after-quit S keeps the link and the recording S seconds after teleop stopped (the
+robot coming to rest on its own timeout). --journal [FILE] as in mav_probe.
+
+Exit codes: 0 connected for the whole run, 2 never connected, 3 connected but LOST at some point,
+6 bad arguments or missing packages (pymavlink, pysdl2).
+"""
+if __name__ == '__main__':      # before pymavlink / sdl2 are imported: one clear line if one is missing
+    from tools.robot_deps import require_pymavlink, require_sdl2
+    require_pymavlink()
+    require_sdl2()
+
+import argparse  # noqa: E402
+import csv  # noqa: E402
+import datetime  # noqa: E402
+import logging  # noqa: E402
+import os  # noqa: E402
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from robot.control_input import ControlMapper, MappingStore  # noqa: E402
+from robot.joystick import JoystickPoller  # noqa: E402
+from robot.journal import Journal  # noqa: E402
+from robot.link import LinkState, MavLink  # noqa: E402
+from robot.settings import (DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings, JoystickSettings,  # noqa: E402
+                            TelemetrySettings, TeleopSettings, parse_connection, settings_for)
+from robot.streams import Streams  # noqa: E402
+from robot.telemetry import Telemetry  # noqa: E402
+from robot.teleop import Teleop  # noqa: E402
+from tools.mav_probe import fmt_field, redact  # noqa: E402
+
+EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
+STATUS_HZ = 5
+RECORD_HZ = 20
+VFR_HUD_HZ = 10.0                 # speed / heading for the measurements (the default 2 Hz is too coarse)
+CONNECTED = (LinkState.CONNECTED, LinkState.DEGRADED, LinkState.LOST)
+RECORD_FIELDS = ('t', 'link', 'joystick', 'thr_in', 'str_in', 'estop', 'sending', 'x', 'y', 'z', 'r',
+                 'sent_age', 'armed', 'mode', 'speed', 'speed_age', 'heading', 'rate_hz', 'p95_ms')
+
+
+def stamp():
+    return datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]
+
+
+def enable_vt(stream):
+    """True when `stream` is a console that understands ANSI cursor moves (Windows 10+: turned on here)."""
+    try:
+        if not stream.isatty():
+            return False
+    except (AttributeError, ValueError):
+        return False
+    if os.name != 'nt':
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        kernel = ctypes.windll.kernel32
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        mode = ctypes.c_uint32()
+        if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(kernel.SetConsoleMode(handle, mode.value | 0x0004))     # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except (ImportError, OSError, AttributeError, ValueError):
+        return False
+
+
+class Console:
+    """Journal lines scroll above a status block; the block is redrawn in place when `in_place`."""
+
+    def __init__(self, write, in_place, width=None):
+        self.write = write
+        self.in_place = in_place
+        self.width = width                # in place: lines are cut to this (a wrapped line breaks the redraw)
+        self._lock = threading.Lock()
+        self._block = []
+        self._shown = 0                   # lines of the block on screen (in place mode)
+
+    def _clear(self):
+        if self.in_place and self._shown:
+            self.write('\x1b[{}F\x1b[J'.format(self._shown))
+            self._shown = 0
+
+    def _draw(self):
+        if self.in_place and self._block:
+            width = self.width or shutil.get_terminal_size((120, 24)).columns
+            self.write(''.join(line[:max(10, width - 1)] + '\n' for line in self._block))
+            self._shown = len(self._block)
+
+    def line(self, text):
+        with self._lock:
+            self._clear()
+            self.write(text + '\n')
+            self._draw()
+
+    def block(self, lines):
+        with self._lock:
+            self._clear()
+            self._block = list(lines)
+            if self.in_place:
+                self._draw()
+            else:
+                self.write(''.join('{} {}\n'.format(stamp(), line) for line in lines))
+
+
+def console_keys():
+    """A non-blocking key reader for the Windows console (None when there is no console keyboard)."""
+    try:
+        import msvcrt
+    except ImportError:
+        return None
+    try:
+        if not sys.stdin.isatty():
+            return None
+    except (AttributeError, ValueError):
+        return None
+
+    def read():
+        if not msvcrt.kbhit():
+            return None
+        key = msvcrt.getwch()
+        if key in ('\x00', '\xe0'):           # function / arrow keys: two characters
+            msvcrt.getwch()
+            return None
+        return key
+    return read
+
+
+def fmt_signed(value):
+    return '{:+.2f}'.format(value or 0.0)
+
+
+class TeleopTool:
+    def __init__(self, args, write=None, keys=None, joystick_factory=None, in_place=None):
+        self.args = args
+        write = write or (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
+        self.console = Console(write, enable_vt(sys.stdout) if in_place is None else in_place)
+        self.keys = keys
+        js = JoystickSettings(joystick_device=args.device or '', joystick_mapping_dir=args.mapping_dir or '')
+        self.js = js.validate()
+        if joystick_factory is None:
+            from robot.joystick import SdlJoystickSource
+            joystick_factory = SdlJoystickSource
+        self.poller = JoystickPoller(joystick_factory, self.js)
+        self.mapper = ControlMapper(self.js, MappingStore(self.js.mapping_dir()))
+        self.mapper.attach(self.poller)
+        self.poller.subscribe('connected', lambda info: self.console.line('{} пульт підключено: {}'.format(
+            stamp(), info.name)))
+        self.poller.subscribe('disconnected', lambda info, reason: self.console.line(
+            '{} пульт відключено: {} ({})'.format(stamp(), info.name, reason)))
+        self.link = MavLink(args.settings)
+        self.telemetry = Telemetry(self.link, TelemetrySettings(rate_vfr_hud_hz=VFR_HUD_HZ))
+        self.streams = Streams(self.link, self.telemetry)
+        self.journal = Journal(self.link, streams=self.streams,
+                               settings=JournalSettings(journal_file=args.journal or ''))
+        self.journal.subscribe('entry', lambda entry: self.console.line(entry.line()))
+        self.teleop = Teleop(self.link, self.telemetry, self.journal, self.mapper,
+                             TeleopSettings(control_rate_hz=args.rate))
+        self._lock = threading.Lock()
+        self.was_connected = self.was_lost = False
+        self.link.subscribe('state', self._on_state)
+        self._quit = threading.Event()
+        self._teleop_closed = False
+        self._recorder = None
+        self.t0 = None
+
+    def _on_state(self, old, new, status):
+        with self._lock:
+            self.was_connected = self.was_connected or new in CONNECTED
+            self.was_lost = self.was_lost or new == LinkState.LOST
+
+    # -- status ---------------------------------------------------------------------------------
+    def status_lines(self):
+        s = self.link.status()
+        t = self.telemetry.snapshot()
+        tp = self.teleop.status()
+        rtt = '{:.0f} ms'.format(s.rtt_last_s * 1000) if s.rtt_last_s is not None else 'n/a'
+        loss = '{:.1%}'.format(s.loss_window) if s.loss_window is not None else 'n/a'
+        armed = {True: 'ARMED', False: 'DISARMED', None: 'ARMED?'}[tp.armed] + ('?' if tp.armed_stale and
+                                                                                 tp.armed is not None else '')
+        mode = (tp.mode or '--') + ('?' if tp.mode_stale and tp.mode else '')
+        line1 = 'LINK {}  RTT {}  loss {} | {} {} | ESTOP {}'.format(
+            s.state.value, rtt, loss, armed, mode, 'ON' if tp.estop else 'off')
+        if tp.mode_mismatch:
+            line1 += ' | УВАГА: ' + tp.mode_mismatch
+        if tp.last_fields:
+            f = tp.last_fields
+            sent = 'x {} y {} z {} r {}'.format(f['x'], f['y'], f['z'], f['r'])
+        else:
+            sent = '--'
+        rate = ('{:.1f} Hz p95 {:.0f} ms'.format(tp.rate_hz, tp.interval_p95_s * 1000)
+                if tp.rate_hz is not None and tp.interval_p95_s is not None else 'n/a')
+        what = ('надсилаю' + (' нейтраль: ' + tp.output_note if tp.output_note else '')) if tp.sending \
+            else 'не надсилаю: {}'.format(tp.not_sending)
+        line2 = 'THR {} STR {} -> {} | {} | {}'.format(fmt_signed(tp.throttle_in), fmt_signed(tp.steering_in),
+                                                         sent, rate, what)
+        notes = [n for n in (tp.throttle_blocked and 'газ: ' + tp.throttle_blocked,
+                             tp.steering_blocked and 'кермо: ' + tp.steering_blocked, tp.arm_blocked) if n]
+        line3 = 'BAT {} V {}% | SPD {} m/s | HDG {}{}'.format(
+            fmt_field(t.battery_voltage), fmt_field(t.battery_remaining, '{:.0f}'), fmt_field(t.ground_speed),
+            fmt_field(t.heading, '{:.0f}'), ' | ' + '; '.join(notes) if notes else '')
+        if tp.last_command:
+            line3 += ' | {} {}'.format(tp.last_command, tp.last_result)
+        return [line1, line2, line3]
+
+    # -- recording ------------------------------------------------------------------------------
+    def _record(self, path, stop):
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            f = open(path, 'w', newline='', encoding='utf-8')
+        except OSError as exc:
+            self.console.line('{} --record {}: {}'.format(stamp(), path, exc))
+            return
+        with f:
+            out = csv.writer(f)
+            out.writerow(RECORD_FIELDS)
+            period = 1.0 / RECORD_HZ
+            next_t = time.perf_counter()
+            while not stop.is_set():
+                now = time.perf_counter()
+                c = self.mapper.snapshot(now)
+                tp = self.teleop.status()
+                t = self.telemetry.snapshot()
+                fields = tp.last_fields if tp.sending and tp.last_fields else {}
+                out.writerow([
+                    '{:.3f}'.format(now - self.t0), self.link.state.value, int(c.connected),
+                    '{:.3f}'.format(c.throttle), '{:.3f}'.format(c.steering), int(c.estop),
+                    int(tp.sending and not self._teleop_closed),
+                    *[fields.get(k, '') for k in ('x', 'y', 'z', 'r')],
+                    '{:.3f}'.format(tp.last_sent_age_s) if tp.last_sent_age_s is not None else '',
+                    '' if tp.armed is None else int(tp.armed), tp.mode or '',
+                    '{:.3f}'.format(t.ground_speed.value) if t.ground_speed.known else '',
+                    '{:.3f}'.format(t.ground_speed.age_s) if t.ground_speed.known else '',
+                    '{:.1f}'.format(t.heading.value) if t.heading.known else '',
+                    '{:.2f}'.format(tp.rate_hz) if tp.rate_hz else '',
+                    '{:.1f}'.format(tp.interval_p95_s * 1000) if tp.interval_p95_s else ''])
+                next_t += period
+                stop.wait(max(0.0, next_t - time.perf_counter()))
+
+    # -- run ------------------------------------------------------------------------------------
+    def _keys(self):
+        while not self._quit.is_set():
+            try:
+                key = self.keys() if self.keys else None
+            except (OSError, ValueError) as exc:
+                self.console.line('{} клавіатура недоступна: {}'.format(stamp(), exc))
+                return
+            if key == ' ':
+                before = self.mapper.snapshot().estop
+                c = self.mapper.toggle_estop()
+                if before and c.estop:
+                    text = 'лишається УВІМКНЕНОЮ: її тримає перемикач на пульті'
+                else:
+                    text = 'УВІМКНЕНА' if c.estop else 'вимкнена'
+                self.console.line('{} Space: аварійна зупинка {}'.format(stamp(), text))
+            elif key in ('q', 'Q', 'й', 'Й'):
+                self.console.line('{} q: вихід (нейтраль, без роззброєння)'.format(stamp()))
+                self._quit.set()
+            elif key is None:
+                time.sleep(0.02)
+
+    def run(self):
+        self.t0 = time.perf_counter()
+        a = self.args
+        self.console.line('{} {} {} (our ids {}/{}); пульт: {}; Space = аварійна зупинка, q = вихід'.format(
+            stamp(), a.settings.transport, redact(a.settings.address), a.settings.gcs_sysid, a.settings.gcs_compid,
+            a.device or 'перший знайдений'))
+        if self.keys is None:
+            self.console.line('{} клавіатура консолі недоступна: Space / q не працюють (Ctrl+C = вихід)'.format(
+                stamp()))
+        stop_record = threading.Event()
+        started = []
+        try:
+            for part in (self.poller, self.streams, self.link, self.teleop):
+                part.start()
+                started.append(part)
+            if a.record:
+                self._recorder = threading.Thread(target=self._record, args=(a.record, stop_record), daemon=True)
+                self._recorder.start()
+            threading.Thread(target=self._keys, name='teleop-keys', daemon=True).start()
+            end = self.t0 + a.seconds if a.seconds else None
+            while not self._quit.is_set() and (end is None or time.perf_counter() < end):
+                self.console.block(self.status_lines())
+                self._quit.wait(1.0 / STATUS_HZ)
+        except KeyboardInterrupt:
+            self.console.line('{} Ctrl+C: вихід (нейтраль, без роззброєння)'.format(stamp()))
+        finally:
+            self._quit.set()
+            summary = None
+            try:
+                self.teleop.close()                    # also when it never started: nothing to stop
+                self._teleop_closed = True
+                summary = self.teleop.status()
+                if a.observe_after_quit and self.teleop in started:
+                    self.console.line('{} керування зупинено; спостерігаю {:.0f} с'.format(
+                        stamp(), a.observe_after_quit))
+                    end = time.perf_counter() + a.observe_after_quit
+                    try:
+                        while time.perf_counter() < end:
+                            self.console.block(self.status_lines())
+                            time.sleep(1.0 / STATUS_HZ)
+                    except KeyboardInterrupt:
+                        self.console.line('{} Ctrl+C: спостереження перервано'.format(stamp()))
+            finally:
+                stop_record.set()
+                if self._recorder is not None:
+                    self._recorder.join(2)
+                for part in (self.streams, self.telemetry):
+                    part.close()
+                self.link.close()
+                self.journal.close()
+                self.poller.close()
+        self.summary(summary)
+        return self.exit_code()
+
+    def exit_code(self):
+        if not self.was_connected:
+            return EXIT_NEVER_CONNECTED
+        return EXIT_LOST if self.was_lost else EXIT_OK
+
+    def summary(self, tp):
+        self.console.in_place = False
+        lines = ['== Teleop summary ({:.1f} s)'.format(time.perf_counter() - self.t0)]
+        if tp is not None:
+            lines.append('sent {} MANUAL_CONTROL, {} send failures, {} skipped slots'.format(
+                tp.sent, tp.send_failures, tp.skipped_slots))
+            if tp.rate_hz is not None:
+                lines.append('rate {:.1f} Hz, interval p50 {:.1f} ms p95 {:.1f} ms max {:.1f} ms (last 10 s)'.format(
+                    tp.rate_hz, tp.interval_p50_s * 1000, tp.interval_p95_s * 1000, tp.interval_max_s * 1000))
+            if tp.last_command:
+                lines.append('last command {}: {}'.format(tp.last_command, tp.last_result))
+        if self.journal.file_path:
+            lines.append('journal file {}'.format(self.journal.file_path))
+        if self.args.record:
+            lines.append('record file {}'.format(self.args.record))
+        lines.append('Result: {}'.format({EXIT_OK: 'connected for the whole run',
+                                          EXIT_NEVER_CONNECTED: 'never connected',
+                                          EXIT_LOST: 'connected, but the link was lost at some point'}[
+            self.exit_code()]))
+        for line in lines:
+            self.console.line(line)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(prog='pixi run teleop', description=__doc__.split('\n\n')[0],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog='Exit codes: 0 connected the whole run, 2 never connected, '
+                                            '3 LOST at some point, 6 bad arguments / missing packages.')
+    parser.add_argument('connection', nargs='+',
+                        help='TRANSPORT HOST PORT ({}) or a pymavlink string tcp:HOST:PORT, '
+                             'udpout:HOST:PORT, udpin:[HOST:]PORT'.format(' | '.join(TRANSPORTS)))
+    parser.add_argument('--device', default='', help="joystick: a name part or a GUID ('' = the first device)")
+    parser.add_argument('--mapping-dir', default='', help='joystick mappings folder (default: robot settings)')
+    parser.add_argument('--seconds', type=float, default=0.0, help='run time, s (default 0 = until q / Ctrl+C)')
+    parser.add_argument('--sysid', type=int, default=0, help='target vehicle sysid (default 0 = the first)')
+    parser.add_argument('--rate', type=float, default=TeleopSettings.control_rate_hz,
+                        help='MANUAL_CONTROL per second (10..50, default 25)')
+    parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
+                        help='write the event journal as JSON Lines (default ' + DEFAULT_JOURNAL_FILE + ')')
+    parser.add_argument('--record', default='', metavar='FILE', help='CSV samples every 50 ms for measurements')
+    parser.add_argument('--observe-after-quit', type=float, default=0.0, metavar='S',
+                        help='keep the link and the recording S seconds after teleop stopped')
+    args = parser.parse_args(argv)
+    try:
+        TeleopSettings(control_rate_hz=args.rate).validate()
+        if args.journal is not None:
+            JournalSettings(journal_file=args.journal).validate()
+        if args.seconds < 0 or args.observe_after_quit < 0:
+            raise ValueError('--seconds and --observe-after-quit must be >= 0')
+        overrides = {'target_sysid': args.sysid}
+        if len(args.connection) == 3:
+            if args.connection[0] not in TRANSPORTS:
+                raise ValueError('transport must be one of {}, got {!r}'.format(', '.join(TRANSPORTS),
+                                                                                 args.connection[0]))
+            args.settings = settings_for(*args.connection, **overrides)
+        elif len(args.connection) == 1:
+            args.settings = parse_connection(args.connection[0], **overrides)
+        else:
+            raise ValueError('expected TRANSPORT HOST PORT or one pymavlink string')
+    except ValueError as exc:
+        parser.error(redact(exc))
+    return args
+
+
+class _ConsoleHandler(logging.Handler):
+    """robot.* log records through the Console (a direct stderr write would break the in-place block)."""
+
+    def __init__(self):
+        super().__init__()
+        self.console = None
+        self.setFormatter(logging.Formatter('%(levelname)s %(name)s: %(message)s'))
+
+    def emit(self, record):
+        try:
+            text = redact(self.format(record))
+            if self.console is not None:
+                self.console.line(text)
+            else:
+                sys.stderr.write(text + '\n')
+        except Exception:                         # logging must never raise into the caller
+            self.handleError(record)
+
+
+def main(argv=None, write=None, keys='console', joystick_factory=None, in_place=None):
+    handler = _ConsoleHandler()
+    logging.getLogger('robot').addHandler(handler)
+    logging.getLogger('robot').propagate = False
+    try:
+        try:
+            args = parse_args(argv)
+        except SystemExit as exc:
+            return EXIT_SETUP if exc.code else EXIT_OK
+        if keys == 'console':
+            keys = console_keys()
+        tool = TeleopTool(args, write=write, keys=keys, joystick_factory=joystick_factory, in_place=in_place)
+        handler.console = tool.console
+        return tool.run()
+    finally:
+        logging.getLogger('robot').removeHandler(handler)
+        logging.getLogger('robot').propagate = True
+
+
+if __name__ == '__main__':
+    try:
+        sys.stdout.reconfigure(errors='replace')
+    except (AttributeError, ValueError):
+        pass
+    sys.exit(main())

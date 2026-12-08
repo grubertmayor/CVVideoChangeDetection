@@ -31,6 +31,7 @@ bgslibrary\.pixi\envs\default\python.exe -m tools.sim_smoke tcp:127.0.0.1:5762
 | `sim_smoke` | автоматична перевірка робота / симулятора | `tools.sim_smoke` |
 | `mav_probe` | консольний перегляд з'єднання (стан, втрати, RTT) | `tools.mav_probe` |
 | `lossy_relay` | затримка / втрати між клієнтом і SITL | `tools.sim.lossy_relay` |
+| `teleop` | керування з пульта TX12: статус 5 Гц, журнал, Space = аварійна зупинка, q = вихід (без роззброєння: робот зупиняє власний таймаут); `--record FILE` (CSV кожні 50 мс), `--observe-after-quit S` | `tools.teleop` |
 
 Якщо pymavlink не імпортується, інструмент друкує один рядок з виправленням (`pixi run robot_deps`) і
 виходить з кодом 6.
