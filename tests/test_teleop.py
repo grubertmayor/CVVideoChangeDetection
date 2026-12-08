@@ -1,0 +1,626 @@
+"""S4.2: robot.teleop.Teleop: the MANUAL_CONTROL send loop, arm / disarm, estop, mode switch (Qt-free)."""
+import dataclasses
+import threading
+import time
+import types
+
+from tests import WatchdogTestCase
+from tests.test_robot_link import wait_for
+
+
+# --- stubs -----------------------------------------------------------------------------------------
+class StubLink:
+    """What Teleop uses of robot.link.MavLink: state, target, send(), command(), status(), subscribe()."""
+
+    def __init__(self, profile=None, state=None):
+        from robot import profiles
+        from robot.link import Identity, LinkState
+        from robot.mavlink_v2 import mavlink
+        self.mavlink = mavlink
+        self.state = state or LinkState.CONNECTED
+        profile = profile or profiles.GENERIC
+        self.target = Identity(1, 1, 0, mavlink.MAV_TYPE_GROUND_ROVER, 3, profile)
+        self.sent = []                     # (t, MANUAL_CONTROL msg)
+        self.commands = []                 # (t, cmd, params)
+        self.results = {}                  # cmd -> list of MAV_RESULT to return in order (default ACCEPTED)
+        self.command_delay_s = 0.0
+        self.send_delay_once_s = 0.0
+        self.custom_mode = None
+        self.armed = False
+        self.listeners = {}
+        self._lock = threading.Lock()
+
+    def subscribe(self, event, fn):
+        self.listeners.setdefault(event, []).append(fn)
+        return lambda: None
+
+    def target_ids(self):
+        return self.target.sysid, self.target.compid
+
+    def send(self, msg):
+        if self.send_delay_once_s:
+            delay, self.send_delay_once_s = self.send_delay_once_s, 0.0
+            time.sleep(delay)
+        with self._lock:
+            self.sent.append((time.perf_counter(), msg))
+        return True
+
+    def command(self, cmd, *params, timeout=None, attempts=None, target=None):
+        with self._lock:
+            self.commands.append((time.perf_counter(), cmd, params))
+            queue = self.results.get(cmd)
+            result = queue.pop(0) if queue else self.mavlink.MAV_RESULT_ACCEPTED
+        if self.command_delay_s:
+            time.sleep(self.command_delay_s)
+        if result is None:
+            from robot.link import CommandTimeout
+            raise CommandTimeout('stub: no ACK')
+        return types.SimpleNamespace(command=cmd, result=result)
+
+    def status(self):
+        return types.SimpleNamespace(state=self.state, target=self.target, custom_mode=self.custom_mode,
+                                     mode_name=self.target.profile.mode_name(self.custom_mode) if self.target else None,
+                                     armed=self.armed,
+                                     vehicle_state_stale=False, vehicle_state_age_s=0.1)
+
+    def manual(self, since=0.0):
+        with self._lock:
+            return [m for t, m in self.sent if t >= since]
+
+    def cmds(self, cmd=None):
+        with self._lock:
+            return [(c, p) for _t, c, p in self.commands if cmd is None or c == cmd]
+
+
+class StubJournal:
+    def __init__(self):
+        self.calls = []
+        self._lock = threading.Lock()
+
+    def _rec(self, *call):
+        with self._lock:
+            self.calls.append(call)
+
+    def command(self, name, result, text=None):
+        self._rec('command', name, result)
+
+    def expect_mode(self, custom_mode, within_s=5.0):
+        self._rec('expect_mode', custom_mode, within_s)
+
+    def expect_armed(self, armed, within_s=5.0):
+        self._rec('expect_armed', armed, within_s)
+
+    def add(self, level, source, text):
+        self._rec('add', level, text)
+
+    def texts(self):
+        with self._lock:
+            return [c[2] for c in self.calls if c[0] == 'add']
+
+    def of(self, kind):
+        with self._lock:
+            return [c[1:] for c in self.calls if c[0] == kind]
+
+
+class StubTelemetry:
+    def __init__(self):
+        from robot.telemetry import TelemetrySnapshot
+        self.snap = TelemetrySnapshot()
+
+    def snapshot(self):
+        return self.snap
+
+
+class StubControl:
+    """ControlMapper's consumer side: snapshot() and take_requests()."""
+
+    def __init__(self, **fields):
+        from robot.control_input import ControlInput
+        fields = dict(dict(connected=True, device='TX12'), **fields)
+        self.c = ControlInput(t=time.perf_counter(), **fields)
+        self.requests = []
+        self._lock = threading.Lock()
+
+    def set(self, **fields):
+        with self._lock:
+            self.c = dataclasses.replace(self.c, **fields)
+
+    def request(self, kind):
+        with self._lock:
+            self.requests.append((kind, time.perf_counter()))
+
+    def snapshot(self):
+        with self._lock:
+            return self.c
+
+    def take_requests(self):
+        with self._lock:
+            out, self.requests = self.requests, []
+            return out
+
+
+def intervals(msgs_times):
+    return [b - a for a, b in zip(msgs_times, msgs_times[1:])]
+
+
+class Base(WatchdogTestCase):
+    def rig(self, profile=None, control=None, no_target=False, **settings):
+        from robot.settings import TeleopSettings
+        from robot.teleop import Teleop
+        self.link = StubLink(profile)
+        self.identity = self.link.target
+        if no_target:
+            self.link.target = None
+        self.journal = StubJournal()
+        self.control = control or StubControl()
+        self.teleop = Teleop(self.link, StubTelemetry(), self.journal, self.control, TeleopSettings(**settings))
+        self.addCleanup(self.teleop.close)
+        return self.teleop.start()
+
+    def last(self):
+        msgs = self.link.manual()
+        return msgs[-1] if msgs else None
+
+    def fields(self, msg):
+        return dict(x=msg.x, y=msg.y, z=msg.z, r=msg.r)
+
+
+# --- the send loop ----------------------------------------------------------------------------------
+class SendLoopTest(Base):
+    def test_rate_fields_and_target(self):
+        from robot import profiles
+        self.rig(profiles.ARDUPILOT_ROVER)
+        self.control.set(throttle=0.5, steering=-0.25)
+        time.sleep(1.0)
+        t0 = time.perf_counter()
+        time.sleep(2.0)
+        sent = [t for t, _m in self.link.sent if t >= t0]
+        self.assertTrue(45 <= len(sent) <= 55, len(sent))              # 25 Hz +-10 %
+        msg = self.last()
+        self.assertEqual((msg.get_type(), msg.target), ('MANUAL_CONTROL', 1))
+        self.assertEqual(self.fields(msg), dict(x=0, y=-250, z=500, r=0))
+        st = self.teleop.status()
+        self.assertTrue(st.sending)
+        self.assertEqual(st.last_fields, dict(x=0, y=-250, z=500, r=0))
+        self.assertAlmostEqual(st.rate_hz, 25.0, delta=2.5)
+        self.assertLess(st.interval_p95_s, 0.040 * 1.5)
+
+    def test_generic_fields(self):
+        self.rig()
+        self.control.set(throttle=0.6, steering=0.3)
+        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().x == 600, 1))
+        self.assertEqual(self.fields(self.last()), dict(x=600, y=300, z=0, r=0))
+
+    def test_no_burst_after_a_stall(self):
+        self.rig()
+        time.sleep(0.3)
+        self.link.send_delay_once_s = 0.25                              # the loop is late by ~6 slots
+        time.sleep(1.0)
+        times = [t for t, _m in self.link.sent]
+        self.assertGreater(max(intervals(times)), 0.2)
+        self.assertGreaterEqual(min(intervals(times)), 0.040 * 0.25)    # no catch-up burst
+        self.assertGreater(self.teleop.status().skipped_slots, 0)
+
+    def test_send_loop_not_blocked_by_a_slow_command(self):
+        self.rig()
+        self.link.command_delay_s = 1.0
+        self.control.request('disarm')
+        time.sleep(0.2)
+        t0 = time.perf_counter()
+        time.sleep(0.6)
+        self.assertGreaterEqual(len(self.link.manual(t0)), 12)
+
+    def test_no_target_no_sending(self):
+        self.rig(no_target=True)
+        time.sleep(0.3)
+        self.assertEqual(self.link.sent, [])
+        st = self.teleop.status()
+        self.assertFalse(st.sending)
+        self.assertIn('робот', st.not_sending)
+        self.link.target = self.identity                                # the vehicle answers
+        for fn in self.link.listeners['target']:
+            fn(self.identity)
+        self.assertTrue(wait_for(lambda: self.link.sent, 1))
+
+    def test_joystick_never_connected_no_sending(self):
+        self.rig(control=StubControl(connected=False))
+        time.sleep(0.3)
+        self.assertEqual(self.link.sent, [])
+        self.assertIn('пульт', self.teleop.status().not_sending)
+
+    def test_profile_without_manual_mapping_is_not_driven(self):
+        from robot import profiles
+        self.rig(profiles.ARDUPILOT_OTHER)
+        time.sleep(0.3)
+        self.assertEqual(self.link.sent, [])
+        self.assertIn('MANUAL_CONTROL', self.teleop.status().not_sending)
+
+    def test_joystick_lost_neutral_then_silence(self):
+        self.rig(neutral_on_loss_s=0.5)
+        self.control.set(throttle=0.8)
+        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().x == 800, 1))
+        t_lost = time.perf_counter()
+        self.control.set(connected=False, throttle=0.0)
+        time.sleep(1.0)
+        after = [(t, m) for t, m in self.link.sent if t > t_lost + 0.03]
+        self.assertTrue(after)
+        self.assertTrue(all(m.x == 0 and m.y == 0 for _t, m in after))
+        self.assertLessEqual(after[-1][0] - t_lost, 0.5 + 0.05)
+        self.assertGreaterEqual(after[-1][0] - t_lost, 0.5 - 0.06)
+        st = self.teleop.status()
+        self.assertFalse(st.sending)
+        self.assertIn('пульт', st.not_sending)
+        self.control.set(connected=True, throttle=0.5)                  # back: sending again
+        self.assertTrue(wait_for(lambda: self.last().x == 500, 1))
+
+    def test_failed_sends_not_counted_as_sent(self):
+        self.rig()
+        self.assertTrue(wait_for(lambda: self.teleop.status().sent > 0, 1))
+        self.link.send = lambda msg: False
+        time.sleep(0.2)
+        st = self.teleop.status()
+        time.sleep(0.2)
+        st2 = self.teleop.status()
+        self.assertEqual(st2.sent, st.sent)
+        self.assertGreater(st2.send_failures, st.send_failures)
+
+    def test_zero_neutral_on_loss_is_immediate_silence(self):
+        self.rig(neutral_on_loss_s=0.0)
+        self.control.set(throttle=0.5)
+        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().x == 500, 1))
+        self.control.set(connected=False, throttle=0.0)
+        time.sleep(0.1)
+        t0 = time.perf_counter()
+        time.sleep(0.2)
+        self.assertEqual(self.link.manual(t0), [])
+        xs = [m.x for m in self.link.manual()]
+        self.assertTrue(all(x == 500 for x in xs[xs.index(500):]), xs)     # no neutral after the loss
+
+    def test_link_lost_keeps_sending_and_journals_once(self):
+        from robot.link import LinkState
+        self.rig()
+        self.control.set(throttle=0.4)
+        self.link.state = LinkState.LOST
+        time.sleep(0.2)
+        t0 = time.perf_counter()
+        time.sleep(0.4)
+        self.assertGreaterEqual(len(self.link.manual(t0)), 8)
+        self.assertEqual(self.last().x, 400)
+        lost = [t for t in self.journal.texts() if 'втрачено' in t]
+        self.assertEqual(len(lost), 1, self.journal.texts())
+
+
+# --- arm / disarm ---------------------------------------------------------------------------------
+class ArmTest(Base):
+    def arm_cmds(self):
+        return self.link.cmds(self.link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM)
+
+    def test_arm_with_neutral_sticks(self):
+        self.rig(our_command_window_s=2.0)
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: self.journal.of('command'), 1))
+        self.assertEqual(self.arm_cmds(), [(self.link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, (1,))])
+        self.assertIn(('expect_armed', True, 2.0), [('expect_armed',) + c for c in self.journal.of('expect_armed')])
+        self.assertEqual(self.journal.of('command'), [('ARM', 'ACCEPTED')])
+        st = self.teleop.status()
+        self.assertEqual((st.last_command, st.last_result), ('ARM', 'ACCEPTED'))
+
+    def test_arm_rejected_locally(self):
+        from robot.link import LinkState
+        cases = [(dict(throttle=0.3), None, 'Арм відхилено: газ не в нулі'),
+                 (dict(steering=-0.3), None, 'Арм відхилено: кермо не в нулі'),
+                 (dict(estop=True), None, 'Арм відхилено: аварійна зупинка'),
+                 (dict(connected=False), None, 'Арм відхилено: пульт відключено'),
+                 ({}, LinkState.LOST, 'Арм відхилено: немає зв’язку з роботом'),
+                 ({}, LinkState.WAITING_HEARTBEAT, 'Арм відхилено: немає зв’язку з роботом')]
+        for fields, state, reason in cases:
+            with self.subTest(reason=reason, state=state):
+                self.rig()
+                self.control.set(**fields)
+                if state:
+                    self.link.state = state
+                time.sleep(0.1)
+                self.control.request('arm')
+                self.assertTrue(wait_for(lambda: any(reason in t for t in self.journal.texts()), 1),
+                                self.journal.texts())
+                time.sleep(0.1)
+                self.assertEqual([p for _c, p in self.arm_cmds() if p[:1] == (1,)], [])    # no ARM sent
+                self.assertIn(reason, self.teleop.status().arm_blocked)
+                self.teleop.close()
+
+    def test_denied_arm_goes_to_the_journal(self):
+        self.rig()
+        m = self.link.mavlink
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_DENIED]
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: self.journal.of('command') == [('ARM', 'DENIED')], 1))
+
+    def test_command_timeout_is_journaled(self):
+        self.rig()
+        self.link.results[self.link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM] = [None]
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: self.journal.of('command') == [('ARM', 'TIMEOUT')], 1))
+
+    def test_disarm_never_blocked(self):
+        from robot.link import LinkState
+        self.rig()
+        self.control.set(throttle=0.9, steering=0.9, connected=False)
+        self.link.state = LinkState.LOST
+        self.control.request('disarm')
+        self.assertTrue(wait_for(lambda: self.arm_cmds(), 1))
+        self.assertEqual(self.arm_cmds(), [(self.link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, (0,))])
+        self.assertIn(('expect_armed', False), [('expect_armed',) + c[:1] for c in self.journal.of('expect_armed')])
+
+    def test_close_does_not_disarm_and_sends_neutral_three_times(self):
+        self.rig()
+        self.control.set(throttle=0.7)
+        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().x == 700, 1))
+        t0 = time.perf_counter()
+        self.teleop.close()
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        tail = [m for t, m in self.link.sent if t >= t0]
+        self.assertEqual([(m.x, m.y) for m in tail], [(0, 0)] * 3)
+        n = len(self.link.sent)
+        time.sleep(0.2)
+        self.assertEqual(len(self.link.sent), n)
+        self.assertEqual(self.arm_cmds(), [])
+        self.assertEqual(self.link.cmds(), [])
+
+
+# --- estop ------------------------------------------------------------------------------------------
+class EstopTest(Base):
+    def test_estop_neutral_hold_disarm(self):
+        from robot import profiles
+        m = StubLink().mavlink
+        self.rig(profiles.ARDUPILOT_ROVER)
+        self.control.set(throttle=0.8, steering=0.5)
+        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().z == 800, 1))
+        t0 = time.perf_counter()
+        self.control.set(estop=True, throttle=0.0, steering=0.0)
+        self.control.request('disarm')                                 # ControlMapper adds one with the edge
+        self.assertTrue(wait_for(lambda: self.last().z == 0 and self.last().y == 0, 1))
+        first_neutral = next(t for t, msg in self.link.sent if t >= t0 and msg.z == 0)
+        self.assertLess(first_neutral - t0, 0.06)
+        self.assertTrue(wait_for(lambda: len(self.link.cmds()) >= 2, 1))
+        time.sleep(0.2)
+        self.assertEqual(self.link.cmds(), [(m.MAV_CMD_COMPONENT_ARM_DISARM, (0,)),     # DISARM first
+                                            (m.MAV_CMD_DO_SET_MODE, (m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4))])
+        self.assertEqual([c[0] for c in self.journal.of('expect_mode')], [4])
+        self.control.set(throttle=0.9)                                 # ControlMapper keeps it 0; Teleop too
+        time.sleep(0.2)
+        self.assertEqual((self.last().z, self.last().y), (0, 0))
+        self.assertTrue(self.teleop.status().estop)
+
+    def test_denied_disarm_forced_once(self):
+        m = StubLink().mavlink
+        self.rig()
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_DENIED, m.MAV_RESULT_ACCEPTED]
+        self.control.set(estop=True)
+        self.assertTrue(wait_for(lambda: len(self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)) == 2, 1))
+        time.sleep(0.1)
+        self.assertEqual(self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM),
+                         [(m.MAV_CMD_COMPONENT_ARM_DISARM, (0,)), (m.MAV_CMD_COMPONENT_ARM_DISARM, (0, 21196))])
+        self.assertTrue(any('примусов' in t for t in self.journal.texts()), self.journal.texts())
+        self.assertEqual([c for c in self.journal.of('command') if 'DISARM' in c[0]],
+                         [('DISARM', 'DENIED'), ('DISARM (примусово)', 'ACCEPTED')])
+
+    def test_force_disarm_off(self):
+        m = StubLink().mavlink
+        self.rig(estop_force_disarm=False)
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_DENIED]
+        self.control.set(estop=True)
+        self.assertTrue(wait_for(lambda: self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM), 1))
+        time.sleep(0.3)
+        self.assertEqual(len(self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)), 1)
+
+    def test_estop_already_on_at_start_is_not_an_edge(self):
+        self.rig(control=StubControl(estop=True, throttle=0.0))
+        self.assertTrue(wait_for(lambda: self.link.sent, 1))
+        time.sleep(0.3)
+        self.assertEqual(self.link.cmds(), [])
+        self.assertEqual((self.last().x, self.last().y), (0, 0))
+        self.assertTrue(any('на старті' in t for t in self.journal.texts()), self.journal.texts())
+
+    def test_hold_not_waited_for_before_disarm(self):
+        m = StubLink().mavlink
+        self.rig()
+        self.link.results[m.MAV_CMD_DO_SET_MODE] = [None]                # HOLD never ACKed
+        self.control.set(estop=True)
+        self.assertTrue(wait_for(lambda: self.link.cmds(), 1))
+        self.assertEqual(self.link.cmds()[0], (m.MAV_CMD_COMPONENT_ARM_DISARM, (0,)))
+
+    def test_mode_switch_ignored_while_estop(self):
+        from robot import profiles
+        control = StubControl(mode_position=1, mode_name='HOLD')
+        self.rig(profiles.ARDUPILOT_ROVER, control=control)
+        control.set(estop=True)
+        self.assertTrue(wait_for(lambda: len(self.link.cmds()) == 2, 1))
+        control.set(mode_position=0, mode_name='MANUAL')
+        time.sleep(0.3)
+        self.assertEqual(len(self.link.cmds()), 2)
+        self.assertTrue(any('MANUAL не надіслано' in t for t in self.journal.texts()), self.journal.texts())
+
+    def test_close_sends_a_requested_disarm_once(self):
+        m = StubLink().mavlink
+        self.rig()
+        self.link.command_delay_s = 0.4                                 # an ARM is waiting for its ACK
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: self.link.cmds(), 1))
+        self.control.request('disarm')
+        time.sleep(0.1)
+        t0 = time.perf_counter()
+        self.teleop.close()
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        longs = [msg for t, msg in self.link.sent if t >= t0 and msg.get_type() == 'COMMAND_LONG']
+        self.assertEqual([(c.command, c.param1) for c in longs], [(m.MAV_CMD_COMPONENT_ARM_DISARM, 0)])
+
+    def test_estop_off_does_nothing_on_the_robot(self):
+        self.rig()
+        self.control.set(estop=True)
+        self.assertTrue(wait_for(lambda: len(self.link.cmds()) == 2, 1))
+        self.control.set(estop=False)
+        time.sleep(0.3)
+        self.assertEqual(len(self.link.cmds()), 2)
+
+    def test_pending_arm_dropped_by_estop(self):
+        m = StubLink().mavlink
+        self.rig()
+        self.link.command_delay_s = 0.3
+        self.control.request('disarm')                                 # occupies the command thread
+        time.sleep(0.1)
+        self.control.request('arm')
+        time.sleep(0.1)
+        self.control.set(estop=True)
+        time.sleep(1.5)
+        arms = [p for c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
+        self.assertEqual(arms, [])
+
+
+# --- mode switch ------------------------------------------------------------------------------------
+class ModeTest(Base):
+    def test_no_auto_apply_then_edge_sends_mode(self):
+        from robot import profiles
+        m = StubLink().mavlink
+        control = StubControl(mode_position=1, mode_name='HOLD')
+        self.rig(profiles.ARDUPILOT_ROVER, control=control)
+        time.sleep(0.3)
+        self.assertEqual(self.link.cmds(), [])                          # start: the switch is not applied
+        control.set(mode_position=0, mode_name='MANUAL')
+        self.assertTrue(wait_for(lambda: self.link.cmds(), 1))
+        self.assertEqual(self.link.cmds(), [(m.MAV_CMD_DO_SET_MODE, (m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 0))])
+        self.assertEqual(self.journal.of('expect_mode'), [(0, 2.0)])
+        self.assertTrue(wait_for(lambda: self.journal.of('command') == [('MODE MANUAL', 'ACCEPTED')], 1))
+
+    def test_spare_position_does_nothing_unless_mapped(self):
+        from robot import profiles
+        m = StubLink().mavlink
+        control = StubControl(mode_position=0, mode_name='MANUAL')
+        self.rig(profiles.ARDUPILOT_ROVER, control=control)
+        time.sleep(0.15)
+        control.set(mode_position=2, mode_name=None)
+        time.sleep(0.3)
+        self.assertEqual(self.link.cmds(), [])
+        control.set(mode_position=1, mode_name='HOLD')
+        time.sleep(0.15)
+        control.set(mode_position=2, mode_name='ACRO')                 # spare mapped to ACRO in the file
+        self.assertTrue(wait_for(lambda: (m.MAV_CMD_DO_SET_MODE, (m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 1))
+                                 in self.link.cmds(), 1), self.link.cmds())
+
+    def test_unknown_mode_name_is_journaled(self):
+        control = StubControl(mode_position=0, mode_name='MANUAL')
+        self.rig(control=control)                                       # Generic has no ACRO
+        time.sleep(0.15)
+        control.set(mode_position=2, mode_name='ACRO')
+        self.assertTrue(wait_for(lambda: any('ACRO' in t for t in self.journal.texts()), 1))
+        time.sleep(0.1)
+        self.assertEqual(self.link.cmds(), [])
+
+    def test_mismatch_flag(self):
+        from robot import profiles
+        control = StubControl(mode_position=0, mode_name='MANUAL')
+        self.rig(profiles.ARDUPILOT_ROVER, control=control)
+        self.link.custom_mode = 4
+        time.sleep(0.1)
+        self.assertEqual(self.teleop.status().mode_mismatch, 'режим на пульті MANUAL, у робота HOLD')
+        self.link.custom_mode = 0
+        self.assertIsNone(self.teleop.status().mode_mismatch)
+        self.link.custom_mode = 4
+        control.set(mode_position=1, mode_name='HOLD')                  # an edge: the robot follows
+        time.sleep(0.1)
+        self.assertIsNone(self.teleop.status().mode_mismatch)
+
+    def test_mismatch_off_by_setting(self):
+        from robot import profiles
+        control = StubControl(mode_position=0, mode_name='MANUAL')
+        self.rig(profiles.ARDUPILOT_ROVER, control=control, mode_mismatch_warn=False)
+        self.link.custom_mode = 4
+        time.sleep(0.1)
+        self.assertIsNone(self.teleop.status().mode_mismatch)
+
+    def test_reconnect_does_not_apply_the_switch(self):
+        from robot import profiles
+        control = StubControl(mode_position=0, mode_name='MANUAL')
+        self.rig(profiles.ARDUPILOT_ROVER, control=control)
+        time.sleep(0.1)
+        control.set(connected=False, mode_position=None, mode_name=None)
+        time.sleep(0.1)
+        control.set(connected=True, mode_position=1, mode_name='HOLD')  # moved while unplugged
+        time.sleep(0.3)
+        self.assertEqual(self.link.cmds(), [])
+
+
+# --- settings -------------------------------------------------------------------------------------
+class SettingsTest(WatchdogTestCase):
+    def test_defaults_ranges_and_tooltips(self):
+        from robot.settings import TELEOP_TOOLTIPS, TeleopSettings
+        s = TeleopSettings().validate()
+        self.assertEqual((s.control_rate_hz, s.neutral_on_loss_s, s.mode_mismatch_warn, s.estop_force_disarm,
+                          s.our_command_window_s), (25.0, 0.5, True, True, 2.0))
+        for bad in (dict(control_rate_hz=9), dict(control_rate_hz=51), dict(neutral_on_loss_s=-0.1),
+                    dict(our_command_window_s=0.1)):
+            with self.assertRaises(ValueError):
+                TeleopSettings(**bad).validate()
+        self.assertEqual(set(TELEOP_TOOLTIPS), {f.name for f in dataclasses.fields(TeleopSettings)})
+        self.assertTrue(all(t.startswith('NEW.') for t in TELEOP_TOOLTIPS.values()))
+
+
+# --- with fake_robot ------------------------------------------------------------------------------
+class FakeRobotTest(WatchdogTestCase):
+    def test_drives_fake_robot_and_journal_marks_our_commands(self):
+        from robot.journal import Journal
+        from robot.link import MavLink
+        from robot.settings import LinkSettings, TeleopSettings
+        from robot.telemetry import Telemetry
+        from robot.teleop import Teleop
+        from tests.robot_helpers import start_robot
+        robot = start_robot('--prearm-seconds', '0')
+        self.addCleanup(robot.stop)
+        link = MavLink(LinkSettings(transport='udp_client', host='127.0.0.1', port=robot.port)).start()
+        self.addCleanup(link.close)
+        self.assertTrue(wait_for(lambda: link.status().target is not None, 3))
+        telemetry = Telemetry(link)
+        journal = Journal(link)
+        texts = lambda: [e.text for e in journal.entries()]  # noqa: E731
+        self.assertTrue(wait_for(lambda: any(t.startswith('Стан:') for t in texts()), 3))    # its first HEARTBEAT
+        control = StubControl(mode_position=0, mode_name='MANUAL')
+        teleop = Teleop(link, telemetry, journal, control, TeleopSettings()).start()
+        self.addCleanup(teleop.close)
+        control.request('arm')
+        self.assertTrue(wait_for(lambda: robot.armed, 3))
+        control.set(throttle=0.6, steering=0.0)
+        self.assertTrue(wait_for(lambda: robot.speed > 0.3 and robot.manual_x == 600, 3), (robot.speed,))
+        control.set(throttle=0.0, steering=0.5)
+        self.assertTrue(wait_for(lambda: robot.yaw_rate > 0.1, 3))               # turns right
+        control.set(mode_position=1, mode_name='HOLD')
+        self.assertTrue(wait_for(lambda: robot.mode == 1, 3))
+        self.assertTrue(wait_for(lambda: any(t.startswith('Озброєно') and 'нашою командою' in t for t in texts())
+                                 and any('HOLD' in t and 'нашою командою' in t for t in texts()), 3), texts())
+        teleop.close()
+        self.assertTrue(robot.armed)                                  # close() does not disarm
+        journal.close()
+        telemetry.close()
+
+    def test_rate_and_jitter_under_cpu_load(self):
+        """An OpenCV load thread (the detector's image work releases the GIL): 25 Hz +-10 %, p95 < 1.5 periods."""
+        import numpy as np
+        import cv2
+        from robot.settings import TeleopSettings
+        from robot.teleop import Teleop
+        link = StubLink()
+        stop = threading.Event()
+
+        def detector():
+            img = np.random.randint(0, 255, (480, 640, 3), np.uint8)
+            while not stop.is_set():
+                cv2.GaussianBlur(img, (21, 21), 0)
+        worker = threading.Thread(target=detector, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(stop.set)
+        teleop = Teleop(link, StubTelemetry(), StubJournal(), StubControl(), TeleopSettings()).start()
+        self.addCleanup(teleop.close)
+        time.sleep(3.0)
+        st = teleop.status()
+        stop.set()
+        self.assertAlmostEqual(st.rate_hz, 25.0, delta=2.5)
+        self.assertLess(st.interval_p95_s, 0.060)

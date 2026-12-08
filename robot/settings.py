@@ -163,6 +163,44 @@ class JoystickSettings:
         return self.joystick_mapping_dir or default_robot_settings_dir()
 
 
+@dataclasses.dataclass
+class TeleopSettings:
+    """robot.teleop: the MANUAL_CONTROL send loop, arm / disarm, modes, estop (stage 4). NEW."""
+    control_rate_hz: float = 25.0       # MANUAL_CONTROL per second, own thread, monotonic schedule
+    neutral_on_loss_s: float = 0.5      # joystick lost: neutral this long, then silence (robot timeout takes over)
+    mode_mismatch_warn: bool = True     # flag a mode switch position that differs from the robot's mode
+    estop_force_disarm: bool = True     # estop: a DENIED DISARM is retried once with force (21196)
+    our_command_window_s: float = 2.0   # a mode / arm change this soon after our command is "нашою командою"
+
+    def validate(self):
+        if not 10 <= self.control_rate_hz <= 50:
+            raise ValueError('control_rate_hz must be 10..50, got {}'.format(self.control_rate_hz))
+        if not 0 <= self.neutral_on_loss_s <= 5:
+            raise ValueError('neutral_on_loss_s must be 0..5, got {}'.format(self.neutral_on_loss_s))
+        if not 0.5 <= self.our_command_window_s <= 10:
+            raise ValueError('our_command_window_s must be 0.5..10, got {}'.format(self.our_command_window_s))
+        return self
+
+
+# tooltips for the UI stage (PARAM_SPECS later): what it does, effect, range, default, units; all NEW
+TELEOP_TOOLTIPS = {
+    'control_rate_hz': 'NEW. Частота надсилання MANUAL_CONTROL роботу, Гц. Більше — плавніше керування і менша '
+                       'затримка реакції, але більше трафіку; менше — керування ривками, при втратах пакетів '
+                       'робот швидше спрацює за власним таймаутом. Діапазон 10..50, типово 25.',
+    'neutral_on_loss_s': 'NEW. Скільки секунд після відключення пульта надсилати нейтраль (газ 0, кермо 0), потім '
+                         'замовкнути, щоб спрацював таймаут робота (RC_OVERRIDE_TIME). Більше — довше тримаємо '
+                         'робота в нейтралі; 0 — одразу тиша. Діапазон 0..5 с, типово 0.5 с. [ПРИПУЩЕННЯ]',
+    'mode_mismatch_warn': 'NEW. Показувати попередження, коли положення перемикача режиму на пульті не збігається з '
+                          'режимом робота (режим не застосовується автоматично під час старту). Типово увімкнено.',
+    'estop_force_disarm': 'NEW. Аварійна зупинка: якщо робот відхилив DISARM, повторити один раз примусово '
+                          '(MAVLink 21196; автопілот роззброюється навіть у русі). Типово увімкнено.',
+    'our_command_window_s': 'NEW. Зміна режиму / озброєння в цей час після нашої команди записується в журнал як '
+                            '«нашою командою», пізніша — «змінено не нами». Більше — менше хибних «не нами» при '
+                            'повільному зв’язку, але чужу зміну можна прийняти за свою. Діапазон 0.5..10 с, '
+                            'типово 2 с. [ПРИПУЩЕННЯ]',
+}
+
+
 def default_robot_settings_dir():
     """Per-user robot settings (joystick mappings): %APPDATA%\CVVideoChangeDetection\robot on Windows,
     ~/.config/CVVideoChangeDetection/robot elsewhere. FRAMEGUARD_ROBOT_SETTINGS_DIR overrides it (tests)."""
