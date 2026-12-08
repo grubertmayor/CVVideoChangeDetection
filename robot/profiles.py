@@ -1,6 +1,14 @@
-"""Which autopilot a vehicle runs, from its HEARTBEAT: profile name, mode names, armed flag.
+"""Which autopilot a vehicle runs, from its HEARTBEAT: profile name, mode names, armed flag, and how
+its MANUAL_CONTROL fields carry throttle and steering (stage 4).
 
-Minimal identification only (stage 1); full profiles (axis mapping, limits) come in stages 2 and 4.
+    fields = manual_control_fields(profile, throttle, steering)    # {'x', 'y', 'z', 'r'}, ints
+    profile.mode_number('HOLD')                                     # custom_mode, None if unknown
+
+ManualAxes per profile: the field of throttle and of steering, sign, value at -1 / 0 / +1 (so a field
+that is 0..1000 with 500 neutral is expressible), the neutral values of every field. Inputs are clipped
+to -1..1, NaN / inf / None are 0, results rounded half away from zero and clipped to the field range.
+ArduPilot Rover (z throttle, y steering, -1000..1000) and Generic (x throttle, y steering) were checked
+(SITL 4.7.3, tools/fake_robot.py); PX4 is from its sources only (verified False).
 """
 import dataclasses
 import math
@@ -20,6 +28,41 @@ def px4_mode(main, sub=0):
     return (main << 16) | (sub << 24)
 
 
+FIELDS = ('x', 'y', 'z', 'r')          # MANUAL_CONTROL axes, int16
+
+
+@dataclasses.dataclass(frozen=True)
+class ManualAxes:
+    """How MANUAL_CONTROL carries throttle and steering (+ = forward / right before `*_sign`)."""
+    throttle_field: str
+    steering_field: str
+    throttle_range: tuple = (-1000, 0, 1000)      # field value at input -1, 0, +1
+    steering_range: tuple = (-1000, 0, 1000)
+    throttle_sign: int = 1
+    steering_sign: int = 1
+    neutral: tuple = (('x', 0), ('y', 0), ('z', 0), ('r', 0))   # every field when nothing is commanded
+    verified: bool = False                        # checked on the real autopilot / its SITL
+    note: str = ''
+
+    def field_value(self, value, axis_range, sign):
+        lo, mid, hi = axis_range
+        v = _unit(value) * sign
+        raw = mid + v * ((hi - mid) if v >= 0 else (mid - lo))
+        out = int(math.copysign(math.floor(abs(raw) + 0.5), raw))     # half away from zero
+        return max(min(lo, hi), min(max(lo, hi), out))
+
+
+def _unit(value):
+    """-1..1; None, NaN, inf and non-numbers are 0 (never a full deflection from a bad number)."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return max(-1.0, min(1.0, value))
+
+
 @dataclasses.dataclass(frozen=True)
 class Profile:
     name: str                       # 'ArduPilot', 'PX4', 'Generic'
@@ -28,6 +71,21 @@ class Profile:
     hold_mode: int = None
     # RAW_IMU is "raw units" in MAVLink: (m/s^2, deg/s) per unit where verified, None = shown raw
     raw_imu_scale: tuple = None
+    manual: ManualAxes = None       # None: MANUAL_CONTROL mapping unknown (no teleoperation)
+
+    def mode_number(self, name):
+        """custom_mode of a mode name (any case), None if this profile has no such mode."""
+        if not name:
+            return None
+        name = str(name).upper()
+        if name == 'MANUAL' and self.manual_mode is not None:
+            return self.manual_mode
+        if name == 'HOLD' and self.hold_mode is not None:
+            return self.hold_mode
+        for number, mode in self.modes.items():
+            if mode == name:
+                return number
+        return None
 
     def mode_name(self, custom_mode):
         if custom_mode is None:
@@ -43,13 +101,26 @@ class Profile:
 
 # ArduPilot RAW_IMU: accel in mG (|a| = 1001 at rest on Rover SITL 4.7.3), gyro in mrad/s (its sources)
 ARDUPILOT_RAW_IMU_SCALE = (9.80665 / 1000.0, 0.001 * 180.0 / math.pi)
+# MANUAL_CONTROL on Rover 4.7.3 SITL: throttle z, steering y, both -1000..1000, + forward / right; x, r ignored;
+# accepted only from sysid MAV_GCS_SYSID (255)
+ARDUPILOT_ROVER_MANUAL = ManualAxes('z', 'y', verified=True,
+                                    note='ArduPilot Rover 4.7.3 SITL: z газ, y кермо; лише від sysid MAV_GCS_SYSID')
 ARDUPILOT_ROVER = Profile('ArduPilot', ARDUPILOT_ROVER_MODES, manual_mode=0, hold_mode=4,
-                          raw_imu_scale=ARDUPILOT_RAW_IMU_SCALE)
+                          raw_imu_scale=ARDUPILOT_RAW_IMU_SCALE, manual=ARDUPILOT_ROVER_MANUAL)
 ARDUPILOT_OTHER = Profile('ArduPilot', {}, raw_imu_scale=ARDUPILOT_RAW_IMU_SCALE)   # mode numbers as they are
 # PX4: mode numbers are shown as they are; manual MANUAL (main 1) and hold AUTO.LOITER (main 4, sub 3)
 # from the PX4 sources, not checked on a PX4 SITL yet (docs/robot_sim.md)
-PX4 = Profile('PX4', {}, manual_mode=px4_mode(1), hold_mode=px4_mode(4, 3))
-GENERIC = Profile('Generic', GENERIC_MODES, manual_mode=0, hold_mode=1)
+# PX4 MavlinkReceiver::handle_message_manual_control: pitch = x/1000, roll = y/1000, yaw = r/1000,
+# throttle = z/1000*2-1 (z 0..1000, 500 = 0); the rover modules take throttle and roll (steering).
+# From the sources, never run. PX4 uses MAVLink manual input only when COM_RC_IN_MODE allows it.
+PX4_MANUAL = ManualAxes('z', 'y', throttle_range=(0, 500, 1000),
+                        neutral=(('x', 0), ('y', 0), ('z', 500), ('r', 0)), verified=False,
+                        note='PX4: з вихідних кодів, не перевірено; потрібен COM_RC_IN_MODE, що дозволяє '
+                             'MAVLink (1 = лише MAVLink, 2/3 = RC або MAVLink), інакше MANUAL_CONTROL ігнорується')
+PX4 = Profile('PX4', {}, manual_mode=px4_mode(1), hold_mode=px4_mode(4, 3), manual=PX4_MANUAL)
+# tools/fake_robot.py, docs/robot_contract.md: throttle x, steering y
+GENERIC_MANUAL = ManualAxes('x', 'y', verified=True, note='Generic (fake_robot): x газ, y кермо')
+GENERIC = Profile('Generic', GENERIC_MODES, manual_mode=0, hold_mode=1, manual=GENERIC_MANUAL)
 
 _ROVER_TYPES = (mavlink.MAV_TYPE_GROUND_ROVER, mavlink.MAV_TYPE_SURFACE_BOAT)
 
@@ -61,6 +132,27 @@ def identify(autopilot, mav_type):
     if autopilot == mavlink.MAV_AUTOPILOT_PX4:
         return PX4
     return GENERIC
+
+
+def neutral_fields(profile):
+    """MANUAL_CONTROL fields that command nothing (sticks centred)."""
+    if profile.manual is None:
+        raise ValueError('profile {} has no MANUAL_CONTROL mapping'.format(profile.name))
+    return dict(profile.manual.neutral)
+
+
+def manual_control_fields(profile, throttle, steering, throttle_scale=1.0, steering_scale=1.0):
+    """{'x', 'y', 'z', 'r'} ints for MANUAL_CONTROL from throttle / steering in -1..1 (pure).
+
+    The scales (0 < scale <= 1) limit the commanded maximum; clipping, rounding: see ManualAxes."""
+    for name, scale in (('throttle_scale', throttle_scale), ('steering_scale', steering_scale)):
+        if not 0 < scale <= 1:
+            raise ValueError('{} must be > 0 and <= 1, got {}'.format(name, scale))
+    out = neutral_fields(profile)
+    m = profile.manual
+    out[m.throttle_field] = m.field_value(_unit(throttle) * throttle_scale, m.throttle_range, m.throttle_sign)
+    out[m.steering_field] = m.field_value(_unit(steering) * steering_scale, m.steering_range, m.steering_sign)
+    return out
 
 
 def is_armed(base_mode):
