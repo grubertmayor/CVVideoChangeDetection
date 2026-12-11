@@ -144,6 +144,7 @@ class JoystickSettings:
     expo_max: float = 0.8               # S4.6.5: expo with the smoothing slider (S1) at the top; bottom = 0
     expo_throttle_factor: float = 1.0   # the slider's expo x this for throttle
     expo_steering_factor: float = 1.0   # ... and x this for steering
+    expo_levels: tuple = (0.0, 0.4, 0.8)  # S4.6.7: expo of the SB levels off / medium / strong (x the factors)
     joystick_mapping_dir: str = ''      # where joystick_<GUID>.json mappings live; '' = default_robot_settings_dir()
 
     def validate(self):
@@ -163,6 +164,14 @@ class JoystickSettings:
         for name in ('expo_max', 'expo_throttle_factor', 'expo_steering_factor'):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError('{} must be 0..1, got {}'.format(name, getattr(self, name)))
+        try:
+            levels = tuple(float(v) for v in self.expo_levels)
+        except (TypeError, ValueError):
+            raise ValueError('expo_levels must be 3 numbers, got {!r}'.format(self.expo_levels)) from None
+        if len(levels) != 3 or not all(0 <= v <= 1 for v in levels):
+            raise ValueError('expo_levels must be 3 values (off, medium, strong), each 0..1, got {}'.format(
+                list(self.expo_levels)))
+        self.expo_levels = levels
         return self
 
     def mapping_dir(self):
@@ -226,14 +235,23 @@ TELEOP_TOOLTIPS = {
 
 # S4.6.5 joystick settings (the older JoystickSettings keys predate the tooltip rule; the UI stage adds them)
 JOYSTICK_TOOLTIPS = {
-    'expo_max': 'NEW. Згладжування (expo) газу й керма, коли повзунок S1 угорі; унизу — 0 (лінійно), між ними — '
-                'пропорційно. Більше — точніше біля центру стіка, але різкіше біля краю. Діапазон 0..1, типово '
+    'expo_max': 'NEW. Якщо замість SB призначено повзунок (S1): згладжування (expo) газу й керма, коли він '
+                'угорі; унизу — 0 (лінійно), між ними — пропорційно. Більше — точніше біля центру стіка, але різкіше біля краю. Діапазон 0..1, типово '
                 '0.8. Поки повзунок не прочитано, діє `expo`. [ПРИПУЩЕННЯ]',
-    'expo_throttle_factor': 'NEW. Частка згладжування повзунка S1 для газу: 1 — повністю, 0 — газ лінійний. '
-                            'Діапазон 0..1, типово 1.0.',
-    'expo_steering_factor': 'NEW. Частка згладжування повзунка S1 для керма: 1 — повністю, 0 — кермо лінійне. '
-                            'Діапазон 0..1, типово 1.0.',
+    'expo_throttle_factor': 'NEW. Частка згладжування (рівня SB або повзунка) для газу: 1 — повністю, 0 — газ '
+                            'лінійний. Діапазон 0..1, типово 1.0.',
+    'expo_steering_factor': 'NEW. Частка згладжування (рівня SB або повзунка) для керма: 1 — повністю, 0 — кермо '
+                            'лінійне. Діапазон 0..1, типово 1.0.',
+    'expo_levels': 'NEW. Згладжування (expo) газу й керма в трьох положеннях перемикача SB: вимкнено / середнє / '
+                   'сильне (середнє положення SB — завжди «середнє»). Більше — точніше біля центру стіка, але '
+                   'різкіше біля краю. Три значення, кожне 0..1, типово 0.0 / 0.4 / 0.8; множаться на частки для '
+                   'газу й керма. Діє одразу при перемиканні. [ПРИПУЩЕННЯ]',
 }
+
+
+def parse_expo_levels(text):
+    """'0,0.4,0.8' (a command line) -> (0.0, 0.4, 0.8); the range is checked by JoystickSettings.validate()."""
+    return tuple(float(v) for v in text.split(','))
 
 
 def default_robot_settings_dir():

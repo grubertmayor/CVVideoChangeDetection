@@ -6,13 +6,13 @@ Pure functions over recorded JoystickState lists, so a console tool and a Qt tab
   by NOISE_MARGIN and move at least MIN_AXIS_CHANGE), or None;
 - switch_positions(values): the distinct positions of an axis used as a 2/3-position switch (clusters
   of values; thresholds halfway between them);
-- learn_switch / learn_analog / learn_slider: a Source / mapping entry for one function;
+- learn_switch / learn_analog / learn_slider / learn_levels: a Source / mapping entry for one function;
 - calibrate(rest, moved): per-axis [min, center, max].
 """
 import dataclasses
 import statistics
 
-from robot.control_input import AnalogMap, Source, SwitchMap
+from robot.control_input import AnalogMap, LevelMap, Source, SwitchMap
 
 MIN_AXIS_CHANGE = 0.2             # an axis must move at least this much to count as "moved"
 NOISE_MARGIN = 4.0                # ... and at least this many times its noise at rest
@@ -20,21 +20,22 @@ CLUSTER_GAP = 0.15                # axis values further apart than this are diff
 MIN_CLUSTER_SAMPLES = 3           # a position must be held for a few reads (not a value passed through)
 END_TO_END = 1.5                  # 2 positions this far apart (both axis ends): assume a skipped middle
 
-# what to learn, in order: (key, Ukrainian prompt, kind, recommended control on the TX12 "Rover" model)
+# what to learn, in order: (key, Ukrainian prompt, kind, recommended control on the user's TX12 model, S4.6.7)
 FUNCTIONS = (
     ('throttle', 'ГАЗ', 'analog', 'правий стік вперед / назад (CH2)'),
-    ('steering', 'КЕРМО', 'analog', 'лівий стік вліво / вправо (CH1)'),
-    ('arm', 'ОЗБРОЄННЯ', 'switch', 'перемикач SF (озброює лише нижнє положення, CH5)'),
-    ('reverse', 'РЕВЕРС', 'switch', 'перемикач SB (реверс — нижнє положення, CH6)'),
-    ('smoothing', 'ЗГЛАДЖУВАННЯ', 'slider', 'повзунок S1 (CH7, docs/tx12_setup.md)'),
+    ('steering', 'КЕРМО', 'analog', 'лівий стік вліво / вправо (CH4)'),
+    ('arm', 'ОЗБРОЄННЯ', 'switch', 'перемикач SF (озброює лише нижнє положення, CH6)'),
+    ('reverse', 'РЕВЕРС', 'switch', 'кнопка SD (кожне натискання перемикає звичайний / реверс)'),
+    ('smoothing_switch', 'ЗГЛАДЖУВАННЯ', 'levels', 'перемикач SB (3 положення: вимкнено / середнє / сильне)'),
     ('camera_swap', 'ЗАПАСНА: зміна камери', 'switch', 'кнопка SA (CH8)'),
 )
 # the journal's name of the control (DeviceMapping label) when the recommended TX12 control was used
-RADIO_NAMES = {'arm': 'SF', 'reverse': 'SB', 'smoothing': 'S1', 'camera_swap': 'SA'}
+RADIO_NAMES = {'arm': 'SF', 'reverse': 'SD', 'smoothing_switch': 'SB', 'camera_swap': 'SA'}
 MIN_SLIDER_STEPS = 5              # a slider sweep passes at least this many distinct values (a switch: 2-3)
 SLIDER_STEP = 0.05
 MIN_SLIDER_RANGE = 1.5            # ... and covers most of the axis (-1..1)
-LEFT_IN_POSITION = ('arm', 'reverse')    # "leave it in the ON position": that position is ON
+MAX_LEVEL_STEPS = 9               # a 3-position switch: 3 values + a few passed in between; a slider: many
+LEFT_IN_POSITION = ('arm',)       # "leave it in the ON position": that position is ON
 DEADMAN = ('deadman', 'DEAD-MAN', 'switch', 'кнопка, яку треба тримати під час руху')
 
 
@@ -162,6 +163,39 @@ def learn_slider(pick, final_state):
     lo_at = pick.values.index(min(pick.values))
     hi_at = pick.values.index(max(pick.values))
     return AnalogMap(Source('axis', pick.source.index), invert=hi_at < lo_at)
+
+
+def learn_levels(pick, rest_state):
+    """S4.6.7: a 3-position switch (SB) moved off -> medium -> strong: a LevelMap. The positions held in turn
+    (the rest position first) must end with an end position, the middle, the other end; the first of those
+    three is "off". A slider, a button or a wrong order is refused."""
+    src = pick.source
+    if src.kind != 'axis':
+        raise ValueError('{} is not an axis: smoothing levels need a 3-position switch'.format(src.describe()))
+    rest_value = rest_state.axes[src.index]
+    values = [rest_value] * MIN_CLUSTER_SAMPLES + list(pick.values)
+    if len({round(v / SLIDER_STEP) for v in values}) >= MAX_LEVEL_STEPS:
+        raise ValueError('{}: багато різних значень — це повзунок, а не перемикач на 3 положення'.format(
+            src.describe()))
+    centers = switch_positions(values)
+    if len(centers) == 2:                                 # the middle was passed, not held (no END_TO_END guess)
+        raise ValueError('{}: середнє положення не втримано; потримайте секунду в кожному з трьох'.format(
+            src.describe()))
+    if len(centers) != 3:
+        raise ValueError('{}: {} distinct positions seen, expected 3 (a 3-position switch)'.format(
+            src.describe(), len(centers)))
+    switch = Source('axis_switch', src.index, positions=3, thresholds=thresholds(centers)).validate()
+    held, run, last = [], 0, None                        # positions held for a few reads, in time order
+    for v in values:
+        position = sum(1 for cut in switch.cuts() if v > cut)
+        run = run + 1 if position == last else 1
+        last = position
+        if run == MIN_CLUSTER_SAMPLES and (not held or held[-1] != position):
+            held.append(position)
+    if len(held) < 3 or held[-2] != 1 or held[-3] == 1 or held[-1] != 2 - held[-3]:
+        raise ValueError('{}: положення {} — потрібно вимкнено (крайнє) → середнє → сильне (інше крайнє), '
+                         'закінчити в «сильне»'.format(src.describe(), ' → '.join(str(p) for p in held)))
+    return LevelMap(switch, [held[-3], 1, held[-1]]).validate()
 
 
 def calibrate(rest, moved):

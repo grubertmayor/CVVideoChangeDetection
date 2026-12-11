@@ -37,12 +37,13 @@ import sys  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
-from robot.control_input import ControlMapper, MappingStore  # noqa: E402
+from robot.control_input import ControlMapper, MappingStore, smoothing_level_text  # noqa: E402
 from robot.joystick import JoystickPoller  # noqa: E402
 from robot.journal import Journal  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
 from robot.settings import (DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings, JoystickSettings,  # noqa: E402
-                            TelemetrySettings, TeleopSettings, parse_connection, settings_for)
+                            TelemetrySettings, TeleopSettings, parse_connection, parse_expo_levels,
+                            settings_for)
 from robot.streams import Streams  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
@@ -157,7 +158,7 @@ class TeleopTool:
         self.console = Console(write, enable_vt(sys.stdout) if in_place is None else in_place)
         self.keys = keys
         js = JoystickSettings(joystick_device=args.device or '', joystick_mapping_dir=args.mapping_dir or '',
-                              expo_max=args.expo_max)
+                              expo_max=args.expo_max, expo_levels=args.expo_levels)
         self.js = js.validate()
         if joystick_factory is None:
             from robot.joystick import SdlJoystickSource
@@ -219,8 +220,10 @@ class TeleopTool:
                 if tp.rate_hz is not None and tp.interval_p95_s is not None else 'n/a')
         what = ('надсилаю' + (' нейтраль: ' + tp.output_note if tp.output_note else '')) if tp.sending \
             else 'не надсилаю: {}'.format(tp.not_sending)
-        smooth = ('згладж. {:.0f} %'.format(tp.smoothing * 100) if tp.smoothing is not None
-                  else 'згладж. --')
+        if tp.smoothing_level is not None:                       # S4.6.7: SB levels
+            smooth = 'згладж. ' + smoothing_level_text(tp.smoothing_level, tp.expo or 0.0)
+        else:
+            smooth = 'згладж. {:.0f} %'.format(tp.smoothing * 100) if tp.smoothing is not None else 'згладж. --'
         line2 = 'THR {} STR {} -> {} | {} | {} | {}'.format(fmt_signed(tp.throttle_in), fmt_signed(tp.steering_in),
                                                               sent, smooth, rate, what)
         notes = [n for n in (tp.throttle_blocked and 'газ: ' + tp.throttle_blocked,
@@ -369,6 +372,14 @@ class TeleopTool:
             self.console.line(line)
 
 
+def expo_levels_arg(text):
+    """--expo-levels 0,0.4,0.8 -> (0.0, 0.4, 0.8); the range is checked with the settings."""
+    try:
+        return parse_expo_levels(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError('three numbers separated by commas, e.g. 0,0.4,0.8') from None
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog='pixi run teleop', description=__doc__.split('\n\n')[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -388,6 +399,9 @@ def parse_args(argv=None):
                              'mirror = the steering sign inverted (S4.6.4)')
     parser.add_argument('--expo-max', type=float, default=JoystickSettings.expo_max,
                         help='expo with the S1 slider at the top, 0..1 (default 0.8; S4.6.5)')
+    parser.add_argument('--expo-levels', type=expo_levels_arg, default=JoystickSettings.expo_levels,
+                        metavar='OFF,MID,STRONG',
+                        help='expo of the SB positions off / medium / strong, each 0..1 (default 0,0.4,0.8; S4.6.7)')
     parser.add_argument('--throttle-slew', type=float, default=TeleopSettings.throttle_slew_per_s, metavar='PER_S',
                         help='max throttle rise per second, 0..20 (default 0 = off; S4.6.5)')
     parser.add_argument('--steering-slew', type=float, default=TeleopSettings.steering_slew_per_s, metavar='PER_S',
@@ -401,7 +415,7 @@ def parse_args(argv=None):
     try:
         TeleopSettings(control_rate_hz=args.rate, throttle_slew_per_s=args.throttle_slew,
                        steering_slew_per_s=args.steering_slew).validate()
-        JoystickSettings(expo_max=args.expo_max).validate()
+        JoystickSettings(expo_max=args.expo_max, expo_levels=args.expo_levels).validate()
         if args.journal is not None:
             JournalSettings(journal_file=args.journal).validate()
         if args.seconds < 0 or args.observe_after_quit < 0:

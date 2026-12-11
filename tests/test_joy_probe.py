@@ -24,6 +24,12 @@ def noisy(rng, base, n, noise=0.03):
     return [[v + rng.uniform(-noise, noise) for v in base] for _ in range(n)]
 
 
+def _axis_state(index, value):
+    axes = [0.0] * 8
+    axes[index] = value
+    return states([axes])[0]
+
+
 class LearnLogicTest(WatchdogTestCase):
     def test_picks_the_moved_axis_despite_noise_elsewhere(self):
         from robot.joystick_learn import noise_levels, pick_control
@@ -85,10 +91,37 @@ class LearnLogicTest(WatchdogTestCase):
 
     def test_learn_order_and_radio_names(self):
         from robot.joystick_learn import FUNCTIONS, RADIO_NAMES
+        # S4.6.7: the final TX12 layout: reverse = SD (toggle button), smoothing = SB levels
         self.assertEqual([f[0] for f in FUNCTIONS],
-                         ['throttle', 'steering', 'arm', 'reverse', 'smoothing', 'camera_swap'])
-        self.assertEqual(FUNCTIONS[4][2], 'slider')
-        self.assertEqual(RADIO_NAMES, {'arm': 'SF', 'reverse': 'SB', 'smoothing': 'S1', 'camera_swap': 'SA'})
+                         ['throttle', 'steering', 'arm', 'reverse', 'smoothing_switch', 'camera_swap'])
+        self.assertEqual(FUNCTIONS[4][2], 'levels')
+        self.assertIn('SD', FUNCTIONS[3][3])
+        self.assertIn('SB', FUNCTIONS[4][3])
+        self.assertEqual(RADIO_NAMES, {'arm': 'SF', 'reverse': 'SD', 'smoothing_switch': 'SB', 'camera_swap': 'SA'})
+
+    def test_levels_from_the_order_of_the_positions(self):
+        from robot.control_input import Source
+        from robot.joystick_learn import Pick, learn_levels
+        held = lambda *vals: [v for v in vals for _ in range(5)]          # noqa: E731
+        rest = states([[-1.0]])[0]
+        for values, rest_value, order in ((held(-1.0, 0.0, 1.0), -1.0, [0, 1, 2]),     # off at the top (-1)
+                                          (held(1.0, 0.0, -1.0), 1.0, [2, 1, 0]),
+                                          (held(-1.0, 1.0, 0.0, -1.0, 0.0, 1.0), 0.0, [0, 1, 2]),   # tries: last 3
+                                          (held(0.0, 1.0), -1.0, [0, 1, 2])):          # started at off (rest)
+            with self.subTest(values=values[::5]):
+                lm = learn_levels(Pick(Source('axis', 7), 2.0, values), rest_state=_axis_state(7, rest_value))
+                self.assertEqual((lm.source.kind, lm.source.index, lm.source.positions, lm.order),
+                                 ('axis_switch', 7, 3, order))
+        for values, why in ((held(-1.0, 1.0, 0.0), 'середнє'),            # ended in the middle
+                            (held(0.0, -1.0, 1.0), 'середнє'),            # skipped the middle on the way
+                            ([i / 50 for i in range(-50, 51)], 'повзунок'),       # a slider, not a switch
+                            (held(-1.0) + [-1 + i / 20 for i in range(1, 20)] + held(0.0) +      # a slider
+                             [i / 20 for i in range(1, 20)] + held(1.0), 'повзунок'),       # with pauses
+                            (held(-1.0) + [0.0] + held(1.0), 'середнє положення не втримано')):   # flicked
+            with self.subTest(bad=values[::5]), self.assertRaisesRegex(ValueError, why):
+                learn_levels(Pick(Source('axis', 7), 2.0, values), rest_state=_axis_state(7, values[0]))
+        with self.assertRaises(ValueError):                                # a button has no 3 positions
+            learn_levels(Pick(Source('button', 1), 1.0, []), rest_state=rest)
 
     def test_button_is_picked(self):
         from robot.joystick_learn import pick_control
@@ -212,6 +245,7 @@ class ProbeTest(ProbeCase):
         self.assertIn('REV pending', control_line(ControlInput(aux={'reverse': True}, reverse_pending=True)))
         self.assertNotIn('REV', control_line(ControlInput()))
         self.assertNotIn('SMOOTH', control_line(ControlInput()))
+        self.assertIn('SMOOTH середнє (40 %)', control_line(ControlInput(smoothing_level=1, expo=0.4)))   # S4.6.7
         self.assertNotIn('CAM', control_line(ControlInput()))     # not mapped
 
     def test_disconnect_and_reconnect_are_printed(self):
@@ -226,14 +260,18 @@ class ProbeTest(ProbeCase):
         self.assertEqual([e.split()[1] for e in events], ['connected:', 'disconnected:', 'connected:'], events)
         self.assertRegex(events[1], r'^\d\d:\d\d:\d\d\.\d{3} disconnected: Radiomaster TX12 Joystick \(removed\)')
 
-    def test_learn_end_to_end_saves_the_mapping(self):
+    def learn_all(self, before=None):
+        """--learn with the final TX12 layout (S4.6.7); `before`: a mapping file saved first. -> (saved, text)"""
+        if before is not None:
+            with open(os.path.join(self.folder, 'joystick_{}.json'.format(GUID)), 'w', encoding='utf-8') as f:
+                json.dump(before, f)
         # the "user" reacts to each prompt by moving the asked control on the fake TX12
         moves = {
             'ГАЗ': [(1, 0.9), (1, 0.0)],                            # right stick vertical (axis 1)
             'КЕРМО': [(0, -0.8), (0, 0.0)],                         # left stick horizontal (axis 0)
             'ОЗБРОЄННЯ': [(4, 0.0), (4, 1.0)],                      # SF: middle, then down (= ARM) and left
-            'РЕВЕРС': [(5, -1.0), (5, 0.0), (5, 1.0)],              # SB: up, middle, then down (= reverse)
-            'ЗГЛАДЖУВАННЯ': [(6, -1.0 + i * 0.1) for i in range(21)],     # S1: a sweep from the bottom up
+            'РЕВЕРС': [('button', 1, True), ('button', 1, False)],  # SD: a press
+            'ЗГЛАДЖУВАННЯ': [(5, -1.0), (5, 0.0), (5, 1.0)],        # SB: off (up), medium, strong
             'зміна камери': [(7, 1.0), (7, -1.0)],                  # SA
         }
 
@@ -242,18 +280,37 @@ class ProbeTest(ProbeCase):
                 if line.startswith('Рухніть') and key in line:
                     def play(steps=steps):
                         time.sleep(0.15)
-                        for index, value in steps:
-                            self.fake.set_axis(GUID, index, value)
-                            time.sleep(0.25 if len(steps) < 5 else 0.03)
+                        for step in steps:
+                            if step[0] == 'button':
+                                self.fake.set_button(GUID, step[1], step[2])
+                            else:
+                                self.fake.set_axis(GUID, *step)
+                            time.sleep(0.25)
                     threading.Thread(target=play, daemon=True).start()
         code, lines = self.run_probe('--learn', '--learn-seconds', '1.2', '--rest-seconds', '0.4',
                                      answers=['т'] * 6 + ['т'], on_line=on_line)
         text = '\n'.join(lines)
         self.assertEqual(code, 0, text)
+        with open(os.path.join(self.folder, 'joystick_{}.json'.format(GUID)), encoding='utf-8') as f:
+            return json.load(f), text
+
+    def assert_final_layout(self, saved, text):
+        rev = saved['aux']['reverse']
+        self.assertEqual((rev['source']['kind'], rev['source']['index'], rev['on'], rev['label'], rev['button_mode']),
+                         ('button', 1, [1], 'SD', 'toggle'))
+        sb = saved['smoothing_switch']
+        self.assertEqual((sb['source']['kind'], sb['source']['index'], sb['source']['positions'], sb['order'],
+                          sb['label']), ('axis_switch', 5, 3, [0, 1, 2], 'SB'))
+        self.assertIsNone(saved['smoothing'])                       # no slider any more
+        self.assertIn('ЗГЛАДЖУВАННЯ: axis 5 as 3-position switch', text)
+        self.assertIn('вимкнено = положення 0', text)
+        self.assertIn('назва в журналі: SB', text)
+        self.assertIn('назва в журналі: SD', text)
+
+    def test_learn_end_to_end_saves_the_mapping(self):
+        saved, text = self.learn_all()
         self.assertIn('рекомендовано: правий стік вперед / назад', text)
         self.assertNotIn('DEAD-MAN', text)                          # only with --with-deadman
-        with open(os.path.join(self.folder, 'joystick_{}.json'.format(GUID)), encoding='utf-8') as f:
-            saved = json.load(f)
         self.assertEqual(saved['throttle']['source'], {'kind': 'axis', 'index': 1, 'direction': None,
                                                        'positions': None, 'thresholds': None})
         self.assertEqual(saved['steering']['source']['index'], 0)
@@ -265,14 +322,55 @@ class ProbeTest(ProbeCase):
         self.assertNotIn('АВАРІЙНА', text)                          # S4.6.3: not asked for any more
         self.assertEqual(saved['aux']['camera_swap']['source']['index'], 7)
         self.assertIsNone(saved['deadman'])
-        rev = saved['aux']['reverse']
-        self.assertEqual((rev['source']['kind'], rev['source']['index'], rev['on'], rev['label']),
-                         ('axis_switch', 5, [2], 'SB'))
-        self.assertEqual((saved['smoothing']['source']['index'], saved['smoothing']['invert'],
-                          saved['smoothing']['label']), (6, False, 'S1'))
         self.assertEqual((saved['arm']['label'], saved['aux']['camera_swap']['label']), ('SF', 'SA'))
-        self.assertIn('ЗГЛАДЖУВАННЯ: axis 6', text)
-        self.assertIn('назва в журналі: S1', text)
+        self.assert_final_layout(saved, text)
+
+    def test_skipped_reverse_keeps_its_control_out_of_smoothing(self):
+        # review S4.6.7: REVERSE skipped -> the file's reverse on SB stays, and SB must not become smoothing too
+        from robot.control_input import DeviceMapping, MappingStore
+        store = MappingStore(self.folder)
+        store.save(DeviceMapping.from_dict({'guid': GUID, 'aux': {'reverse': {
+            'source': {'kind': 'axis_switch', 'index': 5, 'positions': 3}, 'on': [2], 'label': 'SB'}}}))
+
+        def on_line(line):
+            if line.startswith('Рухніть') and 'ЗГЛАДЖУВАННЯ' in line:
+                def play():
+                    time.sleep(0.05)
+                    for value in (-1.0, 0.0, 1.0):
+                        self.fake.set_axis(GUID, 5, value)
+                        time.sleep(0.1)
+                threading.Thread(target=play, daemon=True).start()
+        code, lines = self.run_probe('--learn', '--learn-seconds', '0.3', '--rest-seconds', '0.1',
+                                     answers=['т'], on_line=on_line)
+        text = '\n'.join(lines)
+        self.assertEqual(code, 0, text)
+        self.assertIn('РЕВЕРС: лишається з файлу: axis 5 as 3-position switch', text)
+        m = store.load(GUID)
+        self.assertIsNone(m.smoothing_switch)
+        self.assertEqual(m.aux['reverse'].source.index, 5)
+
+    def test_expo_levels_option(self):
+        from tools.joy_probe import parse_args
+        self.assertEqual(parse_args(['--expo-levels', '0,0.2,0.5']).expo_levels, (0.0, 0.2, 0.5))
+        for bad in ('0,0.2', '0,x,1', '0,0.2,2'):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_probe('--expo-levels', bad)[0], 6)
+
+    def test_learn_migrates_a_file_saved_with_an_old_layout(self):
+        # S4.6.7: the S4.6.6 layout (reverse = SB switch in hold mode, smoothing = S1 slider) plus the S3 user
+        # file's mode / estop (estop was SD = button 1): the names and the hold mode of the OLD controls must
+        # not stick to the new ones, the slider entry goes, mode / estop are dropped
+        sw = lambda kind, index, **kw: dict({'source': dict({'kind': kind, 'index': index}, **kw)})   # noqa: E731
+        before = {'guid': GUID, 'name': TX12['name'],
+                  'mode': dict(sw('axis_switch', 6, positions=3), modes=['', 'HOLD', 'MANUAL']),
+                  'estop': dict(sw('button', 1), on=[1]),
+                  'smoothing': dict(sw('axis', 6), label='S1'),
+                  'aux': {'reverse': dict(sw('axis_switch', 5, positions=3), on=[2], label='SB', button_mode='hold'),
+                          'camera_swap': dict(sw('button', 0), on=[1], label='SA', button_mode='toggle')}}
+        saved, text = self.learn_all(before)
+        self.assertNotIn('mode', saved)
+        self.assertNotIn('estop', saved)
+        self.assert_final_layout(saved, text)
 
     def test_relearn_keeps_the_button_mode_set_in_the_file(self):
         # review: --learn replaced the entry and dropped a user's "button_mode": "hold"

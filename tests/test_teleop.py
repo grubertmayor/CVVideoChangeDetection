@@ -561,6 +561,9 @@ class SlewTest(Base):
         self.control.request('smoothing', 'Пульт: S1', 'згладжування 40 %')
         self.assertTrue(wait_for(lambda: self.journal.operator(), 1))
         self.assertEqual(self.journal.operator(), [('ІНФО', 'Пульт: S1 → згладжування 40 %')])
+        self.control.set(smoothing_level=1, expo=0.4)                                  # S4.6.7: SB levels
+        self.assertTrue(wait_for(lambda: self.teleop.status().smoothing_level == 1, 1))
+        self.assertEqual(self.teleop.status().expo, 0.4)
 
 
 # --- DISARM is the stop (S4.6.3) ------------------------------------------------------------------

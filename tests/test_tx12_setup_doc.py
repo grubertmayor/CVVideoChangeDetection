@@ -27,16 +27,19 @@ class SetupDocTest(WatchdogTestCase):
         hints = {key: hint for key, _label, _kind, hint in FUNCTIONS}
         self.assertIn('ЛІВИЙ стік, горизонталь) | КЕРМО', self.text)
         self.assertIn('ПРАВИЙ стік, вертикаль) | ГАЗ', self.text)
-        self.assertIn('лівий стік вліво / вправо (CH1)', hints['steering'])
+        self.assertIn('лівий стік вліво / вправо (CH4)', hints['steering'])     # the user's model (S4.6.7)
         self.assertIn('правий стік вперед / назад (CH2)', hints['throttle'])
         self.assertNotIn('mode', hints)                             # S4.6.2: no mode switch
-        self.assertNotRegex(self.text, r'\| CH\d \| `SC` \|')
+        self.assertNotRegex(self.text, r'\| CH\d+ = [AB]\d \| `SC` \| [^в]')        # SC: free
         self.assertNotIn('estop', hints)                            # S4.6.3: DISARM is the stop
-        for key, switch in (('arm', 'SF'), ('reverse', 'SB'), ('smoothing', 'S1'), ('camera_swap', 'SA')):
+        # S4.6.7: the final layout on the user's model, nothing changed on the radio
+        for key, switch in (('arm', 'SF'), ('reverse', 'SD'), ('smoothing_switch', 'SB'), ('camera_swap', 'SA')):
             self.assertIn(switch, hints[key])
-            self.assertRegex(self.text, r'\| CH\d \| `{}` \|'.format(switch))
+            self.assertRegex(self.text, r'\| CH\d+ = [AB]\d \| `{}` \| [А-ЯІЄЇ]'.format(switch))
         self.assertNotRegex(self.text, r'`S[GH]`')                 # TX12 has no SG / SH
-        self.assertIn('Як вивести S1 на канал', self.text)          # S4.6.6: S1 was on no axis
+        self.assertNotIn('Як вивести S1 на канал', self.text)       # S4.6.7: no radio changes
+        self.assertIn('CH5 = A4 | `SE` | вільний | сюди можна вивести S1', self.text)
+        self.assertIn('8 осей', self.text)
 
 
 if __name__ == '__main__':

@@ -567,6 +567,164 @@ class SmoothingTest(WatchdogTestCase):
             self.assertIn('0..1', JOYSTICK_TOOLTIPS[name])
 
 
+SB = 7                            # the user's SB (3 positions, axis A7): smoothing levels since S4.6.7
+
+
+def levels_mapping(order=(0, 1, 2), with_reverse_button=True):
+    """The final TX12 layout (S4.6.7): reverse = SD (toggle button), smoothing = SB levels (off = order[0])."""
+    raw = (reverse_mapping(button=True) if with_reverse_button else buttons_mapping()).to_dict()
+    raw['smoothing_switch'] = {'source': {'kind': 'axis_switch', 'index': SB, 'positions': 3},
+                               'order': list(order), 'label': 'SB'}
+    from robot.control_input import DeviceMapping
+    return DeviceMapping.from_dict(raw)
+
+
+class SmoothingLevelsTest(WatchdogTestCase):
+    """S4.6.7: smoothing from the 3-position SB with fixed levels (expo_levels: off / medium / strong)."""
+
+    def armed(self, mapping_=None, **settings):
+        rig = Rig(self, mapping_ or levels_mapping(), **settings)
+        rig.axes[SB] = -1.0
+        rig.connect()
+        rig.push(arm=1.0)
+        return rig
+
+    def notes(self, rig):
+        return [(r[0], r.source, r.note) for r in rig.mapper.take_requests() if r[0] == 'smoothing']
+
+    def test_levels_apply_at_once_and_are_journaled_on_the_edge(self):
+        rig = self.armed()
+        self.assertEqual(self.notes(rig), [('smoothing', 'Пульт: SB', 'згладжування вимкнено')])   # first read
+        for position, level, expo, note in ((0.0, 1, 0.4, 'згладжування середнє (40 %)'),
+                                            (1.0, 2, 0.8, 'згладжування сильне (80 %)'),
+                                            (-1.0, 0, 0.0, 'згладжування вимкнено')):
+            with self.subTest(position=position):
+                c = rig.push(sb=position, thr=0.5, str=-0.5)          # the same read: no settle wait
+                self.assertEqual((c.smoothing_level, c.smoothing), (level, None))
+                self.assertAlmostEqual(c.expo, expo)
+                self.assertAlmostEqual(c.throttle, expo_of(0.5, expo), places=6)
+                self.assertAlmostEqual(c.steering, expo_of(-0.5, expo), places=6)
+                self.assertEqual(self.notes(rig), [('smoothing', 'Пульт: SB', note)])
+                rig.push(thr=0.5)
+                self.assertEqual(self.notes(rig), [])                 # once per edge
+
+    def test_off_at_the_other_end(self):
+        rig = self.armed(levels_mapping(order=(2, 1, 0)))
+        self.assertEqual(rig.push(sb=1.0).smoothing_level, 0)
+        self.assertEqual(rig.push(sb=-1.0).smoothing_level, 2)
+
+    def test_custom_levels_and_factors(self):
+        rig = self.armed(expo_levels=(0.1, 0.3, 1.0), expo_throttle_factor=0.5)
+        c = rig.push(sb=1.0, thr=0.5)
+        self.assertAlmostEqual(c.expo, 1.0)
+        self.assertAlmostEqual(c.throttle, expo_of(0.5, 0.5), places=6)
+        self.assertIn('згладжування вимкнено (10 %)', [r.note for r in rig.mapper.take_requests()])
+
+    def test_reconnect_keeps_the_level_and_does_not_journal_it_again(self):
+        rig = self.armed()
+        rig.push(sb=0.0)
+        rig.mapper.take_requests()
+        rig.mapper.on_disconnected(rig.info(), 'removed')
+        c = rig.connect()
+        self.assertEqual(c.smoothing_level, 1)
+        self.assertEqual(self.notes(rig), [])
+        rig.mapper.set_mapping(buttons_mapping())                      # no smoothing control: the last level stays
+        self.assertEqual(rig.push().smoothing_level, 1)
+        self.assertAlmostEqual(rig.push().expo, 0.4)
+
+    def test_back_from_the_slider_to_the_same_level_is_journaled(self):
+        # review S4.6.7: SB unreadable, the slider took over; SB back at the same level changes the expo again
+        raw = levels_mapping().to_dict()
+        raw['smoothing'] = {'source': {'kind': 'axis', 'index': S1}}
+        raw['smoothing_switch']['source']['index'] = 30           # an axis this device lacks: unreadable
+        from robot.control_input import DeviceMapping
+        rig = self.armed(levels_mapping())
+        rig.push(sb=0.0)
+        rig.mapper.take_requests()
+        rig.mapper.set_mapping(DeviceMapping.from_dict(raw))
+        self.assertIsNone(rig.push(s1=1.0).smoothing_level)        # the slider is in charge
+        rig.mapper.set_mapping(levels_mapping())
+        self.assertEqual(rig.push().smoothing_level, 1)
+        self.assertEqual(self.notes(rig), [('smoothing', 'Пульт: SB', 'згладжування середнє (40 %)')])
+
+    def test_switch_wins_over_a_slider_in_the_same_file(self):
+        raw = levels_mapping().to_dict()
+        raw['smoothing'] = {'source': {'kind': 'axis', 'index': S1}}
+        from robot.control_input import DeviceMapping
+        rig = self.armed(DeviceMapping.from_dict(raw))
+        c = rig.push(sb=1.0, s1=-1.0)
+        self.assertEqual((c.smoothing_level, c.smoothing), (2, None))
+        self.assertAlmostEqual(c.expo, 0.8)
+
+    def test_level_text(self):
+        from robot.control_input import smoothing_level_text
+        self.assertEqual([smoothing_level_text(i, e) for i, e in ((0, 0.0), (1, 0.4), (2, 0.8), (0, 0.1))],
+                         ['вимкнено', 'середнє (40 %)', 'сильне (80 %)', 'вимкнено (10 %)'])
+
+    def test_mapping_round_trip_and_bad_order(self):
+        from robot.control_input import DeviceMapping
+        m = levels_mapping(order=(2, 1, 0))
+        again = DeviceMapping.from_dict(m.to_dict())
+        self.assertEqual((again.smoothing_switch.order, again.smoothing_switch.label), ([2, 1, 0], 'SB'))
+        self.assertEqual(again.labels()['smoothing_switch'], 'SB')
+        for order in ([0, 2, 1], [0, 1], [1, 0, 2]):
+            raw = m.to_dict()
+            raw['smoothing_switch']['order'] = order
+            with self.subTest(order=order), self.assertRaises(ValueError):
+                DeviceMapping.from_dict(raw)
+
+    def test_settings_range_and_tooltip(self):
+        from robot.settings import JOYSTICK_TOOLTIPS, JoystickSettings
+        self.assertEqual(tuple(JoystickSettings().expo_levels), (0.0, 0.4, 0.8))
+        for bad in ((0.0, 0.4), (0.0, 0.4, 1.1), (-0.1, 0.4, 0.8), (0.0, 0.4, 0.8, 1.0), ('0', 'x', '1'), None):
+            with self.subTest(levels=bad), self.assertRaises(ValueError):
+                JoystickSettings(expo_levels=bad).validate()
+        self.assertTrue(JOYSTICK_TOOLTIPS['expo_levels'].startswith('NEW.'))
+        self.assertIn('0..1', JOYSTICK_TOOLTIPS['expo_levels'])
+        self.assertIn('SB', JOYSTICK_TOOLTIPS['expo_levels'])
+
+
+class SdReverseTest(WatchdogTestCase):
+    """S4.6.7: reverse on the SD button (toggle): normal at start, a reconnect never flips it."""
+
+    def test_sd_held_at_start_or_reconnect_does_not_flip(self):
+        rig = Rig(self, levels_mapping(), block_at_start=True)
+        rig.buttons[SD] = True                                     # SD held while the program starts
+        c = rig.connect()
+        c = rig.push()
+        self.assertFalse(c.reverse)
+        rig.buttons[SD] = False
+        rig.push()
+        press(rig, SD)                                            # a real press: REVERSE
+        self.assertTrue(rig.push().reverse)
+        rig.mapper.on_disconnected(rig.info(), 'removed')
+        rig.buttons[SD] = True                                     # held while it comes back
+        rig.connect()
+        self.assertTrue(rig.push().reverse)
+        rig.buttons[SD] = False
+        self.assertTrue(rig.push().reverse)
+        notes = [(r.source, r.note) for r in rig.mapper.take_requests() if r[0] == 'reverse']
+        self.assertEqual(notes, [('Пульт: SD', 'РЕВЕРС увімкнено')])
+
+    def test_every_press_is_journaled_even_while_pending(self):
+        rig = Rig(self, levels_mapping())
+        rig.connect()
+        rig.push(arm=1.0, thr=0.5)
+        rig.mapper.take_requests()
+        press(rig, SD)                                            # while driving: waits for centred sticks
+        press(rig, SD)                                            # pressed again: the change is cancelled
+        self.assertEqual([(r.source, r.note) for r in rig.mapper.take_requests()],
+                         [('Пульт: SD', PENDING), ('Пульт: SD', 'реверс не змінено')])
+        self.assertFalse(rig.push().reverse)
+
+    def test_a_switch_in_hold_mode_still_works(self):
+        rig = Rig(self, reverse_mapping())                        # SB-like 3-position switch, hold
+        rig.connect()
+        self.assertEqual(rig.mapper.mapping.button_mode('reverse'), 'hold')
+        self.assertTrue(rig.push(rev=1.0).reverse)
+        self.assertFalse(rig.push(rev=0.0).reverse)
+
+
 class SoftwareStopTest(WatchdogTestCase):
     """S4.6.3: the console's Space key (later the UI STOP button): neutral + DISARM, not latched: driving
     again needs SF DISARM -> ARM."""

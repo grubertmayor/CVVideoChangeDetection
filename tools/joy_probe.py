@@ -5,7 +5,8 @@ ControlInput, and the learn / calibrate flows. Nothing is sent to a robot.
     pixi run joy_probe --seconds 30                # live view, 10 lines/s: raw axes (bars), buttons, hats
                                                    # and the mapped line THR / STR / ARM / conn
                                                    # / CAM main|swapped
-    pixi run joy_probe --learn                     # assign throttle, steering, arm, reverse, smoothing, camera
+    pixi run joy_probe --learn                     # assign throttle, steering, arm, reverse (SD), smoothing (SB),
+                                                   # camera
     pixi run joy_probe --learn --with-deadman      # ... and a dead-man control
     pixi run joy_probe --calibrate                 # centre (hands off) and full range per axis
     pixi run joy_probe --device TX12               # a name part or a GUID ('' = the first device)
@@ -23,16 +24,17 @@ import datetime  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
-from robot.control_input import (CAMERA_SWAP, IGNORED_NOTE, REMOVED_FUNCTIONS, REVERSE, ControlMapper,  # noqa: E402
-                                 DeviceMapping, MappingStore)
+from robot.control_input import (CAMERA_SWAP, IGNORED_NOTE, MAIN_FUNCTIONS, REMOVED_FUNCTIONS,  # noqa: E402
+                                 REVERSE, ControlMapper, DeviceMapping, MappingStore, smoothing_level_text)
 from robot.joystick import JoystickPoller  # noqa: E402
 from robot.joystick_learn import (DEADMAN, FUNCTIONS, LEFT_IN_POSITION, RADIO_NAMES, calibrate,  # noqa: E402
-                                  learn_analog, learn_slider, learn_switch, pick_control)
-from robot.settings import JoystickSettings  # noqa: E402
+                                  learn_analog, learn_levels, learn_slider, learn_switch, pick_control)
+from robot.settings import JoystickSettings, parse_expo_levels  # noqa: E402
 
 EXIT_OK, EXIT_NO_DEVICE, EXIT_SETUP = 0, 2, 6
 VIEW_HZ = 10
 BAR = 11                          # characters per axis bar
+LEVELS_TIME_FACTOR = 1.5          # --learn: SB off -> medium -> strong gets 1.5 x --learn-seconds
 YES = ('', 'т', 'так', 'y', 'yes', 'д')
 
 
@@ -69,7 +71,9 @@ def control_line(c, deadman_mapped=False):
         line += '  CAM ' + ('swapped' if c.camera_swapped else 'main')
     if REVERSE in c.aux:                                            # S4.6.6
         line += '  REV ' + ('pending' if c.reverse_pending else ('on' if c.reverse else 'off'))
-    if c.smoothing is not None:
+    if c.smoothing_level is not None:                               # S4.6.7: SB levels
+        line += '  SMOOTH ' + smoothing_level_text(c.smoothing_level, c.expo or 0.0)
+    elif c.smoothing is not None:
         line += '  SMOOTH {:.0f}%'.format(c.smoothing * 100)
     other = sorted((k, v) for k, v in c.aux.items() if k not in (CAMERA_SWAP, REVERSE))
     if other:
@@ -81,11 +85,27 @@ def control_line(c, deadman_mapped=False):
     return line
 
 
+def control_names(source):
+    """pick_control's exclude names of a control: an axis also as a 2 / 3-position switch."""
+    if source.kind in ('axis', 'axis_switch'):
+        return ['axis {}'.format(source.index)] + ['axis {} as {}-position switch'.format(source.index, n)
+                                                   for n in (2, 3)]
+    return [source.describe()]
+
+
+def same_control(a, b):
+    """The same physical control (an axis read as an axis or as a switch counts as one)."""
+    axis = ('axis', 'axis_switch')
+    kinds_match = a.kind == b.kind or (a.kind in axis and b.kind in axis)
+    return kinds_match and a.index == b.index and a.direction == b.direction
+
+
 class Probe:
     def __init__(self, args, out, ask, source_factory):
         self.args, self.out, self.ask = args, out, ask
         self.settings = JoystickSettings(joystick_device=args.device or '',
-                                         joystick_mapping_dir=args.mapping_dir or '').validate()
+                                         joystick_mapping_dir=args.mapping_dir or '',
+                                         expo_levels=args.expo_levels).validate()
         self.store = MappingStore(self.settings.mapping_dir())
         self.factory = source_factory
         self.poller = JoystickPoller(source_factory, self.settings)
@@ -199,21 +219,29 @@ class Probe:
             entry = self.learn_one(key, label, kind, recommended, assigned)
             if entry is None:
                 self.out('{}: пропущено'.format(label))
+                kept = mapping.entry(key)
+                if kept is not None:                # the file's control stays this function's (review S4.6.7)
+                    assigned.extend(control_names(kept.source))
+                    self.out('{}: лишається з файлу: {}'.format(label, kept.source.describe()))
                 continue
-            assigned.append(entry.source.describe())
-            before = mapping.aux.get(key)
-            if before is not None and hasattr(entry, 'button_mode'):
-                entry.button_mode = before.button_mode       # keep a toggle / hold the user set in the file
+            assigned.extend(control_names(entry.source))
             old = mapping.entry(key)
-            if old is not None and old.label:                   # a name the user set in the file stays
+            # S4.6.7: what the user set in the file stays only on the same control (a new layout must not
+            # inherit the old control's name or hold mode: reverse moved from the SB switch to the SD button)
+            same = old is not None and same_control(old.source, entry.source)
+            if same and hasattr(entry, 'button_mode') and old.button_mode:
+                entry.button_mode = old.button_mode         # keep a toggle / hold the user set in the file
+            if same and old.label:                              # a name the user set in the file stays
                 entry.label = old.label
             elif key in RADIO_NAMES:                            # the journal's name (S4.6.6)
                 entry.label = RADIO_NAMES[key]
             if entry.label:
                 self.out('{}: назва в журналі: {} (інший контрол — змініть "label" у файлі)'.format(
                     label, entry.label))
-            if key in ('throttle', 'steering', 'arm', 'deadman', 'smoothing'):
+            if key in MAIN_FUNCTIONS:
                 setattr(mapping, key, entry)
+                if key == 'smoothing_switch':
+                    mapping.smoothing = None                    # the SB levels replace a slider (S4.6.5)
             else:
                 mapping.aux[key] = entry
         if self.ask('Зберегти налаштування пульта? [Т/н] ').strip().lower() not in YES:
@@ -234,13 +262,16 @@ class Probe:
                'steering': 'поверніть стік ВПРАВО до упору і відпустіть',
                'arm': 'перемкніть кілька разів і залиште в положенні «озброїти»',
                'deadman': 'натисніть і відпустіть',
-               'reverse': 'перемкніть кілька разів і залиште в положенні «реверс»',
+               'reverse': 'натисніть і відпустіть',
+               'smoothing_switch': 'поставте SB у положення «вимкнено» (крайнє), потримайте секунду, потім '
+                                   'у середнє («середнє»), потримайте, і в інше крайнє («сильне»)',
                'smoothing': 'поставте S1 у МІНІМУМ до упору, потім повільно ведіть до МАКСИМУМУ'}.get(key, 'натисніть / перемкніть і поверніть назад')
         for _attempt in range(3):
             self.out('Не торкайтесь пульта…')
             rest = self.record(self.args.rest_seconds)
             self.out('Рухніть контролом для {}… ({}; рекомендовано: {})'.format(label, how, recommended))
-            moved = self.record(self.args.learn_seconds)
+            # three positions to hold in turn take longer than one move
+            moved = self.record(self.args.learn_seconds * (LEVELS_TIME_FACTOR if kind == 'levels' else 1))
             pick = pick_control(rest, moved, exclude=assigned)
             if pick is None:
                 self.out('Не помітив руху жодного вільного контролу; ще раз.')
@@ -251,6 +282,8 @@ class Probe:
                     entry = learn_analog(pick, invert=far < rest[-1].axes[pick.source.index])
                 elif kind == 'slider':
                     entry = learn_slider(pick, final_state=moved[-1])
+                elif kind == 'levels':
+                    entry = learn_levels(pick, rest_state=rest[-1])
                 else:
                     entry = learn_switch(pick, final_state=moved[-1], rest_state=rest[-1],
                                          left_in_position=key in LEFT_IN_POSITION)
@@ -260,6 +293,8 @@ class Probe:
             text = entry.source.describe()
             if kind in ('analog', 'slider'):
                 text += ', інверсія' if entry.invert else ''
+            elif kind == 'levels':
+                text += ', вимкнено = положення {}, сильне = положення {}'.format(entry.order[0], entry.order[2])
             else:
                 text += ', увімкнено в положенні {}'.format(','.join(str(p) for p in entry.on))
             answer = self.ask('{}: {}. Так? [Т/н/п(ропустити)] '.format(label, text)).strip().lower()
@@ -317,7 +352,14 @@ def parse_args(argv=None):
                                                           'settings folder)')
     parser.add_argument('--learn-seconds', type=float, default=4.0, help='--learn / --calibrate: time to move, s')
     parser.add_argument('--rest-seconds', type=float, default=1.5, help='--learn / --calibrate: hands-off time, s')
-    return parser.parse_args(argv)
+    parser.add_argument('--expo-levels', default='0,0.4,0.8', metavar='OFF,MID,STRONG',
+                        help='the SB levels shown in the live view, as in teleop --expo-levels (S4.6.7)')
+    args = parser.parse_args(argv)
+    try:
+        args.expo_levels = JoystickSettings(expo_levels=parse_expo_levels(args.expo_levels)).validate().expo_levels
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
 
 
 def main(argv=None, out=print, ask=input, source_factory=None):

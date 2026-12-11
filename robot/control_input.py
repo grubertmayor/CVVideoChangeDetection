@@ -46,6 +46,11 @@ Safety semantics:
 - Toggles never flip on (re)connect: the first read after a connect only records the control's position.
 - Camera swap (toggle): each press flips camera_swapped and gives one camera_swap_request; it survives a
   reconnect.
+- Reverse (S4.6.7: the SD button, toggle; a switch in hold mode works too): normal at program start, kept
+  across a reconnect; a change applies only with both sticks in the dead zone (S4.6.4).
+- Smoothing (S4.6.7): the 3-position SB (smoothing_switch, LevelMap: order = positions of off / medium / strong)
+  gives expo_levels[level] at once, journaled on each change; a slider (smoothing, S4.6.5) may be mapped
+  instead (the switch wins when both are). Without a readable control the last value stays.
 """
 import dataclasses
 import json
@@ -63,6 +68,7 @@ HAT_BITS = {'up': 1, 'right': 2, 'down': 4, 'left': 8}
 DEFAULT_THRESHOLDS = {2: [0.0], 3: [-0.5, 0.5]}
 ANALOG = ('throttle', 'steering', 'smoothing')
 SWITCHES = ('arm', 'deadman')
+MAIN_FUNCTIONS = ('throttle', 'steering', 'arm', 'deadman', 'smoothing', 'smoothing_switch')   # the rest: aux
 BUTTON_MODES = ('toggle', 'hold')
 DEFAULT_BUTTON_MODE = {'camera_swap': 'toggle', 'reverse': 'toggle'}     # any other aux function: hold
 CAMERA_SWAP = 'camera_swap'
@@ -73,6 +79,9 @@ BLOCK_REVERSE = 'реверс зміниться, коли стіки будут
 REVERSE_CANCELLED_NOTE = 'реверс не змінено'
 SMOOTHING = 'smoothing'           # analog function (the S1 slider) and its request kind (S4.6.5)
 SMOOTHING_NOTE = 'згладжування {:.0f} %'
+SMOOTHING_SWITCH = 'smoothing_switch'      # S4.6.7: the 3-position SB with fixed levels
+LEVEL_NAMES = ('вимкнено', 'середнє', 'сильне')
+LEVEL_NOTE = 'згладжування {}'
 HOLD_CONNECT = 'чекаю газ 0 після підключення'
 HOLD_ARM = 'чекаю газ 0 після ARM'
 HOLD_DEADMAN = 'чекаю газ 0 після dead-man'
@@ -218,6 +227,32 @@ class SwitchMap:
 
 
 @dataclasses.dataclass
+class LevelMap:
+    """S4.6.7: a 3-position switch as smoothing levels: order[i] = the switch position of level i
+    (0 off, 1 medium, 2 strong); the middle is always medium."""
+    source: Source
+    order: list = dataclasses.field(default_factory=lambda: [0, 1, 2])
+    label: str = None
+
+    def validate(self):
+        if self.source.kind != 'axis_switch' or self.source.positions != 3:
+            raise ValueError('smoothing levels need a 3-position switch, got {}'.format(self.source.describe()))
+        if list(self.order) not in ([0, 1, 2], [2, 1, 0]):
+            raise ValueError('smoothing level order must be [0, 1, 2] or [2, 1, 0], got {}'.format(self.order))
+        return self
+
+    def level(self, state):
+        position = self.source.position(state)
+        return None if position is None else list(self.order).index(position)
+
+
+def smoothing_level_text(level, expo):
+    """'вимкнено' / 'середнє (40 %)' / 'сильне (80 %)'; a non-zero off level shows its percent too."""
+    name = LEVEL_NAMES[level]
+    return name if level == 0 and not expo else '{} ({:.0f} %)'.format(name, expo * 100)
+
+
+@dataclasses.dataclass
 class DeviceMapping:
     guid: str
     name: str = ''
@@ -226,6 +261,7 @@ class DeviceMapping:
     arm: SwitchMap = None
     deadman: SwitchMap = None
     smoothing: AnalogMap = None       # S4.6.5: a slider (S1): bottom = expo 0 .. top = expo_max
+    smoothing_switch: LevelMap = None  # S4.6.7: the 3-position SB, expo_levels (wins over the slider)
     aux: dict = dataclasses.field(default_factory=dict)          # name -> SwitchMap (e.g. camera_swap)
     calibration: dict = dataclasses.field(default_factory=dict)  # str(axis) -> [min, center, max]
     version: int = MAPPING_VERSION
@@ -252,6 +288,12 @@ class DeviceMapping:
             return SwitchMap(source(d.get('source')), [int(p) for p in d.get('on', [1])],
                              d.get('button_mode'), _label(d.get('label'))).validate()
 
+        def levels(d):
+            if not d:
+                return None
+            return LevelMap(source(d.get('source')), [int(p) for p in d.get('order', [0, 1, 2])],
+                            _label(d.get('label'))).validate()
+
         calibration = {}
         for axis, values in (data.get('calibration') or {}).items():
             lo, center, hi = (float(v) for v in values)
@@ -262,20 +304,21 @@ class DeviceMapping:
                    throttle=analog(data.get('throttle')), steering=analog(data.get('steering')),
                    arm=switch(data.get('arm')), deadman=switch(data.get('deadman')),
                    smoothing=analog(data.get('smoothing')),
+                   smoothing_switch=levels(data.get(SMOOTHING_SWITCH)),
                    aux={str(k): switch(v) for k, v in (data.get('aux') or {}).items() if v},
                    calibration=calibration, version=int(data.get('version', MAPPING_VERSION)),
                    ignored=[k for k in REMOVED_FUNCTIONS if data.get(k)])
 
     def entry(self, key):
         """The mapping entry of any function (None when not mapped)."""
-        if key in ('throttle', 'steering', 'arm', 'deadman', 'smoothing'):
+        if key in MAIN_FUNCTIONS:
             return getattr(self, key)
         return self.aux.get(key)
 
     def labels(self):
         """Function -> the control's name for the journal: its label, else its short name (A5, B1)."""
         out = {}
-        for key in ('throttle', 'steering', 'arm', 'deadman', 'smoothing', *self.aux):
+        for key in (*MAIN_FUNCTIONS, *self.aux):
             entry = self.entry(key)
             if entry is not None:
                 out[key] = entry.label or entry.source.short()
@@ -383,6 +426,7 @@ class ControlInput:
     reverse: bool = False             # S4.6.4: REVERSE in effect (teleop applies the steering rule)
     reverse_pending: bool = False     # the switch changed, waiting for both sticks in the dead zone (neutral)
     smoothing: float = None           # S4.6.5: the S1 slider, 0..1 of its travel (None = not read: settings' expo)
+    smoothing_level: int = None       # S4.6.7: the SB level 0 off / 1 medium / 2 strong (None = no level read)
     expo: float = None                # the slider's expo (before the factors; it overrides the settings' and the
                                       # mapping file's expo); None without a slider value
     arm_requests: int = 0             # counters of arm / disarm edges (take_requests() gives the events)
@@ -425,6 +469,8 @@ class ControlMapper:
         self._reverse = False             # in effect; survives reconnects and new mappings
         self._settle = Settle()           # the slider's journal filter; .stable: kept while it cannot be read
         self._reverse_pending = False
+        self._level = None                # S4.6.7: the last smoothing level read (None: the slider is in charge)
+        self._level_noted = None          # ... the last one journaled (a reconnect does not journal it again)
         self._noted = set()               # device GUIDs whose ignored entries were noted
 
     def attach(self, poller):
@@ -553,8 +599,12 @@ class ControlMapper:
                 return None
             cal = m.calibration.get(str(am.source.index)) if am.source.kind == 'axis' else None
             return shape(raw, am, cal, s.dead_zone, s.expo, scale, force_expo)
-        smoothing = self._read_smoothing(m, state)
-        expo = None if smoothing is None else smoothing * s.expo_max
+        level = self._read_level(m, state)
+        smoothing = None if level is not None else self._read_smoothing(m, state)
+        if level is not None:
+            expo = s.expo_levels[level]
+        else:
+            expo = None if smoothing is None else smoothing * s.expo_max
         throttle = analog(m.throttle, s.throttle_scale, None if expo is None else expo * s.expo_throttle_factor)
         steering = analog(m.steering, s.steering_scale,
                           None if expo is None else expo * s.expo_steering_factor) or 0.0
@@ -592,11 +642,28 @@ class ControlMapper:
                             arm_switch=bool(arm), arm_switch_needs_reset=bool(self._needs_reset),
                             arm_unusable=arm is None, reverse=self._reverse,
                             reverse_pending=self._reverse_pending, smoothing=smoothing,
-                            expo=expo,
+                            smoothing_level=level, expo=expo,
                             arm_requests=self._arm_requests, disarm_requests=self._disarm_requests,
                             deadman=deadman, aux=aux, camera_swapped=self._toggles.get(CAMERA_SWAP, False),
                             camera_swap_requests=self._camera_swap_requests, labels=self._labels_of(m),
                             connected=self._connected, device=device)
+
+    def _read_level(self, m, state):
+        """S4.6.7: the SB level, applied at once and journaled when it differs from the last journaled one;
+        without a readable switch the last level (None once a slider was read). Lock held."""
+        lm = m.smoothing_switch
+        level = None if lm is None else lm.level(state)
+        if level is None:
+            if m.smoothing is not None and m.smoothing.source.value(state) is not None:
+                self._level = self._level_noted = None   # a slider is read: it is in charge from now on
+            return self._level
+        self._level = level
+        if level != self._level_noted:
+            self._level_noted = level
+            text = smoothing_level_text(level, self.settings.expo_levels[level])
+            self._requests.append(Request(SMOOTHING, state.t, _source(m, SMOOTHING_SWITCH, self._labels_of(m)),
+                                          LEVEL_NOTE.format(text)))
+        return level
 
     def _read_smoothing(self, m, state):
         """S4.6.5: the slider as 0..1 (live), journaled once per settle; without it the last settled value

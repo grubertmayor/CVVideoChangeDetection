@@ -135,6 +135,7 @@ class TeleopStatus:
     reverse: bool = False              # S4.6.4: REVERSE in effect
     reverse_pending: bool = False      # the reverse switch changed; neutral until both sticks are centred
     smoothing: float = None            # S4.6.5: the S1 slider 0..1 (None = not read: the settings' expo)
+    smoothing_level: int = None        # S4.6.7: the SB level 0 off / 1 medium / 2 strong (None = no level)
     expo: float = None                 # the expo it gives
 
 
@@ -587,7 +588,8 @@ class Teleop:
                    mode_stale=snap.mode.stale if snap.mode.known else link.vehicle_state_stale)
         if c is not None:
             out.update(throttle_in=c.throttle, steering_in=c.steering, reverse=c.reverse,
-                       reverse_pending=c.reverse_pending, smoothing=c.smoothing, expo=c.expo,
+                       reverse_pending=c.reverse_pending, smoothing=c.smoothing,
+                       smoothing_level=c.smoothing_level, expo=c.expo,
                        throttle_blocked=c.throttle_blocked, steering_blocked=c.steering_blocked)
         if disarm_result not in (None, 'ACCEPTED') and link.armed and not link.vehicle_state_stale:
             # S4.6.3: no retry, but the operator must see that the STOP did not take
