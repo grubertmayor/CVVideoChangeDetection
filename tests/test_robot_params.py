@@ -72,11 +72,11 @@ class FailsafeParamsTest(WatchdogTestCase):
         self.assertFalse([name for name in params if name.startswith('SIM_')])
         self.assertEqual(params['MAV_GCS_SYSID'], 255)
         self.assertIn(params['PILOT_STEER_TYPE'], (0, 2))
-        # the radio takeover switch is a commented option, as is the mode-switch lock
+        # S6.0 (user decision): standard ArduPilot receiver behaviour, no takeover switch, not even commented,
+        # and no "Override CH forces centre" proposal; the doc keeps one short note about the switch
         optional = commented_params(text)
-        self.assertIn(46, [value for name, value in optional.items() if re.fullmatch(r'RC\d+_OPTION', name)])
-        self.assertEqual({name: optional.get(name) for name in ('MODE1', 'MODE2', 'MODE3', 'MODE4', 'MODE5', 'MODE6')},
-                         dict.fromkeys(('MODE1', 'MODE2', 'MODE3', 'MODE4', 'MODE5', 'MODE6'), 0))   # all MANUAL
+        self.assertNotIn(46, [value for name, value in optional.items() if re.fullmatch(r'RC\d+_OPTION', name)])
+        self.assertNotIn('Override CH', text)
 
     def test_no_receiver_file_and_bat_option(self):
         self.assertEqual(parse_parm(read(NO_RECEIVER_PARM)), {'SIM_RC_FAIL': 1})
@@ -96,6 +96,16 @@ class RobotParamsDocTest(WatchdogTestCase):
                        'RC Override Enable', 'MAV_CMD_BATTERY_RESET', 'SIM_RC_FAIL', '4.7.3'):
             self.assertIn(needle, text)
 
+    def test_radio_receiver_is_standard_ardupilot_behaviour(self):
+        # S6.0: after our MANUAL_CONTROL times out the robot follows a radio that is on; the plain words for the
+        # operator; the "Override CH forces centre" proposal is gone, one short note on the takeover switch stays
+        text = ' '.join(read(DOC).split())
+        self.assertIn('якщо радіопульт увімкнений, після обриву робот слухає його стіки; тримайте їх у центрі', text)
+        self.assertNotIn('Override CH', text)
+        self.assertNotIn('Найближчий безпечний варіант', text)
+        self.assertEqual(text.count('RC Override Enable'), 1, 'one short note about the takeover switch')
+        self.assertIn('ARMING_SKIPCHK', text)
+
 
 
 class FailsafeDocsTest(WatchdogTestCase):
@@ -105,6 +115,8 @@ class FailsafeDocsTest(WatchdogTestCase):
         text = read(os.path.join(ROOT, 'docs', 'tx12_setup.md'))
         self.assertIn("після відновлення зв'язку робот одразу виконує положення стіків — тримайте стіки в центрі, "
                       "поки зв'язку немає", ' '.join(text.lower().split()))
+        self.assertIn('якщо радіопульт увімкнений, після обриву робот слухає його стіки; тримайте їх у центрі',
+                      ' '.join(text.lower().split()))
 
     def test_plan_stage_5_records_the_decisions_not_hold(self):
         text = read(os.path.join(ROOT, 'docs', 'robot-control-plan.md'))
@@ -113,6 +125,8 @@ class FailsafeDocsTest(WatchdogTestCase):
         self.assertIsNone(re.search(r'HOLD(?! / RTL / DISARM)', stage.replace('«HOLD при обриві»', '')), stage)
         for needle in ('ARMED у MANUAL', 'FS_GCS_ENABLE', 'failsafe_probe', 'лише попередження'):
             self.assertIn(needle, stage)
+        self.assertIn('стандартна поведінка ArduPilot', stage)              # S6.0: radio receiver decision
+        self.assertNotIn('ручне перехоплення радіо-перемикачем — можливе', stage)
 
     def test_contract_points_to_the_measurements(self):
         text = read(os.path.join(ROOT, 'docs', 'robot_contract.md'))

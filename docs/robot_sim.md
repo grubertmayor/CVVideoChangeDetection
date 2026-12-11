@@ -19,6 +19,7 @@ The contract the client relies on: `docs/robot_contract.md`. The automated check
 ```
 pixi run robot_deps                       :: один раз, і після pixi install у bgslibrary
 pixi run sim_rover                        :: ArduPilot SITL, Ctrl+C зупиняє
+pixi run sim_rover_wipe                   :: те саме з чистого аркуша: забути збережені параметри (eeprom.bin)
 pixi run sim_smoke tcp:127.0.0.1:5762
 bgslibrary\.pixi\envs\default\python.exe -m tools.sim_smoke tcp:127.0.0.1:5762
 ```
@@ -27,6 +28,7 @@ bgslibrary\.pixi\envs\default\python.exe -m tools.sim_smoke tcp:127.0.0.1:5762
 |---|---|---|
 | `robot_deps` | ставить pymavlink 2.4.50 у середовище bgslibrary (після `pixi install` там) | `pip install pymavlink==2.4.50` |
 | `sim_rover` | ArduPilot Rover SITL (`tools\sim\run_ardupilot_rover.bat`) | – |
+| `sim_rover_wipe` | те саме з `--wipe`: SITL забуває збережені параметри (`.sim\ardupilot-rover-N\eeprom.bin`), і діють файли `.parm` (після їх зміни, перед вимірами S5 / S6). `pixi run sim_rover --wipe` робить те саме (аргументи додаються) | – |
 | `fake_robot` | еталонний робот | `tools.fake_robot` |
 | `sim_smoke` | автоматична перевірка робота / симулятора | `tools.sim_smoke` |
 | `mav_probe` | консольний перегляд з'єднання (стан, втрати, RTT) | `tools.mav_probe` |

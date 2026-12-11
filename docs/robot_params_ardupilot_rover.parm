@@ -25,13 +25,6 @@ BATT_FS_CRT_ACT 0
 # do not refuse ARM for the battery: DISARM is the operator's stop, the robot must be able to drive back
 ARMING_SKIPCHK 256
 #
-# --- Only with an RC receiver (manual takeover by radio) --------------------------------------------
-# Uncomment and pick the receiver channel of the takeover switch (here 7):
-# LOW = the radio drives, HIGH = our program. Every mode slot MANUAL, so the radio cannot change modes.
-# RC7_OPTION 46
-# MODE1 0
-# MODE2 0
-# MODE3 0
-# MODE4 0
-# MODE5 0
-# MODE6 0
+# With an RC receiver nothing more is set (S6.0): standard ArduPilot behaviour. After our MANUAL_CONTROL
+# times out the robot follows the receiver's sticks while the radio is on; radio off ("No pulses"):
+# motors neutral, ARMED, MANUAL. Keep the radio's sticks centred. Takeover switch: docs/robot_params.md.

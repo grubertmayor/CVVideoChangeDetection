@@ -28,6 +28,8 @@ teleop = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.
 lossy_relay = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.lossy_relay"
 # ArduPilot Rover SITL (Windows, Cygwin build from Mission Planner); no Python env needed
 sim_rover = "cmd /c tools\\sim\\run_ardupilot_rover.bat"
+# the same, forgetting saved parameters (.sim\\ardupilot-rover-N\\eeprom.bin) first, so the .parm files apply
+sim_rover_wipe = "cmd /c tools\\sim\\run_ardupilot_rover.bat --wipe"
 
 # Development
 test ={ cmd = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m unittest discover tests", env = { QT_QPA_PLATFORM = "offscreen", PYTHONPATH = "." } }

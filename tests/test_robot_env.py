@@ -55,6 +55,10 @@ class PixiTasksTest(WatchdogTestCase):
     def test_sim_rover_runs_the_sitl_script(self):
         self.assertIn('tools\\sim\\run_ardupilot_rover.bat', pixi_tasks().get('sim_rover', ''))
 
+    def test_sim_rover_wipe_starts_clean(self):
+        # S6.0: forget saved parameters (eeprom.bin) so the .parm files apply
+        self.assertEqual(pixi_tasks().get('sim_rover_wipe'), pixi_tasks()['sim_rover'] + ' --wipe')
+
     def test_the_fix_hint_names_the_pinned_version(self):
         from tools import robot_deps
         self.assertEqual(robot_deps.PYMAVLINK_VERSION, pinned_pymavlink())
@@ -99,7 +103,7 @@ class RunDocumentTest(WatchdogTestCase):
         sections = re.findall(r'^## (.+)$', text, re.MULTILINE)
         self.assertEqual(sections[0], 'Як запускати')
         body = text.split('## Як запускати', 1)[1].split('\n## ', 1)[0]
-        for needle in ('pixi run robot_deps', 'pixi run sim_smoke', 'pixi run sim_rover',
+        for needle in ('pixi run robot_deps', 'pixi run sim_smoke', 'pixi run sim_rover', 'pixi run sim_rover_wipe',
                        'bgslibrary\\.pixi\\envs\\default\\python.exe -m tools.'):
             self.assertIn(needle, body)
 
