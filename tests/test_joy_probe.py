@@ -48,6 +48,48 @@ class LearnLogicTest(WatchdogTestCase):
             row[0], row[2] = 1.0, 0.5
         self.assertEqual(pick_control(rest, states(moved), exclude={'axis 0'}).source.index, 2)
 
+    def test_slider_is_learned_as_a_continuous_axis(self):
+        # S4.6.5 / S4.6.6: S1 moved from the bottom to the top; top = +1 after the invert
+        from robot.joystick_learn import Pick, learn_slider
+        from robot.control_input import Source
+        up = [-1.0 + i * 0.05 for i in range(41)]                      # -1 .. +1, a slider sweep
+        m = learn_slider(Pick(Source('axis', 6), 2.0, up), final_state=states([[0, 0, 0, 0, 0, 0, 1.0]])[0])
+        self.assertEqual((m.source.kind, m.source.index, m.invert), ('axis', 6, False))
+        down = list(reversed(up))                                      # an axis that grows downwards
+        m = learn_slider(Pick(Source('axis', 6), 2.0, down), final_state=states([[0, 0, 0, 0, 0, 0, -1.0]])[0])
+        self.assertTrue(m.invert)
+        with self.assertRaises(ValueError):                            # a switch: 3 positions only
+            learn_slider(Pick(Source('axis', 5), 2.0, [-1.0] * 5 + [0.0] * 5 + [1.0] * 5),
+                         final_state=states([[0, 0, 0, 0, 0, 1.0]])[0])
+        with self.assertRaises(ValueError):
+            learn_slider(Pick(Source('button', 1), 1.0, []), final_state=None)
+        # review: the direction comes from the sweep's order, not from where it stopped
+        back = up + [1.0 - i * 0.05 for i in range(1, 25)]             # up to the top, then 60 % back down
+        self.assertFalse(learn_slider(Pick(Source('axis', 6), 2.0, back),
+                                      final_state=states([[0, 0, 0, 0, 0, 0, -0.2]])[0]).invert)
+        with self.assertRaises(ValueError):                            # only a third of the travel
+            learn_slider(Pick(Source('axis', 6), 0.6, [i * 0.05 for i in range(13)]), final_state=None)
+
+    def test_left_in_position_must_differ_from_rest(self):
+        # review: SB already down at rest and left down: "ON = every other position" would invert REVERSE
+        from robot.joystick_learn import Pick, learn_switch
+        from robot.control_input import Source
+        values = [1.0] * 5 + [0.0] * 5 + [-1.0] * 5
+        down = states([[0, 0, 0, 0, 0, -1.0]])[0]
+        with self.assertRaisesRegex(ValueError, 'іншого положення'):
+            learn_switch(Pick(Source('axis', 5), 2.0, values), final_state=down, rest_state=down,
+                         left_in_position=True)
+        m = learn_switch(Pick(Source('axis', 5), 2.0, values), final_state=down,
+                         rest_state=states([[0, 0, 0, 0, 0, 1.0]])[0], left_in_position=True)
+        self.assertEqual(m.on, [0])
+
+    def test_learn_order_and_radio_names(self):
+        from robot.joystick_learn import FUNCTIONS, RADIO_NAMES
+        self.assertEqual([f[0] for f in FUNCTIONS],
+                         ['throttle', 'steering', 'arm', 'reverse', 'smoothing', 'camera_swap'])
+        self.assertEqual(FUNCTIONS[4][2], 'slider')
+        self.assertEqual(RADIO_NAMES, {'arm': 'SF', 'reverse': 'SB', 'smoothing': 'S1', 'camera_swap': 'SA'})
+
     def test_button_is_picked(self):
         from robot.joystick_learn import pick_control
         rest = states([[0.0] * 4] * 10)
@@ -163,6 +205,13 @@ class ProbeTest(ProbeCase):
         self.assertNotIn('camera_swap', line)
         self.assertIn('throttle: роззброєно перемикачем ARM  steering: роззброєно перемикачем ARM', line)
         self.assertIn('CAM main', control_line(ControlInput(aux={'camera_swap': False})))
+        line = control_line(ControlInput(aux={'reverse': True}, reverse=True, smoothing=0.4))   # S4.6.6
+        self.assertIn('REV on', line)
+        self.assertIn('SMOOTH 40%', line)
+        self.assertNotIn('reverse', line)
+        self.assertIn('REV pending', control_line(ControlInput(aux={'reverse': True}, reverse_pending=True)))
+        self.assertNotIn('REV', control_line(ControlInput()))
+        self.assertNotIn('SMOOTH', control_line(ControlInput()))
         self.assertNotIn('CAM', control_line(ControlInput()))     # not mapped
 
     def test_disconnect_and_reconnect_are_printed(self):
@@ -183,6 +232,8 @@ class ProbeTest(ProbeCase):
             'ГАЗ': [(1, 0.9), (1, 0.0)],                            # right stick vertical (axis 1)
             'КЕРМО': [(0, -0.8), (0, 0.0)],                         # left stick horizontal (axis 0)
             'ОЗБРОЄННЯ': [(4, 0.0), (4, 1.0)],                      # SF: middle, then down (= ARM) and left
+            'РЕВЕРС': [(5, -1.0), (5, 0.0), (5, 1.0)],              # SB: up, middle, then down (= reverse)
+            'ЗГЛАДЖУВАННЯ': [(6, -1.0 + i * 0.1) for i in range(21)],     # S1: a sweep from the bottom up
             'зміна камери': [(7, 1.0), (7, -1.0)],                  # SA
         }
 
@@ -193,10 +244,10 @@ class ProbeTest(ProbeCase):
                         time.sleep(0.15)
                         for index, value in steps:
                             self.fake.set_axis(GUID, index, value)
-                            time.sleep(0.25)
+                            time.sleep(0.25 if len(steps) < 5 else 0.03)
                     threading.Thread(target=play, daemon=True).start()
         code, lines = self.run_probe('--learn', '--learn-seconds', '1.2', '--rest-seconds', '0.4',
-                                     answers=['т'] * 4 + ['т'], on_line=on_line)
+                                     answers=['т'] * 6 + ['т'], on_line=on_line)
         text = '\n'.join(lines)
         self.assertEqual(code, 0, text)
         self.assertIn('рекомендовано: правий стік вперед / назад', text)
@@ -214,6 +265,14 @@ class ProbeTest(ProbeCase):
         self.assertNotIn('АВАРІЙНА', text)                          # S4.6.3: not asked for any more
         self.assertEqual(saved['aux']['camera_swap']['source']['index'], 7)
         self.assertIsNone(saved['deadman'])
+        rev = saved['aux']['reverse']
+        self.assertEqual((rev['source']['kind'], rev['source']['index'], rev['on'], rev['label']),
+                         ('axis_switch', 5, [2], 'SB'))
+        self.assertEqual((saved['smoothing']['source']['index'], saved['smoothing']['invert'],
+                          saved['smoothing']['label']), (6, False, 'S1'))
+        self.assertEqual((saved['arm']['label'], saved['aux']['camera_swap']['label']), ('SF', 'SA'))
+        self.assertIn('ЗГЛАДЖУВАННЯ: axis 6', text)
+        self.assertIn('назва в журналі: S1', text)
 
     def test_relearn_keeps_the_button_mode_set_in_the_file(self):
         # review: --learn replaced the entry and dropped a user's "button_mode": "hold"
@@ -237,6 +296,26 @@ class ProbeTest(ProbeCase):
         m = store.load(GUID)
         sw = m.aux['camera_swap']
         self.assertEqual((sw.source.kind, sw.source.index, m.button_mode('camera_swap')), ('button', 1, 'hold'))
+
+    def test_relearn_keeps_a_label_set_in_the_file(self):
+        # review: a label the user corrected ("SE") must survive a new --learn
+        from robot.control_input import DeviceMapping, MappingStore
+        store = MappingStore(self.folder)
+        store.save(DeviceMapping.from_dict({'guid': GUID, 'aux': {'camera_swap': {
+            'source': {'kind': 'button', 'index': 1}, 'label': 'SD'}}}))
+
+        def on_line(line):
+            if line.startswith('Рухніть') and 'камери' in line:
+                def play():
+                    time.sleep(0.15)
+                    self.fake.set_button(GUID, 1, True)
+                    time.sleep(0.25)
+                    self.fake.set_button(GUID, 1, False)
+                threading.Thread(target=play, daemon=True).start()
+        code, lines = self.run_probe('--learn', '--learn-seconds', '0.4', '--rest-seconds', '0.2',
+                                     answers=['т', 'т'], on_line=on_line)
+        self.assertEqual(code, 0, '\n'.join(lines))
+        self.assertEqual(store.load(GUID).aux['camera_swap'].label, 'SD')
 
     def test_calibrate_stores_per_axis(self):
         def on_line(line):

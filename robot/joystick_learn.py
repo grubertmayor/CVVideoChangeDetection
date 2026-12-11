@@ -6,7 +6,7 @@ Pure functions over recorded JoystickState lists, so a console tool and a Qt tab
   by NOISE_MARGIN and move at least MIN_AXIS_CHANGE), or None;
 - switch_positions(values): the distinct positions of an axis used as a 2/3-position switch (clusters
   of values; thresholds halfway between them);
-- learn_switch / learn_analog: a Source / mapping entry for one function;
+- learn_switch / learn_analog / learn_slider: a Source / mapping entry for one function;
 - calibrate(rest, moved): per-axis [min, center, max].
 """
 import dataclasses
@@ -25,8 +25,16 @@ FUNCTIONS = (
     ('throttle', 'ГАЗ', 'analog', 'правий стік вперед / назад (CH2)'),
     ('steering', 'КЕРМО', 'analog', 'лівий стік вліво / вправо (CH1)'),
     ('arm', 'ОЗБРОЄННЯ', 'switch', 'перемикач SF (озброює лише нижнє положення, CH5)'),
+    ('reverse', 'РЕВЕРС', 'switch', 'перемикач SB (реверс — нижнє положення, CH6)'),
+    ('smoothing', 'ЗГЛАДЖУВАННЯ', 'slider', 'повзунок S1 (CH7, docs/tx12_setup.md)'),
     ('camera_swap', 'ЗАПАСНА: зміна камери', 'switch', 'кнопка SA (CH8)'),
 )
+# the journal's name of the control (DeviceMapping label) when the recommended TX12 control was used
+RADIO_NAMES = {'arm': 'SF', 'reverse': 'SB', 'smoothing': 'S1', 'camera_swap': 'SA'}
+MIN_SLIDER_STEPS = 5              # a slider sweep passes at least this many distinct values (a switch: 2-3)
+SLIDER_STEP = 0.05
+MIN_SLIDER_RANGE = 1.5            # ... and covers most of the axis (-1..1)
+LEFT_IN_POSITION = ('arm', 'reverse')    # "leave it in the ON position": that position is ON
 DEADMAN = ('deadman', 'DEAD-MAN', 'switch', 'кнопка, яку треба тримати під час руху')
 
 
@@ -100,7 +108,7 @@ def thresholds(centers):
     return [round((a + b) / 2, 4) for a, b in zip(centers, centers[1:])]
 
 
-def learn_switch(pick, final_state=None, rest_state=None):
+def learn_switch(pick, final_state=None, rest_state=None, left_in_position=False):
     """A SwitchMap from a pick. An axis with 2 or 3 held positions becomes `axis N as switch`; ON is the
     position the control was left in (arm: "leave it in the ARM position") or, for a momentary control
     that went back, every position but the rest one."""
@@ -119,6 +127,10 @@ def learn_switch(pick, final_state=None, rest_state=None):
     src.validate()
     rest_pos = src.position(rest_state) if rest_state is not None else 0
     final_pos = src.position(final_state) if final_state is not None else None
+    if left_in_position and final_pos is not None and final_pos == rest_pos:
+        # it rested in the ON position already: "every other position" would invert it (review S4.6.6)
+        raise ValueError('{}: закінчили в тому ж положенні, з якого почали ({}); почніть з іншого положення '
+                         'і залиште в положенні «увімкнено»'.format(src.describe(), final_pos))
     if final_pos is not None and final_pos != rest_pos:
         on = [final_pos]                                   # left in the ON position (arm)
     else:
@@ -132,6 +144,24 @@ def learn_analog(pick, invert=False):
         raise ValueError('{} is not an axis: an analog function needs a stick or slider'.format(
             pick.source.describe()))
     return AnalogMap(Source('axis', pick.source.index), invert=invert)
+
+
+def learn_slider(pick, final_state):
+    """S4.6.6: a slider (S1) moved from the bottom to the top: an AnalogMap with top = +1 (invert when the
+    axis falls towards the top). A switch (2-3 held values) or a button is refused."""
+    if pick.source.kind != 'axis':
+        raise ValueError('{} is not an axis: smoothing needs a slider'.format(pick.source.describe()))
+    steps = {round(v / SLIDER_STEP) for v in pick.values}
+    if len(steps) < MIN_SLIDER_STEPS:
+        raise ValueError('{}: only {} distinct values, a switch rather than a slider; move the slider slowly '
+                         'from the bottom to the top'.format(pick.source.describe(), len(steps)))
+    if max(pick.values) - min(pick.values) < MIN_SLIDER_RANGE:
+        raise ValueError('{}: пройдено лише {:.0%} ходу; ведіть від мінімуму до максимуму'.format(
+            pick.source.describe(), (max(pick.values) - min(pick.values)) / 2))
+    # the direction of the sweep (minimum first): where the axis was at its ends, in time order
+    lo_at = pick.values.index(min(pick.values))
+    hi_at = pick.values.index(max(pick.values))
+    return AnalogMap(Source('axis', pick.source.index), invert=hi_at < lo_at)
 
 
 def calibrate(rest, moved):

@@ -5,7 +5,7 @@ ControlInput, and the learn / calibrate flows. Nothing is sent to a robot.
     pixi run joy_probe --seconds 30                # live view, 10 lines/s: raw axes (bars), buttons, hats
                                                    # and the mapped line THR / STR / ARM / conn
                                                    # / CAM main|swapped
-    pixi run joy_probe --learn                     # assign throttle, steering, arm, camera swap
+    pixi run joy_probe --learn                     # assign throttle, steering, arm, reverse, smoothing, camera
     pixi run joy_probe --learn --with-deadman      # ... and a dead-man control
     pixi run joy_probe --calibrate                 # centre (hands off) and full range per axis
     pixi run joy_probe --device TX12               # a name part or a GUID ('' = the first device)
@@ -23,11 +23,11 @@ import datetime  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
-from robot.control_input import (CAMERA_SWAP, IGNORED_NOTE, REMOVED_FUNCTIONS, ControlMapper,  # noqa: E402
+from robot.control_input import (CAMERA_SWAP, IGNORED_NOTE, REMOVED_FUNCTIONS, REVERSE, ControlMapper,  # noqa: E402
                                  DeviceMapping, MappingStore)
 from robot.joystick import JoystickPoller  # noqa: E402
-from robot.joystick_learn import (DEADMAN, FUNCTIONS, calibrate, learn_analog, learn_switch,  # noqa: E402
-                                  pick_control)
+from robot.joystick_learn import (DEADMAN, FUNCTIONS, LEFT_IN_POSITION, RADIO_NAMES, calibrate,  # noqa: E402
+                                  learn_analog, learn_slider, learn_switch, pick_control)
 from robot.settings import JoystickSettings  # noqa: E402
 
 EXIT_OK, EXIT_NO_DEVICE, EXIT_SETUP = 0, 2, 6
@@ -67,7 +67,11 @@ def control_line(c, deadman_mapped=False):
         c.throttle, c.steering, arm, dm, 'yes' if c.connected else 'no')
     if CAMERA_SWAP in c.aux:
         line += '  CAM ' + ('swapped' if c.camera_swapped else 'main')
-    other = sorted((k, v) for k, v in c.aux.items() if k != CAMERA_SWAP)
+    if REVERSE in c.aux:                                            # S4.6.6
+        line += '  REV ' + ('pending' if c.reverse_pending else ('on' if c.reverse else 'off'))
+    if c.smoothing is not None:
+        line += '  SMOOTH {:.0f}%'.format(c.smoothing * 100)
+    other = sorted((k, v) for k, v in c.aux.items() if k not in (CAMERA_SWAP, REVERSE))
     if other:
         line += '  ' + ' '.join('{} {}'.format(k, 'on' if v else 'off') for k, v in other)
     if c.throttle_blocked:
@@ -200,7 +204,15 @@ class Probe:
             before = mapping.aux.get(key)
             if before is not None and hasattr(entry, 'button_mode'):
                 entry.button_mode = before.button_mode       # keep a toggle / hold the user set in the file
-            if key in ('throttle', 'steering', 'arm', 'deadman'):
+            old = mapping.entry(key)
+            if old is not None and old.label:                   # a name the user set in the file stays
+                entry.label = old.label
+            elif key in RADIO_NAMES:                            # the journal's name (S4.6.6)
+                entry.label = RADIO_NAMES[key]
+            if entry.label:
+                self.out('{}: назва в журналі: {} (інший контрол — змініть "label" у файлі)'.format(
+                    label, entry.label))
+            if key in ('throttle', 'steering', 'arm', 'deadman', 'smoothing'):
                 setattr(mapping, key, entry)
             else:
                 mapping.aux[key] = entry
@@ -221,7 +233,9 @@ class Probe:
         how = {'throttle': 'штовхніть стік ВПЕРЕД до упору і відпустіть',
                'steering': 'поверніть стік ВПРАВО до упору і відпустіть',
                'arm': 'перемкніть кілька разів і залиште в положенні «озброїти»',
-               'deadman': 'натисніть і відпустіть'}.get(key, 'натисніть / перемкніть і поверніть назад')
+               'deadman': 'натисніть і відпустіть',
+               'reverse': 'перемкніть кілька разів і залиште в положенні «реверс»',
+               'smoothing': 'поставте S1 у МІНІМУМ до упору, потім повільно ведіть до МАКСИМУМУ'}.get(key, 'натисніть / перемкніть і поверніть назад')
         for _attempt in range(3):
             self.out('Не торкайтесь пульта…')
             rest = self.record(self.args.rest_seconds)
@@ -235,13 +249,16 @@ class Probe:
                 if kind == 'analog':
                     far = max(pick.values, key=lambda v: abs(v - rest[-1].axes[pick.source.index]))
                     entry = learn_analog(pick, invert=far < rest[-1].axes[pick.source.index])
+                elif kind == 'slider':
+                    entry = learn_slider(pick, final_state=moved[-1])
                 else:
-                    entry = learn_switch(pick, final_state=moved[-1], rest_state=rest[-1])
+                    entry = learn_switch(pick, final_state=moved[-1], rest_state=rest[-1],
+                                         left_in_position=key in LEFT_IN_POSITION)
             except ValueError as exc:
                 self.out('Не вийшло: {}; ще раз.'.format(exc))
                 continue
             text = entry.source.describe()
-            if kind == 'analog':
+            if kind in ('analog', 'slider'):
                 text += ', інверсія' if entry.invert else ''
             else:
                 text += ', увімкнено в положенні {}'.format(','.join(str(p) for p in entry.on))
