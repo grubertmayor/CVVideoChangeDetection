@@ -546,14 +546,19 @@ class FakeRobot:
         self.east += self.speed * math.sin(self.yaw) * dt
 
     def _battery(self, now):
-        """(pack V, current cA, remaining %)."""
+        """(pack V, current cA, remaining %). The % follows the resting voltage (S5.3: an autopilot counts the
+        charge, it does not jump with the sag under throttle)."""
         volts = self.battery_voltage(now)
-        remaining = int(clamp((volts - BATTERY_EMPTY_V) / (BATTERY_FULL_V - BATTERY_EMPTY_V) * 100, 0, 100))
+        remaining = int(clamp((self.battery_rest(now) - BATTERY_EMPTY_V) / (BATTERY_FULL_V - BATTERY_EMPTY_V) * 100,
+                              0, 100))
         current_ca = int((0.3 + 8.0 * max(abs(self.throttle_out), abs(self.steer_out))) * 100)
         return volts, current_ca, remaining
 
+    def battery_rest(self, now):
+        return max(BATTERY_EMPTY_V, self.args.battery_start_v - self.args.battery_drain * (now - self.t_boot))
+
     def battery_voltage(self, now):
-        rest = max(BATTERY_EMPTY_V, BATTERY_FULL_V - self.args.battery_drain * (now - self.t_boot))
+        rest = self.battery_rest(now)
         sag = 0.8 * max(abs(self.throttle_out), abs(self.steer_out))
         return rest - sag + self._rng.gauss(0, 0.005)
 
@@ -690,6 +695,8 @@ def parse_args(argv=None):
     parser.add_argument('--hold-after-arm', type=float, default=None, metavar='S',
                         help='test option: switch to HOLD by itself S s after each ARM (an autopilot failsafe '
                              'or another GCS changing the mode)')
+    parser.add_argument('--battery-start-v', type=float, default=BATTERY_FULL_V,
+                        help='resting battery voltage at the start, V (default {}: a full 3S)'.format(BATTERY_FULL_V))
     parser.add_argument('--battery-drain', type=float, default=0.0005,
                         help='resting battery voltage drop, V/s (default 0.0005)')
     parser.add_argument('--prearm-seconds', type=float, default=0.0,

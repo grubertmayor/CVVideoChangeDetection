@@ -852,6 +852,49 @@ class OperatorJournalTest(Base):
 
 
 # --- settings -------------------------------------------------------------------------------------
+class BatteryWarningTest(Base):
+    """S5.3: the battery level is journaled and shown; nothing is sent to the robot for it."""
+
+    def battery(self, cell, remaining, stale=False):
+        from robot.telemetry import Field, TelemetrySnapshot
+        f = lambda v, u: Field(v, u, 0.0, 'BATTERY_STATUS', 0.0, stale)       # noqa: E731
+        self.teleop.telemetry.snap = TelemetrySnapshot(
+            battery_voltage=f(cell * 3, 'V'), battery_cell_min=f(cell, 'V'), battery_cell_avg=f(cell, 'V'),
+            battery_remaining=f(remaining, '%'), battery_cells=f(3, ''), battery_cells_from='estimated')
+
+    def test_low_then_recovered_after_the_hold(self):
+        self.rig()
+        self.battery(3.45, 40)
+        time.sleep(2.0)
+        self.assertIsNone(self.teleop.status().battery_level)       # held 3 s first
+        self.assertTrue(wait_for(lambda: self.teleop.status().battery_level == 'low', 2))
+        st = self.teleop.status()
+        self.assertEqual(st.battery_warning, 'БАТАРЕЯ НИЗЬКА: 10.35 В (3S оцінка, 3.45 В на банку), 40 %')
+        adds = [c for c in self.journal.calls if c[0] == 'add' and c[3] == 'vehicle']
+        self.assertEqual(adds, [('add', 'ПОПЕРЕДЖЕННЯ', 'Батарея низька: 10.35 В (3S оцінка, 3.45 В на банку), 40 %',
+                                 'vehicle')])
+        self.battery(3.7, 60)
+        self.assertTrue(wait_for(lambda: self.teleop.status().battery_level == 'ok', 4))
+        self.assertIsNone(self.teleop.status().battery_warning)
+        self.assertIn('Батарея: заряд відновився: 11.10 В (3S оцінка, 3.70 В на банку), 60 %', self.journal.texts())
+        self.battery(3.45, 40)
+        self.assertTrue(wait_for(lambda: self.teleop.status().battery_level == 'low', 5))
+        self.battery(3.45, 40, stale=True)                  # review S5.3: never a level from old data
+        self.assertTrue(wait_for(lambda: self.teleop.status().battery_level is None, 1))
+        self.assertTrue(self.teleop.status().battery_warning.endswith('(дані застарілі)'))
+        # warnings only: no command to the robot (only MANUAL_CONTROL went out)
+        self.assertEqual(self.link.commands, [])
+        self.assertEqual(self.journal.of('command'), [])
+
+    def test_a_failing_battery_check_costs_no_control_message(self):
+        self.rig()
+        def broken(*_a):
+            raise ValueError('bad battery data')
+        self.teleop.battery.update = broken
+        time.sleep(1.0)
+        self.assertAlmostEqual(self.teleop.status().rate_hz, 25.0, delta=1.5)
+
+
 class SettingsTest(WatchdogTestCase):
     def test_defaults_ranges_and_tooltips(self):
         from robot.settings import TELEOP_TOOLTIPS, TeleopSettings

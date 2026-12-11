@@ -86,6 +86,8 @@ class TelemetrySettings:
     battery_cell_crit_v: float = 3.3
     battery_remaining_low_pct: float = 20.0     # the autopilot's own remaining %: worsens the level
     battery_remaining_crit_pct: float = 10.0
+    battery_hysteresis_v: float = 0.05  # S5.3 warnings: per cell above the threshold to go back up. NEW
+    battery_hold_s: float = 3.0         # S5.3 warnings: a level must hold this long. NEW
     stale_factor: float = 3.0           # a value is stale after this many expected periods of its message
     stale_min_s: float = 1.5            # ... and never sooner than this
     stats_window_s: float = 10.0        # measured message rates
@@ -103,6 +105,10 @@ class TelemetrySettings:
                 self.battery_cell_crit_v, self.battery_cell_low_v))
         if not 0 <= self.battery_remaining_crit_pct <= self.battery_remaining_low_pct <= 100:
             raise ValueError('need 0 <= battery_remaining_crit_pct <= battery_remaining_low_pct <= 100')
+        if not 0 <= self.battery_hysteresis_v <= 0.5:
+            raise ValueError('battery_hysteresis_v must be 0..0.5 V, got {}'.format(self.battery_hysteresis_v))
+        if not 0 <= self.battery_hold_s <= 60:
+            raise ValueError('battery_hold_s must be 0..60 s, got {}'.format(self.battery_hold_s))
         if self.stale_factor < 1 or self.stale_min_s <= 0 or self.stats_window_s <= 0:
             raise ValueError('need stale_factor >= 1, stale_min_s > 0, stats_window_s > 0')
         return self
@@ -204,6 +210,18 @@ class TeleopSettings:
             raise ValueError("reverse_steering must be 'camera' or 'mirror', got {!r}".format(self.reverse_steering))
         return self
 
+
+# S5.3 battery warnings (the older TelemetrySettings keys predate the tooltip rule; the UI stage adds them)
+TELEMETRY_TOOLTIPS = {
+    'battery_hysteresis_v': 'NEW. Попередження про батарею: на скільки вольт на банку напруга має піднятися вище '
+                            'порогу (battery_cell_low_v / battery_cell_crit_v), щоб рівень повернувся вгору '
+                            '(«заряд відновився»). Більше — менше хибних «відновився» після просідання під газом, '
+                            'але пізніше; 0 — без гістерезису. Діапазон 0..0.5 В, типово 0.05 В. [ПРИПУЩЕННЯ]',
+    'battery_hold_s': 'NEW. Попередження про батарею: скільки секунд новий рівень (низька / критична / відновився) '
+                      'має триматися, перш ніж його покаже статус і запише журнал. Більше — менше миготіння від '
+                      'просідання напруги під газом, але попередження приходить пізніше; 0 — одразу. Діапазон '
+                      '0..60 с, типово 3 с. Дій на роботі немає, тільки попередження. [ПРИПУЩЕННЯ]',
+}
 
 # tooltips for the UI stage (PARAM_SPECS later): what it does, effect, range, default, units; all NEW
 TELEOP_TOOLTIPS = {

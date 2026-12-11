@@ -171,7 +171,9 @@ class TeleopTool:
         self.poller.subscribe('disconnected', lambda info, reason: self.console.line(
             '{} пульт відключено: {} ({})'.format(stamp(), info.name, reason)))
         self.link = MavLink(args.settings)
-        self.telemetry = Telemetry(self.link, TelemetrySettings(rate_vfr_hud_hz=VFR_HUD_HZ))
+        self.telemetry = Telemetry(self.link, TelemetrySettings(
+            rate_vfr_hud_hz=VFR_HUD_HZ, battery_hysteresis_v=args.battery_hysteresis,
+            battery_hold_s=args.battery_hold))
         self.streams = Streams(self.link, self.telemetry)
         self.journal = Journal(self.link, streams=self.streams,
                                settings=JournalSettings(journal_file=args.journal or ''))
@@ -209,6 +211,8 @@ class TeleopTool:
             line1 += ' | >>> REVERSE <<<'                     # S4.6.4: impossible to miss
         if tp.reverse_pending:
             line1 += ' | реверс зміниться, коли стіки будуть у центрі'
+        if tp.battery_warning:
+            line1 += ' | !!! {} !!!'.format(tp.battery_warning)  # S5.3: warning only, no action on the robot
         if tp.robot_blocked:
             line1 += ' | УВАГА: ' + tp.robot_blocked
         if tp.last_fields:
@@ -406,6 +410,11 @@ def parse_args(argv=None):
                         help='max throttle rise per second, 0..20 (default 0 = off; S4.6.5)')
     parser.add_argument('--steering-slew', type=float, default=TeleopSettings.steering_slew_per_s, metavar='PER_S',
                         help='max steering rise per second, 0..20 (default 0 = off; S4.6.5)')
+    parser.add_argument('--battery-hysteresis', type=float, default=TelemetrySettings.battery_hysteresis_v,
+                        metavar='V', help='battery warnings: volts per cell above the threshold to go back up, '
+                                          '0..0.5 (default 0.05; S5.3)')
+    parser.add_argument('--battery-hold', type=float, default=TelemetrySettings.battery_hold_s, metavar='S',
+                        help='battery warnings: seconds a level must hold, 0..60 (default 3; S5.3)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
                         help='write the event journal as JSON Lines (default ' + DEFAULT_JOURNAL_FILE + ')')
     parser.add_argument('--record', default='', metavar='FILE', help='CSV samples every 50 ms for measurements')

@@ -366,6 +366,58 @@ class ModeTest(WatchdogTestCase):
         self.assertEqual(rig.robot.mode, 1)                            # not switched back by teleop
 
 
+# --- battery (S5.3) ---------------------------------------------------------------------------------
+class BatteryTest(WatchdogTestCase):
+    """fake_robot's battery sags 0.8 V at full throttle: warnings in the journal and the status, with the 3 s
+    hold and the hysteresis; the robot is never told to do anything about it."""
+
+    def battery_entries(self, rig):
+        return [(e.level, e.text) for e in rig.journal.entries() if e.text.startswith('Батарея')]
+
+    def test_sag_under_full_throttle_warns_low_then_recovers(self):
+        rig = Rig(self, '--battery-start-v', '11.2')        # 3.73 V per cell at rest, 33 %
+        rig.arm()
+        for _ in range(2):                                   # short bursts: sag below 3.5 V for < 3 s
+            rig.drive(thr=1.0)
+            time.sleep(2.0)
+            rig.drive(thr=0.0)
+            time.sleep(1.5)
+        self.assertEqual(self.battery_entries(rig), [])
+        rig.drive(thr=1.0)                                   # 10.4 V = 3.47 V per cell, held
+        self.assertTrue(wait_for(lambda: self.battery_entries(rig), 6), rig.texts())
+        level, text = self.battery_entries(rig)[0]
+        self.assertEqual(level, 'ПОПЕРЕДЖЕННЯ')
+        self.assertTrue(text.startswith('Батарея низька: 10.'), text)
+        self.assertIn('(3S оцінка, 3.4', text)
+        self.assertIn(', 33 %', text)
+        st = rig.teleop.status()
+        self.assertEqual(st.battery_level, 'low')
+        self.assertTrue(st.battery_warning.startswith('БАТАРЕЯ НИЗЬКА: 10.'), st.battery_warning)
+        self.assertTrue(rig.robot.armed)                    # warnings only
+        self.assertEqual(rig.robot.mode, MODE_MANUAL)
+        self.assertGreater(rig.robot.speed, 0.6)            # still driving
+        rig.drive(thr=0.0)
+        self.assertTrue(wait_for(lambda: len(self.battery_entries(rig)) == 2, 6), rig.texts())
+        level, text = self.battery_entries(rig)[1]
+        self.assertEqual(level, 'ІНФО')
+        self.assertTrue(text.startswith('Батарея: заряд відновився: 11.'), text)
+        self.assertIsNone(rig.teleop.status().battery_warning)
+
+    def test_draining_battery_ends_critical_and_the_robot_keeps_driving(self):
+        # 12.6 V at rest falling 0.2 V/s from fake_robot's boot: remaining <= 20 % after 8.4 s, <= 10 % after 10.5 s
+        rig = Rig(self, '--battery-drain', '0.2')
+        rig.arm()
+        self.assertEqual(self.battery_entries(rig), [])     # still ok when driving starts
+        rig.drive(thr=0.5)
+        self.assertTrue(wait_for(lambda: any(level == 'КРИТИЧНО' for level, _t in self.battery_entries(rig)), 20),
+                        rig.texts())
+        self.assertEqual([level for level, _t in self.battery_entries(rig)], ['ПОПЕРЕДЖЕННЯ', 'КРИТИЧНО'])
+        self.assertEqual(rig.teleop.status().battery_level, 'critical')
+        self.assertTrue(rig.robot.armed)
+        self.assertEqual(rig.robot.mode, MODE_MANUAL)
+        self.assertGreater(rig.robot.speed, 0.3)
+
+
 # --- close ----------------------------------------------------------------------------------------
 class CloseTest(WatchdogTestCase):
     def test_close_while_driving_does_not_disarm(self):

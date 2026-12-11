@@ -61,4 +61,4 @@ NED yaw grows). ArduPilot and PX4 use their own conventions: see `docs/robot_sim
 | `--hold-after-arm S` | test option: HOLD by itself S s after each ARM, `STATUSTEXT` "Test: HOLD S s after ARM" (a mode-changing autopilot failsafe or another GCS, for the client's "змінено не нами") |
 | TIMESYNC | a request (`tc1` = 0) is answered with the robot's clock and the request's `ts1`, through the link impairment (the client's RTT probe); `--no-timesync` turns it off |
 | Leaving HOLD | only by an explicit mode change to MANUAL; the robot stays armed |
-| Battery | `--battery-drain` V/s from 12.6 V (3S), sag 0.8 V at full throttle; no battery action |
+| Battery | 3S, resting voltage from `--battery-start-v` (12.6 V) down at `--battery-drain` V/s (floor 10.5 V), sag 0.8 V at full throttle; remaining % from the resting voltage (S5.3; it followed the sag before); no battery action |

@@ -131,6 +131,12 @@ class TeleopToolTest(WatchdogTestCase):
             expected = ('згладж. сильне (80 %)' if status.smoothing_level is not None else       # S4.6.7
                         'згладж. 40 %' if status.smoothing else 'згладж. --')                      # S4.6.5
             self.assertIn(expected, lines[1])
+        # S5.3: a battery warning on the first line, where it cannot be missed
+        warning = 'БАТАРЕЯ КРИТИЧНА: 9.75 В (3S оцінка, 3.25 В на банку), 8 %'
+        tool.teleop = types.SimpleNamespace(status=lambda: TeleopStatus(armed=True, mode='MANUAL',
+                                                                        battery_level='critical',
+                                                                        battery_warning=warning))
+        self.assertIn('| !!! ' + warning + ' !!!', tool.status_lines()[0])
         args = __import__('tools.teleop', fromlist=['x']).parse_args(['tcp:127.0.0.1:5762', '--reverse-steering',
                                                                        'mirror'])
         self.assertEqual(args.reverse_steering, 'mirror')
@@ -139,6 +145,9 @@ class TeleopToolTest(WatchdogTestCase):
             '--expo-levels', '0,0.3,0.6'])
         self.assertEqual(args.expo_levels, (0.0, 0.3, 0.6))
         self.assertEqual((args.expo_max, args.throttle_slew, args.steering_slew), (0.5, 2.0, 3.0))
+        args = __import__('tools.teleop', fromlist=['x']).parse_args([
+            'tcp:127.0.0.1:5762', '--battery-hysteresis', '0.1', '--battery-hold', '5'])
+        self.assertEqual((args.battery_hysteresis, args.battery_hold), (0.1, 5.0))        # S5.3
 
     def test_status_block_in_place_uses_cursor_moves(self):
         from tools.teleop import Console

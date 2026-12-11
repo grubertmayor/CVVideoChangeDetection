@@ -61,12 +61,13 @@ import threading
 import time
 
 from robot import profiles
+from robot.battery import BatteryWatch
 from robot.control_input import (CAMERA_SWAP_REQUEST, HOLD_ARM, HOLD_CONNECT, HOLD_DEADMAN, HOLD_STEER_ARM,
                                  HOLD_STEER_CONNECT, JOYSTICK, NOTE, STOP)
 from robot.journal import ERROR, INFO, OPERATOR, WARNING
 from robot.link import CommandTimeout, LinkState, _RateLimitedLog, enum_name
 from robot.mavlink_v2 import mavlink
-from robot.settings import TeleopSettings
+from robot.settings import TelemetrySettings, TeleopSettings
 
 log = logging.getLogger(__name__)
 
@@ -137,6 +138,8 @@ class TeleopStatus:
     smoothing: float = None            # S4.6.5: the S1 slider 0..1 (None = not read: the settings' expo)
     smoothing_level: int = None        # S4.6.7: the SB level 0 off / 1 medium / 2 strong (None = no level)
     expo: float = None                 # the expo it gives
+    battery_level: str = None          # S5.3: 'ok' / 'low' / 'critical' after the hold; None = unknown or stale
+    battery_warning: str = None        # S5.3: «БАТАРЕЯ НИЗЬКА: 10.35 В (...), 40 %» while low / critical
 
 
 def slew(prev, new, rate_per_s, dt):
@@ -196,6 +199,9 @@ class Teleop:
         self._tick_n = 0
         self._last_command = self._last_result = None
         self._arm_blocked = None
+        # S5.3: battery warnings (journal + status only, no action on the robot)
+        self.battery = BatteryWatch(getattr(telemetry, 'settings', None) or TelemetrySettings())
+        self._battery_shown = (None, None)    # (level, warning) for status(), written together (self._lock)
 
     # -- lifecycle ------------------------------------------------------------------------------
     def start(self):
@@ -303,6 +309,10 @@ class Teleop:
                 self._enqueue(('disarm',))
         if self._tick_n % CHECK_EVERY == 0:
             self._watch_mode(profile, now)
+            try:
+                self._watch_battery(now)
+            except Exception as exc:           # never cost a MANUAL_CONTROL; warnings only
+                self._errors('battery', 'battery warning check failed: %s', exc)
         # what to send
         fields, note, why_not = None, None, None
         sent = (0.0, 0.0)                          # stick throttle / steering after the slew (its next start)
@@ -367,6 +377,24 @@ class Teleop:
             self.journal.add(WARNING, 'teleop', 'Зв’язок втрачено: продовжую надсилати керування з пульта')
         elif state in LIVE:
             self._link_lost_noted = False
+
+    def _watch_battery(self, now):
+        """S5.3: journal a battery level change (held battery_hold_s, with hysteresis); warnings only."""
+        event = self.battery.update(self.telemetry.snapshot(), now)
+        with self._lock:
+            warning = self._battery_shown[1]
+        if event is not None:
+            self.journal.add(event.journal_level, 'vehicle', event.text)
+            warning = None
+            if event.level != 'ok':
+                warning = '{}: {}'.format(self.battery.status_text(), event.text.split(': ', 1)[1])
+        shown = warning
+        if warning and not self.battery.fresh:
+            shown = warning.split(' (дані застарілі)')[0] + ' (дані застарілі)'
+        elif warning:
+            shown = warning.split(' (дані застарілі)')[0]
+        with self._lock:
+            self._battery_shown = (self.battery.current(), shown)
 
     def _check_unverified(self, throttle, profile, target, now):
         """`throttle`: the one sent (after the slew), not the stick's."""
@@ -586,6 +614,8 @@ class Teleop:
                    armed_stale=snap.armed.stale if snap.armed.known else link.vehicle_state_stale,
                    mode=snap.mode.value if snap.mode.known else link.mode_name,
                    mode_stale=snap.mode.stale if snap.mode.known else link.vehicle_state_stale)
+        with self._lock:
+            out['battery_level'], out['battery_warning'] = self._battery_shown
         if c is not None:
             out.update(throttle_in=c.throttle, steering_in=c.steering, reverse=c.reverse,
                        reverse_pending=c.reverse_pending, smoothing=c.smoothing,
