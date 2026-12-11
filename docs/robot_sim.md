@@ -305,6 +305,67 @@ A plain DISARM was not refused while moving on this version; teleop sends 21196 
 (S4.6.3), for autopilots that do refuse. On fake_robot (`--deny-disarm-moving`), SF up while driving:
 neutral at the robot 32 ms after the switch, stopped 0.11 s later (test_teleop_e2e, --max-accel 8).
 
+### Link loss: stop only, ARMED in MANUAL (S5.4, measured 2026-12-11)
+
+`python -m tools.sim.failsafe_probe --robot sitl|fake --scenario S [--y 400] [--loss-s 300]`: a sender
+(MANUAL_CONTROL 25 Hz + HEARTBEAT 1 Hz, as teleop) drives at throttle 750 through an in-process lossy_relay;
+the robot is watched on a separate link (SITL: SERVO_OUTPUT_RAW / VFR_HUD at 25 Hz, HEARTBEAT, STATUSTEXT on
+5763, the Mission Planner stand-in; fake_robot: its state at 50 Hz, `--max-speed 4`). The stick stays forward
+through the loss and the resume. Times (s) are from the last MANUAL_CONTROL the relay passed to the robot;
+resume times from the first one passed after the link is back.
+
+Scenarios: kill = the sending process killed with taskkill /F, resume = a new process; cut = the relay drops
+everything both ways (`LinkImpairment.blackout`; `--outage START:DUR` on lossy_relay / fake_robot for fixed
+times); bad-burst = `bad` profile (400±150 ms, 10 %) plus a 2 s cut; unplug = TX12 unplugged: teleop's 0.5 s
+of neutral, then silence; mp-off = cut while the observer (Mission Planner) stops its GCS heartbeats too;
+turning = cut with steering 400; 5 min = cut for 300 s. Each row is one run.
+
+ArduPilot Rover 4.7.3 SITL, `tools/sim/ardupilot_rover_contract.parm` after `--wipe`. "receiver" = SITL's
+simulated RC input at neutral (its default); "no receiver" = `SITL_EXTRA_PARM=tools\sim\ardupilot_rover_no_receiver.parm`
+(SIM_RC_FAIL 1). "drop" = outputs first off the driving value; "neutral" = SERVO_OUTPUT_RAW 1500±10 from then on.
+
+| receiver | scenario | speed before m/s | drop | neutral | speed < 0.1 | state during the loss | loss | resume: outputs | resume: speed > 0.1 | STATUSTEXT |
+|---|---|---|---|---|---|---|---|---|---|---|
+| yes | kill | 2.89 | 0.79 | 1.44 | 1.99 | ARMED MANUAL | 6.36 | 0.07 | 0.21 | – |
+| yes | cut | 2.90 | 0.78 | 1.42 | 1.98 | ARMED MANUAL | 6.04 | 0.08 | 0.19 | – |
+| yes | bad-burst | 2.91 | 0.78 | 1.44 | 2.00 | ARMED MANUAL | 2.55 | 0.07 | 0.22 | – |
+| yes | unplug ¹ | 2.90 | – | 0.74 | 1.30 | ARMED MANUAL | 5.52 | 0.06 | 0.19 | – |
+| yes | mp-off | 2.90 | 0.72 | 1.41 | 1.98 | ARMED MANUAL | 6.05 | 0.06 | 0.16 | – |
+| yes | cut, turning | 2.69 | 0.75 | 1.38 | 2.02 | ARMED MANUAL | 6.04 | 0.07 | 0.21 | – |
+| yes | cut, 5 min | 2.89 | 0.77 | 1.42 | 1.97 | ARMED MANUAL | 300.05 | 0.05 | 0.19 | – |
+| no | kill | 2.90 | 0.78 | 1.48 | 2.01 | ARMED MANUAL | 6.36 | 0.11 | 0.23 | 2.27 Radio Failsafe; Cleared on resume |
+| no | cut | 2.90 | 0.79 | 1.44 | 2.01 | ARMED MANUAL | 6.08 | 0.09 | 0.21 | 2.25 Radio Failsafe; Cleared on resume |
+| no | bad-burst | 2.91 | 0.80 | 1.44 | 2.03 | ARMED MANUAL | 2.57 | 0.04 | 0.20 | 2.27 Radio Failsafe; Cleared on resume |
+| no | unplug ¹ | 2.90 | – | 0.75 | 1.31 | ARMED MANUAL | 5.52 | 0.04 | 0.17 | 2.28 Radio Failsafe; Cleared on resume |
+| no | mp-off | 2.90 | 0.80 | 1.45 | 1.97 | ARMED MANUAL | 6.09 | 0.07 | 0.19 | 2.25 Radio Failsafe; Cleared on resume |
+| no | cut, turning | 2.70 | 0.77 | 1.38 | 2.02 | ARMED MANUAL | 6.08 | 0.03 | 0.18 | 2.24 Radio Failsafe; Cleared on resume |
+| no | cut, 5 min | 2.89 | 0.81 | 1.45 | 2.01 | ARMED MANUAL | 300.01 | 0.06 | 0.14 | 2.27 Radio Failsafe; Cleared on resume |
+
+¹ unplug: neutral and stop counted from the unplug (our own neutral commands stop the robot); the last command
+left 0.49 s after the unplug, and the loss is counted from it.
+
+ArduPilot's outputs ramp down from 0.8 s (RC_OVERRIDE_TIME 0.7) and reach neutral at 1.4 s; without a
+receiver "Radio Failsafe" at 2.25 s (RC_FS_TIMEOUT 0.7 + FS_TIMEOUT 1.5) does nothing (FS_ACTION 0). The
+STATUSTEXT columns hold everything the autopilot sent from 0.5 s before the loss to 3 s after the resume.
+These runs sent as component 190; the probe now sends as 255/25 like teleop (docs/robot_contract.md). One
+re-check after that change (no receiver, cut): neutral 1.49 s, speed < 0.1 at 2.02 s, ARMED MANUAL, Radio
+Failsafe / Cleared, resume 0.06 / 0.18 s: ArduPilot does not look at the component.
+
+fake_robot (`--control-timeout 0.7`, `--max-accel 8`; no receiver to simulate):
+
+| scenario | speed before m/s | neutral | speed < 0.1 | state during the loss | loss | resume: outputs | resume: speed > 0.1 | STATUSTEXT |
+|---|---|---|---|---|---|---|---|---|
+| kill | 3.00 | 0.72 | 1.09 | ARMED MANUAL | 6.32 | 0.07 | 0.07 | 0.70 Control timeout: motors neutral |
+| cut | 3.00 | 0.73 | 1.10 | ARMED MANUAL | 6.04 | 0.01 | 0.01 | 0.71 Control timeout: motors neutral |
+| bad-burst | 3.00 | 0.73 | 1.10 | ARMED MANUAL | 2.55 | 0.05 | 0.05 | 0.72 Control timeout: motors neutral |
+| unplug ¹ | 3.00 | 0.09 | 0.43 | ARMED MANUAL | 5.53 | 0.02 | 0.02 | 0.73 Control timeout: motors neutral |
+| mp-off | 3.00 | 0.73 | 1.07 | ARMED MANUAL | 6.05 | 0.01 | 0.01 | 0.71 Control timeout: motors neutral |
+| cut, turning | 2.70 | 0.75 | 1.06 | ARMED MANUAL | 6.05 | 0.03 | 0.03 | 0.72 Control timeout: motors neutral |
+| cut, 5 min | 3.00 | 0.73 | 1.10 | ARMED MANUAL | 300.06 | 0.03 | 0.03 | 0.71 Control timeout: motors neutral |
+
+Not covered by the probe: teleop itself (after a restart or a joystick reconnect it sends neutral until the
+sticks pass the centre: tests/test_teleop_e2e.py), and the real TX12 and Mission Planner GUI (a user run).
+
 ## sim_smoke findings per autopilot
 
 `python -m tools.sim_smoke <connection>` (S0.4; exit codes and steps in its `--help`). Measured
@@ -348,7 +409,9 @@ moving 2.98 m/s -> switched to HOLD (ACCEPTED in 0.03 s), still for 1 s after 5.
 
 No netem: WSL2 is not installed (PX4 skipped), so `tc netem` and `tools/sim/netem.sh` are not
 available. Two built-in tools give the same impairment (delay ± uniform jitter, random loss, each
-direction, per MAVLink packet, seeded; `tools/link_impairment.py`):
+direction, per MAVLink packet, seeded; `tools/link_impairment.py`). Both also take `--outage START:DUR`
+(repeatable, S5.4): everything dropped both ways for DUR s from START s after the start, packets in
+flight included, as a cut cable:
 
 - fake_robot: `python -m tools.fake_robot --delay-ms 150 --jitter-ms 50 --loss 0.02`;
 - ArduPilot SITL: `tools/sim/lossy_relay.py` between the client and SITL:
