@@ -40,7 +40,8 @@ if __name__ == '__main__':      # before numpy / pymavlink are imported (pixi MK
 
 from robot import profiles
 from robot.mavlink_v2 import mavlink, mavlink_connection
-from tools.sim.lossy_relay import PROFILES, LossyRelay
+from tools.link_impairment import impairment_namespace
+from tools.sim.lossy_relay import LossyRelay
 
 SCENARIOS = ('kill', 'cut', 'bad-burst', 'unplug', 'mp-off', 'long')
 RATE_HZ = 25.0
@@ -328,9 +329,7 @@ def analyse(obs, relay, marks, resume_s):
 
 
 def relay_args(target, profile):
-    delay_ms, jitter_ms, loss = PROFILES[profile]
-    return types.SimpleNamespace(listen='udp:127.0.0.1:0', target=target, delay_ms=delay_ms, jitter_ms=jitter_ms,
-                                 loss=loss, seed=1, quiet=True, outage=[])
+    return impairment_namespace(profile, listen='udp:127.0.0.1:0', target=target, seed=1, quiet=True)
 
 
 def wait_until(pred, timeout_s, step=0.05):

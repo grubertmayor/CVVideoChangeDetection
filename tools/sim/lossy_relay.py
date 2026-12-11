@@ -2,11 +2,13 @@
 
     python -m tools.sim.lossy_relay --target tcp:127.0.0.1:5763 --delay-ms 150 --jitter-ms 50 --loss 0.02
     python -m tools.sim.lossy_relay --profile bad                      # 400+-150 ms, 10% loss
+    python -m tools.sim.lossy_relay --profile lte_weak --reorder-p 0.05  # S6.1 profiles, options override
     python -m tools.sim.lossy_relay --target udp:127.0.0.1:14560 --listen udp:14571
 
 The client connects to the relay's UDP port (`udpout:127.0.0.1:14570` by default); the relay
 connects to the simulator (`--target tcp:HOST:PORT`, e.g. ArduPilot SITL SERIAL2 on 5763, or
-`--target udp:HOST:PORT`). The impairment (tools/link_impairment.py, as in fake_robot) applies
+`--target udp:HOST:PORT`). The impairment (tools/link_impairment.py, as in fake_robot: delay, jitter,
+loss, bursts, outages, reordering, a bandwidth cap with a competing "video" stream downlink) applies
 to each MAVLink packet in both directions: the TCP stream from SITL is cut into packets first, so
 a "lost" packet is a whole MAVLink message and the stream never carries half a packet.
 """
@@ -20,14 +22,8 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     from tools.robot_deps import require_pymavlink
     require_pymavlink()
 
-from tools.link_impairment import add_impairment_arguments, impairment_pair
+from tools.link_impairment import PROFILES, add_impairment_arguments, impairment_pair, parse_impairment_args  # noqa: F401
 from robot.mavlink_v2 import disable_udp_connreset
-
-PROFILES = {                         # delay_ms, jitter_ms, loss (as the netem profiles)
-    'good': (0.0, 0.0, 0.0),
-    'mid': (150.0, 50.0, 0.02),
-    'bad': (400.0, 150.0, 0.10),
-}
 
 MAGIC_V1 = 0xFE
 MAGIC_V2 = 0xFD
@@ -197,8 +193,12 @@ class LossyRelay:
 
     def status_line(self):
         s = self.stats
-        return ('up {} in / {} out ({:.1%} dropped)   down {} in / {} out ({:.1%} dropped)'.format(
-            s['up_in'], s['up_out'], self.up.measured_loss, s['down_in'], s['down_out'], self.down.measured_loss))
+        line = 'up {} in / {} out ({:.1%} dropped)   down {} in / {} out ({:.1%} dropped)'.format(
+            s['up_in'], s['up_out'], self.up.measured_loss, s['down_in'], s['down_out'], self.down.measured_loss)
+        if self.down.competing_kbps > 0:
+            line += '   video {:.0f} kB through, {} packets dropped'.format(
+                self.down.competing_bytes / 1000, self.down.competing_dropped)
+        return line
 
 
 def parse_args(argv=None):
@@ -206,15 +206,9 @@ def parse_args(argv=None):
     parser.add_argument('--listen', default='udp:14570', help='UDP port for the client (default udp:14570)')
     parser.add_argument('--target', default='tcp:127.0.0.1:5763',
                         help='simulator: tcp:HOST:PORT or udp:HOST:PORT (default tcp:127.0.0.1:5763, SITL SERIAL2)')
-    parser.add_argument('--profile', choices=sorted(PROFILES),
-                        help='good / mid (150+-50 ms, 2%% loss) / bad (400+-150 ms, 10%% loss); '
-                             'overrides --delay-ms, --jitter-ms, --loss')
     parser.add_argument('--quiet', action='store_true', help='no status line')
-    add_impairment_arguments(parser)
-    args = parser.parse_args(argv)
-    if args.profile:
-        args.delay_ms, args.jitter_ms, args.loss = PROFILES[args.profile]
-    return args
+    add_impairment_arguments(parser)               # with --profile (tools/link_impairment.py PROFILES)
+    return parse_impairment_args(parser, argv)
 
 
 def main(argv=None):
@@ -224,9 +218,10 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print('relay: {}'.format(exc), file=sys.stderr)
         return 2
-    print('relay: udp port {} <-> {} {}, delay {} ms, jitter {} ms, loss {}'.format(
+    print('relay: udp port {} <-> {} {}, delay {} ms, jitter {} ms, loss {}{}'.format(
         relay.port, args.target, '(profile {})'.format(args.profile) if args.profile else '',
-        args.delay_ms, args.jitter_ms, args.loss), flush=True)
+        args.delay_ms, args.jitter_ms, args.loss,
+        ', cap {} kbit/s'.format(args.rate_kbps) if args.rate_kbps else ''), flush=True)
     try:
         return relay.run(status=lambda line: print(line, flush=True))
     except OSError as exc:

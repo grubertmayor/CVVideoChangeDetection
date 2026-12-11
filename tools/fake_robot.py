@@ -7,6 +7,7 @@ contract, so the client can be tested without SITL:
     python -m tools.fake_robot --listen tcp:5770       # TCP server, one client at a time
     python -m tools.fake_robot --push udp:127.0.0.1:14550
     python -m tools.fake_robot --delay-ms 150 --jitter-ms 50 --loss 0.02
+    python -m tools.fake_robot --profile lte_weak        # S6.1 link profiles (tools/link_impairment.py)
 
 Transports (one, chosen by argument): `--listen udp:[HOST:]PORT` replies to the address the last
 GCS packet came from; `--listen tcp:[HOST:]PORT` serves one client; `--push udp:HOST:PORT` sends
@@ -46,7 +47,7 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     from tools.robot_deps import require_pymavlink
     require_pymavlink()
 
-from tools.link_impairment import add_impairment_arguments, impairment_pair
+from tools.link_impairment import add_impairment_arguments, impairment_pair, parse_impairment_args
 from robot.mavlink_v2 import disable_udp_connreset, mavlink
 
 MODE_MANUAL = 0
@@ -730,8 +731,8 @@ def parse_args(argv=None):
     parser.add_argument('--reject-message-interval', dest='message_interval', action='store_false',
                         help='answer SET_MESSAGE_INTERVAL with UNSUPPORTED (REQUEST_DATA_STREAM still works)')
     parser.add_argument('--quiet', action='store_true', help='no status line')
-    add_impairment_arguments(parser)
-    args = parser.parse_args(argv)
+    add_impairment_arguments(parser)               # with --profile (tools/link_impairment.py PROFILES)
+    args = parse_impairment_args(parser, argv)
     if args.listen is None and args.push is None:
         args.listen = 'udp:14560'
     args.stop_message = dict(args.stop_message)
@@ -769,8 +770,9 @@ def main(argv=None):
         print('fake_robot: {}'.format(exc), file=sys.stderr)
         return 2
     where = args.push or args.listen
-    print('fake_robot: {} {} (port {}), delay {} ms, jitter {} ms, loss {}'.format(
-        robot.transport.name, where, robot.port, args.delay_ms, args.jitter_ms, args.loss), flush=True)
+    print('fake_robot: {} {} (port {}), {}delay {} ms, jitter {} ms, loss {}'.format(
+        robot.transport.name, where, robot.port, 'profile {}, '.format(args.profile) if args.profile else '',
+        args.delay_ms, args.jitter_ms, args.loss), flush=True)
     try:
         robot.run()
     except KeyboardInterrupt:

@@ -428,6 +428,33 @@ Profiles (as the planned netem ones): `good` 0 ms; `mid` 150 ± 50 ms, 2 % loss;
 Clumsy (https://jagt.github.io/clumsy/) does the same on the network driver level (not installed,
 not checked here).
 
+### What a weak mobile link does (S6.1)
+
+`tools/link_impairment.py` also models the deployment link (a weak mobile link with frequent drops, large
+delays, RTSP video and MAVLink sharing it). Every feature is seeded (`--seed`) and per direction; fake_robot
+and lossy_relay take the same options, and `--profile NAME` (both tools) gives a profile's values as defaults
+that explicit options override, e.g. `--profile lte_weak --reorder-p 0.05`.
+
+| Feature | Options | Model |
+|---|---|---|
+| Bursty loss (Gilbert–Elliott) | `--burst-share F` (share of packets in the bad state), `--burst-len N` (mean bad-state length, packets), `--burst-loss P` (loss in the bad state); `--loss` = loss in the good state | per packet: bad → good with p = 1 / N, good → bad with p = F / (1 − F) / N; mean loss (1 − F) · loss + F · P |
+| Outages | `--outage-every S` (mean interval), `--outage-min` / `--outage-max` (1 / 5 s) | seeded schedule: exponential gaps, uniform length; both directions cut together, packets in flight lost (as `--outage START:DUR`) |
+| Reordering | `--reorder-p P`, `--reorder-ms D` | a packet is held back D ms more with probability P; later ones overtake it |
+| Bandwidth cap with a queue | `--rate-kbps R`, `--queue-ms Q` | one FIFO bottleneck per direction: a packet waits until the ones before it are sent at R (bufferbloat) and is dropped only if it would wait longer than Q |
+| Competing stream (dummy video) | `--competing-kbps`, `--competing-fps` (25), `--competing-gop` (1), `--competing-iframe` (1) | downlink only: frames of 1200-byte packets fill the same bottleneck and are never delivered; every gop-th frame is iframe × larger at the same mean rate |
+| Slow delay, in order | `--jitter-tau-s T`, `--in-order` | the jitter is a slowly varying process (time constant T, SD jitter / 2, clipped to ± jitter) instead of independent per packet; in order = a packet never leaves before an earlier one (one late packet holds back the ones behind it, which then arrive in a burst) |
+
+Profiles (values per direction; `lte_weak` and `video_full` are **assumptions** about a weak mobile link, not
+measured on one):
+
+| Profile | Delay | Loss | Other |
+|---|---|---|---|
+| `good` / `mid` / `bad` | 0 / 150 ± 50 / 400 ± 150 ms, uniform per packet (reorders) | 0 / 2 / 10 % random | – |
+| `lte_weak` | 375 ± 225 ms (150..600), `--jitter-tau-s 1`, `--in-order` | 1 % + bursts: 4 % of packets in bursts of ~8 with 60 % loss (~3.4 % in all) | 1 % of packets held back 150 ms; a 1–5 s outage every ~60 s |
+| `video_full` | 60 ± 20 ms, `--jitter-tau-s 1`, `--in-order` | 0.5 % | cap 2 Mbit/s each way, queue 1000 ms; downlink video 1.8 Mbit/s, 25 fps, an I-frame 5 × a P-frame every 25 frames |
+
+Tests: tests/test_link_profiles.py (each feature's statistics over 3000–40000 packets with a fixed seed).
+
 Measured 2026-12-06 with `python -m tools.sim_smoke` (defaults): fake_robot with its built-in
 impairment, ArduPilot SITL through `lossy_relay` on 5763. Heartbeat age = time since the last vehicle
 HEARTBEAT at the end; max gap = longest interval between two received heartbeats; loss = downlink

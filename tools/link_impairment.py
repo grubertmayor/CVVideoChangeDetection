@@ -1,35 +1,97 @@
-"""Link impairment for one direction of a link: delay, jitter and loss, without netem.
+"""Link impairment for one direction of a link, without netem: what a weak mobile link does.
 
 Used by tools/fake_robot.py (both directions, per MAVLink message) and tools/sim/lossy_relay.py
-(per UDP datagram). Works on Windows; seeded, so a test sees the same drops every run.
+(per MAVLink packet). Works on Windows; seeded, so a test sees the same drops every run.
 
-Each item submitted is either dropped (probability `loss`) or released after
-delay_ms + uniform(-jitter_ms, +jitter_ms) (never below 0). As with netem, jitter can reorder.
+An item submitted goes through, in this order:
+1. **outages** (S5.4): everything is dropped inside a window `outages` [(start_s, duration_s)] counted from
+   the impairment's creation, or while `blackout` is True (switched at run time). An item in flight while
+   a window was open is dropped too, as a cut cable loses it (checked against its own submit / release
+   times, so a short window between two polls still counts); a blackout drops what is queued at the first
+   poll during it. `random_outages()` makes a seeded schedule (S6.1: mean interval, 1-5 s each);
+   impairment_pair() gives both directions the same one.
+2. **bandwidth cap with a queue** (S6.1, `rate_kbps`, `queue_ms`): one FIFO bottleneck; an item waits for
+   the items before it to be serialised at rate_kbps (bufferbloat) and is dropped only when it would wait
+   longer than queue_ms (tail drop). A **competing stream** (`competing_kbps` at `competing_fps` frames
+   per second, 1200-byte packets, every `competing_gop`-th frame `competing_iframe` times larger at the
+   same mean rate) fills the same bottleneck: dummy "video" that is never delivered.
+3. **loss**: random with probability `loss`, or **bursty** (S6.1, Gilbert-Elliott, per packet): a good
+   state with loss `loss` and a bad state with loss `burst_loss`, `burst_len` packets long on average,
+   `burst_share` of the packets in it (p(bad -> good) = 1 / burst_len).
+4. **delay**: delay_ms + jitter. `jitter_tau_s` 0: uniform(-jitter_ms, +jitter_ms) per item, which reorders
+   as netem does; > 0 (S6.1): the jitter varies slowly (a seeded Ornstein-Uhlenbeck process with that time
+   constant, standard deviation jitter_ms / 2, clipped to +-jitter_ms), as a mobile link's delay does.
+   `in_order` (S6.1): no item is released before one submitted earlier (an LTE bearer delivers in order:
+   one late item holds back the ones behind it, which then arrive in a burst).
+5. **reordering** (S6.1): with probability `reorder_p` an item is held back `reorder_ms` more and later
+   items overtake it (also with in_order).
 
-Outages (S5.4, a link cut): everything is dropped inside a window `outages` [(start_s, duration_s)]
-counted from the impairment's creation, or while `blackout` is True (switched at run time). An item
-in flight while a window was open is dropped too, as a cut cable loses it (checked against its own
-submit / release times, so a short window between two polls still counts); a blackout drops what is
-queued at the first poll during it.
+
+Legacy settings (delay, uniform jitter, random loss, outages) use the random numbers exactly as before
+S6.1, so the S0-S5 measurements repeat; the new features draw from their own seeded generators.
 """
 import argparse
 import heapq
-import math
 import itertools
+import math
 import random
 import time
 
+# Link profiles: LinkImpairment keyword values per direction (impairment_pair applies the competing stream
+# to the downlink only). good / mid / bad as the planned netem ones (S0.5). lte_weak and video_full (S6.1)
+# are assumptions about a weak mobile link, not measurements: docs/robot_sim.md, "Weak link".
+PROFILES = {
+    'good': dict(delay_ms=0.0, jitter_ms=0.0, loss=0.0),
+    'mid': dict(delay_ms=150.0, jitter_ms=50.0, loss=0.02),
+    'bad': dict(delay_ms=400.0, jitter_ms=150.0, loss=0.10),
+    # one-way 150..600 ms, slowly varying, in order; 1 % loss plus bursts (4 % of packets in bursts of ~8 with
+    # 60 % loss: ~3.4 % in all); 1 % of packets held back 150 ms; a 1-5 s outage every ~60 s
+    'lte_weak': dict(delay_ms=375.0, jitter_ms=225.0, jitter_tau_s=1.0, in_order=True, loss=0.01,
+                     burst_loss=0.6, burst_len=8.0, burst_share=0.04, reorder_p=0.01, reorder_ms=150.0,
+                     outage_every=60.0, outage_min=1.0, outage_max=5.0),
+    # 2 Mbit/s each way with a 1 s queue, 1.8 Mbit/s of "video" downlink (25 fps, a 5x I-frame every second)
+    'video_full': dict(delay_ms=60.0, jitter_ms=20.0, jitter_tau_s=1.0, in_order=True, loss=0.005,
+                       rate_kbps=2000.0, queue_ms=1000.0, competing_kbps=1800.0, competing_fps=25.0,
+                       competing_gop=25, competing_iframe=5.0),
+}
+
+COMPETING_PACKET_BYTES = 1200
+OUTAGE_HORIZON_S = 86400.0          # random outages are scheduled this far ahead (a day)
+
+
+def item_size(item):
+    """Bytes of a submitted item: bytes, or a parsed pymavlink message (its wire buffer)."""
+    if isinstance(item, (bytes, bytearray)):
+        return len(item)
+    buf = getattr(item, 'get_msgbuf', None)
+    return len(buf()) if buf is not None else 0
+
 
 class LinkImpairment:
-    def __init__(self, delay_ms=0.0, jitter_ms=0.0, loss=0.0, seed=None, clock=time.perf_counter, outages=()):
+    def __init__(self, delay_ms=0.0, jitter_ms=0.0, loss=0.0, seed=None, clock=time.perf_counter, outages=(),
+                 burst_loss=0.0, burst_len=1.0, burst_share=0.0, reorder_p=0.0, reorder_ms=0.0,
+                 rate_kbps=0.0, queue_ms=1000.0, competing_kbps=0.0, competing_fps=25.0, competing_gop=1,
+                 competing_iframe=1.0, jitter_tau_s=0.0, in_order=False):
         if delay_ms < 0 or jitter_ms < 0:
             raise ValueError('delay_ms and jitter_ms must be >= 0')
-        if not 0.0 <= loss <= 1.0:
-            raise ValueError('loss must be in 0..1, got {}'.format(loss))
+        for name, value in (('loss', loss), ('burst_loss', burst_loss), ('reorder_p', reorder_p)):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError('{} must be in 0..1, got {}'.format(name, value))
+        if burst_len < 1 or not 0.0 <= burst_share < 1.0:
+            raise ValueError('need burst_len >= 1 packet and burst_share in 0..1 (not 1), got {} / {}'.format(
+                burst_len, burst_share))
+        if min(reorder_ms, rate_kbps, competing_kbps, jitter_tau_s) < 0 or queue_ms <= 0:
+            raise ValueError('reorder_ms, rate_kbps, competing_kbps, jitter_tau_s must be >= 0, queue_ms > 0')
+        if competing_kbps > 0 and (competing_fps <= 0 or competing_gop < 1 or competing_iframe < 1):
+            raise ValueError('competing stream: need fps > 0, gop >= 1, iframe >= 1')
         self.delay_s = delay_ms / 1000.0
         self.jitter_s = jitter_ms / 1000.0
         self.loss = loss
         self._rng = random.Random(seed)
+        # S6.1 features: their own generators, so the legacy sequence above stays as it was
+        self._rng_burst = random.Random(None if seed is None else ('burst', seed).__repr__())
+        self._rng_reorder = random.Random(None if seed is None else ('reorder', seed).__repr__())
+        self._rng_jitter = random.Random(None if seed is None else ('jitter', seed).__repr__())
         self._clock = clock
         self._queue = []
         self._order = itertools.count()
@@ -41,10 +103,34 @@ class LinkImpairment:
         self.blackout = False
         self.outage_dropped = 0
         self._t0 = clock()
-
+        # bursty loss (Gilbert-Elliott)
+        self.burst_loss, self.burst_len, self.burst_share = burst_loss, float(burst_len), burst_share
+        self._p_bad_good = 1.0 / self.burst_len
+        self._p_good_bad = burst_share / (1.0 - burst_share) * self._p_bad_good
+        self._bad = False
+        self.burst_packets = 0               # packets submitted in the bad state
+        # reordering
+        self.reorder_p, self.reorder_s = reorder_p, reorder_ms / 1000.0
+        self.reordered = 0
+        # slowly varying jitter, in-order delivery
+        self.jitter_tau_s, self.in_order = jitter_tau_s, in_order
+        self._jit_x, self._jit_t = 0.0, None
+        self._last_release = -math.inf
+        # bandwidth cap and the competing stream
+        self.rate_kbps, self.queue_s = float(rate_kbps), queue_ms / 1000.0
+        self._busy_until = -math.inf
+        self.queue_dropped = 0
+        self.max_queue_wait_s = 0.0
+        self.competing_kbps = float(competing_kbps)
+        self.competing_fps, self.competing_gop, self.competing_iframe = competing_fps, competing_gop, competing_iframe
+        self._frame_n = 0
+        self._next_frame = self._t0
+        self.competing_bytes = 0             # of the competing stream that got through the queue
+        self.competing_dropped = 0           # its packets dropped at the queue
     @property
     def active(self):
-        return self.delay_s > 0 or self.jitter_s > 0 or self.loss > 0 or bool(self.outages) or self.blackout
+        return (self.delay_s > 0 or self.jitter_s > 0 or self.loss > 0 or bool(self.outages) or self.blackout
+                or self.burst_share > 0 or self.reorder_p > 0 or self.rate_kbps > 0)
 
     def cut(self, now):
         """True while the link is cut (a blackout, or inside an outage window)."""
@@ -53,21 +139,94 @@ class LinkImpairment:
         since = now - self._t0
         return any(start <= since < start + duration for start, duration in self.outages)
 
-    def submit(self, item, now=None):
-        """Queue `item`; return False when it is dropped."""
+    # -- the bottleneck -------------------------------------------------------------------------------
+    def _enqueue_bytes(self, nbytes, now):
+        """Serialise nbytes at the cap after what is queued; the departure time, or None (queue full)."""
+        start = max(now, self._busy_until)
+        if start - now > self.queue_s:
+            return None
+        self.max_queue_wait_s = max(self.max_queue_wait_s, start - now)
+        self._busy_until = start + nbytes * 8.0 / (self.rate_kbps * 1000.0)
+        return self._busy_until
+
+    def _competing_until(self, now):
+        """Feed the competing stream's frames due by `now` into the bottleneck (at their own times)."""
+        if self.competing_kbps <= 0 or self.rate_kbps <= 0:
+            return
+        mean = self.competing_kbps * 1000.0 / 8.0 / self.competing_fps
+        gop, iframe = self.competing_gop, self.competing_iframe
+        p_size = mean * gop / (gop - 1 + iframe) if gop > 1 else mean
+        while self._next_frame <= now:
+            t = self._next_frame
+            size = p_size * iframe if gop > 1 and self._frame_n % gop == 0 else p_size
+            left = int(round(size))
+            while left > 0:
+                chunk = min(left, COMPETING_PACKET_BYTES)
+                left -= chunk
+                if self._enqueue_bytes(chunk, t) is None:
+                    self.competing_dropped += 1
+                else:
+                    self.competing_bytes += chunk
+            self._frame_n += 1
+            self._next_frame = self._t0 + self._frame_n / self.competing_fps
+
+    # -- items ------------------------------------------------------------------------------------------
+    def _lost(self):
+        """Random or bursty loss of one packet."""
+        if self.burst_share <= 0:
+            return self.loss > 0 and self._rng.random() < self.loss
+        if self._bad:
+            self._bad = self._rng_burst.random() >= self._p_bad_good
+        else:
+            self._bad = self._rng_burst.random() < self._p_good_bad
+        if self._bad:
+            self.burst_packets += 1
+        p = self.burst_loss if self._bad else self.loss
+        return p > 0 and self._rng_burst.random() < p
+
+    def _jitter(self, now):
+        if self.jitter_s <= 0:
+            return 0.0
+        if self.jitter_tau_s <= 0:
+            return self._rng.uniform(-self.jitter_s, self.jitter_s)
+        sigma = self.jitter_s / 2.0
+        if self._jit_t is None:
+            self._jit_x = self._rng_jitter.gauss(0.0, sigma)
+        else:
+            a = math.exp(-max(0.0, now - self._jit_t) / self.jitter_tau_s)
+            self._jit_x = self._jit_x * a + sigma * math.sqrt(1.0 - a * a) * self._rng_jitter.gauss(0.0, 1.0)
+        self._jit_t = now
+        self._jit_x = max(-self.jitter_s, min(self.jitter_s, self._jit_x))
+        return self._jit_x
+
+    def submit(self, item, now=None, size=None):
+        """Queue `item` (`size` bytes; default its length); return False when it is dropped."""
         self.submitted += 1
         now = self._clock() if now is None else now
         if self.cut(now):
             self.dropped += 1
             self.outage_dropped += 1
             return False
-        if self.loss > 0 and self._rng.random() < self.loss:
+        depart = now
+        if self.rate_kbps > 0:
+            self._competing_until(now)
+            depart = self._enqueue_bytes(item_size(item) if size is None else size, now)
+            if depart is None:
+                self.dropped += 1
+                self.queue_dropped += 1
+                return False
+        if self._lost():
             self.dropped += 1
             return False
-        delay = self.delay_s
-        if self.jitter_s > 0:
-            delay += self._rng.uniform(-self.jitter_s, self.jitter_s)
-        heapq.heappush(self._queue, (now + max(0.0, delay), next(self._order), now, item))
+        release = depart + max(0.0, self.delay_s + self._jitter(now))
+        held = self.reorder_p > 0 and self._rng_reorder.random() < self.reorder_p
+        if held:
+            self.reordered += 1
+            release += self.reorder_s                 # later items overtake it
+        elif self.in_order:
+            release = max(release, self._last_release)
+            self._last_release = release
+        heapq.heappush(self._queue, (release, next(self._order), now, item))
         return True
 
     def _cut_between(self, t_from, t_to):
@@ -78,6 +237,7 @@ class LinkImpairment:
     def pop_due(self, now=None):
         """Items whose release time has come, in release order."""
         now = self._clock() if now is None else now
+        self._competing_until(now)
         if self._queue and self.cut(now):
             self.outage_dropped += len(self._queue)
             self.dropped += len(self._queue)
@@ -102,19 +262,100 @@ class LinkImpairment:
         return self.dropped / self.submitted if self.submitted else 0.0
 
 
+def random_outages(seed, every_s, min_s=1.0, max_s=5.0, horizon_s=OUTAGE_HORIZON_S):
+    """Seeded [(start_s, duration_s)]: gaps between outages exponential with mean every_s, each
+    uniform(min_s, max_s) long, up to horizon_s."""
+    if every_s <= 0 or not 0 <= min_s <= max_s:
+        raise ValueError('need every_s > 0 and 0 <= min_s <= max_s, got {} / {} / {}'.format(every_s, min_s, max_s))
+    rng = random.Random(('outages', seed).__repr__())
+    out, t = [], 0.0
+    while True:
+        t += rng.expovariate(1.0 / every_s)
+        if t >= horizon_s:
+            return out
+        duration = rng.uniform(min_s, max_s)
+        out.append((round(t, 6), round(duration, 6)))
+        t += duration
+
+
+IMPAIRMENT_DEFAULTS = dict(delay_ms=0.0, jitter_ms=0.0, loss=0.0, seed=1, outage=[], outage_every=0.0,
+                           outage_min=1.0, outage_max=5.0, burst_loss=0.0, burst_len=8.0, burst_share=0.0,
+                           reorder_p=0.0, reorder_ms=150.0, rate_kbps=0.0, queue_ms=1000.0, competing_kbps=0.0,
+                           competing_fps=25.0, competing_gop=1, competing_iframe=1.0, jitter_tau_s=0.0,
+                           in_order=False, profile=None)
+
+
 def add_impairment_arguments(parser):
-    """The --delay-ms/--jitter-ms/--loss/--seed options shared by fake_robot and lossy_relay."""
-    parser.add_argument('--delay-ms', type=float, default=0.0,
+    """The impairment options shared by fake_robot and lossy_relay; parse with parse_impairment_args()
+    so that --profile gives the defaults and explicit options override them."""
+    d = IMPAIRMENT_DEFAULTS
+    parser.add_argument('--profile', choices=sorted(PROFILES), default=None,
+                        help='link profile: good / mid (150+-50 ms, 2%% loss) / bad (400+-150 ms, 10%% loss) / '
+                             'lte_weak (150..600 ms, bursty loss, outages ~60 s) / video_full (2 Mbit/s cap, '
+                             '1.8 Mbit/s video downlink); explicit options override its values')
+    parser.add_argument('--delay-ms', type=float, default=d['delay_ms'],
                         help='one-way delay added in each direction, ms (default 0)')
-    parser.add_argument('--jitter-ms', type=float, default=0.0,
-                        help='uniform jitter +-ms around the delay, each direction (default 0)')
-    parser.add_argument('--loss', type=float, default=0.0,
-                        help='drop probability 0..1, each direction (default 0)')
-    parser.add_argument('--seed', type=int, default=1,
-                        help='random seed for loss, jitter and sensor noise (default 1)')
+    parser.add_argument('--jitter-ms', type=float, default=d['jitter_ms'],
+                        help='jitter +-ms around the delay, each direction (default 0; uniform per packet unless '
+                             '--jitter-tau-s)')
+    parser.add_argument('--jitter-tau-s', type=float, default=d['jitter_tau_s'],
+                        help='S6.1: > 0 = the jitter varies slowly with this time constant, s (default 0)')
+    parser.add_argument('--in-order', action='store_true', default=d['in_order'],
+                        help='S6.1: never release a packet before an earlier one (head-of-line blocking)')
+    parser.add_argument('--loss', type=float, default=d['loss'],
+                        help='drop probability 0..1, each direction (with bursts: in the good state) (default 0)')
+    parser.add_argument('--burst-loss', type=float, default=d['burst_loss'],
+                        help='S6.1 Gilbert-Elliott: drop probability in the bad state, 0..1 (default 0)')
+    parser.add_argument('--burst-len', type=float, default=d['burst_len'],
+                        help='S6.1: mean bad-state length, packets (default 8)')
+    parser.add_argument('--burst-share', type=float, default=d['burst_share'],
+                        help='S6.1: share of packets in the bad state, 0..1 (default 0 = no bursts)')
+    parser.add_argument('--reorder-p', type=float, default=d['reorder_p'],
+                        help='S6.1: probability that a packet is held back --reorder-ms (default 0)')
+    parser.add_argument('--reorder-ms', type=float, default=d['reorder_ms'],
+                        help='S6.1: how long a held-back packet waits extra, ms (default 150)')
+    parser.add_argument('--rate-kbps', type=float, default=d['rate_kbps'],
+                        help='S6.1: bandwidth cap per direction, kbit/s (default 0 = none)')
+    parser.add_argument('--queue-ms', type=float, default=d['queue_ms'],
+                        help='S6.1: the cap\'s queue: a packet that would wait longer is dropped, ms (default 1000)')
+    parser.add_argument('--competing-kbps', type=float, default=d['competing_kbps'],
+                        help='S6.1: dummy "video" in the downlink sharing the cap, kbit/s (default 0)')
+    parser.add_argument('--competing-fps', type=float, default=d['competing_fps'],
+                        help='S6.1: its frames per second (default 25)')
+    parser.add_argument('--competing-gop', type=int, default=d['competing_gop'],
+                        help='S6.1: an I-frame every this many frames (default 1 = all frames equal)')
+    parser.add_argument('--competing-iframe', type=float, default=d['competing_iframe'],
+                        help='S6.1: I-frame size / P-frame size at the same mean rate (default 1)')
+    parser.add_argument('--seed', type=int, default=d['seed'],
+                        help='random seed for loss, jitter, outages and sensor noise (default 1)')
     parser.add_argument('--outage', type=outage_arg, action='append', default=[], metavar='START:DUR',
                         help='cut the link (both directions, 100%% loss) DUR seconds from START seconds after '
                              'the start; repeatable (S5.4), e.g. --outage 10:2')
+    parser.add_argument('--outage-every', type=float, default=d['outage_every'],
+                        help='S6.1: random outages, mean interval between them, s (default 0 = none)')
+    parser.add_argument('--outage-min', type=float, default=d['outage_min'],
+                        help='S6.1: random outage length from, s (default 1)')
+    parser.add_argument('--outage-max', type=float, default=d['outage_max'],
+                        help='S6.1: random outage length to, s (default 5)')
+
+
+def parse_impairment_args(parser, argv=None):
+    """parser.parse_args with --profile values as defaults (explicit options win)."""
+    known, _rest = parser.parse_known_args(argv)
+    if known.profile:
+        parser.set_defaults(**PROFILES[known.profile])
+    return parser.parse_args(argv)
+
+
+def impairment_namespace(profile=None, **overrides):
+    """The parsed-arguments namespace (defaults, a profile's values, overrides) for impairment_pair()."""
+    values = dict(IMPAIRMENT_DEFAULTS)
+    values['outage'] = []
+    if profile:
+        values.update(PROFILES[profile])
+        values['profile'] = profile
+    values.update(overrides)
+    return argparse.Namespace(**values)
 
 
 def valid_outage(start, duration):
@@ -134,8 +375,20 @@ def outage_arg(text):
 
 
 def impairment_pair(args):
-    """(uplink, downlink) impairments from parsed arguments, with distinct derived seeds."""
-    outages = getattr(args, 'outage', None) or ()
-    up = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 1, outages=outages)
-    down = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 2, outages=outages)
+    """(uplink, downlink) impairments from parsed arguments, with distinct derived seeds; both share the
+    outages (fixed and random); the competing stream is in the downlink only."""
+    def get(name):
+        return getattr(args, name, IMPAIRMENT_DEFAULTS[name])
+
+    outages = list(get('outage') or ())
+    if get('outage_every') > 0:
+        outages += random_outages(args.seed, get('outage_every'), get('outage_min'), get('outage_max'))
+    common = dict(burst_loss=get('burst_loss'), burst_len=get('burst_len'), burst_share=get('burst_share'),
+                  reorder_p=get('reorder_p'), reorder_ms=get('reorder_ms'), rate_kbps=get('rate_kbps'),
+                  queue_ms=get('queue_ms'), jitter_tau_s=get('jitter_tau_s'), in_order=get('in_order'),
+                  outages=sorted(outages))
+    up = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 1, **common)
+    down = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 2,
+                          competing_kbps=get('competing_kbps'), competing_fps=get('competing_fps'),
+                          competing_gop=get('competing_gop'), competing_iframe=get('competing_iframe'), **common)
     return up, down
