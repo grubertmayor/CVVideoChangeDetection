@@ -62,12 +62,13 @@ import time
 
 from robot import profiles
 from robot.battery import BatteryWatch
+from robot.link_quality import BAD, GOOD, LinkQuality
 from robot.control_input import (CAMERA_SWAP_REQUEST, HOLD_ARM, HOLD_CONNECT, HOLD_DEADMAN, HOLD_STEER_ARM,
                                  HOLD_STEER_CONNECT, JOYSTICK, NOTE, STOP)
 from robot.journal import ERROR, INFO, OPERATOR, WARNING
 from robot.link import CommandTimeout, LinkState, _RateLimitedLog, enum_name
 from robot.mavlink_v2 import mavlink
-from robot.settings import TelemetrySettings, TeleopSettings
+from robot.settings import LinkQualitySettings, TelemetrySettings, TeleopSettings
 
 log = logging.getLogger(__name__)
 
@@ -140,6 +141,8 @@ class TeleopStatus:
     expo: float = None                 # the expo it gives
     battery_level: str = None          # S5.3: 'ok' / 'low' / 'critical' after the hold; None = unknown or stale
     battery_warning: str = None        # S5.3: «БАТАРЕЯ НИЗЬКА: 10.35 В (...), 40 %» while low / critical
+    link_quality: str = None           # S6.4: good / poor / bad (held, robot/link_quality.py); None = no link
+    link_quality_text: str = None      # «Зв'язок поганий: RTT 900 мс, втрати 12 %»
 
 
 def slew(prev, new, rate_per_s, dt):
@@ -156,7 +159,7 @@ def slew(prev, new, rate_per_s, dt):
 
 
 class Teleop:
-    def __init__(self, link, telemetry, journal, control_source, settings=None):
+    def __init__(self, link, telemetry, journal, control_source, settings=None, quality_settings=None):
         self.link = link
         self.telemetry = telemetry
         self.journal = journal
@@ -202,6 +205,9 @@ class Teleop:
         # S5.3: battery warnings (journal + status only, no action on the robot)
         self.battery = BatteryWatch(getattr(telemetry, 'settings', None) or TelemetrySettings())
         self._battery_shown = (None, None)    # (level, warning) for status(), written together (self._lock)
+        # S6.4: link quality, updated every tick (an outage is bad within ~0.7 s), changes journaled
+        self.quality = LinkQuality(quality_settings or LinkQualitySettings(), self.settings.control_rate_hz)
+        self._quality_shown = (None, None)
 
     # -- lifecycle ------------------------------------------------------------------------------
     def start(self):
@@ -307,6 +313,10 @@ class Teleop:
                     self._neutral = True               # neutral from this tick on, before the DISARM's ACK
                 self._disarm_at = time.perf_counter()     # not the tick's start: an ARM stamped later in it
                 self._enqueue(('disarm',))
+        try:
+            self._watch_quality(now)
+        except Exception as exc:               # never cost a MANUAL_CONTROL; display only
+            self._errors('quality', 'link quality check failed: %s', exc)
         if self._tick_n % CHECK_EVERY == 0:
             self._watch_mode(profile, now)
             try:
@@ -377,6 +387,15 @@ class Teleop:
             self.journal.add(WARNING, 'teleop', 'Зв’язок втрачено: продовжую надсилати керування з пульта')
         elif state in LIVE:
             self._link_lost_noted = False
+
+    def _watch_quality(self, now):
+        """S6.4: the link grade (held, with hysteresis); a change goes to the journal, source 'link'."""
+        change = self.quality.update(self.link.status(), now)
+        if change is not None:
+            level = INFO if change.new == GOOD else ERROR if change.new == BAD else WARNING
+            self.journal.add(level, 'link', change.text)
+        with self._lock:
+            self._quality_shown = (self.quality.grade, self.quality.text())
 
     def _watch_battery(self, now):
         """S5.3: journal a battery level change (held battery_hold_s, with hysteresis); warnings only."""
@@ -616,6 +635,7 @@ class Teleop:
                    mode_stale=snap.mode.stale if snap.mode.known else link.vehicle_state_stale)
         with self._lock:
             out['battery_level'], out['battery_warning'] = self._battery_shown
+            out['link_quality'], out['link_quality_text'] = self._quality_shown
         if c is not None:
             out.update(throttle_in=c.throttle, steering_in=c.steering, reverse=c.reverse,
                        reverse_pending=c.reverse_pending, smoothing=c.smoothing,

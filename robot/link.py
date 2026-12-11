@@ -220,6 +220,10 @@ class LinkStatus:
     rtt_last_s: float = None                   # None: no sample in the last stats_window_s, or LOST
     rtt_median_s: float = None                 # last stats_window_s
     rtt_max_s: float = None
+    rtt_p95_s: float = None                    # S6.4: last stats_window_s
+    rx_silence_s: float = None                 # S6.4: since the last message of the target (an outage: grows)
+    rx_gap_max_window_s: float = None          # S6.4: longest gap between target messages, last stats_window_s
+    rx_window_packets: int = None              # S6.4: target packets (received + lost) loss_window is from
     other_sources: tuple = ()                  # OtherSource
     hint_code: str = None
     hint: str = None
@@ -439,6 +443,8 @@ class MavLink:
         self._loss_events = collections.deque()    # (time, gap) per target packet
         self._bad_data = 0
         self._bad_data_ids = {}
+        self._last_target_rx = None           # S6.4: time of the last target message
+        self._rx_gaps = collections.deque()   # (time, gap) between target messages
         self._acks = collections.deque(maxlen=256)  # (time, COMMAND_ACK)
         self._timesync_pending = {}           # ts1 -> send time
         self._rtt = collections.deque()       # (time, rtt_s, source)
@@ -586,6 +592,10 @@ class MavLink:
                 'COMMAND_ACK' if 'COMMAND_ACK' in self._rtt_sources else None)
             lost = self._state == LinkState.LOST
             recent = [r for t, r, s in self._rtt if s == rtt_source and t >= now - window and not lost]
+            silence = now - self._last_target_rx if self._last_target_rx is not None else None
+            gaps = [g for t, g in self._rx_gaps if t >= now - window] + ([silence] if silence is not None else [])
+            ordered = sorted(recent)
+            rtt_p95 = ordered[min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))] if ordered else None
             rates = {kind: sum(n for t, n in dq if t >= now - RATE_WINDOW_S) / RATE_WINDOW_S
                      for kind, dq in self._traffic.items()}
             reconnect_in = None
@@ -616,7 +626,9 @@ class MavLink:
                 rx_msgs_per_s=rates['msgs'], rx_bytes_per_s=rates['rx'], tx_bytes_per_s=rates['tx'],
                 rtt_source=rtt_source, rtt_last_s=recent[-1] if recent else None,
                 rtt_median_s=statistics.median(recent) if recent else None,
-                rtt_max_s=max(recent) if recent else None,
+                rtt_max_s=max(recent) if recent else None, rtt_p95_s=rtt_p95,
+                rx_silence_s=silence, rx_gap_max_window_s=max(gaps) if gaps else None,
+                rx_window_packets=len(recent_gaps) + lost_w,
                 other_sources=others, hint_code=self._hint[0], hint=self._hint[1],
                 send_errors=self._send_errors,
                 send_blocked=getattr(self._transport, 'blocked', 0) + self._blocked_closed,
@@ -821,6 +833,10 @@ class MavLink:
             if is_target:
                 self._loss_events.append((now, gap))
                 self._trim(self._loss_events, now)
+                if self._last_target_rx is not None:
+                    self._rx_gaps.append((now, now - self._last_target_rx))
+                    self._trim(self._rx_gaps, now)
+                self._last_target_rx = now
             if mtype == 'COMMAND_ACK':
                 self._acks.append((now, msg))
                 self._ack_cond.notify_all()

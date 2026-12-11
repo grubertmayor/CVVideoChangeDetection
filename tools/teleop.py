@@ -206,7 +206,10 @@ class TeleopTool:
         armed = {True: 'ARMED', False: 'DISARMED', None: 'ARMED?'}[tp.armed] + ('?' if tp.armed_stale and
                                                                                  tp.armed is not None else '')
         mode = (tp.mode or '--') + ('?' if tp.mode_stale and tp.mode else '')
-        line1 = 'LINK {}  RTT {}  loss {} | {} {}'.format(s.state.value, rtt, loss, armed, mode)
+        line1 = 'LINK {}  RTT {}  loss {}'.format(s.state.value, rtt, loss)
+        if tp.link_quality_text:
+            line1 += ' | ' + tp.link_quality_text                # S6.4: the grade and its main reasons
+        line1 += ' | {} {}'.format(armed, mode)
         if tp.reverse:
             line1 += ' | >>> REVERSE <<<'                     # S4.6.4: impossible to miss
         if tp.reverse_pending:

@@ -211,6 +211,96 @@ class TeleopSettings:
         return self
 
 
+@dataclasses.dataclass
+class LinkQualitySettings:
+    """robot.link_quality (S6.4): the link grade good / poor / bad for the operator. NEW. Thresholds: a metric at
+    or above *_poor is poor, at or above *_bad is bad; calibrated on the S6.1 profiles (docs/robot_sim.md)."""
+    quality_silence_poor_s: float = 0.3      # no message of the vehicle for this long (an outage: fast)
+    quality_silence_bad_s: float = 0.5
+    quality_hb_poor_s: float = 1.5           # vehicle HEARTBEAT age (link DEGRADED / LOST)
+    quality_hb_bad_s: float = 3.0
+    quality_loss_poor: float = 0.05          # loss over the last 10 s, share
+    quality_loss_bad: float = 0.15
+    quality_rtt_poor_s: float = 0.6         # RTT median, last 10 s
+    quality_rtt_bad_s: float = 1.5
+    quality_rtt95_poor_s: float = 1.0        # RTT p95, last 10 s
+    quality_rtt95_bad_s: float = 2.5
+    quality_gap_poor_s: float = 1.0          # longest gap between vehicle messages, last 10 s
+    quality_gap_bad_s: float = 2.5
+    quality_cmd_age_poor_s: float = 0.4      # estimated command age at the robot (RTT / 2 + half a period)
+    quality_cmd_age_bad_s: float = 1.0
+    quality_hysteresis: float = 0.2          # a metric leaves a level only this share below its threshold
+    quality_worse_hold_s: float = 0.2        # a worse grade is shown after this long
+    quality_better_hold_s: float = 3.0       # a better grade after this long
+
+    PAIRS = ('quality_silence', 'quality_hb', 'quality_loss', 'quality_rtt', 'quality_rtt95', 'quality_gap',
+             'quality_cmd_age')
+
+    def validate(self):
+        for prefix in self.PAIRS:
+            poor, bad = self.threshold(prefix, 'poor'), self.threshold(prefix, 'bad')
+            limit = 1.0 if prefix == 'quality_loss' else 60.0
+            if not 0 < poor < bad <= limit:
+                raise ValueError('need 0 < {0}_poor < {0}_bad <= {1}, got {2} / {3}'.format(prefix, limit, poor, bad))
+        if not 0 <= self.quality_hysteresis < 1:
+            raise ValueError('quality_hysteresis must be 0..1 (not 1), got {}'.format(self.quality_hysteresis))
+        for name in ('quality_worse_hold_s', 'quality_better_hold_s'):
+            if not 0 <= getattr(self, name) <= 30:
+                raise ValueError('{} must be 0..30 s, got {}'.format(name, getattr(self, name)))
+        return self
+
+    def threshold(self, prefix, level):
+        return getattr(self, '{}_{}{}'.format(prefix, level, '' if prefix == 'quality_loss' else '_s'))
+
+
+# S6.4 link quality: what it does, effect, range, default, units; [ПРИПУЩЕННЯ] = not measured on a real link
+LINK_QUALITY_TOOLTIPS = {
+    'quality_silence_poor_s': 'NEW. Якість зв’язку: скільки секунд без жодного повідомлення робота — «поганий». '
+                              'Більше — менше тривог від коротких пауз, але обрив видно пізніше. Діапазон 0..60 с '
+                              '(менше за поріг «дуже поганий»), типово 0.3 с. [ПРИПУЩЕННЯ]',
+    'quality_silence_bad_s': 'NEW. Якість зв’язку: скільки секунд без жодного повідомлення робота — «дуже поганий» '
+                             '(обрив). Разом із затримкою погіршення визначає, як швидко видно обрив (типово < 1 с). '
+                             'Більше — пізніше, менше — хибні тривоги на джитері. Діапазон 0..60 с, типово 0.5 с.',
+    'quality_hb_poor_s': 'NEW. Якість зв’язку: вік останнього HEARTBEAT робота, з якого зв’язок «поганий» (як стан '
+                         'DEGRADED). Діапазон 0..60 с, типово 1.5 с.',
+    'quality_hb_bad_s': 'NEW. Якість зв’язку: вік HEARTBEAT робота, з якого зв’язок «дуже поганий» (як LOST). '
+                        'Діапазон 0..60 с, типово 3 с.',
+    'quality_loss_poor': 'NEW. Якість зв’язку: частка втрачених пакетів робота за 10 с, з якої зв’язок «поганий». '
+                         'Більше — терпимо більше втрат без попередження. Діапазон 0..1, типово 0.05 (5 %). '
+                         '[ПРИПУЩЕННЯ]',
+    'quality_loss_bad': 'NEW. Якість зв’язку: частка втрат за 10 с, з якої зв’язок «дуже поганий». Діапазон 0..1, '
+                        'типово 0.15 (15 %). [ПРИПУЩЕННЯ]',
+    'quality_rtt_poor_s': 'NEW. Якість зв’язку: медіана часу туди-назад (RTT) за 10 с, з якої зв’язок «поганий»: '
+                          'робот отримує команду ~RTT / 2 після руху стіка. Більше — пізніше попередження. '
+                          'Діапазон 0..60 с, типово 0.6 с (600 мс). [ПРИПУЩЕННЯ]',
+    'quality_rtt_bad_s': 'NEW. Якість зв’язку: медіана RTT, з якої зв’язок «дуже поганий». Діапазон 0..60 с, типово '
+                         '1.5 с. [ПРИПУЩЕННЯ]',
+    'quality_rtt95_poor_s': 'NEW. Якість зв’язку: 95-й перцентиль RTT за 10 с (рідкі великі затримки), з якого '
+                            'зв’язок «поганий». Діапазон 0..60 с, типово 1.0 с. [ПРИПУЩЕННЯ]',
+    'quality_rtt95_bad_s': 'NEW. Якість зв’язку: 95-й перцентиль RTT, з якого зв’язок «дуже поганий». Діапазон '
+                           '0..60 с, типово 2.5 с. [ПРИПУЩЕННЯ]',
+    'quality_gap_poor_s': 'NEW. Якість зв’язку: найдовша пауза між повідомленнями робота за останні 10 с, з якої '
+                          'зв’язок «поганий» (недавній обрив тримає оцінку ще 10 с). Діапазон 0..60 с, типово 1 с. '
+                          '[ПРИПУЩЕННЯ]',
+    'quality_gap_bad_s': 'NEW. Якість зв’язку: найдовша пауза за 10 с, з якої зв’язок «дуже поганий». Діапазон '
+                         '0..60 с, типово 2.5 с. [ПРИПУЩЕННЯ]',
+    'quality_cmd_age_poor_s': 'NEW. Якість зв’язку: оцінений вік команди на роботі (RTT / 2 + пів періоду '
+                              'надсилання; UDP), з якого зв’язок «поганий». Більше — терпимо більшу затримку '
+                              'керування. Діапазон 0..60 с, типово 0.4 с. [ПРИПУЩЕННЯ]',
+    'quality_cmd_age_bad_s': 'NEW. Якість зв’язку: оцінений вік команди на роботі, з якого зв’язок «дуже поганий». '
+                             'Діапазон 0..60 с, типово 1.0 с. [ПРИПУЩЕННЯ]',
+    'quality_hysteresis': 'NEW. Якість зв’язку: показник повертається на кращий рівень, лише коли він на цю частку '
+                          'нижче порогу (0.2 = на 20 %). Більше — менше миготіння біля порогу, але оцінка пізніше '
+                          'покращується. Діапазон 0..1 (не 1), типово 0.2. [ПРИПУЩЕННЯ]',
+    'quality_worse_hold_s': 'NEW. Якість зв’язку: скільки секунд гірша оцінка має триматися, перш ніж її покаже '
+                            'статус і запише журнал. Більше — менше миготіння, але обрив видно пізніше. Діапазон '
+                            '0..30 с, типово 0.2 с.',
+    'quality_better_hold_s': 'NEW. Якість зв’язку: скільки секунд краща оцінка має триматися, перш ніж її покаже '
+                             'статус і запише журнал. Більше — менше миготіння «добрий ↔ поганий». Діапазон 0..30 с, '
+                             'типово 3 с. [ПРИПУЩЕННЯ]',
+}
+
+
 # S5.3 battery warnings (the older TelemetrySettings keys predate the tooltip rule; the UI stage adds them)
 TELEMETRY_TOOLTIPS = {
     'battery_hysteresis_v': 'NEW. Попередження про батарею: на скільки вольт на банку напруга має піднятися вище '

@@ -543,6 +543,48 @@ Recommendation: `udp_client` to the robot (or to its Tailscale address, 100.x) f
 link; `tcp_client` only where UDP cannot pass (a firewall, a TCP-only serial bridge) and the link loses nothing.
 The transport is the operator's choice in the settings; there is no automatic switch (S6.3, as for RTSP).
 
+### Link quality grade for the operator (S6.4)
+
+`robot/link_quality.py` grades the link good / poor / bad («Зв'язок добрий / поганий / дуже поганий») from
+`LinkStatus` every teleop tick, with the main reasons: «Зв'язок поганий: RTT 900 мс, втрати 12 %». teleop shows
+it in the status line (`LINK CONNECTED  RTT ...  loss ... | Зв'язок поганий: ...`) and the journal (source `link`)
+gets each shown change: good = ІНФО, poor = ПОПЕРЕДЖЕННЯ, bad = ПОМИЛКА. `LinkStatus` gained `rtt_p95_s`,
+`rx_silence_s` (since the last vehicle message), `rx_window_packets` (the loss sample) and `rx_gap_max_window_s` (longest gap between vehicle messages,
+last 10 s, the current silence included).
+
+Thresholds (`LinkQualitySettings`, NEW; ≥ poor = poor, ≥ bad = bad; [П] = [ПРИПУЩЕННЯ], not measured on a real link):
+
+| Metric | Poor | Bad | Note |
+|---|---|---|---|
+| Silence (no vehicle message) | 0.3 s [П] | 0.5 s | an outage is bad 0.60–0.64 s after it starts (measured below) |
+| HEARTBEAT age | 1.5 s | 3.0 s | as DEGRADED / LOST |
+| Loss, last 10 s | 5 % [П] | 15 % [П] | counted from 100 packets in the window (right after connecting 9 of 71 lost on `mid` graded it bad) |
+| RTT median, last 10 s | 600 ms [П] | 1.5 s [П] | |
+| RTT p95, last 10 s | 1.0 s [П] | 2.5 s [П] | |
+| Longest gap, last 10 s | 1.0 s [П] | 2.5 s [П] | a past outage keeps the grade for 10 s |
+| Command age estimate (RTT / 2 + half a period) | 400 ms [П] | 1.0 s [П] | UDP (S6.3) |
+| Hysteresis | 20 % [П] | | a metric leaves a level only 20 % below the threshold |
+| Hold | worse after 0.2 s | better after 3 s [П] | no flapping |
+
+Calibration, measured 2026-12-12 on fake_robot (UDP, 60 s per profile, graded every 40 ms from 3 s on; outage runs:
+`--outage 8:3 --outage-every 0`, 5 seeds/profiles). Targets from the task: good → good; mid → good/poor; bad and
+lte_weak → poor/bad; an outage → bad within 1 s.
+
+| Profile | Not yet graded | Good | Poor | Bad | Main reason when not good |
+|---|---|---|---|---|---|
+| `good` | – | 100 % | – | – | – |
+| `mid` | 2.3 % | 92.0 % | 5.7 % | – | HEARTBEAT age (a lost 1 Hz HEARTBEAT: 2 s) |
+| `bad` | – | – | 99.4 % | 0.6 % | RTT median, then HEARTBEAT age |
+| `lte_weak` | – | – | 55.4 % | 44.6 % | RTT, longest gap, silence |
+| `video_full` | – | 100 % | – | – | – |
+| Outage 3 s (`good` × 3, `mid`, `lte_weak`) | | | | bad after 0.635 / 0.644 / 0.633 / 0.621 / 0.600 s | silence |
+
+No grade is shown until the first RTT sample (a «good» before it was wrong on `bad`), unless a metric is already poor
+(silence, HEARTBEAT age); the loss share counts from 100 packets. Before these two rules (same runs): `mid` 82.9 % good
+/ 17.1 % poor and now and then bad right after connecting (loss 13 % from 71 packets); `bad` 91.5 % poor / 8.5 % bad.
+
+Not calibrated on SITL, a real mobile link or a real robot. Tests: tests/test_link_quality.py.
+
 
 Measured 2026-12-06 with `python -m tools.sim_smoke` (defaults): fake_robot with its built-in
 impairment, ArduPilot SITL through `lossy_relay` on 5763. Heartbeat age = time since the last vehicle

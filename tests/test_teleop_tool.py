@@ -94,7 +94,8 @@ class TeleopToolTest(WatchdogTestCase):
         text = rig.text()
         self.assertIn('journal file ' + journal, text)                  # S4.5: the summary lost it
         for expected in ('LINK CONNECTED', 'Space: СТОП', 'ARM прийнято (нашою командою)',
-                         'DISARM прийнято (нашою командою)', 'Клавіатура: Пробіл → СТОП', 'q: вихід', '== Teleop summary', 'rate '):
+                         'DISARM прийнято (нашою командою)', 'Клавіатура: Пробіл → СТОП', 'q: вихід', '== Teleop summary', 'rate ',
+                         "| Зв'язок добрий |", "link: Зв'язок добрий"):          # S6.4: status and journal
             self.assertIn(expected, text)
         with open(record, encoding='utf-8') as f:
             rows = list(csv.DictReader(f))
