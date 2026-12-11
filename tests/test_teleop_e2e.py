@@ -187,8 +187,8 @@ class ArmTest(WatchdogTestCase):
     def test_denied_by_the_robot_paired_with_its_statustext(self):
         rig = Rig(self, '--prearm-seconds', '60')
         rig.axis(ARM, SF_DOWN)
-        self.assertTrue(wait_for(lambda: rig.entries('Команда ARM: DENIED'), 3), rig.texts())
-        entry = rig.entries('Команда ARM: DENIED')[0]
+        self.assertTrue(wait_for(lambda: rig.entries('ARM відхилено автопілотом (DENIED)'), 3), rig.texts())
+        entry = rig.entries('ARM відхилено автопілотом (DENIED)')[0]
         self.assertTrue(wait_for(lambda: any('PreArm: initialising' in r for r in entry.related), 2), entry)
         self.assertFalse(rig.robot.armed)
 
@@ -196,7 +196,7 @@ class ArmTest(WatchdogTestCase):
         rig = Rig(self, sf=SF_DOWN)
         time.sleep(0.5)
         self.assertFalse(rig.robot.armed)
-        self.assertEqual(rig.entries('Команда ARM'), [])                # not even tried
+        self.assertEqual(rig.entries('ARM'), [])                # not even tried
         rig.arm()
 
 
@@ -243,9 +243,9 @@ class EstopTest(WatchdogTestCase):
         rig.press(SD)
         self.assertTrue(wait_for(lambda: not rig.robot.armed, 3), rig.texts())
         texts = rig.texts()
-        self.assertTrue(wait_for(lambda: any(t.startswith('Команда DISARM (примусово): ACCEPTED')
+        self.assertTrue(wait_for(lambda: any(t.startswith('DISARM (примусово) прийнято')
                                              for t in rig.texts()), 2), texts)
-        denied = rig.entries('Команда DISARM: DENIED')
+        denied = rig.entries('DISARM відхилено автопілотом (DENIED)')
         self.assertEqual(len(denied), 1, rig.texts())
         self.assertTrue(wait_for(lambda: any('Disarm denied: moving' in r for r in denied[0].related), 2), denied)
         self.assertTrue(rig.entries('Аварійна зупинка: DISARM DENIED — примусове роззброєння'))
@@ -257,14 +257,14 @@ class EstopTest(WatchdogTestCase):
         self.assertTrue(wait_for(lambda: abs(rig.robot.yaw_rate) > 0.5, 3))
         rig.press(SD)
         self.assertTrue(wait_for(lambda: not rig.robot.armed, 3), rig.texts())
-        self.assertTrue(wait_for(lambda: rig.entries('Команда DISARM (примусово): ACCEPTED'), 2), rig.texts())
+        self.assertTrue(wait_for(lambda: rig.entries('DISARM (примусово) прийнято'), 2), rig.texts())
 
     def test_no_force_when_disabled(self):
         rig = self.moving('--deny-disarm-moving', estop_force_disarm=False)
         rig.press(SD)
-        self.assertTrue(wait_for(lambda: rig.entries('Команда DISARM: DENIED'), 3), rig.texts())
+        self.assertTrue(wait_for(lambda: rig.entries('DISARM відхилено автопілотом (DENIED)'), 3), rig.texts())
         time.sleep(0.5)
-        self.assertFalse(rig.entries('Команда DISARM (примусово)'))
+        self.assertFalse(rig.entries('DISARM (примусово)'))
         self.assertTrue(wait_for(lambda: abs(rig.robot.speed) < 0.05, 3))      # HOLD + neutral still stop it
 
 

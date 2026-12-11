@@ -94,8 +94,8 @@ class TeleopToolTest(WatchdogTestCase):
         self.assertTrue(rig.robot.armed)                                # quit does not disarm
         text = rig.text()
         self.assertIn('journal file ' + journal, text)                  # S4.5: the summary lost it
-        for expected in ('LINK CONNECTED', 'ESTOP ON', 'Space: аварійна зупинка УВІМКНЕНА', 'Команда ARM: ACCEPTED',
-                         'Команда DISARM: ACCEPTED', 'q: вихід', '== Teleop summary', 'rate '):
+        for expected in ('LINK CONNECTED', 'ESTOP ON', 'Space: аварійна зупинка УВІМКНЕНА', 'ARM прийнято (нашою командою)',
+                         'DISARM прийнято (нашою командою)', 'Клавіатура: Пробіл → аварійна зупинка увімкнена', 'q: вихід', '== Teleop summary', 'rate '):
             self.assertIn(expected, text)
         with open(record, encoding='utf-8') as f:
             rows = list(csv.DictReader(f))

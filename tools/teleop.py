@@ -49,6 +49,7 @@ from robot.teleop import Teleop  # noqa: E402
 from tools.mav_probe import fmt_field, redact  # noqa: E402
 
 EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
+KEY_SPACE = 'Клавіатура: Пробіл'      # the journal's source of the Space key (S4.6.1)
 STATUS_HZ = 5
 RECORD_HZ = 20
 VFR_HUD_HZ = 10.0                 # speed / heading for the measurements (the default 2 Hz is too coarse)
@@ -268,7 +269,7 @@ class TeleopTool:
                 return
             if key == ' ':
                 before = self.mapper.snapshot().estop
-                c = self.mapper.toggle_estop()
+                c = self.mapper.toggle_estop(source=KEY_SPACE)
                 if before and c.estop:
                     text = 'лишається УВІМКНЕНОЮ: її тримає перемикач на пульті'
                 else:

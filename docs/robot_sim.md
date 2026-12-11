@@ -115,8 +115,11 @@ One list the operator reads later ("why did it not arm?"): time, level (АВАР
   is "нашою командою", any other "змінено не нами" (the autopilot, e.g. a failsafe, or another GCS such as
   Mission Planner "Fly To Here").
 - Stream request results and missing messages.
-- `command(name, result, text)` (stage 4): DENIED / FAILED pairs with the target's STATUSTEXT from 1 s
-  before to 1 s after it (fake_robot and ArduPilot send "PreArm: …" just before the COMMAND_ACK).
+- `command(name, result, text)` (stage 4): the result in words since S4.6.1 («ARM прийнято (нашою командою)»,
+  «ARM відхилено автопілотом (DENIED): PreArm: …», «DISARM: немає відповіді робота (TIMEOUT)»); DENIED / FAILED
+  pairs with the target's STATUSTEXT from 1 s before to 1 s after it (fake_robot and ArduPilot send
+  "PreArm: …" just before the COMMAND_ACK).
+- `operator(text)` (S4.6.1): the operator's actions with their control, source `operator`, level ІНФО.
 - Ring buffer `journal_size` (1000); JSON Lines file `journal_file` (e.g. `logs/robot/{date}_{robot}.jsonl`,
   a new file when the date changes; `logs/` is git-ignored).
 

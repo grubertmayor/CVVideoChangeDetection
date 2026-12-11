@@ -91,11 +91,16 @@ class StubJournal:
         self._rec('expect_armed', armed, within_s)
 
     def add(self, level, source, text):
-        self._rec('add', level, text)
+        self._rec('add', level, text, source)
 
     def texts(self):
         with self._lock:
             return [c[2] for c in self.calls if c[0] == 'add']
+
+    def operator(self):
+        """(level, text) of the operator's actions (S4.6.1)."""
+        with self._lock:
+            return [(c[1], c[2]) for c in self.calls if c[0] == 'add' and c[3] == 'operator']
 
     def of(self, kind):
         with self._lock:
@@ -125,9 +130,10 @@ class StubControl:
         with self._lock:
             self.c = dataclasses.replace(self.c, **fields)
 
-    def request(self, kind):
+    def request(self, kind, source=None, note=None):
+        from robot.control_input import Request
         with self._lock:
-            self.requests.append((kind, time.perf_counter()))
+            self.requests.append(Request(kind, time.perf_counter(), source, note))
 
     def snapshot(self):
         with self._lock:
@@ -574,6 +580,61 @@ class ModeTest(Base):
         control.set(connected=True, mode_position=1, mode_name='HOLD')  # moved while unplugged
         time.sleep(0.3)
         self.assertEqual(self.link.cmds(), [])
+
+
+# --- the operator's actions in the journal (S4.6.1) ---------------------------------------------------
+class OperatorJournalTest(Base):
+    def test_each_action_names_its_control_and_the_robot_result_follows(self):
+        self.rig()
+        self.control.request('arm', 'Пульт: SF')
+        self.assertTrue(wait_for(lambda: self.journal.of('command') == [('ARM', 'ACCEPTED')], 1))
+        self.control.request('camera_swap_request', 'Пульт: SA')
+        self.control.request('disarm', 'Пульт: SF')
+        self.assertTrue(wait_for(lambda: len(self.journal.of('command')) == 2, 1))
+        self.assertEqual(self.journal.operator(), [('ІНФО', 'Пульт: SF → ARM (запит)'),
+                                                   ('ІНФО', 'Пульт: SA → камери поміняно'),
+                                                   ('ІНФО', 'Пульт: SF → DISARM')])
+
+    def test_local_rejection_stays_after_the_request(self):
+        self.rig()
+        self.control.set(throttle=0.4)
+        time.sleep(0.1)
+        self.control.request('arm', 'Пульт: SF')
+        self.assertTrue(wait_for(lambda: any('Арм відхилено: газ не в нулі' in t for t in self.journal.texts()), 1))
+        texts = self.journal.texts()
+        self.assertLess(texts.index('Пульт: SF → ARM (запит)'),
+                        next(i for i, t in enumerate(texts) if t.startswith('Арм відхилено')))
+
+    def test_estop_and_mode_switch_are_journaled(self):
+        from robot import profiles
+        control = StubControl(mode_position=0, mode_name='MANUAL', labels={'mode': 'SC', 'estop': 'SD'})
+        self.rig(profiles.ARDUPILOT_ROVER, control=control)
+        time.sleep(0.1)
+        control.set(mode_position=1, mode_name='HOLD')
+        self.assertTrue(wait_for(lambda: ('ІНФО', 'Пульт: SC → режим HOLD') in self.journal.operator(), 1),
+                        self.journal.texts())
+        control.set(estop=True)
+        control.request('disarm', 'Клавіатура: Пробіл', 'аварійна зупинка увімкнена')
+        self.assertTrue(wait_for(lambda: ('ІНФО', 'Клавіатура: Пробіл → аварійна зупинка увімкнена')
+                                 in self.journal.operator(), 1), self.journal.texts())
+        control.set(estop=False)
+        control.request('estop_off', 'Пульт: SD', 'аварійна зупинка вимкнена')
+        self.assertTrue(wait_for(lambda: ('ІНФО', 'Пульт: SD → аварійна зупинка вимкнена')
+                                 in self.journal.operator(), 1), self.journal.texts())
+        self.assertFalse(any('DISARM' in t for _l, t in self.journal.operator()))
+
+    def test_sticks_are_never_journaled(self):
+        self.rig()
+        for value in (0.2, 0.9, -0.5, 0.0):
+            self.control.set(throttle=value, steering=-value)
+            time.sleep(0.05)
+        self.assertEqual(self.journal.operator(), [])
+
+    def test_unlabelled_request_still_journaled(self):
+        self.rig()
+        self.control.request('disarm')
+        self.assertTrue(wait_for(lambda: self.journal.operator() == [('ІНФО', 'Пульт → DISARM')], 1),
+                        self.journal.texts())
 
 
 # --- settings -------------------------------------------------------------------------------------

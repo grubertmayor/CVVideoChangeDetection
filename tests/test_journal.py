@@ -130,14 +130,42 @@ class CommandTest(JournalCase):
         link.feed(statustext('PreArm: Accels inconsistent', 4))
         self.assertEqual(entry.level, 'ПОМИЛКА')
         self.assertEqual(entry.related, ['PreArm: Gyros inconsistent', 'PreArm: Accels inconsistent'])
-        self.assertIn('Команда ARM: DENIED', entry.line())
+        # S4.6.1: the robot's result in words; a text that came before the ACK is in the entry itself
+        self.assertEqual(entry.text, 'ARM відхилено автопілотом (DENIED): PreArm: Gyros inconsistent')
         self.assertIn('PreArm: Accels inconsistent', entry.line())
+        self.assertEqual(entry.line().count('PreArm: Gyros inconsistent'), 1)        # not twice
 
     def test_accepted_command_is_not_paired(self):
         link, journal = self.journal()
         link.feed(statustext('Throttle armed', 6), age_s=0.1)
         entry = journal.command('ARM', 'ACCEPTED')
         self.assertEqual((entry.level, entry.related), ('ІНФО', []))
+        self.assertEqual(entry.text, 'ARM прийнято (нашою командою)')
+
+    def test_quoted_reason_is_the_autopilots_newest_refusal(self):
+        link, journal = self.journal()
+        link.feed(statustext('PreArm: Gyros inconsistent', 4), age_s=0.5)
+        link.feed(statustext('Throttle armed', 6), age_s=0.3)           # not a refusal: never the reason
+        link.feed(statustext('PreArm: Need Position Estimate', 4), age_s=0.2)
+        entry = journal.command('ARM', 'FAILED')
+        self.assertEqual(entry.text, 'ARM відхилено автопілотом (FAILED): PreArm: Need Position Estimate')
+        link.feed(statustext('PreArm: Need Position Estimate', 4))     # a repeat after the ACK is still shown
+        self.assertEqual(entry.line().count('PreArm: Need Position Estimate'), 2)
+
+    def test_result_texts(self):
+        link, journal = self.journal()
+        self.assertEqual(journal.command('DISARM', 'TIMEOUT').text, 'DISARM: немає відповіді робота (TIMEOUT)')
+        self.assertEqual(journal.command('ARM', 'FAILED').text, 'ARM відхилено автопілотом (FAILED)')
+        self.assertEqual(journal.command('MODE MANUAL', 'UNSUPPORTED').text, 'MODE MANUAL: UNSUPPORTED')
+        self.assertEqual(journal.command('ARM', 'TIMEOUT').level, 'ПОМИЛКА')
+
+
+class OperatorTest(JournalCase):
+    def test_operator_actions_are_info_from_the_operator(self):
+        link, journal = self.journal()
+        entry = journal.operator('Пульт: SF → ARM (запит)')
+        self.assertEqual((entry.level, entry.source, entry.text), ('ІНФО', 'operator', 'Пульт: SF → ARM (запит)'))
+        self.assertEqual(self.texts(journal, 'operator'), ['Пульт: SF → ARM (запит)'])
 
 
 class LinkEventsTest(JournalCase):

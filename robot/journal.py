@@ -4,6 +4,7 @@
     journal.subscribe('entry', lambda entry: print(entry.line()))
     journal.entries()                           # the ring buffer (journal_size), oldest first
     journal.command('ARM', 'DENIED')            # stage 4; paired with STATUSTEXT around it
+    journal.operator('Пульт: SF → ARM (запит)') # S4.6.1: an operator action (ІНФО, source 'operator')
     journal.expect_mode(custom_mode)            # stage 4: the next change to it is ours, not external
     journal.close()
 
@@ -19,9 +20,12 @@ link, vehicle, streams, command), text; STATUSTEXT entries keep their MAV_SEVERI
 - Vehicle: armed / disarmed, mode changes; one announced with expect_mode() / expect_armed() (stage 4) is
   "нашою командою", any other "змінено не нами" (the autopilot, e.g. a failsafe, or another GCS).
 - Stream request results and missing messages (robot/streams.py).
-- command(name, result, text): a DENIED / FAILED result is paired with the target's STATUSTEXT from
-  PAIR_BEFORE_S before to PAIR_AFTER_S after it (ArduPilot sends "PreArm: ..." just before its
-  COMMAND_ACK).
+- command(name, result, text): the robot's answer in words (S4.6.1): «ARM прийнято (нашою командою)»,
+  «ARM відхилено автопілотом (DENIED): PreArm: …», «DISARM: немає відповіді робота (TIMEOUT)». A DENIED /
+  FAILED result is paired with the target's STATUSTEXT from PAIR_BEFORE_S before to PAIR_AFTER_S after it
+  (ArduPilot sends "PreArm: ..." just before its COMMAND_ACK; one already in is quoted in the text).
+- operator(text): what the operator did, with the control it came from («Пульт: SB → РЕВЕРС увімкнено»,
+  «Клавіатура: Пробіл → СТОП»); source 'operator', level ІНФО. Sticks are never journaled.
 Optional JSON Lines file: `journal_file` with {date} / {robot} placeholders, a new file when the date
 changes. File errors are logged rate-limited and never stop the journal.
 """
@@ -50,6 +54,8 @@ FLAP_WINDOW_S = 10.0              # shorter flaps: one entry per this long
 FLAPPING = (LinkState.CONNECTED, LinkState.DEGRADED)
 STATE_LEVEL = {LinkState.LOST: ERROR, LinkState.DEGRADED: WARNING, LinkState.CONNECTED: INFO}
 FAILED_RESULTS = ('DENIED', 'FAILED')
+OPERATOR = 'operator'
+REFUSAL_PREFIXES = ARMING_REFUSAL + ('Disarm', 'Arm', 'PreArm', 'Mode', 'Throttle')
 PAIR_BEFORE_S = 1.0
 PAIR_AFTER_S = 1.0
 CHUNK_TIMEOUT_S = 2.0             # an unfinished chunked STATUSTEXT is flushed after this
@@ -71,9 +77,13 @@ class Entry:
     text: str
     related: list = dataclasses.field(default_factory=list)     # paired texts (command <-> STATUSTEXT)
     severity: int = None              # MAV_SEVERITY of a STATUSTEXT entry
+    quoted: str = None                # the related text quoted in `text` (shown once)
 
     def line(self):
-        extra = ' | ' + ' | '.join(self.related) if self.related else ''
+        related = list(self.related)
+        if self.quoted in related:
+            related.remove(self.quoted)
+        extra = ' | ' + ' | '.join(related) if related else ''
         return '{} [{}] {}: {}{}'.format(self.time.strftime('%H:%M:%S.%f')[:-3], self.level, self.source,
                                          self.text, extra)
 
@@ -190,15 +200,31 @@ class Journal:
         now = time.perf_counter()
         with self._lock:
             failed = result in FAILED_RESULTS
-            entry = self._add(ERROR if failed else INFO, 'command', 'Команда {}: {}{}'.format(
-                name, result, ' — ' + text if text else ''), now)
+            window = [e for t, e in self._texts if now - PAIR_BEFORE_S <= t <= now] if failed else []
+            before = [e.text for e in window]
+            # the reason quoted: the newest refusal from the autopilot itself, never another component's text
+            reason = next((e.text for e in reversed(window) if e.source == 'autopilot'
+                           and e.text.startswith(REFUSAL_PREFIXES)), None)
+            if result == 'ACCEPTED':
+                words = '{} прийнято (нашою командою)'.format(name)
+            elif failed:
+                words = '{} відхилено автопілотом ({}){}'.format(name, result, ': ' + reason if reason else '')
+            elif result == 'TIMEOUT':
+                words = '{}: немає відповіді робота (TIMEOUT)'.format(name)
+            else:
+                words = '{}: {}'.format(name, result)
+            entry = self._add(ERROR if failed or result == 'TIMEOUT' else INFO, 'command', '{}{}'.format(
+                words, ' — ' + text if text else ''), now)
             if failed:
-                for t, text_entry in self._texts:
-                    if now - PAIR_BEFORE_S <= t <= now:
-                        entry.related.append(text_entry.text)
+                entry.related.extend(before)
+                entry.quoted = reason
                 self._commands.append((now, entry))
         self._drain()
         return entry
+
+    def operator(self, text):
+        """An operator action (S4.6.1): «Пульт: SF → ARM (запит)», «Клавіатура: Пробіл → СТОП»."""
+        return self.add(INFO, OPERATOR, text)
 
     def expect_mode(self, custom_mode, within_s=EXPECT_MODE_S):
         """Stage 4: we asked for this mode; the next change to it is "нашою командою"."""

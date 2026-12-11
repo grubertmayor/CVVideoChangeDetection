@@ -57,9 +57,9 @@ import threading
 import time
 
 from robot import profiles
-from robot.control_input import (HOLD_CONNECT, HOLD_DEADMAN, HOLD_ESTOP, HOLD_STEER_CONNECT,
-                                 HOLD_STEER_ESTOP)
-from robot.journal import ERROR, WARNING
+from robot.control_input import (CAMERA_SWAP_REQUEST, HOLD_CONNECT, HOLD_DEADMAN, HOLD_ESTOP, HOLD_STEER_CONNECT,
+                                 HOLD_STEER_ESTOP, JOYSTICK)
+from robot.journal import ERROR, INFO, OPERATOR, WARNING
 from robot.link import CommandTimeout, LinkState, _RateLimitedLog, enum_name
 from robot.mavlink_v2 import mavlink
 from robot.settings import TeleopSettings
@@ -266,7 +266,10 @@ class Teleop:
         self._estop_prev = c.estop
         if estop_edge:
             self._enqueue(('estop',))
-        for kind, _t in requests:
+        for request in requests:
+            kind = request[0]
+            if not (kind == 'disarm' and estop_edge and not getattr(request, 'note', None)):
+                self._journal_request(request)        # an SF disarm in the estop's tick is not sent
             if kind == 'arm':
                 self._arm_request(c, state)
             elif kind == 'disarm' and not estop_edge:     # the estop sequence disarms by itself
@@ -354,6 +357,22 @@ class Teleop:
                                                                            profile.manual.note))
 
     # -- requests -------------------------------------------------------------------------------
+    def _operator(self, source, what):
+        """An operator action in the journal (S4.6.1): «Пульт: SF → ARM (запит)»."""
+        self.journal.add(INFO, OPERATOR, '{} → {}'.format(source or JOYSTICK, what))
+
+    def _journal_request(self, request):
+        kind = request[0]
+        source, note = getattr(request, 'source', None), getattr(request, 'note', None)
+        if note:
+            self._operator(source, note)
+        elif kind == 'arm':
+            self._operator(source, 'ARM (запит)')
+        elif kind == 'disarm':
+            self._operator(source, 'DISARM')
+        elif kind == CAMERA_SWAP_REQUEST:
+            self._operator(source, 'камери поміняно')
+
     def _arm_block_reason(self, c, state):
         reason = None
         if state not in LIVE:
@@ -388,6 +407,11 @@ class Teleop:
             self._mode_prev = None                 # (re)connect: record the position, never apply it
             return
         prev, self._mode_prev = self._mode_prev, c.mode_position
+        if prev is not None and prev != c.mode_position:
+            label = (c.labels or {}).get('mode')
+            self._operator('{}: {}'.format(JOYSTICK, label) if label else None,
+                           'режим {}'.format(c.mode_name.upper() if c.mode_name else
+                                             'не призначено (положення {})'.format(c.mode_position)))
         if prev is None or prev == c.mode_position or not c.mode_name or profile is None:
             return
         if c.estop:                                # estop keeps HOLD: the switch is only recorded

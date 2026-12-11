@@ -316,7 +316,8 @@ class EstopToggleTest(WatchdogTestCase):
         rig.push(arm=-1.0)
         c = rig.push(arm=1.0)                                     # the fresh OFF -> ON edge
         self.assertEqual((c.arm_switch_needs_reset, c.arm_requests), (False, 2))
-        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['arm', 'disarm', 'disarm', 'disarm', 'arm'])
+        self.assertEqual([k for k, _t in rig.mapper.take_requests()],
+                         ['arm', 'disarm', 'disarm', 'estop_off', 'disarm', 'arm'])
 
     def test_estop_off_with_arm_switch_off_then_on_arms(self):
         rig = Rig(self, buttons_mapping())
@@ -372,7 +373,7 @@ class EstopToggleTest(WatchdogTestCase):
         held, released = press(rig, SD)
         self.assertEqual((held.estop, held.throttle, held.steering), (True, 0.0, 0.0))
         self.assertEqual((released.estop, released.throttle, released.throttle_blocked), (False, 0.0, THR_HOLD))
-        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['disarm'])
+        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['disarm', 'estop_off'])
 
 
 class SoftwareEstopTest(WatchdogTestCase):
@@ -600,6 +601,103 @@ class DisconnectTest(WatchdogTestCase):
         c = mapper.snapshot()
         self.assertEqual((c.mode_name, c.device, c.throttle), ('HOLD', TX12['name'], 0.0))   # stick left forward
         self.assertEqual(c.throttle_blocked, 'чекаю газ 0 після підключення')
+
+
+class OperatorSourceTest(WatchdogTestCase):
+    """S4.6.1: every request names the physical control (or the key) it came from, for the journal."""
+
+    def test_requests_name_their_control(self):
+        m = buttons_mapping()
+        m.arm.label, m.aux['camera_swap'].label = 'SF', 'SA'
+        rig = Rig(self, m)
+        rig.connect()
+        rig.push(arm=1.0)
+        press(rig, SA)
+        rig.push(arm=-1.0)
+        self.assertEqual([(r[0], r.source) for r in rig.mapper.take_requests()],
+                         [('arm', 'Пульт: SF'), ('camera_swap_request', 'Пульт: SA'), ('disarm', 'Пульт: SF')])
+
+    def test_unlabelled_control_is_named_by_its_axis_or_button(self):
+        rig = Rig(self, buttons_mapping())                  # an S3 / S4 file: no labels
+        rig.connect()
+        rig.push(arm=1.0)
+        press(rig, SA)
+        self.assertEqual([r.source for r in rig.mapper.take_requests()], ['Пульт: A4', 'Пульт: B0'])
+        c = rig.push()
+        self.assertEqual((c.labels['arm'], c.labels['camera_swap']), ('A4', 'B0'))
+
+    def test_key_request_names_the_key(self):
+        m = buttons_mapping()
+        m.estop.label = 'SD'
+        rig = Rig(self, m)
+        rig.connect()
+        rig.mapper.toggle_estop(source='Клавіатура: Пробіл')
+        press(rig, SD)
+        self.assertEqual([(r[0], r.source, r.note) for r in rig.mapper.take_requests()],
+                         [('disarm', 'Клавіатура: Пробіл', 'аварійна зупинка увімкнена'),
+                          ('estop_off', 'Пульт: SD', 'аварійна зупинка вимкнена')])
+
+    def test_labels_round_trip_and_short_names(self):
+        from robot.control_input import DeviceMapping, Source
+        m = buttons_mapping()
+        m.arm.label = 'SF'
+        self.assertEqual(DeviceMapping.from_dict(m.to_dict()).arm.label, 'SF')
+        self.assertEqual([Source('axis', 5).short(), Source('button', 1).short(),
+                          Source('axis_switch', 7, positions=3).short(), Source('hat', 0, direction='up').short()],
+                         ['A5', 'B1', 'A7', 'H0 up'])
+
+    def test_estop_cleared_by_the_program_is_not_the_operator(self):
+        rig = Rig(self, buttons_mapping())
+        rig.connect()
+        press(rig, SD)
+        rig.mapper.take_requests()
+        unmapped = buttons_mapping()
+        unmapped.estop = None
+        with self.assertLogs('robot.control_input', 'WARNING'):
+            rig.mapper.set_mapping(unmapped)
+            rig.push()
+        self.assertEqual([(r[0], r.source, r.note) for r in rig.mapper.take_requests()],
+                         [('estop_off', 'Програма', 'аварійну зупинку знято: у мапінгу немає її контролу')])
+
+    def test_requests_unpack_as_kind_and_time(self):
+        import copy
+        import pickle
+        from robot.control_input import Request
+        r2 = pickle.loads(pickle.dumps(Request('stop', 3.0, 'Клавіатура: Пробіл', 'СТОП')))
+        self.assertEqual((r2, r2.source, r2.note, copy.copy(r2).source), (('stop', 3.0), 'Клавіатура: Пробіл',
+                                                                           'СТОП', 'Клавіатура: Пробіл'))
+        r = Request('arm', 1.5, 'Пульт: SF')
+        kind, t = r
+        self.assertEqual((kind, t, r.source, r), ('arm', 1.5, 'Пульт: SF', ('arm', 1.5)))
+        self.assertIsNone(Request('disarm', 2.0).source)
+
+
+class SettleTest(WatchdogTestCase):
+    """S4.6.1: a slider is journaled once it stayed put for 0.5 s and moved >= 5 % since the last record."""
+
+    def test_first_settle_then_only_real_changes(self):
+        from robot.control_input import Settle
+        s = Settle(stable_s=0.5, min_change=0.05)
+        self.assertIsNone(s.update(0.40, 0.0))
+        self.assertIsNone(s.update(0.40, 0.4))
+        self.assertEqual(s.update(0.40, 0.5), 0.40)              # the first settled value
+        self.assertIsNone(s.update(0.40, 1.5))                   # one record per settle
+        self.assertIsNone(s.update(0.43, 2.0))                   # a 3 % change: never
+        self.assertIsNone(s.update(0.43, 3.0))
+        for t, v in ((3.1, 0.5), (3.2, 0.6), (3.3, 0.7)):         # moving: nothing
+            self.assertIsNone(s.update(v, t))
+        self.assertIsNone(s.update(0.7, 3.7))
+        self.assertEqual(s.update(0.7, 3.8), 0.7)
+        self.assertIsNone(s.update(0.7, 5.0))
+
+    def test_small_jitter_does_not_restart_the_wait(self):
+        from robot.control_input import Settle
+        s = Settle(stable_s=0.5, min_change=0.05)
+        s.update(0.2, 0.0)
+        self.assertEqual(s.update(0.2, 0.5), 0.2)
+        s.update(0.6, 1.0)
+        self.assertIsNone(s.update(0.601, 1.3))                  # 1 TX12 step of noise
+        self.assertEqual(s.update(0.6, 1.5), 0.6)
 
 
 class MappingFileTest(WatchdogTestCase):
