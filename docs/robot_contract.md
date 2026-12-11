@@ -17,10 +17,14 @@ A robot that the client must support:
 5. Stops (motors neutral) when `MANUAL_CONTROL` has not arrived for longer than its timeout (0.5–1 s),
    **without disarming and without changing mode**, for as long as the loss lasts; obeys `MANUAL_CONTROL`
    again as soon as it arrives (S5, user decisions 1–3). Losing the GCS `HEARTBEAT` changes nothing.
-   Nothing is sent during the loss; on recovery the client simply continues, and the robot follows the
-   sticks at once: keeping the sticks centred while the link is down is the operator's responsibility.
+   The client does nothing special: teleop keeps sending the current sticks through the loss (whatever gets
+   through when the link is back is obeyed at once), so keeping the sticks centred while the link is down is
+   the operator's responsibility (until S5.5 this line wrongly said that nothing is sent).
    ArduPilot Rover: `RC_FS_TIMEOUT` / `RC_OVERRIDE_TIME` 0.7, `FS_THR_ENABLE` 1, `FS_ACTION` 0,
    `FS_GCS_ENABLE` 0; with an RC receiver the override falls back to its sticks (docs/robot_params.md).
+   Measured (S5.4, `tools/sim/failsafe_probe.py`; docs/robot_sim.md "Link loss: stop only"): SITL neutral
+   1.4 s and stopped 2.0 s after the last command, ARMED MANUAL through 300 s, moving again 0.14–0.23 s
+   after the link is back; fake_robot neutral 0.73 s.
 6. Battery: warnings only, no automatic action (no HOLD, RTL or DISARM on a low or critical battery). The
    client journals and shows the warning (S5.3); the robot's own battery `STATUSTEXT` is journaled as is.
 

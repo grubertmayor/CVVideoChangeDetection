@@ -97,5 +97,27 @@ class RobotParamsDocTest(WatchdogTestCase):
             self.assertIn(needle, text)
 
 
+
+class FailsafeDocsTest(WatchdogTestCase):
+    """S5.5: the operator notes, the plan and the contract say what S5 decided and measured."""
+
+    def test_operator_is_told_to_centre_the_sticks_during_a_loss(self):
+        text = read(os.path.join(ROOT, 'docs', 'tx12_setup.md'))
+        self.assertIn("після відновлення зв'язку робот одразу виконує положення стіків — тримайте стіки в центрі, "
+                      "поки зв'язку немає", ' '.join(text.lower().split()))
+
+    def test_plan_stage_5_records_the_decisions_not_hold(self):
+        text = read(os.path.join(ROOT, 'docs', 'robot-control-plan.md'))
+        stage = ' '.join(text[text.index('### Етап 5.'):text.index('### Етап 6.')].split())
+        self.assertNotIn("втраті зв'язку з GCS — HOLD", stage)             # the plan before S5
+        self.assertIsNone(re.search(r'HOLD(?! / RTL / DISARM)', stage.replace('«HOLD при обриві»', '')), stage)
+        for needle in ('ARMED у MANUAL', 'FS_GCS_ENABLE', 'failsafe_probe', 'лише попередження'):
+            self.assertIn(needle, stage)
+
+    def test_contract_points_to_the_measurements(self):
+        text = read(os.path.join(ROOT, 'docs', 'robot_contract.md'))
+        self.assertIn('tools/sim/failsafe_probe.py', text)
+
+
 if __name__ == '__main__':
     unittest.main()
