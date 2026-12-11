@@ -34,6 +34,15 @@ system id (`MAV_GCS_SYSID` in Rover 4.7, `SYSID_MYGCS` before; default 255), wha
 Component 25 rather than Mission Planner's 190, so that two GCS on one robot tell each other's
 packets apart (docs/robot_sim.md, "Two GCS on one autopilot").
 
+## Recommended for custom firmware: apply only fresh MANUAL_CONTROL (S6.2)
+
+MANUAL_CONTROL has no timestamp. On a link that reorders packets an older one, applied after a newer one, sets the
+sticks back for one period (measured: docs/robot_sim.md, "Stale and reordered MANUAL_CONTROL"). Recommended, not
+required: keep per sender (sysid, compid) the MAVLink `seq` (0–255, wraps) and the time of the last MANUAL_CONTROL
+applied; reject one whose `seq` is the same or behind (`(seq - last) mod 256` is 0 or ≥ 128) unless the sender has
+been silent longer than the control timeout (then it may have restarted: take it). `fake_robot --fresh-only` does
+exactly this. Do not use the time of arrival or a field of the message: there is none.
+
 ## Generic axis convention (custom firmware only)
 
 | MANUAL_CONTROL field | meaning  | range                                   |

@@ -455,6 +455,47 @@ measured on one):
 
 Tests: tests/test_link_profiles.py (each feature's statistics over 3000–40000 packets with a fixed seed).
 
+### Stale and reordered MANUAL_CONTROL (S6.2)
+
+MANUAL_CONTROL has no timestamp: a robot applies whatever arrives, so a reordered (older) packet sets the sticks
+back for one period, and after an outage everything held up arrives together. Measured 2026-12-12 with
+`python -m tools.sim.command_age` (25 Hz MANUAL_CONTROL through the real `MavLink` and `lossy_relay`, 120 s,
+seed 1, defaults otherwise): each packet carries a code in `y`; fake_robot reports what it applied, ArduPilot SITL
+4.7.3 through RC_CHANNELS on 5763 (25 Hz, so SITL rows are sampled, and `applied` < `sent`). Stale = applied after a
+newer one; lag = how much older than the newest applied; age = how old the command in effect is (send → now).
+
+| Robot, profile, UDP | Stale applied | Lag p50 / max | Stale held max | Age p50 / p95 / max | Longest freeze |
+|---|---|---|---|---|---|
+| fake `mid` (uniform jitter) | 518 (17.6 %) | 40 / 83 ms | 156 ms | 190 / 240 / 350 ms | 167 ms |
+| fake `bad` (uniform jitter) | 1306 (48.4 %) | 81 / 280 ms | 233 ms | 442 / 592 / 732 ms | 233 ms |
+| fake `lte_weak` (in order, outages) | 17 (0.6 %) | 160 / 241 ms | 95 ms | 423 / 1573 / 5402 ms | 5.05 s |
+| fake `lte_weak --reorder-p 0.05` | 121 (4.5 %) | 120 / 280 ms | 132 ms | 429 / 1579 / 5409 ms | 5.05 s |
+| SITL `mid` | 143 (7.2 %) | – | – | 226 / 296 / 906 ms | 683 ms |
+| SITL `bad` | 642 (36.4 %) | – | – | 480 / 640 / 1300 ms | 715 ms |
+| SITL `lte_weak` | 12 (0.7 %) | – | – | 463 / 643 / 1203 ms | 4.46 s |
+| SITL `lte_weak --reorder-p 0.05` | 73 (3.9 %) | – | – | 464 / 644 / 1134 ms | 4.38 s |
+
+After an outage on UDP at most 8 packets (fake) / 5 (SITL samples) arrive in a burst, the first one ≤ 0.53 s old:
+the relay (like a real link) drops what it cannot deliver, so nothing minutes old comes back. The S4.5 "jerks" on
+`bad` were reordering: `good`/`mid`/`bad` draw the jitter independently per packet, which reorders far more than a
+mobile link that keeps one flow in order (`lte_weak`: 0.6 %).
+
+Decision (S6.2):
+- (b) **done, needed**: on `tcp_client` a full socket made the non-blocking `sendall` cut a packet in half (measured
+  130845 bytes = 6230 × 21 + 15 written: the stream was corrupt) after the kernel had buffered ~120 kB (~5700
+  MANUAL_CONTROL, minutes of driving at 25 Hz). Now a started packet is always finished and MANUAL_CONTROL is dropped,
+  never queued, while the socket would block (`LinkStatus.send_blocked`; `tests/test_command_age.py`
+  `TcpSendNeverQueuesControlTest`). UDP never queues (a datagram either goes or not). TCP itself still delivers old
+  commands late: S6.3.
+- (c) **optional, recommended for custom firmware**: `fake_robot --fresh-only` rejects a MANUAL_CONTROL whose MAVLink
+  `seq` is behind the last one applied from the same sender (docs/robot_contract.md). Measured with it (fake, UDP,
+  same seeds): stale applied 0 on every profile (`mid` 512 rejected, `bad` 1303, `lte_weak` 17, reorder 5 % 120); age
+  p95 `mid` 240 → 220 ms, `bad` 592 → 501 ms; longest freeze `mid` 167 → 164 ms, `bad` 233 → 306 ms (rejected packets
+  leave the older command in effect a little longer); `lte_weak` unchanged (1.58 s p95, 5.04 s freeze: the outages).
+  ArduPilot is not changed: on an in-order link it applies 0.7 % stale commands, each at most ~0.24 s older.
+- (a) for ArduPilot over UDP on a mobile link: nothing more is needed on our side.
+
+
 Measured 2026-12-06 with `python -m tools.sim_smoke` (defaults): fake_robot with its built-in
 impairment, ArduPilot SITL through `lossy_relay` on 5763. Heartbeat age = time since the last vehicle
 HEARTBEAT at the end; max gap = longest interval between two received heartbeats; loss = downlink

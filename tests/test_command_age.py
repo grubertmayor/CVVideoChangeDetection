@@ -224,3 +224,17 @@ class FreshOnlyTest(WatchdogTestCase):
     def test_off_by_default(self):
         from tools import fake_robot
         self.assertFalse(fake_robot.parse_args([]).fresh_only)
+
+
+class DecisionDocsTest(WatchdogTestCase):
+    def test_decision_documented(self):
+        import os
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, 'docs', 'robot_sim.md'), encoding='utf-8') as fh:
+            sim = fh.read()
+        with open(os.path.join(root, 'docs', 'robot_contract.md'), encoding='utf-8') as fh:
+            contract = fh.read()
+        self.assertIn('### Stale and reordered MANUAL_CONTROL (S6.2)', sim)
+        self.assertIn('python -m tools.sim.command_age', sim)
+        self.assertIn('--fresh-only', contract)
+        self.assertIn('MAVLink `seq`', contract)
