@@ -8,7 +8,10 @@ A robot that the client must support:
 
 1. Sends `HEARTBEAT` at 1 Hz.
 2. Accepts `MANUAL_CONTROL` and turns it into throttle and steering.
-3. Accepts `COMMAND_LONG` `MAV_CMD_COMPONENT_ARM_DISARM` and answers `COMMAND_ACK`.
+3. Accepts `COMMAND_LONG` `MAV_CMD_COMPONENT_ARM_DISARM` and answers `COMMAND_ACK`. DISARM is the
+   operator's stop (S4.6.3): the client always sends it with param2 = 21196 (MAVLink's force magic), also
+   while the robot moves. The robot must DISARM on it at any speed (outputs to neutral at once) and must not
+   reject the command because of that param2.
 4. Sends `SYS_STATUS` (battery voltage) and at least one of `ATTITUDE` / `SCALED_IMU` / `RAW_IMU` /
    `HIGHRES_IMU`.
 5. Stops by itself when `MANUAL_CONTROL` has not arrived for longer than its timeout (0.5–1 s).

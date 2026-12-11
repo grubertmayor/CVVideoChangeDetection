@@ -314,10 +314,9 @@ class ArmTest(Base):
     def test_arm_rejected_locally(self):
         from robot.link import LinkState
         cases = [(dict(throttle=0.3), None, 'Арм відхилено: газ не в нулі'),
-                 (dict(throttle_blocked='чекаю газ 0 після аварійної зупинки'), None, 'Арм відхилено: газ не в нулі'),
+                 (dict(throttle_blocked='чекаю газ 0 після ARM'), None, 'Арм відхилено: газ не в нулі'),
                  (dict(steering_blocked='чекаю кермо 0 після підключення'), None, 'Арм відхилено: кермо не в нулі'),
                  (dict(steering=-0.3), None, 'Арм відхилено: кермо не в нулі'),
-                 (dict(estop=True), None, 'Арм відхилено: аварійна зупинка'),
                  (dict(connected=False), None, 'Арм відхилено: пульт відключено'),
                  ({}, LinkState.LOST, 'Арм відхилено: немає зв’язку з роботом'),
                  ({}, LinkState.WAITING_HEARTBEAT, 'Арм відхилено: немає зв’язку з роботом')]
@@ -380,7 +379,7 @@ class ArmTest(Base):
         self.link.state = LinkState.LOST
         self.control.request('disarm')
         self.assertTrue(wait_for(lambda: self.arm_cmds(), 1))
-        self.assertEqual(self.arm_cmds(), [(self.link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, (0,))])
+        self.assertEqual(self.arm_cmds(), [(self.link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, (0, 21196))])
         self.assertIn(('expect_armed', False), [('expect_armed',) + c[:1] for c in self.journal.of('expect_armed')])
 
     def test_close_does_not_disarm_and_sends_neutral_three_times(self):
@@ -400,67 +399,100 @@ class ArmTest(Base):
         self.assertEqual(self.link.cmds(), [])
 
 
-# --- estop ------------------------------------------------------------------------------------------
-class EstopTest(Base):
-    def test_estop_neutral_hold_disarm(self):
+# --- DISARM is the stop (S4.6.3) ------------------------------------------------------------------
+class DisarmTest(Base):
+    FORCED = (0, 21196)
+
+    def disarms(self):
+        m = self.link.mavlink
+        return [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)]
+
+    def test_every_disarm_is_sent_forced_and_nothing_else(self):
+        from robot import profiles
+        for profile in (profiles.ARDUPILOT_ROVER, profiles.PX4, profiles.GENERIC):
+            with self.subTest(profile=profile.name):
+                self.rig(profile)
+                self.control.request('disarm', 'Пульт: SF')
+                self.assertTrue(wait_for(lambda: self.journal.of('command'), 1))
+                time.sleep(0.2)
+                self.assertEqual(self.link.cmds(), [(self.link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, self.FORCED)])
+                self.assertEqual(self.journal.of('command'), [('DISARM', 'ACCEPTED')])     # no "примусово"
+                self.assertEqual(self.journal.operator(), [('ІНФО', 'Пульт: SF → DISARM')])
+                self.teleop.close()
+
+    def test_software_stop_disarms(self):
+        self.rig()
+        self.control.request('stop', 'Клавіатура: Пробіл', 'СТОП')
+        self.assertTrue(wait_for(lambda: self.disarms() == [self.FORCED], 1), self.link.cmds())
+        self.assertEqual(self.journal.operator(), [('ІНФО', 'Клавіатура: Пробіл → СТОП')])
+
+    def test_neutral_until_the_disarm_is_answered(self):
+        self.rig()
+        self.control.set(throttle=0.8, steering=0.5)                  # a stub: does not block by itself
+        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().x == 800, 1))
+        self.link.command_delay_s = 0.4
+        t0 = time.perf_counter()
+        self.control.request('disarm')
+        self.assertTrue(wait_for(lambda: self.last().x == 0, 1))
+        first_neutral = next(t for t, msg in self.link.sent if t >= t0 and msg.x == 0)
+        self.assertLess(first_neutral - t0, 0.06)
+        time.sleep(0.25)                                               # the DISARM is still waiting for its ACK
+        during = [(m.x, m.y) for t, m in self.link.sent if first_neutral <= t <= time.perf_counter()]
+        self.assertEqual(set(during), {(0, 0)})
+
+    def test_denied_disarm_is_journaled_not_retried(self):
+        m = StubLink().mavlink
+        self.rig()
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_DENIED]
+        self.control.request('disarm')
+        self.assertTrue(wait_for(lambda: self.journal.of('command') == [('DISARM', 'DENIED')], 1))
+        time.sleep(0.3)
+        self.assertEqual(self.disarms(), [self.FORCED])
+
+    def test_pending_arm_dropped_by_a_stop(self):
+        self.rig()
+        self.link.command_delay_s = 0.3
+        self.control.request('disarm')                                 # occupies the command thread
+        time.sleep(0.1)
+        self.control.request('arm')
+        time.sleep(0.05)
+        self.control.request('stop', 'Клавіатура: Пробіл', 'СТОП')
+        time.sleep(1.0)
+        self.assertEqual([p for p in self.disarms() if p[:1] == (1,)], [])
+
+    def test_rejected_arm_keeps_the_neutral(self):
+        # review: neutral after a DISARM ends only when an ARM is ACCEPTED, not when it is requested
         from robot import profiles
         m = StubLink().mavlink
         self.rig(profiles.ARDUPILOT_ROVER)
-        self.control.set(throttle=0.8, steering=0.5)
-        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().z == 800, 1))
-        t0 = time.perf_counter()
-        self.control.set(estop=True, throttle=0.0, steering=0.0)
-        self.control.request('disarm')                                 # ControlMapper adds one with the edge
-        self.assertTrue(wait_for(lambda: self.last().z == 0 and self.last().y == 0, 1))
-        first_neutral = next(t for t, msg in self.link.sent if t >= t0 and msg.z == 0)
-        self.assertLess(first_neutral - t0, 0.06)
-        self.assertTrue(wait_for(lambda: len(self.link.cmds()) >= 2, 1))
+        self.control.request('disarm')
+        self.assertTrue(wait_for(lambda: self.disarms(), 1))
+        self.link.custom_mode = 4
+        self.link.results[m.MAV_CMD_DO_SET_MODE] = [m.MAV_RESULT_DENIED]
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: any('режим MANUAL не встановлено' in t for t in self.journal.texts()), 1))
+        self.control.set(throttle=0.8)
         time.sleep(0.2)
-        self.assertEqual(self.link.cmds(), [(m.MAV_CMD_COMPONENT_ARM_DISARM, (0,)),     # DISARM first
-                                            (m.MAV_CMD_DO_SET_MODE, (m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4))])
-        self.assertEqual([c[0] for c in self.journal.of('expect_mode')], [4])
-        self.control.set(throttle=0.9)                                 # ControlMapper keeps it 0; Teleop too
-        time.sleep(0.2)
-        self.assertEqual((self.last().z, self.last().y), (0, 0))
-        self.assertTrue(self.teleop.status().estop)
+        self.assertEqual((self.last().z, self.teleop.status().neutral_until_arm), (0, True))
+        self.link.results[m.MAV_CMD_DO_SET_MODE] = []
+        self.control.set(throttle=0.0)
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: not self.teleop.status().neutral_until_arm, 1))
+        self.control.set(throttle=0.8)
+        self.assertTrue(wait_for(lambda: self.last().z > 0, 1))
 
-    def test_denied_disarm_forced_once(self):
+    def test_failed_disarm_shows_the_robot_still_armed(self):
+        # review: no retry (S4.6.3), but the status must say the STOP did not take
         m = StubLink().mavlink
         self.rig()
-        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_DENIED, m.MAV_RESULT_ACCEPTED]
-        self.control.set(estop=True)
-        self.assertTrue(wait_for(lambda: len(self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)) == 2, 1))
-        time.sleep(0.1)
-        self.assertEqual(self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM),
-                         [(m.MAV_CMD_COMPONENT_ARM_DISARM, (0,)), (m.MAV_CMD_COMPONENT_ARM_DISARM, (0, 21196))])
-        self.assertTrue(any('примусов' in t for t in self.journal.texts()), self.journal.texts())
-        self.assertEqual([c for c in self.journal.of('command') if 'DISARM' in c[0]],
-                         [('DISARM', 'DENIED'), ('DISARM (примусово)', 'ACCEPTED')])
-
-    def test_force_disarm_off(self):
-        m = StubLink().mavlink
-        self.rig(estop_force_disarm=False)
+        self.link.armed = True
         self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_DENIED]
-        self.control.set(estop=True)
-        self.assertTrue(wait_for(lambda: self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM), 1))
-        time.sleep(0.3)
-        self.assertEqual(len(self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)), 1)
-
-    def test_estop_already_on_at_start_is_not_an_edge(self):
-        self.rig(control=StubControl(estop=True, throttle=0.0))
-        self.assertTrue(wait_for(lambda: self.link.sent, 1))
-        time.sleep(0.3)
-        self.assertEqual(self.link.cmds(), [])
-        self.assertEqual((self.last().x, self.last().y), (0, 0))
-        self.assertTrue(any('на старті' in t for t in self.journal.texts()), self.journal.texts())
-
-    def test_hold_not_waited_for_before_disarm(self):
-        m = StubLink().mavlink
-        self.rig()
-        self.link.results[m.MAV_CMD_DO_SET_MODE] = [None]                # HOLD never ACKed
-        self.control.set(estop=True)
-        self.assertTrue(wait_for(lambda: self.link.cmds(), 1))
-        self.assertEqual(self.link.cmds()[0], (m.MAV_CMD_COMPONENT_ARM_DISARM, (0,)))
+        self.control.request('stop', 'Клавіатура: Пробіл', 'СТОП')
+        self.assertTrue(wait_for(lambda: self.teleop.status().robot_blocked, 1))
+        self.assertIn('DISARM не виконано (DENIED)', self.teleop.status().robot_blocked)
+        self.assertIn('Пробіл', self.teleop.status().robot_blocked)
+        self.link.armed = False
+        self.assertIsNone(self.teleop.status().robot_blocked)
 
     def test_close_sends_a_requested_disarm_once(self):
         m = StubLink().mavlink
@@ -474,28 +506,8 @@ class EstopTest(Base):
         self.teleop.close()
         self.assertLess(time.perf_counter() - t0, 0.5)
         longs = [msg for t, msg in self.link.sent if t >= t0 and msg.get_type() == 'COMMAND_LONG']
-        self.assertEqual([(c.command, c.param1) for c in longs], [(m.MAV_CMD_COMPONENT_ARM_DISARM, 0)])
-
-    def test_estop_off_does_nothing_on_the_robot(self):
-        self.rig()
-        self.control.set(estop=True)
-        self.assertTrue(wait_for(lambda: len(self.link.cmds()) == 2, 1))
-        self.control.set(estop=False)
-        time.sleep(0.3)
-        self.assertEqual(len(self.link.cmds()), 2)
-
-    def test_pending_arm_dropped_by_estop(self):
-        m = StubLink().mavlink
-        self.rig()
-        self.link.command_delay_s = 0.3
-        self.control.request('disarm')                                 # occupies the command thread
-        time.sleep(0.1)
-        self.control.request('arm')
-        time.sleep(0.1)
-        self.control.set(estop=True)
-        time.sleep(1.5)
-        arms = [p for c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
-        self.assertEqual(arms, [])
+        self.assertEqual([(c.command, c.param1, c.param2) for c in longs],
+                         [(m.MAV_CMD_COMPONENT_ARM_DISARM, 0, 21196)])
 
 
 # --- MANUAL is set by the program (S4.6.2) ---------------------------------------------------------
@@ -559,7 +571,7 @@ class ManualModeTest(Base):
         self.control.request('disarm')
         self.assertTrue(wait_for(lambda: len(self.link.cmds()) >= 2, 2))
         time.sleep(0.5)
-        self.assertEqual([p for c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)], [(0,)])
+        self.assertEqual([p for c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)], [(0, 21196)])
 
     def test_sticks_moved_while_the_mode_is_set_reject_the_arm(self):
         from robot import profiles
@@ -658,21 +670,6 @@ class OperatorJournalTest(Base):
         self.assertLess(texts.index('Пульт: SF → ARM (запит)'),
                         next(i for i, t in enumerate(texts) if t.startswith('Арм відхилено')))
 
-    def test_estop_is_journaled(self):
-        from robot import profiles
-        control = StubControl(labels={'estop': 'SD'})
-        self.rig(profiles.ARDUPILOT_ROVER, control=control)
-        time.sleep(0.1)
-        control.set(estop=True)
-        control.request('disarm', 'Клавіатура: Пробіл', 'аварійна зупинка увімкнена')
-        self.assertTrue(wait_for(lambda: ('ІНФО', 'Клавіатура: Пробіл → аварійна зупинка увімкнена')
-                                 in self.journal.operator(), 1), self.journal.texts())
-        control.set(estop=False)
-        control.request('estop_off', 'Пульт: SD', 'аварійна зупинка вимкнена')
-        self.assertTrue(wait_for(lambda: ('ІНФО', 'Пульт: SD → аварійна зупинка вимкнена')
-                                 in self.journal.operator(), 1), self.journal.texts())
-        self.assertFalse(any('DISARM' in t for _l, t in self.journal.operator()))
-
     def test_sticks_are_never_journaled(self):
         self.rig()
         for value in (0.2, 0.9, -0.5, 0.0):
@@ -692,9 +689,9 @@ class SettingsTest(WatchdogTestCase):
     def test_defaults_ranges_and_tooltips(self):
         from robot.settings import TELEOP_TOOLTIPS, TeleopSettings
         s = TeleopSettings().validate()
-        self.assertEqual((s.control_rate_hz, s.neutral_on_loss_s, s.estop_force_disarm, s.our_command_window_s),
-                         (25.0, 0.5, True, 2.0))
+        self.assertEqual((s.control_rate_hz, s.neutral_on_loss_s, s.our_command_window_s), (25.0, 0.5, 2.0))
         self.assertFalse(hasattr(s, 'mode_mismatch_warn'))               # S4.6.2: no mode switch
+        self.assertFalse(hasattr(s, 'estop_force_disarm'))               # S4.6.3: every DISARM is forced
         for bad in (dict(control_rate_hz=9), dict(control_rate_hz=51), dict(neutral_on_loss_s=-0.1),
                     dict(our_command_window_s=0.1)):
             with self.assertRaises(ValueError):

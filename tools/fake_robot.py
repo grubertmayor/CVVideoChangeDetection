@@ -24,7 +24,8 @@ SYSTEM_TIME on request (SET_MESSAGE_INTERVAL, REQUEST_DATA_STREAM) or `--rate NA
 `--no-battery-status` (SYS_STATUS only), `--battery-unknown` (MAVLink "unknown" values),
 `--stop-message NAME:S` (stops one message after S s), `--reboot-at S` (the boot clock restarts and the
 rates go back to the defaults, like an autopilot reboot). `--deny-disarm-moving` (S4.4): DISARM is DENIED
-while moving unless forced (param2 21196), as some autopilots do.
+while moving unless forced (param2 21196, which teleop sends on every DISARM since S4.6.3), as some
+autopilots do.
 """
 import argparse
 import math
@@ -681,7 +682,7 @@ def parse_args(argv=None):
                              'like an autopilot whose pre-arm checks are not ready yet (default 0)')
     parser.add_argument('--deny-disarm-moving', action='store_true',
                         help='DISARM is DENIED ("Disarm denied: moving") above {} m/s or turning, unless forced with '
-                             'param2 = {} (the estop force-disarm path)'.format(MOVING_SPEED, FORCE_DISARM))
+                             'param2 = {} (teleop sends it on every DISARM, S4.6.3)'.format(MOVING_SPEED, FORCE_DISARM))
     parser.add_argument('--no-timesync', dest='timesync', action='store_false',
                         help='do not answer TIMESYNC requests (a robot without it; RTT then from COMMAND_ACK)')
     parser.add_argument('--initial-speed', type=float, default=0.0,

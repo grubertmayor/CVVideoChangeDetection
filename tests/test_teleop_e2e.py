@@ -1,7 +1,7 @@
 """S4.4: teleop end to end: fake joystick -> JoystickPoller -> ControlMapper -> Teleop -> MavLink -> fake_robot.
 
-The user's TX12 layout: SD estop and SA camera as momentary buttons (toggle), SF arm on an axis (down = ON),
-SC mode on an axis (top MANUAL, middle HOLD).
+The user's TX12 layout: SA camera as a momentary button (toggle), SF arm on an axis (down = ON); no mode
+switch (S4.6.2) and no estop (S4.6.3: DISARM is the stop).
 """
 import multiprocessing
 import os
@@ -161,10 +161,8 @@ class DriveTest(WatchdogTestCase):
 class ArmTest(WatchdogTestCase):
     def test_arm_only_with_neutral_sticks(self):
         rig = Rig(self)
-        rig.drive(thr=0.0)
+        rig.drive(thr=0.5)                     # stick forward (the output is 0: blocked until an ARM, S4.6.3)
         time.sleep(0.1)
-        rig.drive(thr=0.5)                                            # throttle passes zero, then forward
-        self.assertTrue(wait_for(lambda: rig.mapper.snapshot().throttle > 0.4, 1))
         rig.axis(ARM, SF_DOWN)
         self.assertTrue(wait_for(lambda: rig.entries('Арм відхилено: газ не в нулі'), 2), rig.texts())
         time.sleep(0.3)
@@ -176,10 +174,8 @@ class ArmTest(WatchdogTestCase):
 
     def test_steering_not_centred_rejects_arm(self):
         rig = Rig(self)
-        rig.drive(steer=0.0)
-        time.sleep(0.1)
         rig.drive(thr=0.0, steer=0.5)
-        self.assertTrue(wait_for(lambda: rig.mapper.snapshot().steering > 0.4, 1))
+        time.sleep(0.1)
         rig.axis(ARM, SF_DOWN)
         self.assertTrue(wait_for(lambda: rig.entries('Арм відхилено: кермо не в нулі'), 2), rig.texts())
         self.assertFalse(rig.robot.armed)
@@ -200,8 +196,8 @@ class ArmTest(WatchdogTestCase):
         rig.arm()
 
 
-# --- estop ----------------------------------------------------------------------------------------
-class EstopTest(WatchdogTestCase):
+# --- DISARM is the stop (S4.6.3) ------------------------------------------------------------------
+class DisarmTest(WatchdogTestCase):
     def moving(self, *robot_args, **settings):
         rig = Rig(self, *robot_args, **settings)
         rig.arm()
@@ -209,62 +205,63 @@ class EstopTest(WatchdogTestCase):
         self.assertTrue(wait_for(lambda: rig.robot.speed > 0.6, 3))
         return rig
 
-    def test_estop_stops_disarms_and_needs_a_fresh_arm(self):
+    def test_sf_disarm_while_driving_stops_and_needs_a_fresh_arm(self):
         rig = self.moving()
         t0 = time.perf_counter()
-        rig.press(SD)
+        rig.axis(ARM, SF_UP)
         self.assertTrue(wait_for(lambda: rig.robot.manual_x == 0, 1, step=0.005))
         t_neutral = time.perf_counter() - t0
-        self.assertTrue(wait_for(lambda: not rig.robot.armed and rig.robot.mode == 1, 2), rig.texts())
+        self.assertTrue(wait_for(lambda: not rig.robot.armed, 2), rig.texts())
         self.assertTrue(wait_for(lambda: abs(rig.robot.speed) < 0.05, 2))
-        print('\nestop: neutral at the robot {:.0f} ms after the SD press, stopped {:.2f} s after'.format(
+        print('\nSF disarm: neutral at the robot {:.0f} ms after SF up, stopped {:.2f} s after'.format(
             t_neutral * 1e3, time.perf_counter() - t0))
         self.assertLess(t_neutral, 0.2)
-        rig.drive(thr=0.9)                                            # sticks moved while estop is ON
+        self.assertEqual(rig.robot.mode, 0)                            # no mode change
+        rig.drive(thr=0.9, steer=0.5)                                  # sticks moved while disarmed
         time.sleep(0.5)
-        self.assertEqual((rig.robot.manual_x, abs(rig.robot.speed) < 0.05), (0, True))
-        rig.press(SD)                                                 # estop OFF
-        time.sleep(0.3)
-        self.assertFalse(rig.robot.armed)                              # SF still down: no arm
-        self.assertEqual(rig.robot.manual_x, 0)                        # throttle held until it passes zero
-        rig.axis(ARM, SF_UP)
-        time.sleep(0.1)
-        rig.axis(ARM, SF_DOWN)                                         # fresh edge, but throttle not at zero
-        self.assertTrue(wait_for(lambda: rig.entries('Арм відхилено'), 2))
+        self.assertEqual((rig.robot.manual_x, rig.robot.manual_y), (0, 0))
+        rig.axis(ARM, SF_DOWN)                                         # fresh edge, sticks not at zero
+        self.assertTrue(wait_for(lambda: rig.entries('Арм відхилено'), 2), rig.texts())
         self.assertFalse(rig.robot.armed)
-        rig.drive(thr=0.0)
+        rig.drive(thr=0.0, steer=0.0)
         rig.arm()
         rig.drive(thr=0.5)
         self.assertTrue(wait_for(lambda: rig.robot.speed > 0.3, 3))
+        self.assertTrue(rig.entries('DISARM прийнято (нашою командою)'), rig.texts())
 
-    def test_force_disarm_when_denied_while_moving(self):
+    def test_disarm_on_the_move_where_a_normal_disarm_is_denied(self):
         rig = self.moving('--deny-disarm-moving')
-        rig.press(SD)
-        self.assertTrue(wait_for(lambda: not rig.robot.armed, 3), rig.texts())
-        texts = rig.texts()
-        self.assertTrue(wait_for(lambda: any(t.startswith('DISARM (примусово) прийнято')
-                                             for t in rig.texts()), 2), texts)
-        denied = rig.entries('DISARM відхилено автопілотом (DENIED)')
-        self.assertEqual(len(denied), 1, rig.texts())
-        self.assertTrue(wait_for(lambda: any('Disarm denied: moving' in r for r in denied[0].related), 2), denied)
-        self.assertTrue(rig.entries('Аварійна зупинка: DISARM DENIED — примусове роззброєння'))
+        rig.axis(ARM, SF_UP)
+        self.assertTrue(wait_for(lambda: not rig.robot.armed, 2), rig.texts())
+        self.assertFalse(rig.entries('DISARM відхилено'), rig.texts())
+        self.assertFalse(any('примус' in t for t in rig.texts()), rig.texts())
 
-    def test_force_disarm_while_turning_in_place(self):
+    def test_disarm_while_turning_in_place(self):
         rig = Rig(self, '--deny-disarm-moving')
         rig.arm()
         rig.drive(thr=0.0, steer=0.8)
         self.assertTrue(wait_for(lambda: abs(rig.robot.yaw_rate) > 0.5, 3))
-        rig.press(SD)
-        self.assertTrue(wait_for(lambda: not rig.robot.armed, 3), rig.texts())
-        self.assertTrue(wait_for(lambda: rig.entries('DISARM (примусово) прийнято'), 2), rig.texts())
+        rig.axis(ARM, SF_UP)
+        self.assertTrue(wait_for(lambda: not rig.robot.armed, 2), rig.texts())
+        self.assertTrue(wait_for(lambda: rig.robot.manual_y == 0, 1))
 
-    def test_no_force_when_disabled(self):
-        rig = self.moving('--deny-disarm-moving', estop_force_disarm=False)
-        rig.press(SD)
-        self.assertTrue(wait_for(lambda: rig.entries('DISARM відхилено автопілотом (DENIED)'), 3), rig.texts())
-        time.sleep(0.5)
-        self.assertFalse(rig.entries('DISARM (примусово)'))
-        self.assertTrue(wait_for(lambda: abs(rig.robot.speed) < 0.05, 3))      # HOLD + neutral still stop it
+    def test_software_stop_while_driving(self):
+        rig = self.moving('--deny-disarm-moving')
+        t0 = time.perf_counter()
+        rig.mapper.software_stop(source='Клавіатура: Пробіл')
+        self.assertTrue(wait_for(lambda: rig.robot.manual_x == 0, 1, step=0.005))
+        self.assertLess(time.perf_counter() - t0, 0.2)
+        self.assertTrue(wait_for(lambda: not rig.robot.armed, 2), rig.texts())
+        self.assertTrue(rig.entries('Клавіатура: Пробіл → СТОП'), rig.texts())
+        rig.drive(thr=0.0)                                             # SF still down: no driving
+        time.sleep(0.2)
+        rig.drive(thr=0.6)
+        time.sleep(0.4)
+        self.assertEqual((rig.robot.armed, rig.robot.manual_x), (False, 0))
+        rig.drive(thr=0.0)
+        rig.arm()                                                      # SF up -> down
+        rig.drive(thr=0.5)
+        self.assertTrue(wait_for(lambda: rig.robot.speed > 0.3, 3))
 
 
 # --- joystick lost --------------------------------------------------------------------------------

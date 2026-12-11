@@ -7,7 +7,7 @@ import threading
 import time
 
 from tests import WatchdogTestCase
-from tests.test_control_input import ARM, ESTOP, GUID, MODE, STR, THR, TX12, mapping
+from tests.test_control_input import ARM, GUID, STR, THR, TX12, mapping
 from tests.test_robot_link import wait_for
 
 
@@ -37,7 +37,7 @@ class ToolRig:
         MappingStore(self.folder).save(mapping())
         self.fake = FakeJoystickSource()
         self.fake.plug(**TX12)
-        for index, value in ((ARM, -1.0), (MODE, -1.0), (ESTOP, -1.0), (THR, 0.0), (STR, 0.0)):
+        for index, value in ((ARM, -1.0), (THR, 0.0), (STR, 0.0)):
             self.fake.set_axis(GUID, index, value)
         self.robot = start_robot('--prearm-seconds', '0', *robot_args)
         case.addCleanup(self.robot.stop)
@@ -66,7 +66,7 @@ class ToolRig:
 
 
 class TeleopToolTest(WatchdogTestCase):
-    def test_drive_estop_key_and_quit_without_disarm(self):
+    def test_drive_stop_key_and_quit_without_disarm(self):
         rig = ToolRig(self)
         record = os.path.join(rig.folder, 'run.csv')
         journal = os.path.join(rig.folder, 'journal.jsonl')
@@ -77,11 +77,10 @@ class TeleopToolTest(WatchdogTestCase):
         self.assertTrue(wait_for(lambda: rig.robot.armed, 5), rig.text())
         rig.fake.set_axis(GUID, THR, 0.6)
         self.assertTrue(wait_for(lambda: rig.robot.speed > 0.3, 5))
-        keys.script.append((0.0, ' '))                                  # Space: estop
+        keys.script.append((0.0, ' '))                                  # Space: STOP (neutral + DISARM)
         self.assertTrue(wait_for(lambda: not rig.robot.armed, 3), rig.text())
         self.assertTrue(wait_for(lambda: rig.robot.manual_x == 0, 1))
-        self.assertTrue(wait_for(lambda: 'ESTOP ON' in rig.text(), 2))   # the status block shows it
-        keys.script.append((0.0, ' '))                                  # Space again: estop off
+        self.assertTrue(wait_for(lambda: 'СТОП: щоб їхати' in rig.text(), 2))   # the status block shows it
         rig.fake.set_axis(GUID, ARM, -1.0)
         time.sleep(0.2)
         rig.fake.set_axis(GUID, THR, 0.0)
@@ -94,13 +93,13 @@ class TeleopToolTest(WatchdogTestCase):
         self.assertTrue(rig.robot.armed)                                # quit does not disarm
         text = rig.text()
         self.assertIn('journal file ' + journal, text)                  # S4.5: the summary lost it
-        for expected in ('LINK CONNECTED', 'ESTOP ON', 'Space: аварійна зупинка УВІМКНЕНА', 'ARM прийнято (нашою командою)',
-                         'DISARM прийнято (нашою командою)', 'Клавіатура: Пробіл → аварійна зупинка увімкнена', 'q: вихід', '== Teleop summary', 'rate '):
+        for expected in ('LINK CONNECTED', 'Space: СТОП', 'ARM прийнято (нашою командою)',
+                         'DISARM прийнято (нашою командою)', 'Клавіатура: Пробіл → СТОП', 'q: вихід', '== Teleop summary', 'rate '):
             self.assertIn(expected, text)
         with open(record, encoding='utf-8') as f:
             rows = list(csv.DictReader(f))
         self.assertGreater(len(rows), 20)
-        self.assertTrue(any(r['estop'] == '1' for r in rows))
+        self.assertTrue(any(r['blocked'].startswith('СТОП') for r in rows))
         self.assertTrue(any(r['sending'] == '0' for r in rows[-10:]))   # observed after quit, not sending
 
     def test_status_block_in_place_uses_cursor_moves(self):

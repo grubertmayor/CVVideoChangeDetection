@@ -8,12 +8,12 @@ Joystick (robot.joystick + robot.control_input, mapping from `pixi run joy_probe
 telemetry, streams, journal and teleop together. A status block 5 times a second (overwritten in place
 when the console supports it, else appended):
 
-    LINK CONNECTED  RTT 3 ms  loss 0.0%  | ARMED MANUAL | ESTOP off
+    LINK CONNECTED  RTT 3 ms  loss 0.0%  | ARMED MANUAL
     THR +0.50 STR -0.20 -> z 500 y -200 | 25.0 Hz p95 41 ms | надсилаю
     BAT 12.3 V 80% | SPD 1.20 m/s | HDG 123
 
-Journal lines are printed as they arrive. Keys (Windows console): Space = estop toggle (the same as SD),
-q = quit: neutral 3 times and stop sending; the robot is NOT disarmed (its own timeout stops it).
+Journal lines are printed as they arrive. Keys (Windows console): Space = STOP (neutral + DISARM, works
+with the TX12 unplugged; not latched: to drive again SF up -> down), q = quit: neutral 3 times and stop sending; the robot is NOT disarmed (its own timeout stops it).
 
 --record FILE writes a CSV sample every 50 ms (input, sent fields, armed, mode, speed, heading, ...) for
 measurements; --observe-after-quit S keeps the link and the recording S seconds after teleop stopped (the
@@ -54,7 +54,7 @@ STATUS_HZ = 5
 RECORD_HZ = 20
 VFR_HUD_HZ = 10.0                 # speed / heading for the measurements (the default 2 Hz is too coarse)
 CONNECTED = (LinkState.CONNECTED, LinkState.DEGRADED, LinkState.LOST)
-RECORD_FIELDS = ('t', 'link', 'joystick', 'thr_in', 'str_in', 'estop', 'sending', 'x', 'y', 'z', 'r',
+RECORD_FIELDS = ('t', 'link', 'joystick', 'thr_in', 'str_in', 'blocked', 'neutral', 'sending', 'x', 'y', 'z', 'r',
                  'sent_age', 'armed', 'mode', 'speed', 'speed_age', 'heading', 'rate_hz', 'p95_ms')
 
 
@@ -199,8 +199,7 @@ class TeleopTool:
         armed = {True: 'ARMED', False: 'DISARMED', None: 'ARMED?'}[tp.armed] + ('?' if tp.armed_stale and
                                                                                  tp.armed is not None else '')
         mode = (tp.mode or '--') + ('?' if tp.mode_stale and tp.mode else '')
-        line1 = 'LINK {}  RTT {}  loss {} | {} {} | ESTOP {}'.format(
-            s.state.value, rtt, loss, armed, mode, 'ON' if tp.estop else 'off')
+        line1 = 'LINK {}  RTT {}  loss {} | {} {}'.format(s.state.value, rtt, loss, armed, mode)
         if tp.robot_blocked:
             line1 += ' | УВАГА: ' + tp.robot_blocked
         if tp.last_fields:
@@ -246,7 +245,8 @@ class TeleopTool:
                 fields = tp.last_fields if tp.sending and tp.last_fields else {}
                 out.writerow([
                     '{:.3f}'.format(now - self.t0), self.link.state.value, int(c.connected),
-                    '{:.3f}'.format(c.throttle), '{:.3f}'.format(c.steering), int(c.estop),
+                    '{:.3f}'.format(c.throttle), '{:.3f}'.format(c.steering), c.throttle_blocked or c.steering_blocked or '',
+                    int(tp.neutral_until_arm),
                     int(tp.sending and not self._teleop_closed),
                     *[fields.get(k, '') for k in ('x', 'y', 'z', 'r')],
                     '{:.3f}'.format(tp.last_sent_age_s) if tp.last_sent_age_s is not None else '',
@@ -268,13 +268,8 @@ class TeleopTool:
                 self.console.line('{} клавіатура недоступна: {}'.format(stamp(), exc))
                 return
             if key == ' ':
-                before = self.mapper.snapshot().estop
-                c = self.mapper.toggle_estop(source=KEY_SPACE)
-                if before and c.estop:
-                    text = 'лишається УВІМКНЕНОЮ: її тримає перемикач на пульті'
-                else:
-                    text = 'УВІМКНЕНА' if c.estop else 'вимкнена'
-                self.console.line('{} Space: аварійна зупинка {}'.format(stamp(), text))
+                self.mapper.software_stop(source=KEY_SPACE)
+                self.console.line('{} Space: СТОП (нейтраль + DISARM; щоб їхати: SF вгору → вниз)'.format(stamp()))
             elif key in ('q', 'Q', 'й', 'Й'):
                 self.console.line('{} q: вихід (нейтраль, без роззброєння)'.format(stamp()))
                 self._quit.set()
@@ -284,7 +279,7 @@ class TeleopTool:
     def run(self):
         self.t0 = time.perf_counter()
         a = self.args
-        self.console.line('{} {} {} (our ids {}/{}); пульт: {}; Space = аварійна зупинка, q = вихід'.format(
+        self.console.line('{} {} {} (our ids {}/{}); пульт: {}; Space = СТОП, q = вихід'.format(
             stamp(), a.settings.transport, redact(a.settings.address), a.settings.gcs_sysid, a.settings.gcs_compid,
             a.device or 'перший знайдений'))
         if self.keys is None:

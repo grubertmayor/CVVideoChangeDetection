@@ -143,9 +143,10 @@ class ProbeTest(ProbeCase):
         code, lines = self.run_probe('--seconds', '1.2')
         self.assertEqual(code, 0)
         text = '\n'.join(lines)
-        self.assertIn('THR +0.00 STR +0.00 ARM on(reset needed) ESTOP off  conn yes', text)
+        self.assertIn('THR +0.00 STR +0.00 ARM on(reset needed) conn yes', text)
+        self.assertNotIn('ESTOP', text)                             # S4.6.3: no estop
         self.assertNotIn('MODE', text)                              # S4.6.2: no mode switch
-        self.assertIn('функцію РЕЖИМ більше не використовується', text)    # the old file's entry
+        self.assertIn('функцію РЕЖИМ, АВАРІЙНА ЗУПИНКА більше не використовується', text)    # the old file's entry
         self.assertRegex(text, r'THR \+0\.00 .*throttle: чекаю газ 0 після підключення|THR \+0\.42')
         self.assertNotIn(' DM ', text)                             # no dead-man mapped
         self.assertIn('mapping: ' + os.path.join(self.folder, 'joystick_{}.json'.format(GUID)), text)
@@ -155,12 +156,12 @@ class ProbeTest(ProbeCase):
     def test_control_line_shows_camera_and_steering_block(self):
         from robot.control_input import ControlInput
         from tools.joy_probe import control_line
-        c = ControlInput(connected=True, aux={'camera_swap': True}, camera_swapped=True, estop=True,
-                         throttle_blocked='аварійна зупинка', steering_blocked='аварійна зупинка')
+        c = ControlInput(connected=True, aux={'camera_swap': True}, camera_swapped=True,
+                         throttle_blocked='роззброєно перемикачем ARM', steering_blocked='роззброєно перемикачем ARM')
         line = control_line(c)
-        self.assertIn('ESTOP ON  conn yes  CAM swapped', line)
+        self.assertIn('conn yes  CAM swapped', line)
         self.assertNotIn('camera_swap', line)
-        self.assertIn('throttle: аварійна зупинка  steering: аварійна зупинка', line)
+        self.assertIn('throttle: роззброєно перемикачем ARM  steering: роззброєно перемикачем ARM', line)
         self.assertIn('CAM main', control_line(ControlInput(aux={'camera_swap': False})))
         self.assertNotIn('CAM', control_line(ControlInput()))     # not mapped
 
@@ -182,7 +183,6 @@ class ProbeTest(ProbeCase):
             'ГАЗ': [(1, 0.9), (1, 0.0)],                            # right stick vertical (axis 1)
             'КЕРМО': [(0, -0.8), (0, 0.0)],                         # left stick horizontal (axis 0)
             'ОЗБРОЄННЯ': [(4, 0.0), (4, 1.0)],                      # SF: middle, then down (= ARM) and left
-            'АВАРІЙНА': [(6, 1.0), (6, -1.0)],                      # SD: pressed and released
             'зміна камери': [(7, 1.0), (7, -1.0)],                  # SA
         }
 
@@ -196,7 +196,7 @@ class ProbeTest(ProbeCase):
                             time.sleep(0.25)
                     threading.Thread(target=play, daemon=True).start()
         code, lines = self.run_probe('--learn', '--learn-seconds', '1.2', '--rest-seconds', '0.4',
-                                     answers=['т'] * 5 + ['т'], on_line=on_line)
+                                     answers=['т'] * 4 + ['т'], on_line=on_line)
         text = '\n'.join(lines)
         self.assertEqual(code, 0, text)
         self.assertIn('рекомендовано: правий стік вперед / назад', text)
@@ -210,7 +210,8 @@ class ProbeTest(ProbeCase):
                          ('axis_switch', 3, [2]))
         self.assertNotIn('mode', saved)
         self.assertNotIn('РЕЖИМ', text)                             # S4.6.2: not asked for any more
-        self.assertEqual((saved['estop']['source']['positions'], saved['estop']['on']), (3, [1, 2]))
+        self.assertNotIn('estop', saved)
+        self.assertNotIn('АВАРІЙНА', text)                          # S4.6.3: not asked for any more
         self.assertEqual(saved['aux']['camera_swap']['source']['index'], 7)
         self.assertIsNone(saved['deadman'])
 
@@ -218,11 +219,11 @@ class ProbeTest(ProbeCase):
         # review: --learn replaced the entry and dropped a user's "button_mode": "hold"
         from robot.control_input import DeviceMapping, MappingStore
         store = MappingStore(self.folder)
-        store.save(DeviceMapping.from_dict({'guid': GUID, 'estop': {
-            'source': {'kind': 'button', 'index': 1}, 'button_mode': 'hold'}}))
+        store.save(DeviceMapping.from_dict({'guid': GUID, 'aux': {'camera_swap': {
+            'source': {'kind': 'button', 'index': 1}, 'button_mode': 'hold'}}}))
 
         def on_line(line):
-            if line.startswith('Рухніть') and 'АВАРІЙНА' in line:
+            if line.startswith('Рухніть') and 'камери' in line:
                 def play():
                     time.sleep(0.15)
                     self.fake.set_button(GUID, 1, True)
@@ -234,7 +235,8 @@ class ProbeTest(ProbeCase):
                                      answers=['т', 'т'], on_line=on_line)
         self.assertEqual(code, 0, '\n'.join(lines))
         m = store.load(GUID)
-        self.assertEqual((m.estop.source.kind, m.estop.source.index, m.button_mode('estop')), ('button', 1, 'hold'))
+        sw = m.aux['camera_swap']
+        self.assertEqual((sw.source.kind, sw.source.index, m.button_mode('camera_swap')), ('button', 1, 'hold'))
 
     def test_calibrate_stores_per_axis(self):
         def on_line(line):

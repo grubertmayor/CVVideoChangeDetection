@@ -31,7 +31,7 @@ bgslibrary\.pixi\envs\default\python.exe -m tools.sim_smoke tcp:127.0.0.1:5762
 | `sim_smoke` | автоматична перевірка робота / симулятора | `tools.sim_smoke` |
 | `mav_probe` | консольний перегляд з'єднання (стан, втрати, RTT) | `tools.mav_probe` |
 | `lossy_relay` | затримка / втрати між клієнтом і SITL | `tools.sim.lossy_relay` |
-| `teleop` | керування з пульта TX12: статус 5 Гц, журнал, Space = аварійна зупинка, q = вихід (без роззброєння: робот зупиняє власний таймаут); `--record FILE` (CSV кожні 50 мс), `--observe-after-quit S` | `tools.teleop` |
+| `teleop` | керування з пульта TX12: статус 5 Гц, журнал, Space = СТОП (нейтраль + DISARM, S4.6.3), q = вихід (без роззброєння: робот зупиняє власний таймаут); `--record FILE` (CSV кожні 50 мс), `--observe-after-quit S` | `tools.teleop` |
 
 Якщо pymavlink не імпортується, інструмент друкує один рядок з виправленням (`pixi run robot_deps`) і
 виходить з кодом 6.
@@ -280,6 +280,22 @@ The `bad` ARM failure: the ARM was accepted locally with centred sticks but wait
 DISARM retrying on the bad link; when it was sent the throttle was already at 0.66. Fixed after S4.5: the ARM is
 checked again when it leaves the queue and dropped after 1 s (`robot/teleop.py`, ARM_REQUEST_MAX_AGE_S).
 SITL's simulated battery ran from 100 % to 0 % during the run; no battery failsafe is configured there.
+
+### DISARM while driving on ArduPilot Rover SITL 4.7.3 (S4.6.3, measured 2026-12-11)
+
+rover-skid, MANUAL, full throttle to ~3 m/s, then COMPONENT_ARM_DISARM 0 from our client (scratch script on
+port 5760; times from its own clock, speed from VFR_HUD, outputs from SERVO_OUTPUT_RAW):
+
+| DISARM | from | ACK | outputs neutral | speed 0 | STATUSTEXT |
+|---|---|---|---|---|---|
+| param2 21196 (run 1) | 3.13 m/s | 21 ms ACCEPTED | 52 ms | 1.05 s | Throttle disarmed |
+| param2 21196 (run 2) | 3.09 m/s | 28 ms ACCEPTED | 59 ms | 1.34 s | Throttle disarmed |
+| param2 21196 (run 3) | 3.01 m/s | 24 ms ACCEPTED | 58 ms | 1.29 s | Throttle disarmed |
+| param2 0 | 3.05 m/s | 7 ms ACCEPTED | – | – | Throttle disarmed |
+
+A plain DISARM was not refused while moving on this version; teleop sends 21196 on every DISARM anyway
+(S4.6.3), for autopilots that do refuse. On fake_robot (`--deny-disarm-moving`), SF up while driving:
+neutral at the robot 32 ms after the switch, stopped 0.11 s later (test_teleop_e2e, --max-accel 8).
 
 ## sim_smoke findings per autopilot
 

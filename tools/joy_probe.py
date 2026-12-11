@@ -3,9 +3,9 @@ ControlInput, and the learn / calibrate flows. Nothing is sent to a robot.
 
     pixi run joy_probe --list                      # devices: name, GUID, axes, buttons, hats
     pixi run joy_probe --seconds 30                # live view, 10 lines/s: raw axes (bars), buttons, hats
-                                                   # and the mapped line THR / STR / ARM / ESTOP / conn
+                                                   # and the mapped line THR / STR / ARM / conn
                                                    # / CAM main|swapped
-    pixi run joy_probe --learn                     # assign throttle, steering, arm, estop, camera swap
+    pixi run joy_probe --learn                     # assign throttle, steering, arm, camera swap
     pixi run joy_probe --learn --with-deadman      # ... and a dead-man control
     pixi run joy_probe --calibrate                 # centre (hands off) and full range per axis
     pixi run joy_probe --device TX12               # a name part or a GUID ('' = the first device)
@@ -63,8 +63,8 @@ def raw_line(state):
 def control_line(c, deadman_mapped=False):
     arm = ('on' if c.arm_switch else 'off') + ('(reset needed)' if c.arm_switch_needs_reset else '')
     dm = 'DM {} '.format('on' if c.deadman else 'off') if deadman_mapped else ''
-    line = 'THR {:+.2f} STR {:+.2f} ARM {} {}ESTOP {}  conn {}'.format(
-        c.throttle, c.steering, arm, dm, 'ON' if c.estop else 'off', 'yes' if c.connected else 'no')
+    line = 'THR {:+.2f} STR {:+.2f} ARM {} {}conn {}'.format(
+        c.throttle, c.steering, arm, dm, 'yes' if c.connected else 'no')
     if CAMERA_SWAP in c.aux:
         line += '  CAM ' + ('swapped' if c.camera_swapped else 'main')
     other = sorted((k, v) for k, v in c.aux.items() if k != CAMERA_SWAP)
@@ -85,7 +85,7 @@ class Probe:
         self.store = MappingStore(self.settings.mapping_dir())
         self.factory = source_factory
         self.poller = JoystickPoller(source_factory, self.settings)
-        self.mapper = ControlMapper(self.settings, self.store)
+        self.mapper = ControlMapper(self.settings, self.store, block_at_start=False)     # a viewer, no robot
         self.mapper.attach(self.poller)
         self._rec_lock = threading.Lock()
         self._recording = None
@@ -189,7 +189,7 @@ class Probe:
         self.note_ignored(mapping)
         functions = list(FUNCTIONS)
         if self.args.with_deadman:
-            functions.insert(4, DEADMAN)
+            functions.insert(len(functions) - 1, DEADMAN)              # before the spare camera swap
         assigned = []
         for key, label, kind, recommended in functions:
             entry = self.learn_one(key, label, kind, recommended, assigned)
@@ -197,10 +197,10 @@ class Probe:
                 self.out('{}: пропущено'.format(label))
                 continue
             assigned.append(entry.source.describe())
-            before = mapping.estop if key == 'estop' else mapping.aux.get(key)
+            before = mapping.aux.get(key)
             if before is not None and hasattr(entry, 'button_mode'):
                 entry.button_mode = before.button_mode       # keep a toggle / hold the user set in the file
-            if key in ('throttle', 'steering', 'arm', 'deadman', 'estop'):
+            if key in ('throttle', 'steering', 'arm', 'deadman'):
                 setattr(mapping, key, entry)
             else:
                 mapping.aux[key] = entry

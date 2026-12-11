@@ -31,7 +31,8 @@ class SetupDocTest(WatchdogTestCase):
         self.assertIn('правий стік вперед / назад (CH2)', hints['throttle'])
         self.assertNotIn('mode', hints)                             # S4.6.2: no mode switch
         self.assertNotRegex(self.text, r'\| CH\d \| `SC` \|')
-        for key, switch in (('arm', 'SF'), ('estop', 'SD'), ('camera_swap', 'SA')):
+        self.assertNotIn('estop', hints)                            # S4.6.3: DISARM is the stop
+        for key, switch in (('arm', 'SF'), ('camera_swap', 'SA')):
             self.assertIn(switch, hints[key])
             self.assertRegex(self.text, r'\| CH\d \| `{}` \|'.format(switch))
         self.assertNotRegex(self.text, r'`S[GH]`')                 # TX12 has no SG / SH

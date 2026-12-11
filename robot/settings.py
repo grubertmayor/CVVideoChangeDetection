@@ -165,11 +165,11 @@ class JoystickSettings:
 
 @dataclasses.dataclass
 class TeleopSettings:
-    """robot.teleop: the MANUAL_CONTROL send loop, arm / disarm (MANUAL set on ARM), estop (stage 4). NEW.
-    S4.6.2 removed mode_mismatch_warn (no mode switch any more)."""
+    """robot.teleop: the MANUAL_CONTROL send loop, arm / disarm (MANUAL set on ARM; DISARM is the stop). NEW.
+    S4.6.2 removed mode_mismatch_warn (no mode switch any more); S4.6.3 removed estop_force_disarm (every
+    DISARM is sent with the force magic 21196)."""
     control_rate_hz: float = 25.0       # MANUAL_CONTROL per second, own thread, monotonic schedule
     neutral_on_loss_s: float = 0.5      # joystick lost: neutral this long, then silence (robot timeout takes over)
-    estop_force_disarm: bool = True     # estop: a DENIED DISARM is retried once with force (21196)
     our_command_window_s: float = 2.0   # a mode / arm change this soon after our command is "нашою командою"
 
     def validate(self):
@@ -190,8 +190,6 @@ TELEOP_TOOLTIPS = {
     'neutral_on_loss_s': 'NEW. Скільки секунд після відключення пульта надсилати нейтраль (газ 0, кермо 0), потім '
                          'замовкнути, щоб спрацював таймаут робота (RC_OVERRIDE_TIME). Більше — довше тримаємо '
                          'робота в нейтралі; 0 — одразу тиша. Діапазон 0..5 с, типово 0.5 с. [ПРИПУЩЕННЯ]',
-    'estop_force_disarm': 'NEW. Аварійна зупинка: якщо робот відхилив DISARM, повторити один раз примусово '
-                          '(MAVLink 21196; автопілот роззброюється навіть у русі). Типово увімкнено.',
     'our_command_window_s': 'NEW. Зміна режиму / озброєння в цей час після нашої команди записується в журнал як '
                             '«нашою командою», пізніша — «змінено не нами». Більше — менше хибних «не нами» при '
                             'повільному зв’язку, але чужу зміну можна прийняти за свою. Діапазон 0.5..10 с, '
