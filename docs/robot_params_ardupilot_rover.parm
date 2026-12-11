@@ -1,0 +1,37 @@
+# ArduPilot Rover (4.7.3) parameters for a real robot driven by Frameguard teleop.
+# Checklist, reasons and SITL evidence: docs/robot_params.md. Load in Mission Planner:
+# Config -> Full Parameter List -> Load from file -> Write Params; then reboot the autopilot.
+#
+# Link loss = motors neutral, the robot stays ARMED in MANUAL for as long as the loss lasts;
+# it obeys MANUAL_CONTROL again as soon as it arrives (no HOLD, no RTL, no disarm).
+RC_OVERRIDE_TIME 0.7
+RC_FS_TIMEOUT 0.7
+FS_THR_ENABLE 1
+FS_ACTION 0
+FS_TIMEOUT 1.5
+FS_GCS_ENABLE 0
+FS_CRASH_CHECK 0
+# Our client: MANUAL_CONTROL is accepted only from this system id
+MAV_GCS_SYSID 255
+# teleop's reverse rule "camera" needs 0 or 2
+PILOT_STEER_TYPE 0
+# Battery: warnings only. Thresholds for a 3S pack (3.5 / 3.3 V per cell): scale by the cell count
+# (4S: 14.0 / 13.2, 6S: 21.0 / 19.8). BATT_MONITOR and the voltage / current sensor are robot-specific.
+BATT_LOW_VOLT 10.5
+BATT_CRT_VOLT 9.9
+BATT_LOW_TIMER 10
+BATT_FS_LOW_ACT 0
+BATT_FS_CRT_ACT 0
+# do not refuse ARM for the battery: DISARM is the operator's stop, the robot must be able to drive back
+ARMING_SKIPCHK 256
+#
+# --- Only with an RC receiver (manual takeover by radio) --------------------------------------------
+# Uncomment and pick the receiver channel of the takeover switch (here 7):
+# LOW = the radio drives, HIGH = our program. Every mode slot MANUAL, so the radio cannot change modes.
+# RC7_OPTION 46
+# MODE1 0
+# MODE2 0
+# MODE3 0
+# MODE4 0
+# MODE5 0
+# MODE6 0

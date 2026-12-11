@@ -11,6 +11,8 @@ rem Environment (optional):
 rem   SITL_DIR       folder with ArduRover.elf (default %USERPROFILE%\Documents\Mission Planner\sitl)
 rem   SITL_HOME      lat,lon,alt_m,heading_deg (default -35.363261,149.165230,584,353 = CMAC)
 rem   SITL_INSTANCE  0..9 (default 0); several instances need different numbers
+rem   SITL_EXTRA_PARM  one more .parm file, loaded last; e.g. tools\sim\ardupilot_rover_no_receiver.parm
+rem                  (no RC receiver). Saved parameters win: add --wipe when it changes.
 setlocal
 if not defined SITL_DIR set "SITL_DIR=%USERPROFILE%\Documents\Mission Planner\sitl"
 if not defined SITL_HOME set "SITL_HOME=-35.363261,149.165230,584,353"
@@ -27,15 +29,26 @@ exit /b 1
 call :fetch_param rover.parm || exit /b 1
 call :fetch_param rover-skid.parm || exit /b 1
 
-rem the robot contract on top of the ArduPilot defaults (RC_OVERRIDE_TIME 0.7, see the file)
+rem the robot contract on top of the ArduPilot defaults: link-loss failsafe, battery warnings
+rem (see the file and docs\robot_params.md)
 set "CONTRACT_PARM=%~dp0ardupilot_rover_contract.parm"
+set "DEFAULTS=%SITL_DIR%\rover.parm,%SITL_DIR%\rover-skid.parm,%CONTRACT_PARM%"
+if not defined SITL_EXTRA_PARM goto defaults_done
+rem absolute before pushd below: SITL resolves a relative path against .sim\...
+for %%F in ("%SITL_EXTRA_PARM%") do set "SITL_EXTRA_PARM=%%~fF"
+if exist "%SITL_EXTRA_PARM%" goto extra_found
+echo ERROR: SITL_EXTRA_PARM "%SITL_EXTRA_PARM%" not found.
+exit /b 1
+:extra_found
+set "DEFAULTS=%DEFAULTS%,%SITL_EXTRA_PARM%"
+:defaults_done
 
 rem eeprom.bin (saved parameters) and logs stay in .sim\ (git-ignored), one folder per instance
 set "RUN_DIR=%~dp0..\..\.sim\ardupilot-rover-%SITL_INSTANCE%"
 if not exist "%RUN_DIR%" mkdir "%RUN_DIR%"
 pushd "%RUN_DIR%"
 echo ArduPilot Rover SITL instance %SITL_INSTANCE% in %CD%
-"%SITL_DIR%\ArduRover.elf" -Mrover-skid -s1 --home %SITL_HOME% --instance %SITL_INSTANCE% --serial0 tcp:0 --defaults "%SITL_DIR%\rover.parm,%SITL_DIR%\rover-skid.parm,%CONTRACT_PARM%" %*
+"%SITL_DIR%\ArduRover.elf" -Mrover-skid -s1 --home %SITL_HOME% --instance %SITL_INSTANCE% --serial0 tcp:0 --defaults "%DEFAULTS%" %*
 set "RC=%ERRORLEVEL%"
 popd
 exit /b %RC%

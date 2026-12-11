@@ -199,8 +199,12 @@ ArduRover.elf -Mrover-skid -s1 --home -35.363261,149.165230,584,353 --instance 0
 
 - `rover.parm`, `rover-skid.parm`: ArduPilot's SITL defaults (`Tools/autotest/default_params`) from
   the same git commit as the binary; the .bat downloads them into the SITL folder when missing.
-- `tools\sim\ardupilot_rover_contract.parm`: `RC_OVERRIDE_TIME 0.7` (robot contract item 5:
-  stop when MANUAL_CONTROL is missing for 0.5–1 s; ArduPilot's default is 3 s).
+- `tools\sim\ardupilot_rover_contract.parm` (S5.1): link loss = motors neutral, the rover stays ARMED
+  in MANUAL (`RC_OVERRIDE_TIME 0.7`, `RC_FS_TIMEOUT 0.7`, `FS_THR_ENABLE 1`, `FS_ACTION 0`,
+  `FS_GCS_ENABLE 0`); battery warnings only (`BATT_LOW_VOLT 10.5`, `BATT_CRT_VOLT 9.9`, both actions 0,
+  `ARMING_SKIPCHK 256`). Why and the SITL measurements: docs/robot_params.md. `SITL_EXTRA_PARM` adds one
+  more file, e.g. `tools\sim\ardupilot_rover_no_receiver.parm` (`SIM_RC_FAIL 1`, no RC receiver).
+- SITL's simulated RC receiver: UDP 5501 (16 × uint16 PWM), sticks centred by default.
 - Robot parameter for teleop's reverse (S4.6.4, `reverse_steering` = `camera`): `PILOT_STEER_TYPE` 0 (the
   default) or 2. With 3 the yaw does not flip when backing and the `camera` rule turns the wrong way while
   reversing; type 1 (two paddles) is not supported. Measured table: docs/robot-control-plan.md, S4.6.4.

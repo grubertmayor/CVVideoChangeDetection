@@ -1,0 +1,4 @@
+# Optional SITL file: no RC receiver at all (no pulses from boot), as on a robot without a radio.
+#   set SITL_EXTRA_PARM=%CD%\tools\sim\ardupilot_rover_no_receiver.parm
+#   tools\sim\run_ardupilot_rover.bat --wipe
+SIM_RC_FAIL 1
