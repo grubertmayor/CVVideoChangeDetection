@@ -238,3 +238,14 @@ class DecisionDocsTest(WatchdogTestCase):
         self.assertIn('python -m tools.sim.command_age', sim)
         self.assertIn('--fresh-only', contract)
         self.assertIn('MAVLink `seq`', contract)
+
+
+class TransportDocsTest(WatchdogTestCase):
+    def test_udp_vs_tcp_documented(self):
+        import os
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, 'docs', 'robot_sim.md'), encoding='utf-8') as fh:
+            sim = fh.read()
+        self.assertIn('### UDP or TCP for control (S6.3)', sim)
+        self.assertIn('Recommendation: `udp_client`', sim)
+        self.assertIn('no automatic switch', sim)

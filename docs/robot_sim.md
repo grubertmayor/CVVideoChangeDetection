@@ -495,6 +495,54 @@ Decision (S6.2):
   ArduPilot is not changed: on an in-order link it applies 0.7 % stale commands, each at most ~0.24 s older.
 - (a) for ArduPilot over UDP on a mobile link: nothing more is needed on our side.
 
+### UDP or TCP for control (S6.3)
+
+Same runs as S6.2 (`python -m tools.sim.command_age --transport udp|tcp`, 120 s, seed 1): our `MavLink` on
+`udp_client` or `tcp_client` to `lossy_relay` (`--listen tcp:PORT` for TCP). Over TCP the relay applies the same
+impairment through a TCP model (`reliable=True`: nothing lost, delivered in order; a lost segment is resent after a
+fast retransmit, 2 × delay + 120 ms, or after the retransmission timeout, ≥ 300 ms, doubling, one timer per
+connection), so the TCP rows are a model of TCP over that link, not a kernel TCP over a real mobile network. Age = how
+old the command in effect at the robot is; freeze = longest time with no new command applied; burst = commands
+arriving together after a gap > 0.5 s; neutral = time ArduPilot spent stopped because no command came for 0.7 s
+(`RC_OVERRIDE_TIME`), of 120 s.
+
+| Robot, profile | Transport | Age p50 / p95 / max, ms | Longest freeze | Freezes > 0.5 s | Largest burst | Neutral (SITL) |
+|---|---|---|---|---|---|---|
+| fake `mid` | UDP | 189 / 240 / 350 | 0.16 s | 0 | - | - |
+| fake `mid` | TCP | 191 / 531 / 1151 | 1.01 s | 6 | 29 pk, first 1120 ms old | - |
+| fake `bad` | UDP | 442 / 592 / 732 | 0.25 s | 0 | - | - |
+| fake `bad` | TCP | 1239 / 2859 / 5650 | 4.44 s | 74 | 129 pk, first 5612 ms old | - |
+| fake `lte_weak` | UDP | 425 / 1585 / 5405 | 5.05 s | 2 | 8 pk, first 403 ms old | - |
+| fake `lte_weak` | TCP | 897 / 9398 / 12828 | 12.32 s | 32 | 150 pk, first 12794 ms old | - |
+| fake `lte_weak --outage-every 20` | UDP | 438 / 3082 / 5678 | 5.19 s | 4 | 7 pk, first 445 ms old | - |
+| fake `lte_weak --outage-every 20` | TCP | 1300 / 9540 / 12750 | 12.43 s | 31 | 146 pk, first 12723 ms old | - |
+| fake `lte_weak --reorder-p 0.05` | UDP | 432 / 1703 / 5522 | 5.17 s | 2 | 8 pk, first 488 ms old | - |
+| fake `lte_weak --reorder-p 0.05` | TCP | 880 / 9391 / 12830 | 12.35 s | 32 | 160 pk, first 12792 ms old | - |
+| fake `video_full` | UDP | 93 / 113 / 153 | 0.09 s | 0 | - | - |
+| fake `video_full` | TCP | 92 / 113 / 353 | 0.30 s | 0 | - | - |
+| SITL `mid` | UDP | 226 / 296 / 906 | 0.68 s | 1 | - | 0.0 s |
+| SITL `mid` | TCP | 229 / 579 / 1129 | 0.71 s | 10 | 5 pk, first 415 ms old | 0.9 s |
+| SITL `bad` | UDP | 480 / 640 / 1300 | 0.72 s | 1 | - | 0.0 s |
+| SITL `bad` | TCP | 1129 / 1829 / 5619 | 3.77 s | 98 | 5 pk, first 5553 ms old | 36.2 s |
+| SITL `lte_weak` | UDP | 463 / 643 / 1203 | 4.46 s | 5 | 4 pk, first 528 ms old | 7.3 s |
+| SITL `lte_weak` | TCP | 531 / 1279 / 12731 | 11.55 s | 45 | 6 pk, first 12688 ms old | 49.5 s |
+| SITL `lte_weak --outage-every 20` | UDP | 465 / 658 / 1277 | 4.44 s | 9 | 5 pk, first 496 ms old | 13.6 s |
+| SITL `lte_weak --outage-every 20` | TCP | 521 / 1561 / 12046 | 11.80 s | 46 | 6 pk, first 12030 ms old | 61.0 s |
+| SITL `lte_weak --reorder-p 0.05` | UDP | 464 / 644 / 1134 | 4.38 s | 5 | 4 pk, first 411 ms old | 7.1 s |
+| SITL `lte_weak --reorder-p 0.05` | TCP | 535 / 1286 / 11646 | 11.63 s | 45 | 6 pk, first 11608 ms old | 49.9 s |
+| SITL `video_full` | UDP | 130 / 170 / 780 | 0.68 s | 1 | - | 0.0 s |
+| SITL `video_full` | TCP | 132 / 182 / 722 | 0.68 s | 1 | - | 0.0 s |
+
+On a clean link (`video_full` without overload) both are equal. Wherever packets are lost TCP is worse on every
+measure: a lost segment holds up everything behind it (head-of-line blocking), retransmission timeouts double during
+an outage, and after the gap the backlog arrives at once: up to 160 commands, the first 12.8 s old, which the robot
+applies one after another. ArduPilot spent 36–61 s of 120 s stopped on TCP against 0–14 s on UDP. On UDP a lost
+command is simply replaced by the next one 40 ms later.
+
+Recommendation: `udp_client` to the robot (or to its Tailscale address, 100.x) for control on any mobile or lossy
+link; `tcp_client` only where UDP cannot pass (a firewall, a TCP-only serial bridge) and the link loses nothing.
+The transport is the operator's choice in the settings; there is no automatic switch (S6.3, as for RTSP).
+
 
 Measured 2026-12-06 with `python -m tools.sim_smoke` (defaults): fake_robot with its built-in
 impairment, ArduPilot SITL through `lossy_relay` on 5763. Heartbeat age = time since the last vehicle
