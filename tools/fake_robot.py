@@ -26,6 +26,12 @@ SYSTEM_TIME on request (SET_MESSAGE_INTERVAL, REQUEST_DATA_STREAM) or `--rate NA
 rates go back to the defaults, like an autopilot reboot). `--deny-disarm-moving` (S4.4): DISARM is DENIED
 while moving unless forced (param2 21196, which teleop sends on every DISARM since S4.6.3), as some
 autopilots do.
+
+Link loss (S5, docs/robot_contract.md item 5): armed in MANUAL with no MANUAL_CONTROL for --control-timeout
+(0.7 s), the motors go to neutral and the robot stays ARMED in MANUAL for as long as the loss lasts, with one
+STATUSTEXT "Control timeout: motors neutral" per loss; the next MANUAL_CONTROL is obeyed at once. A lost GCS
+HEARTBEAT changes nothing (ArduPilot FS_GCS_ENABLE 0). `--hold-after-arm S` (test option): HOLD by itself S s
+after each ARM, as an autopilot with a mode-changing failsafe or another GCS would.
 """
 import argparse
 import math
@@ -53,6 +59,7 @@ ARM_THROTTLE_LIMIT = 50          # |x| above this (of 1000) denies ARM
 FORCE_DISARM = 21196             # COMMAND_LONG ARM_DISARM param2: disarm even when refused otherwise
 MOVING_SPEED = 0.1               # m/s: --deny-disarm-moving refuses DISARM above it
 MOVING_YAW_RATE = 0.1            # rad/s: ... or turning in place faster than this
+CONTROL_TIMEOUT_TEXT = 'Control timeout: motors neutral'
 BATTERY_FULL_V = 12.6            # 3S
 BATTERY_EMPTY_V = 10.5
 UINT16_MAX = 65535              # MAVLink "unknown" for uint16 fields
@@ -274,11 +281,11 @@ class FakeRobot:
         self.t_boot = now
         self.armed = args.initial_speed > 0
         self.mode = MODE_GUIDED if args.initial_speed > 0 else MODE_MANUAL
-        self.failsafe = None                      # None or the reason text
+        self.failsafe = None                      # CONTROL_TIMEOUT_TEXT while MANUAL_CONTROL is missing, else None
+        self.hold_at = None                       # --hold-after-arm: when the test HOLD is due
         self.manual_x = 0
         self.manual_y = 0
         self.last_manual = None                   # monotonic time of the last MANUAL_CONTROL
-        self.last_gcs_heartbeat = None
         self.control_ref = now                    # start of the control-timeout window
         self.throttle_out = 0.0
         self.steer_out = 0.0
@@ -384,9 +391,7 @@ class FakeRobot:
             self.rx_counts[mtype] = self.rx_counts.get(mtype, 0) + 1
             self._rx_window += 1
         if mtype == 'HEARTBEAT':
-            if msg.get_srcSystem() != 1:
-                self.last_gcs_heartbeat = now
-            return
+            return                                     # a lost GCS changes nothing (no GCS failsafe)
         target = getattr(msg, 'target_system', None)
         if target not in (None, 0, 1):
             return
@@ -399,7 +404,8 @@ class FakeRobot:
             self.manual_x = clamp(msg.x, -1000, 1000)
             self.manual_y = clamp(msg.y, -1000, 1000)
             self.last_manual = now
-            if self.mode == MODE_MANUAL and not self.failsafe:
+            self.failsafe = None                       # control is back: obeyed at once (rule 2)
+            if self.mode == MODE_MANUAL:
                 self.control_ref = now
         elif mtype == 'COMMAND_LONG':
             self._command(msg, now)
@@ -452,6 +458,7 @@ class FakeRobot:
                 return mavlink.MAV_RESULT_DENIED
             if self.armed:
                 self.armed = False
+                self.failsafe = None
                 self._statustext('Disarmed', mavlink.MAV_SEVERITY_INFO)
             return mavlink.MAV_RESULT_ACCEPTED
         if self.armed:
@@ -466,7 +473,9 @@ class FakeRobot:
             return mavlink.MAV_RESULT_DENIED
         self.armed = True
         self.control_ref = now
-        self.last_gcs_heartbeat = self.last_gcs_heartbeat or now
+        self.failsafe = None
+        if self.args.hold_after_arm is not None:
+            self.hold_at = now + self.args.hold_after_arm
         self._statustext('Armed', mavlink.MAV_SEVERITY_INFO)
         return mavlink.MAV_RESULT_ACCEPTED
 
@@ -474,9 +483,8 @@ class FakeRobot:
         if mode not in MODE_NAMES:
             return mavlink.MAV_RESULT_DENIED
         self.mode = mode
-        if mode == MODE_MANUAL:
-            self.failsafe = None
-            self.control_ref = now
+        self.failsafe = None
+        self.control_ref = now
         return mavlink.MAV_RESULT_ACCEPTED
 
     def _set_rate(self, name, hz, now):
@@ -496,17 +504,22 @@ class FakeRobot:
 
     # -- model --------------------------------------------------------------------------------
     def _check_failsafe(self, now):
+        """Contract item 5 (S5): MANUAL_CONTROL missing -> motors neutral, still armed, mode unchanged."""
+        if self.hold_at is not None and now >= self.hold_at:
+            self.hold_at = None
+            if self.armed:
+                self.mode = MODE_HOLD
+                self.failsafe = None
+                self._statustext('Test: HOLD {:g} s after ARM'.format(self.args.hold_after_arm),
+                                 mavlink.MAV_SEVERITY_WARNING)
         if not self.armed or self.mode != MODE_MANUAL or self.failsafe:
             return
-        reason = None
         if now - self.control_ref > self.args.control_timeout:
-            reason = 'Failsafe: control timeout'
-        elif self.last_gcs_heartbeat is None or now - self.last_gcs_heartbeat > self.args.gcs_timeout:
-            reason = 'Failsafe: GCS lost'
-        if reason:
-            self.failsafe = reason
-            self.mode = MODE_HOLD
-            self._statustext(reason, mavlink.MAV_SEVERITY_CRITICAL)
+            self.failsafe = CONTROL_TIMEOUT_TEXT
+            # the sticks from before the loss are gone: an ARM or a mode change during the loss must not
+            # bring them back (only a new MANUAL_CONTROL does)
+            self.manual_x = self.manual_y = 0
+            self._statustext(CONTROL_TIMEOUT_TEXT, mavlink.MAV_SEVERITY_WARNING)
 
     def _step(self, dt, now):
         self._check_failsafe(now)
@@ -672,9 +685,11 @@ def parse_args(argv=None):
     parser.add_argument('--max-accel', type=float, default=8.0, help='m/s^2 (default 8)')
     parser.add_argument('--max-turn-accel', type=float, default=720.0, help='deg/s^2 (default 720)')
     parser.add_argument('--control-timeout', type=float, default=0.7,
-                        help='s without MANUAL_CONTROL before the failsafe stops the robot (default 0.7)')
-    parser.add_argument('--gcs-timeout', type=float, default=3.0,
-                        help='s without a GCS HEARTBEAT before the failsafe stops the robot (default 3)')
+                        help='s without MANUAL_CONTROL before the motors go to neutral; the robot stays armed '
+                             'in MANUAL (default 0.7)')
+    parser.add_argument('--hold-after-arm', type=float, default=None, metavar='S',
+                        help='test option: switch to HOLD by itself S s after each ARM (an autopilot failsafe '
+                             'or another GCS changing the mode)')
     parser.add_argument('--battery-drain', type=float, default=0.0005,
                         help='resting battery voltage drop, V/s (default 0.0005)')
     parser.add_argument('--prearm-seconds', type=float, default=0.0,

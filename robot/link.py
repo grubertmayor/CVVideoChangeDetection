@@ -377,7 +377,7 @@ class _TcpClient:
 class MavLink:
     def __init__(self, settings=None):
         self.settings = (settings or LinkSettings()).validate()
-        self.heartbeat_enabled = True         # tests turn our HEARTBEAT off to trigger a robot failsafe
+        self.heartbeat_enabled = True         # tests turn our HEARTBEAT off (a GCS-lost check on the robot)
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()
         self._ack_cond = threading.Condition(self._lock)

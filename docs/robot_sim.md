@@ -323,8 +323,8 @@ fake_robot `udpout:127.0.0.1:14560`, ArduPilot SITL `tcp:127.0.0.1:5762` (fresh 
 | SET_MESSAGE_INTERVAL | works (rates within 1%) | works, per link (SYS_STATUS 1.0, ATTITUDE 10.0, RAW_IMU 5.0, GLOBAL_POSITION_INT 5.0 Hz measured) | pending |
 | Other telemetry by default | none | ~20 types at 1 Hz on SERIAL1: AHRS, AHRS2, BATTERY_STATUS, EKF_STATUS_REPORT, GPS_RAW_INT, MEMINFO, MISSION_CURRENT, POWER_STATUS, RC_CHANNELS, SCALED_IMU2/3, SCALED_PRESSURE/2, SERVO_OUTPUT_RAW, SIMSTATE, SYSTEM_TIME, VFR_HUD, VIBRATION | pending |
 | ARM prerequisites | throttle neutral (`x` within ±50); `--prearm-seconds` simulates a boot delay | pre-arm checks: GPS fix, EKF origin, consistent accels/gyros ("Arm: Accels inconsistent", "Arm: Gyros inconsistent"); fresh start: accepted on attempt 8, 14.2 s after the first attempt (~24 s after SITL start); later: first attempt, ACK in 0.01–0.06 s | pending |
-| Stop after MANUAL_CONTROL ends | HOLD + "Failsafe: control timeout"; stopped 0.91 s after the last packet (0.7 s timeout + braking, 5 Hz position) | stays in MANUAL, no STATUSTEXT; outputs neutral after 1.16 s (`RC_OVERRIDE_TIME` 0.7, then the throttle ramp), stopped after 2.06–2.57 s from 1.8 m/s (default `RC_OVERRIDE_TIME` 3 s: 4.23 s) | pending |
-| GCS failsafe | 3 s without GCS HEARTBEAT → HOLD | `FS_GCS_ENABLE` 0 (off) by default; `FS_THR_ENABLE` 1, `FS_ACTION` 2, `FS_TIMEOUT` 1.5 s | pending |
+| Stop after MANUAL_CONTROL ends | stopped 0.91 s after the last packet (0.7 s timeout + braking, 5 Hz position); since S5.2 stays ARMED in MANUAL, "Control timeout: motors neutral" (until S5.1: HOLD + "Failsafe: control timeout") | stays in MANUAL, no STATUSTEXT; outputs neutral after 1.16 s (`RC_OVERRIDE_TIME` 0.7, then the throttle ramp), stopped after 2.06–2.57 s from 1.8 m/s (default `RC_OVERRIDE_TIME` 3 s: 4.23 s) | pending |
+| GCS failsafe | none since S5.2 (was: 3 s without GCS HEARTBEAT → HOLD) | `FS_GCS_ENABLE` 0 (off) by default; `FS_THR_ENABLE` 1, `FS_ACTION` 2, `FS_TIMEOUT` 1.5 s | pending |
 
 The mapping is found by experiment: neutral first, then each field ±500 from neutral for 1.5 s,
 measuring forward displacement and the heading change summed over every ATTITUDE (a pivot turns more
@@ -378,7 +378,7 @@ sequence gaps over the whole run (relay counters agree: mid 1.7 % up / 1.9 % dow
 
 Stop times include the link delay (MANUAL_CONTROL already sent is still in flight, and the
 telemetry that shows the stop arrives one way late). On `bad` the heartbeat gap reached 3.01 s,
-which is fake_robot's GCS-lost limit (3 s): a GCS on such a link is close to that failsafe.
+which was fake_robot's GCS-lost limit (3 s) until S5.2, when that failsafe was removed.
 One fake_robot `bad` run (before the probe fix below, seed 1) failed the axis mapping: after the
 first probe the robot no longer moved. The cause was not identified (sim_smoke did not yet check the
 mode); sim_smoke now stops with "the vehicle left manual control during the test" and the

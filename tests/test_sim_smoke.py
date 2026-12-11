@@ -51,7 +51,7 @@ class SmokeAgainstFakeRobotTest(WatchdogTestCase):
         self.assertGreater(result['drive']['right turn']['turn_deg'], 10)
         # fake_robot: control timeout 0.7 s, then a stop at 8 m/s^2; LOCAL_POSITION_NED at 5 Hz
         self.assertLess(result['control_loss_stop_s'], 0.7 + 0.2 + 0.25)
-        self.assertEqual(result['control_loss_mode'], 'HOLD')
+        self.assertEqual(result['control_loss_mode'], 'MANUAL')      # S5: stops, stays in MANUAL
         self.assertEqual(result['disarm_result'], 'MAV_RESULT_ACCEPTED')
         self.assertEqual(result['downlink_loss'], 0.0)
         for heading in ('== 1. HEARTBEAT', '== 2. Telemetry rates', 'throttle  x', 'steering  y', '== Link'):

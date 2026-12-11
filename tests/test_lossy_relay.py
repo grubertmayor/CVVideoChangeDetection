@@ -111,10 +111,7 @@ class SmokeOnSlowLinkTest(WatchdogTestCase):
     def test_mapping_and_drive_survive_a_bad_link(self):
         # a probe's effect arrives one round trip late; it must not spill into the next probe
         from tools import sim_smoke
-        # 10 % loss drops two 1 Hz GCS HEARTBEATs in a row in ~1 of 3 runs: 3 +- 0.3 s without one, at
-        # fake_robot's default 3 s GCS failsafe. This test is about the mapping, not that failsafe: 5 s.
-        robot = start_robot('--delay-ms', '400', '--jitter-ms', '150', '--loss', '0.1', '--seed', '5',
-                            '--gcs-timeout', '5')
+        robot = start_robot('--delay-ms', '400', '--jitter-ms', '150', '--loss', '0.1', '--seed', '5')
         self.addCleanup(robot.stop)
         lines = []
         args = sim_smoke.parse_args(['udpout:127.0.0.1:{}'.format(robot.port), '--seconds', '1',
@@ -130,15 +127,16 @@ class SmokeOnSlowLinkTest(WatchdogTestCase):
 
     def test_a_failsafe_during_the_test_is_reported_as_such(self):
         from tools import sim_smoke
-        # a 30 ms control timeout with MANUAL_CONTROL every 40 ms: the failsafe fires at once
-        robot = start_robot('--control-timeout', '0.03')
+        # the robot switches to HOLD by itself 0.3 s after the ARM, during the first probe (S5: a link loss
+        # no longer changes the mode, so this test option stands in for such a failsafe)
+        robot = start_robot('--hold-after-arm', '0.3')
         self.addCleanup(robot.stop)
         lines = []
         code = sim_smoke.main(['udpout:127.0.0.1:{}'.format(robot.port), '--seconds', '1',
                                '--probe-seconds', '0.5', '--arm-retry', '0.3'], out=lines.append)
         self.assertEqual(code, sim_smoke.EXIT_NO_MOTION)
         self.assertIn('the vehicle left manual control during the test: mode HOLD', '\n'.join(lines))
-        self.assertIn('Failsafe: control timeout', '\n'.join(lines))
+        self.assertIn('Test: HOLD 0.3 s after ARM', '\n'.join(lines))
 
 
 class WeakLinkDocumentTest(WatchdogTestCase):

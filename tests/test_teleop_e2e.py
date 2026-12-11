@@ -10,6 +10,7 @@ import time
 from tests import WatchdogTestCase
 from tests.test_control_input import ARM, ESTOP, GUID, MODE, REV, SD, STR, THR, TX12, buttons_mapping
 from tests.test_robot_link import wait_for
+from tools.fake_robot import MODE_MANUAL
 
 SF_UP, SF_DOWN = -1.0, 1.0
 
@@ -330,13 +331,15 @@ class JoystickLostTest(WatchdogTestCase):
         t_silent = rig.robot.last_manual - t0
         self.assertTrue(wait_for(lambda: abs(rig.robot.speed) < 0.05, 3))
         t_stop = time.perf_counter() - t0
-        self.assertTrue(wait_for(lambda: rig.robot.failsafe == 'Failsafe: control timeout', 3), rig.robot.failsafe)
+        self.assertTrue(wait_for(lambda: rig.robot.failsafe == 'Control timeout: motors neutral', 3),
+                        rig.robot.failsafe)
         print('\nunplug: neutral at the robot {:.0f} ms, last MANUAL_CONTROL {:.2f} s, stopped {:.2f} s, '
               'failsafe "{}"'.format(t_neutral * 1e3, t_silent, t_stop, rig.robot.failsafe))
         self.assertLess(t_neutral, 0.15)
         self.assertGreater(t_silent, 0.4)
         self.assertLess(t_silent, 0.65)
         self.assertTrue(rig.robot.armed)                               # the robot's failsafe, not a disarm
+        self.assertEqual(rig.robot.mode, MODE_MANUAL)                  # S5: and no mode change
 
 
 # --- modes ----------------------------------------------------------------------------------------

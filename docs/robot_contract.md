@@ -14,7 +14,15 @@ A robot that the client must support:
    reject the command because of that param2.
 4. Sends `SYS_STATUS` (battery voltage) and at least one of `ATTITUDE` / `SCALED_IMU` / `RAW_IMU` /
    `HIGHRES_IMU`.
-5. Stops by itself when `MANUAL_CONTROL` has not arrived for longer than its timeout (0.5–1 s).
+5. Stops (motors neutral) when `MANUAL_CONTROL` has not arrived for longer than its timeout (0.5–1 s),
+   **without disarming and without changing mode**, for as long as the loss lasts; obeys `MANUAL_CONTROL`
+   again as soon as it arrives (S5, user decisions 1–3). Losing the GCS `HEARTBEAT` changes nothing.
+   Nothing is sent during the loss; on recovery the client simply continues, and the robot follows the
+   sticks at once: keeping the sticks centred while the link is down is the operator's responsibility.
+   ArduPilot Rover: `RC_FS_TIMEOUT` / `RC_OVERRIDE_TIME` 0.7, `FS_THR_ENABLE` 1, `FS_ACTION` 0,
+   `FS_GCS_ENABLE` 0; with an RC receiver the override falls back to its sticks (docs/robot_params.md).
+6. Battery: warnings only, no automatic action (no HOLD, RTL or DISARM on a low or critical battery). The
+   client journals and shows the warning (S5.3); the robot's own battery `STATUSTEXT` is journaled as is.
 
 MAVLink 2 framing. The client is system 255, component 25 (`MAV_COMP_ID_USER1`), both configurable
 (`--gcs-sysid`, `--gcs-compid` in the tools): ArduPilot accepts manual control only from its GCS
@@ -48,7 +56,9 @@ NED yaw grows). ArduPilot and PX4 use their own conventions: see `docs/robot_sim
 | On request only | `BATTERY_STATUS` (id 0, `--cells` per-cell voltages, default 3; `--battery-pack-only`: voltages[0] = pack as ArduPilot; `--no-battery-status`: none), `VFR_HUD`, `SYSTEM_TIME`; `--rate NAME=HZ` sets any initial rate |
 | Test options | `--battery-unknown` (UINT16_MAX / -1 battery values), `--stop-message NAME:S` (one message stops after S s), `--reboot-at S` (boot clock restarts, rates back to the defaults), `--reject-message-interval` (SET_MESSAGE_INTERVAL → UNSUPPORTED) |
 | Rate control | `MAV_CMD_SET_MESSAGE_INTERVAL` (param2 µs, 0 = default, -1 = off; a message the robot does not have → DENIED), `REQUEST_DATA_STREAM` (RAW_SENSORS → the IMU message, EXTENDED_STATUS → SYS_STATUS, BATTERY_STATUS, SYSTEM_TIME, POSITION → LOCAL_POSITION_NED, EXTRA1 → ATTITUDE, EXTRA2 → VFR_HUD, ALL), `MAV_CMD_REQUEST_MESSAGE` |
-| Control failsafe | armed in MANUAL and no `MANUAL_CONTROL` for `--control-timeout` (0.7 s) → outputs 0, mode HOLD, `STATUSTEXT` "Failsafe: control timeout" |
-| GCS failsafe | armed in MANUAL and no GCS `HEARTBEAT` for 3 s (`--gcs-timeout`) → same, "Failsafe: GCS lost" |
+| Control timeout (item 5) | armed in MANUAL and no `MANUAL_CONTROL` for `--control-timeout` (0.7 s) → outputs 0, still ARMED in MANUAL however long it lasts, HEARTBEAT `system_status` CRITICAL, one `STATUSTEXT` (WARNING) "Control timeout: motors neutral" per loss; the next `MANUAL_CONTROL` is obeyed at once |
+| GCS `HEARTBEAT` lost | nothing (no GCS failsafe, as ArduPilot with `FS_GCS_ENABLE` 0); `--gcs-timeout` removed in S5.2 |
+| `--hold-after-arm S` | test option: HOLD by itself S s after each ARM, `STATUSTEXT` "Test: HOLD S s after ARM" (a mode-changing autopilot failsafe or another GCS, for the client's "змінено не нами") |
 | TIMESYNC | a request (`tc1` = 0) is answered with the robot's clock and the request's `ts1`, through the link impairment (the client's RTT probe); `--no-timesync` turns it off |
 | Leaving HOLD | only by an explicit mode change to MANUAL; the robot stays armed |
+| Battery | `--battery-drain` V/s from 12.6 V (3S), sag 0.8 V at full throttle; no battery action |

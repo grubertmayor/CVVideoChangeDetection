@@ -122,6 +122,8 @@ class ContractTest(FakeRobotCase):
 
 
 class FailsafeTest(FakeRobotCase):
+    """S5: link loss = motors neutral only; the robot stays armed in its mode and obeys again at once."""
+
     def drive_armed(self):
         self.gcs.manual()
         self.assertEqual(self.gcs.arm().result, mavlink.MAV_RESULT_ACCEPTED)
@@ -129,39 +131,140 @@ class FailsafeTest(FakeRobotCase):
         self.gcs.drive(0.8, x=1000)
         self.assertGreater(speed_of(self.gcs.latest('LOCAL_POSITION_NED')), 0.5)
 
-    def test_control_timeout_stops_and_holds(self):
+    def test_control_timeout_stops_and_stays_armed_in_manual(self):
         self.drive_armed()
         last_sent = time.perf_counter()
         stopped = self.gcs.wait('LOCAL_POSITION_NED', lambda m: speed_of(m) < 0.02, timeout=3, since=last_sent)
         stop_time = [t for t, m in self.gcs.since(last_sent, 'LOCAL_POSITION_NED') if m is stopped][0]
         self.assertLessEqual(stop_time - last_sent, 0.7 + 0.2)
         self.assertGreater(stop_time - last_sent, 0.5)    # it is the timeout, not something earlier
-        text = self.gcs.wait('STATUSTEXT', since=last_sent)
-        self.assertEqual(text.text, 'Failsafe: control timeout')
-        self.wait_mode(HOLD)
+        # the rest of a 2 s loss: motors zero, armed, MANUAL
+        while time.perf_counter() - last_sent < 2.0:
+            self.assertEqual((self.robot.throttle_out, self.robot.steer_out), (0.0, 0.0))
+            time.sleep(0.02)
         self.assertTrue(self.armed())
-        # control again: stays in HOLD until an explicit mode change
+        self.assertEqual(self.robot.mode, MANUAL)
+        self.assertEqual(self.gcs.latest('HEARTBEAT').custom_mode, MANUAL)
+        self.assertEqual(self.gcs.latest('HEARTBEAT').system_status, mavlink.MAV_STATE_CRITICAL)
+        texts = [m.text for _t, m in self.gcs.since(last_sent, 'STATUSTEXT')]
+        self.assertEqual(texts, ['Control timeout: motors neutral'])          # once per loss
+        # the stick held forward when control comes back: it drives at once
         t0 = time.perf_counter()
         self.gcs.drive(0.6, x=1000)
-        self.assertLess(max(speed_of(m) for _t, m in self.gcs.since(t0, 'LOCAL_POSITION_NED')), 0.02)
-        self.assertEqual(self.gcs.set_mode(MANUAL).result, mavlink.MAV_RESULT_ACCEPTED)
-        self.gcs.drive(0.6, x=1000)
-        self.assertGreater(speed_of(self.gcs.latest('LOCAL_POSITION_NED')), 0.3)
+        self.gcs.wait('LOCAL_POSITION_NED', lambda m: speed_of(m) > 0.3, timeout=1, since=t0)   # raises if not
+        self.assertEqual(self.robot.mode, MANUAL)
+        self.assertIsNone(self.robot.failsafe)
+        self.gcs.wait('HEARTBEAT', lambda m: m.system_status == mavlink.MAV_STATE_ACTIVE, timeout=2, since=t0)
+        # a second loss: its own message
+        t1 = time.perf_counter()
+        self.gcs.wait('STATUSTEXT', lambda m: m.text == 'Control timeout: motors neutral', timeout=2, since=t1)
 
-    def test_gcs_lost(self):
+    def test_gcs_heartbeat_loss_changes_nothing(self):
         self.drive_armed()
         self.gcs.heartbeat_enabled = False
         t0 = time.perf_counter()
-        while time.perf_counter() - t0 < 4.5:
-            self.gcs.manual(x=1000)
-            time.sleep(0.04)
-            if self.gcs.since(t0, 'STATUSTEXT'):
-                break
-        text = self.gcs.wait('STATUSTEXT', since=t0, timeout=0.1)
-        self.assertEqual(text.text, 'Failsafe: GCS lost')
+        self.gcs.drive(4.5, x=1000)
+        self.assertEqual(self.gcs.since(t0, 'STATUSTEXT'), [])
+        self.assertEqual(self.gcs.latest('HEARTBEAT').custom_mode, MANUAL)
+        self.assertTrue(self.armed())
+        self.assertGreater(speed_of(self.gcs.latest('LOCAL_POSITION_NED')), 0.5)
+
+
+class LongLossTest(WatchdogTestCase):
+    """A 60 s loss on the robot's model clock (no network, no real waiting)."""
+
+    def test_sixty_seconds_without_control(self):
+        from tools import fake_robot
+        robot = fake_robot.FakeRobot(fake_robot.parse_args(['--quiet', '--listen', 'udp:127.0.0.1:0']))
+        self.addCleanup(robot.transport.close)
+        sent = []
+        robot._send = lambda msg: sent.append(msg)
+        dt = 1.0 / fake_robot.TICK_HZ
+        now = time.perf_counter() + 1.0                         # model clock, after t_boot
+
+        def manual(x):
+            robot._handle(mavlink.MAVLink_manual_control_message(1, x, 0, 0, 0, 0), now)
+
+        manual(0)
+        self.assertEqual(robot._arm(True, now), mavlink.MAV_RESULT_ACCEPTED)
+        for _ in range(100):                                     # 2 s at full throttle
+            manual(1000)
+            robot._step(dt, now)
+            now += dt
+        self.assertGreater(robot.speed, 0.9)
+        for i in range(60 * fake_robot.TICK_HZ):                 # 60 s, nothing arrives
+            robot._step(dt, now)
+            now += dt
+            if i > 0.7 * fake_robot.TICK_HZ + 1:
+                self.assertEqual((robot.throttle_out, robot.steer_out), (0.0, 0.0))
+        texts = [m.text for m in sent if m.get_type() == 'STATUSTEXT']
+        self.assertEqual(texts, ['Armed', 'Control timeout: motors neutral'])
+        self.assertTrue(robot.armed)
+        self.assertEqual(robot.mode, fake_robot.MODE_MANUAL)
+        self.assertEqual(robot.speed, 0.0)
+        for _ in range(25):                                      # control again, stick held: 0.5 s
+            manual(1000)
+            robot._step(dt, now)
+            now += dt
+        self.assertEqual(robot.throttle_out, 1.0)
+        self.assertGreater(robot.speed, 0.9)
+
+
+class StaleSticksTest(WatchdogTestCase):
+    """After a loss the old stick values must not come back without a new MANUAL_CONTROL (review S5.2)."""
+
+    def loss_after_full_throttle(self):
+        from tools import fake_robot
+        robot = fake_robot.FakeRobot(fake_robot.parse_args(['--quiet', '--listen', 'udp:127.0.0.1:0']))
+        self.addCleanup(robot.transport.close)
+        robot._send = lambda msg: None
+        self.dt, self.now = 1.0 / fake_robot.TICK_HZ, time.perf_counter() + 1.0
+        robot._handle(mavlink.MAVLink_manual_control_message(1, 0, 0, 0, 0, 0), self.now)
+        self.assertEqual(robot._arm(True, self.now), mavlink.MAV_RESULT_ACCEPTED)
+        robot._handle(mavlink.MAVLink_manual_control_message(1, 1000, 300, 0, 0, 0), self.now)
+        self.run_for(robot, 2.0)                                 # 1 s driving, then the timeout
+        self.assertEqual(robot.failsafe, fake_robot.CONTROL_TIMEOUT_TEXT)
+        return robot
+
+    def run_for(self, robot, seconds, record=None):
+        for _ in range(int(seconds / self.dt)):
+            robot._step(self.dt, self.now)
+            self.now += self.dt
+            if record is not None:
+                record.append((robot.throttle_out, robot.steer_out))
+
+    def test_disarm_and_arm_during_the_loss_stay_neutral(self):
+        robot = self.loss_after_full_throttle()
+        self.assertEqual(robot._arm(False, self.now), mavlink.MAV_RESULT_ACCEPTED)
+        self.assertEqual(robot._arm(True, self.now), mavlink.MAV_RESULT_ACCEPTED)
+        outputs = []
+        self.run_for(robot, 1.0, outputs)
+        self.assertEqual(set(outputs), {(0.0, 0.0)})
+
+    def test_mode_change_during_the_loss_stays_neutral(self):
+        robot = self.loss_after_full_throttle()
+        self.assertEqual(robot._set_mode(0, self.now), mavlink.MAV_RESULT_ACCEPTED)
+        outputs = []
+        self.run_for(robot, 1.0, outputs)
+        self.assertEqual(set(outputs), {(0.0, 0.0)})
+
+
+class HoldAfterArmTest(FakeRobotCase):
+    """--hold-after-arm S: a test option for "the autopilot changed the mode by itself" (a failsafe of an
+    autopilot set up differently, another GCS), now that link loss changes no mode."""
+    robot_args = ('--hold-after-arm', '0.3')
+
+    def test_switches_to_hold_once_after_each_arm(self):
+        self.gcs.manual()
+        t0 = time.perf_counter()
+        self.assertEqual(self.gcs.arm().result, mavlink.MAV_RESULT_ACCEPTED)
+        text = self.gcs.wait('STATUSTEXT', lambda m: m.text.startswith('Test: HOLD'), timeout=2, since=t0)
+        self.assertEqual(text.text, 'Test: HOLD 0.3 s after ARM')
         self.wait_mode(HOLD)
-        self.gcs.drive(0.3, x=1000)
-        self.assertLess(speed_of(self.gcs.latest('LOCAL_POSITION_NED')), 0.02)
+        self.assertTrue(self.armed())
+        self.assertEqual(self.gcs.set_mode(MANUAL).result, mavlink.MAV_RESULT_ACCEPTED)
+        time.sleep(0.6)
+        self.assertEqual(self.robot.mode, MANUAL)                # once per ARM
 
 
 class TransportTest(WatchdogTestCase):
