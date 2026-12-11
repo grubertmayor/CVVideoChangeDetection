@@ -102,7 +102,7 @@ class LossyRelay:
         self.target_sock = None
         self.framer = MavlinkFramer()
         self.up, self.down = impairment_pair(args)   # up: client -> sim, down: sim -> client
-        self.stats = {'up_in': 0, 'down_in': 0, 'up_out': 0, 'down_out': 0}
+        self.stats = {'up_in': 0, 'down_in': 0, 'up_out': 0, 'down_out': 0, 'up_bytes': 0, 'down_bytes': 0}
         self._running = True
         self.send_errors = 0
 
@@ -174,6 +174,7 @@ class LossyRelay:
             self.client_addr = addr
             for packet in MavlinkFramer().feed(data):
                 self.stats['up_in'] += 1
+                self.stats['up_bytes'] += len(packet)
                 self.up.submit(packet, now)
 
     def _accept(self):
@@ -202,6 +203,7 @@ class LossyRelay:
             return
         for packet in self.client_framer.feed(data):
             self.stats['up_in'] += 1
+            self.stats['up_bytes'] += len(packet)
             self.up.submit(packet, now)
 
     def _from_target(self, now):
@@ -218,6 +220,7 @@ class LossyRelay:
                 return self.target_proto == 'udp'
             for packet in self.framer.feed(data):
                 self.stats['down_in'] += 1
+                self.stats['down_bytes'] += len(packet)
                 self.down.submit(packet, now)
             if self.target_proto == 'udp':
                 self.framer = MavlinkFramer()      # a datagram never continues in the next one

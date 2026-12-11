@@ -585,6 +585,51 @@ No grade is shown until the first RTT sample (a «good» before it was wrong on 
 
 Not calibrated on SITL, a real mobile link or a real robot. Tests: tests/test_link_quality.py.
 
+### Traffic budget on a weak link (S6.5)
+
+Measured 2026-12-12 on ArduPilot SITL 4.7.3 through `lossy_relay` (UDP, 60 s, seed 1), our client with its telemetry
+streams (`robot.streams`, trim on: ATTITUDE 10, the IMU message 5, VFR_HUD 2, SYS_STATUS 1, BATTERY_STATUS 1 Hz,
+the `TelemetrySettings` defaults) and MANUAL_CONTROL: `python -m tools.sim.command_age --robot sitl --telemetry
+[--rate-hz 15] [--timesync-s 0] [--attitude-hz 5] --profile video_full`. Bytes are MAVLink bytes counted by the relay
+(no IP/UDP headers). Command age as in S6.2; telemetry delay = how much later an ATTITUDE arrived than the earliest
+one of the run (arrival − `time_boot_ms`, minus its minimum), gap = longest interval between two ATTITUDE.
+
+| Profile, variant | Up (to robot) | Down (from robot) | Command age p50 / p95 / max, ms | Telemetry delay p50 / p95 / max, ms | ATTITUDE gap max |
+|---|---|---|---|---|---|
+| `good`, defaults (25 Hz, TIMESYNC 2 s, ATTITUDE 10 Hz) | 26.5 pk/s, 609 B/s | 21.7 pk/s, 988 B/s | 64 / 94 / 714 | 28 / 49 / 65 | 134 ms |
+| `video_full`, defaults | 26.5 pk/s, 609 B/s | 21.8 pk/s, 994 B/s | 126 / 165 / 826 | 81 / 175 / 202 | 296 ms |
+| `video_full`, control 15 Hz | 16.5 pk/s, 379 B/s | 21.8 pk/s, 994 B/s | 139 / 185 / 792 | 72 / 165 / 201 | 261 ms |
+| `video_full`, control 10 Hz | 11.5 pk/s, 264 B/s | 21.8 pk/s, 994 B/s | 154 / 214 / 784 | 74 / 169 / 206 | 252 ms |
+| `video_full`, TIMESYNC off | 26.0 pk/s, 596 B/s | 21.3 pk/s, 981 B/s | 124 / 164 / 804 | 76 / 172 / 211 | 372 ms |
+| `video_full`, ATTITUDE 5 Hz | 26.5 pk/s, 609 B/s | 16.8 pk/s, 793 B/s | 122 / 162 / 792 | 76 / 169 / 194 | 543 ms |
+| `video_full`, video 2.1 Mbit/s > the 2 Mbit/s cap | 26.5 pk/s | 21.8 pk/s | 116 / 166 / 766 | 821 / 880 / 908 | 271 ms |
+| `lte_weak` (no outages), defaults | 26.5 pk/s, 611 B/s | 21.8 pk/s, 991 B/s | 396 / 596 / 1046 | 267 / 436 / 597 | 560 ms |
+| `lte_weak` (no outages), 10 Hz, ATTITUDE 5 Hz, TIMESYNC off | 11.0 pk/s, 253 B/s | 16.4 pk/s, 783 B/s | 455 / 645 / 1105 | 236 / 416 / 473 | 798 ms |
+
+The command age max (~0.7–0.8 s) and the 0.68 s freezes appear on `good` too: SITL's RC_CHANNELS (25 Hz) stalls now
+and then, not the link. On the wire every packet also carries IPv4 + UDP (28 B) and, over Tailscale, WireGuard
+(32 B) + outer IPv4/UDP (28 B) (protocol sizes, not measured): defaults ≈ 26.5 × 111 B ≈ 2.9 kB/s ≈ 24 kbit/s up and
+≈ 2.9 kB/s down, about 1.2 % of a 2 Mbit/s video.
+
+Recommendations (defaults **not changed**, no `weak_link_preset`: the numbers do not justify one):
+- Control rate: keep 25 Hz. 10 Hz saves ≈ 15 pk/s (≈ 1.7 kB/s ≈ 13 kbit/s with Tailscale headers) but adds 28 / 49 ms
+  to the command age p50 / p95 on `video_full` and 59 / 49 ms on `lte_weak`; MAVLink is too small to matter next to
+  the video.
+- TIMESYNC: keep on (2 s). Off saves 13 B/s and changes nothing measurable, but the RTT (and the S6.4 grade, the
+  command-age estimate) would be lost.
+- ATTITUDE: keep 10 Hz. 5 Hz saves ≈ 200 B/s down and doubles the longest gap (296 → 543 ms).
+- What matters is the video bitrate: when the video fills the bottleneck its queue delays everything sent the same
+  way, here the telemetry by 0.82–0.91 s (RTT median 1.08 s), while control (the other direction) stayed at
+  116 / 166 ms. Keep the RTSP bitrate well below the sustained capacity of the robot's upload (≈ 70–80 %
+  [ПРИПУЩЕННЯ]); the S6.4 grade shows the overload as «Зв'язок поганий: RTT ...».
+
+Video side, no code (from documentation, **not verified**): DSCP EF on MAVLink packets would not survive the path.
+WireGuard, which Tailscale uses (wireguard-go / the kernel module), does not copy the inner DSCP to the outer packet
+(the kernel module carries only the ECN bits), so the network sees every tunnel packet the same; and mobile operators
+apply QoS per bearer (QCI / 5QI) set by the network, while DSCP set by a subscriber is commonly ignored or rewritten
+at the operator's edge. Prioritisation therefore has to come from keeping the video bitrate below the capacity, not
+from marking.
+
 
 Measured 2026-12-06 with `python -m tools.sim_smoke` (defaults): fake_robot with its built-in
 impairment, ArduPilot SITL through `lossy_relay` on 5763. Heartbeat age = time since the last vehicle

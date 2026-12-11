@@ -88,6 +88,23 @@ def resolve(sent, applied_idx):
     return out
 
 
+def telemetry_staleness(samples):
+    """S6.5: [(arrival time, ATTITUDE.time_boot_ms)] -> how late telemetry arrives: the delay above the
+    best one seen (arrival - boot clock - its minimum; the clocks' offset cancels) and the longest gap."""
+    if not samples:
+        return {'telemetry_delay_p50_s': None, 'telemetry_delay_p95_s': None, 'telemetry_delay_max_s': None,
+                'telemetry_gap_max_s': None, 'telemetry_samples': 0}
+    offsets = [t - ms / 1000.0 for t, ms in samples]
+    best = min(offsets)
+    delays = [o - best for o in offsets]
+    times = sorted(t for t, _ms in samples)
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    r = {'telemetry_delay_p50_s': percentile(delays, 0.5), 'telemetry_delay_p95_s': percentile(delays, 0.95),
+         'telemetry_delay_max_s': max(delays), 'telemetry_gap_max_s': max(gaps, default=None),
+         'telemetry_samples': len(samples)}
+    return {k: round(v, 4) if isinstance(v, float) else v for k, v in r.items()}
+
+
 def analyse(sent, applied, period_s=1.0 / RATE_HZ):
     """sent [(k, send time)], applied [(time, k or None)] in time order -> the measurement dict."""
     send_t = dict(sent)
@@ -209,17 +226,30 @@ def relay_namespace(a, target):
 
 def run(a, log=print):
     side = FakeSide(a.fresh_only) if a.robot == 'fake' else SitlSide(a.control, a.observer)
-    relay = link = None
+    relay = link = streams = telemetry = None
     sent = []
     try:
         relay = LossyRelay(relay_namespace(a, side.target))
         thread = threading.Thread(target=relay.run, kwargs={'status': lambda line: None}, daemon=True)
         thread.start()
-        link = MavLink(LinkSettings(transport='{}_client'.format(a.transport), host='127.0.0.1',
-                                    port=relay.port)).start()
+        link = MavLink(LinkSettings(transport='{}_client'.format(a.transport), host='127.0.0.1', port=relay.port,
+                                    timesync_interval_s=a.timesync_s if a.timesync_s > 0 else 1e9))
+        attitude = []
+        if a.telemetry:                  # S6.5: our streams (trim on) as teleop asks for them
+            from robot.settings import TelemetrySettings
+            from robot.streams import Streams
+            from robot.telemetry import Telemetry
+            telemetry = Telemetry(link, TelemetrySettings(rate_attitude_hz=a.attitude_hz))
+            streams = Streams(link, telemetry)
+            link.subscribe('message', lambda msg, t: attitude.append((t, msg.time_boot_ms))
+                           if msg.get_type() == 'ATTITUDE' else None)
+            streams.start()
+        link.start()
         time.sleep(a.warmup_s)
+        attitude_from = len(attitude)
+        stats0 = dict(relay.stats)
         start = time.perf_counter()
-        period, k, next_t, failed = 1.0 / RATE_HZ, 0, start, 0
+        period, k, next_t, failed = 1.0 / a.rate_hz, 0, start, 0
         while time.perf_counter() - start < a.seconds:
             now = time.perf_counter()
             if now < next_t:
@@ -234,9 +264,16 @@ def run(a, log=print):
             next_t += period
             if next_t < time.perf_counter():
                 next_t = time.perf_counter() + period
+        elapsed = time.perf_counter() - start
+        traffic = {key: round((relay.stats[key] - stats0[key]) / elapsed, 1)
+                   for key in ('up_in', 'up_bytes', 'down_in', 'down_bytes')}
+        attitude = attitude[attitude_from:]
         time.sleep(a.drain_s)
         status = link.status()
     finally:
+        if streams is not None:
+            streams.close()
+            telemetry.close()
         if link is not None:
             link.close()
         if relay is not None:
@@ -244,7 +281,10 @@ def run(a, log=print):
             relay.close()
         side.close()
     applied = [(t, kk) for t, kk in resolve(sent, side.applied) if t >= start]
-    row = analyse(sent, applied)
+    row = analyse(sent, applied, 1.0 / a.rate_hz)
+    row.update(telemetry_staleness(attitude) if a.telemetry else {})
+    row.update({'traffic_' + key + '_per_s': v for key, v in traffic.items()})
+    row.update(rate_hz=a.rate_hz, timesync_s=a.timesync_s, telemetry=a.telemetry, attitude_hz=a.attitude_hz)
     row.update(robot=a.robot, transport=a.transport, profile=a.profile, seconds=a.seconds, send_failed=failed,
                link_loss=round(status.loss_total or 0.0, 4), rtt_median_s=status.rtt_median_s,
                fresh_only=a.fresh_only, stale_rejected=getattr(getattr(side, 'robot', None), 'stale_rejected', None),
@@ -261,6 +301,12 @@ def parse_args(argv=None):
     p.add_argument('--control', default='tcp:127.0.0.1:5762', help='SITL: the relay to the robot (SERIAL1)')
     p.add_argument('--observer', default='tcp:127.0.0.1:5763', help='SITL: RC_CHANNELS observer (SERIAL2)')
     p.add_argument('--seconds', type=float, default=60.0)
+    p.add_argument('--rate-hz', type=float, default=RATE_HZ, help='S6.5: MANUAL_CONTROL per second (default 25)')
+    p.add_argument('--timesync-s', type=float, default=2.0,
+                   help='S6.5: our TIMESYNC (RTT probe) interval, s; 0 = off (default 2, LinkSettings)')
+    p.add_argument('--telemetry', action='store_true',
+                   help='S6.5: request our telemetry streams (robot.streams, trim on) and measure ATTITUDE staleness')
+    p.add_argument('--attitude-hz', type=float, default=10.0, help='S6.5: ATTITUDE rate with --telemetry (default 10)')
     p.add_argument('--warmup-s', type=float, default=2.0)
     p.add_argument('--drain-s', type=float, default=3.0)
     p.add_argument('--fresh-only', action='store_true',
