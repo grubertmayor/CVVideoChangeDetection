@@ -31,7 +31,6 @@ import subprocess
 import sys
 import threading
 import time
-import types
 
 if __name__ == '__main__':      # before numpy / pymavlink are imported (pixi MKL, one clear line if missing)
     import mkl_compat  # noqa: F401

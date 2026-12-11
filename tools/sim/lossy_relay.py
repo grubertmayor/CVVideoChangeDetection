@@ -5,7 +5,10 @@
     python -m tools.sim.lossy_relay --profile lte_weak --reorder-p 0.05  # S6.1 profiles, options override
     python -m tools.sim.lossy_relay --target udp:127.0.0.1:14560 --listen udp:14571
 
-The client connects to the relay's UDP port (`udpout:127.0.0.1:14570` by default); the relay
+The client connects to the relay's UDP port (`udpout:127.0.0.1:14570` by default), or with
+`--listen tcp:[HOST:]PORT` (S6.2) over TCP (`tcp:127.0.0.1:PORT`, one client at a time): then the
+impairment models TCP over the link (link_impairment `reliable`: lost packets resent after a fast
+retransmit / timeout, delivery in order, nothing dropped); the relay
 connects to the simulator (`--target tcp:HOST:PORT`, e.g. ArduPilot SITL SERIAL2 on 5763, or
 `--target udp:HOST:PORT`). The impairment (tools/link_impairment.py, as in fake_robot: delay, jitter,
 loss, bursts, outages, reordering, a bandwidth cap with a competing "video" stream downlink) applies
@@ -71,14 +74,27 @@ class LossyRelay:
     def __init__(self, args):
         self.args = args
         proto, _, rest = args.listen.partition(':')
-        if proto != 'udp':
-            raise ValueError('--listen supports udp:[HOST:]PORT only')
-        self.client_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.client_sock.bind(_host_port(rest, '0.0.0.0'))
-        self.client_sock.setblocking(False)
-        disable_udp_connreset(self.client_sock)
-        self.port = self.client_sock.getsockname()[1]
+        if proto not in ('udp', 'tcp'):
+            raise ValueError('--listen supports udp:[HOST:]PORT or tcp:[HOST:]PORT')
+        self.client_proto = proto
         self.client_addr = None
+        self.server_sock = None
+        if proto == 'udp':
+            self.client_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.client_sock.bind(_host_port(rest, '0.0.0.0'))
+            self.client_sock.setblocking(False)
+            disable_udp_connreset(self.client_sock)
+            self.port = self.client_sock.getsockname()[1]
+        else:
+            self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.server_sock.bind(_host_port(rest, '0.0.0.0'))
+            self.server_sock.listen(1)
+            self.server_sock.setblocking(False)
+            self.port = self.server_sock.getsockname()[1]
+            self.client_sock = None              # the accepted connection
+            self.client_framer = MavlinkFramer()
+        args.reliable = proto == 'tcp'           # TCP to the client: the TCP model of the link (S6.2)
         self.target_proto, _, rest = args.target.partition(':')
         self.target_addr = _host_port(rest)
         if self.target_proto not in ('tcp', 'udp') or self.target_addr[0] is None:
@@ -106,7 +122,7 @@ class LossyRelay:
         self._running = False
 
     def close(self):
-        for sock in (self.client_sock, self.target_sock):
+        for sock in (self.client_sock, self.target_sock, self.server_sock):
             if sock is not None:
                 sock.close()
 
@@ -120,11 +136,18 @@ class LossyRelay:
                 due = q.next_due()
                 if due is not None:
                     wake = min(wake, due)
-            ready, _w, _x = select.select([self.client_sock, self.target_sock], [], [],
-                                          max(0.0, min(wake - now, 0.05)))
+            socks = [s for s in (self.client_sock, self.target_sock) if s is not None]
+            if self.server_sock is not None and self.client_sock is None:
+                socks.append(self.server_sock)
+            ready, _w, _x = select.select(socks, [], [], max(0.0, min(wake - now, 0.05)))
             now = time.perf_counter()
-            if self.client_sock in ready:
-                self._from_client(now)
+            if self.server_sock is not None and self.server_sock in ready:
+                self._accept()
+            if self.client_sock is not None and self.client_sock in ready:
+                if self.client_proto == 'tcp':
+                    self._from_tcp_client(now)
+                else:
+                    self._from_client(now)
             if self.target_sock in ready:
                 if not self._from_target(now):
                     status('relay: simulator closed the connection')
@@ -132,7 +155,7 @@ class LossyRelay:
             for packet in self.up.pop_due(now):
                 self._send_target(packet)
             for packet in self.down.pop_due(now):
-                if self.client_addr is not None:
+                if self.client_addr is not None or (self.client_proto == 'tcp' and self.client_sock is not None):
                     self._send_client(packet)
             if now >= next_status:
                 next_status += 1.0
@@ -152,6 +175,34 @@ class LossyRelay:
             for packet in MavlinkFramer().feed(data):
                 self.stats['up_in'] += 1
                 self.up.submit(packet, now)
+
+    def _accept(self):
+        try:
+            conn, addr = self.server_sock.accept()
+        except (BlockingIOError, InterruptedError):
+            return
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.settimeout(2.0)                     # read only when select says so; a send may wait (localhost)
+        self.client_sock, self.client_addr, self.client_framer = conn, addr, MavlinkFramer()
+
+    def _drop_tcp_client(self, why):
+        if not self.args.quiet:
+            print('relay: TCP client {} ({})'.format(self.client_addr, why), file=sys.stderr)
+        self.client_sock.close()
+        self.client_sock = self.client_addr = None
+
+    def _from_tcp_client(self, now):
+        try:
+            data = self.client_sock.recv(65535)
+        except OSError as exc:
+            self._drop_tcp_client(exc)
+            return
+        if not data:
+            self._drop_tcp_client('closed')
+            return
+        for packet in self.client_framer.feed(data):
+            self.stats['up_in'] += 1
+            self.up.submit(packet, now)
 
     def _from_target(self, now):
         while True:
@@ -180,10 +231,15 @@ class LossyRelay:
 
     def _send_client(self, packet):
         try:
-            self.client_sock.sendto(packet, self.client_addr)
+            if self.client_proto == 'tcp':
+                self.client_sock.sendall(packet)
+            else:
+                self.client_sock.sendto(packet, self.client_addr)
             self.stats['down_out'] += 1
         except OSError as exc:              # one failed datagram is dropped, the relay goes on
             self._send_error('client', exc)
+            if self.client_proto == 'tcp' and self.client_sock is not None:
+                self._drop_tcp_client(exc)
 
     def _send_error(self, where, exc):
         self.send_errors += 1
@@ -203,7 +259,9 @@ class LossyRelay:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog='python -m tools.sim.lossy_relay', description=__doc__.split('\n\n')[0])
-    parser.add_argument('--listen', default='udp:14570', help='UDP port for the client (default udp:14570)')
+    parser.add_argument('--listen', default='udp:14570',
+                        help='port for the client: udp:[HOST:]PORT, or tcp:[HOST:]PORT with the TCP model of the '
+                             'link (S6.2) (default udp:14570)')
     parser.add_argument('--target', default='tcp:127.0.0.1:5763',
                         help='simulator: tcp:HOST:PORT or udp:HOST:PORT (default tcp:127.0.0.1:5763, SITL SERIAL2)')
     parser.add_argument('--quiet', action='store_true', help='no status line')

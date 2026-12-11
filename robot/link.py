@@ -57,6 +57,8 @@ log = logging.getLogger(__name__)
 
 EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect')
 _TICK_S = 0.05
+TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
+DROPPABLE = frozenset({'MANUAL_CONTROL'})   # only the newest matters: dropped, never queued (S6.2)
 RATE_WINDOW_S = 1.0          # rx/tx rates: the last second, ending now
 
 # HEARTBEAT types that are never the vehicle we drive, even with an autopilot field set
@@ -222,6 +224,7 @@ class LinkStatus:
     hint_code: str = None
     hint: str = None
     send_errors: int = 0
+    send_blocked: int = 0                      # MANUAL_CONTROL dropped: the TCP socket was full (S6.2)
     connects: int = 0
     reconnecting: bool = False                 # the socket closed after a connection; reopening it
     reconnect_attempts: int = 0                # attempts to reopen since it closed
@@ -302,11 +305,14 @@ class _Udp:
             self.rx_packets += 1
             chunks.append(data)
 
-    def send(self, data):
+    def send(self, data, droppable=False):
         if self.peer is None:
             return False                          # udp_listen before the robot's first packet
         self.sock.sendto(data, self.peer)
         return True
+
+    def flush(self):
+        return None
 
     def close(self):
         self.sock.close()
@@ -342,6 +348,8 @@ class _TcpClient:
         self.sock = sock
         self.listen = False
         self.rx_packets = 0
+        self._out = bytearray()                   # the rest of a packet the socket did not take whole
+        self.blocked = 0                          # droppable packets not sent: the socket was full
 
     @staticmethod
     def _code(err):
@@ -365,9 +373,37 @@ class _TcpClient:
             self.rx_packets += 1
             chunks.append(data)
 
-    def send(self, data):
-        self.sock.sendall(data)
+    def send(self, data, droppable=False):
+        """S6.2: never a half packet on the stream (a non-blocking sendall can stop in the middle of one),
+        and a droppable packet (MANUAL_CONTROL: only the newest matters) is dropped, never queued, while the
+        socket would block; others wait in a small outbox (TCP_OUTBOX_MAX) and go first when it drains."""
+        self.flush()
+        if self._out:
+            if droppable or len(self._out) + len(data) > TCP_OUTBOX_MAX:
+                self.blocked += 1
+                return False
+            self._out += data
+            return True
+        try:
+            sent = self.sock.send(data)
+        except (BlockingIOError, InterruptedError):
+            sent = 0
+        if sent == 0 and droppable:
+            self.blocked += 1
+            return False
+        if sent < len(data):
+            self._out += data[sent:]
         return True
+
+    def flush(self):
+        """Send what waits in the outbox, as far as the socket takes it; True when something is left."""
+        if self._out:
+            try:
+                sent = self.sock.send(self._out)
+            except (BlockingIOError, InterruptedError):
+                sent = 0
+            del self._out[:sent]
+        return bool(self._out)
 
     def close(self):
         self.sock.close()
@@ -413,6 +449,7 @@ class MavLink:
         self._reconnect_attempts = 0
         self._next_retry_at = None
         self._send_errors = 0
+        self._blocked_closed = 0              # send_blocked of TCP sockets already closed
         self._received_since_connect = False
 
     # -- lifecycle --------------------------------------------------------------------------------
@@ -463,7 +500,7 @@ class MavLink:
                 transport = self._transport
                 if transport is None:
                     return False
-                sent = transport.send(data)
+                sent = transport.send(data, droppable=msg.get_type() in DROPPABLE)
             if sent:
                 with self._lock:
                     self._count_traffic('tx', len(data), time.perf_counter())
@@ -581,7 +618,9 @@ class MavLink:
                 rtt_median_s=statistics.median(recent) if recent else None,
                 rtt_max_s=max(recent) if recent else None,
                 other_sources=others, hint_code=self._hint[0], hint=self._hint[1],
-                send_errors=self._send_errors, connects=self._connects, reconnecting=self._reconnecting,
+                send_errors=self._send_errors,
+                send_blocked=getattr(self._transport, 'blocked', 0) + self._blocked_closed,
+                connects=self._connects, reconnecting=self._reconnecting,
                 reconnect_attempts=self._reconnect_attempts, reconnect_in_s=reconnect_in)
 
     # -- the link thread --------------------------------------------------------------------------
@@ -671,6 +710,7 @@ class MavLink:
 
     def _close_transport(self):
         if self._transport is not None:
+            self._blocked_closed += getattr(self._transport, 'blocked', 0)
             try:
                 self._transport.close()
             except OSError as exc:
@@ -704,6 +744,11 @@ class MavLink:
                 if chunks and chunks[-1] is None:
                     chunks, closed = chunks[:-1], 'closed by peer'
                 self._parse(parser, chunks, time.perf_counter())
+            with self._send_lock:
+                try:
+                    transport.flush()
+                except OSError as exc:
+                    self._send_error('send failed: %s', exc)
             now = time.perf_counter()
             if self.heartbeat_enabled and now >= next_hb:
                 self.send(mavlink.MAVLink_heartbeat_message(

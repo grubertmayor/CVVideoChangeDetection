@@ -287,6 +287,8 @@ class FakeRobot:
         self.manual_x = 0
         self.manual_y = 0
         self.last_manual = None                   # monotonic time of the last MANUAL_CONTROL
+        self._manual_seq = {}                     # --fresh-only: (sysid, compid) -> (seq, time) last applied
+        self.stale_rejected = 0                   # --fresh-only: MANUAL_CONTROL rejected as older
         self.control_ref = now                    # start of the control-timeout window
         self.throttle_out = 0.0
         self.steer_out = 0.0
@@ -402,6 +404,8 @@ class FakeRobot:
             if msg.tc1 == 0 and self.args.timesync:
                 self._send(mavlink.MAVLink_timesync_message(int((now - self.t_boot) * 1e9) + 1, msg.ts1))
         elif mtype == 'MANUAL_CONTROL':
+            if self.args.fresh_only and self._stale(msg, now):
+                return
             self.manual_x = clamp(msg.x, -1000, 1000)
             self.manual_y = clamp(msg.y, -1000, 1000)
             self.last_manual = now
@@ -416,6 +420,21 @@ class FakeRobot:
             hz = msg.req_message_rate if msg.start_stop else 0
             for name in DATA_STREAMS.get(msg.req_stream_id, ()):
                 self._set_rate(name, hz, now)          # only the messages this robot has
+
+    def _stale(self, msg, now):
+        """S6.2 (c) --fresh-only: a MANUAL_CONTROL older than the last applied one from the same sender (its
+        MAVLink seq is behind: a reordered packet) is rejected; after a silence longer than the control timeout
+        any seq is taken (the sender restarted)."""
+        key = (msg.get_srcSystem(), msg.get_srcComponent())
+        seq = msg.get_seq()
+        last = self._manual_seq.get(key)
+        if last is not None and now - last[1] <= self.args.control_timeout:
+            ahead = (seq - last[0]) % 256
+            if ahead == 0 or ahead >= 128:
+                self.stale_rejected += 1
+                return True
+        self._manual_seq[key] = (seq, now)
+        return False
 
     def _command(self, msg, now):
         cmd = msg.command
@@ -693,6 +712,9 @@ def parse_args(argv=None):
     parser.add_argument('--control-timeout', type=float, default=0.7,
                         help='s without MANUAL_CONTROL before the motors go to neutral; the robot stays armed '
                              'in MANUAL (default 0.7)')
+    parser.add_argument('--fresh-only', action='store_true',
+                        help='S6.2: reject a MANUAL_CONTROL whose MAVLink seq is older than the last applied one from '
+                             'the same sender (a reordered packet); recommended for custom firmware (robot_contract.md)')
     parser.add_argument('--hold-after-arm', type=float, default=None, metavar='S',
                         help='test option: switch to HOLD by itself S s after each ARM (an autopilot failsafe '
                              'or another GCS changing the mode)')

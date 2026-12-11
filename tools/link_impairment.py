@@ -26,6 +26,14 @@ An item submitted goes through, in this order:
 5. **reordering** (S6.1): with probability `reorder_p` an item is held back `reorder_ms` more and later
    items overtake it (also with in_order).
 
+`reliable=True` (S6.2) models TCP over that link instead of datagrams: nothing is dropped. A try that is
+lost (loss, a full queue, or an outage, also while in flight) is sent again: the first resend of a random
+loss after a fast retransmit (a round trip + 3 packets at 25 Hz of duplicate ACKs), further ones and every
+try lost to an outage after the retransmission timeout RTO = max(min_rto_ms, 2 x delay + 4 x jitter),
+doubled after each failed try (Windows min RTO 300 ms, Linux 200 ms); one timer per connection, so the
+packets sent while the oldest one waits for its timeout go with it; delivery is in order, so everything
+behind a resent packet waits for it and then arrives in a burst. A model, not kernel TCP: no congestion
+window, no sender-buffer limit (at MAVLink rates a 64 kB buffer holds minutes), no connection reset.
 
 Legacy settings (delay, uniform jitter, random loss, outages) use the random numbers exactly as before
 S6.1, so the S0-S5 measurements repeat; the new features draw from their own seeded generators.
@@ -71,7 +79,7 @@ class LinkImpairment:
     def __init__(self, delay_ms=0.0, jitter_ms=0.0, loss=0.0, seed=None, clock=time.perf_counter, outages=(),
                  burst_loss=0.0, burst_len=1.0, burst_share=0.0, reorder_p=0.0, reorder_ms=0.0,
                  rate_kbps=0.0, queue_ms=1000.0, competing_kbps=0.0, competing_fps=25.0, competing_gop=1,
-                 competing_iframe=1.0, jitter_tau_s=0.0, in_order=False):
+                 competing_iframe=1.0, jitter_tau_s=0.0, in_order=False, reliable=False, min_rto_ms=300.0):
         if delay_ms < 0 or jitter_ms < 0:
             raise ValueError('delay_ms and jitter_ms must be >= 0')
         for name, value in (('loss', loss), ('burst_loss', burst_loss), ('reorder_p', reorder_p)):
@@ -127,6 +135,16 @@ class LinkImpairment:
         self._next_frame = self._t0
         self.competing_bytes = 0             # of the competing stream that got through the queue
         self.competing_dropped = 0           # its packets dropped at the queue
+        # TCP model (S6.2)
+        self.reliable = reliable
+        self.rto_s = max(min_rto_ms / 1000.0, 2 * self.delay_s + 4 * self.jitter_s)
+        self.fast_retransmit_s = 2 * self.delay_s + 3 * 0.04
+        self.retransmitted = 0
+        self.max_resend_delay_s = 0.0        # longest extra wait of one packet for its resends
+        self._stall_until = None             # a timeout resend of the oldest packet gets through then
+        if reliable:
+            self.in_order = True
+
     @property
     def active(self):
         return (self.delay_s > 0 or self.jitter_s > 0 or self.loss > 0 or bool(self.outages) or self.blackout
@@ -199,10 +217,53 @@ class LinkImpairment:
         self._jit_x = max(-self.jitter_s, min(self.jitter_s, self._jit_x))
         return self._jit_x
 
+    def _reliable_release(self, now, nbytes):
+        """TCP model: the time the item arrives, after as many tries as it takes (never dropped). One
+        retransmission timer per connection: while the oldest packet waits for its timeout, the ones sent
+        after it wait too and go with it when it gets through (cumulative ACK)."""
+        if self._stall_until is not None and now < self._stall_until:
+            return self._stall_until + max(0.0, self.delay_s + self._jitter(now))
+        t, tries, timeouts = now, 0, 0
+        while True:
+            depart = t
+            if self.rate_kbps > 0:
+                self._competing_until(t)
+                depart = self._enqueue_bytes(nbytes, t)
+            arrive = None
+            if depart is not None and not self.cut(t):
+                arrive = depart + max(0.0, self.delay_s + self._jitter(t))
+                if self._cut_between(t, arrive):
+                    arrive = None
+                elif self._lost():
+                    arrive = None
+                    if tries == 0:
+                        t, tries = t + self.fast_retransmit_s, 1
+                        self.retransmitted += 1
+                        continue
+            elif depart is None and tries == 0:          # the queue was full: a loss like any other
+                t, tries = t + self.fast_retransmit_s, 1
+                self.retransmitted += 1
+                continue
+            if arrive is not None:
+                self.max_resend_delay_s = max(self.max_resend_delay_s, t - now)
+                if timeouts:
+                    self._stall_until = t
+                return arrive
+            t += self.rto_s * (2 ** timeouts)            # retransmission timeout, doubled every time
+            timeouts += 1
+            tries += 1
+            self.retransmitted += 1
+
     def submit(self, item, now=None, size=None):
         """Queue `item` (`size` bytes; default its length); return False when it is dropped."""
         self.submitted += 1
         now = self._clock() if now is None else now
+        if self.reliable:
+            release = self._reliable_release(now, item_size(item) if size is None else size)
+            release = max(release, self._last_release)
+            self._last_release = release
+            heapq.heappush(self._queue, (release, next(self._order), None, item))
+            return True
         if self.cut(now):
             self.dropped += 1
             self.outage_dropped += 1
@@ -238,7 +299,7 @@ class LinkImpairment:
         """Items whose release time has come, in release order."""
         now = self._clock() if now is None else now
         self._competing_until(now)
-        if self._queue and self.cut(now):
+        if self._queue and self.cut(now) and not self.reliable:   # TCP model: the tries already avoid cuts
             self.outage_dropped += len(self._queue)
             self.dropped += len(self._queue)
             self._queue.clear()
@@ -246,7 +307,7 @@ class LinkImpairment:
         due = []
         while self._queue and self._queue[0][0] <= now:
             release, _n, submitted, item = heapq.heappop(self._queue)
-            if self._cut_between(submitted, release):        # in flight while a window was open
+            if submitted is not None and self._cut_between(submitted, release):   # in flight in a window
                 self.dropped += 1
                 self.outage_dropped += 1
                 continue
@@ -383,7 +444,7 @@ def impairment_pair(args):
     outages = list(get('outage') or ())
     if get('outage_every') > 0:
         outages += random_outages(args.seed, get('outage_every'), get('outage_min'), get('outage_max'))
-    common = dict(burst_loss=get('burst_loss'), burst_len=get('burst_len'), burst_share=get('burst_share'),
+    common = dict(reliable=getattr(args, 'reliable', False), burst_loss=get('burst_loss'), burst_len=get('burst_len'), burst_share=get('burst_share'),
                   reorder_p=get('reorder_p'), reorder_ms=get('reorder_ms'), rate_kbps=get('rate_kbps'),
                   queue_ms=get('queue_ms'), jitter_tau_s=get('jitter_tau_s'), in_order=get('in_order'),
                   outages=sorted(outages))
