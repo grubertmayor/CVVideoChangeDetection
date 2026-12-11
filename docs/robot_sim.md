@@ -201,6 +201,9 @@ ArduRover.elf -Mrover-skid -s1 --home -35.363261,149.165230,584,353 --instance 0
   the same git commit as the binary; the .bat downloads them into the SITL folder when missing.
 - `tools\sim\ardupilot_rover_contract.parm`: `RC_OVERRIDE_TIME 0.7` (robot contract item 5:
   stop when MANUAL_CONTROL is missing for 0.5–1 s; ArduPilot's default is 3 s).
+- Robot parameter for teleop's reverse (S4.6.4, `reverse_steering` = `camera`): `PILOT_STEER_TYPE` 0 (the
+  default) or 2. With 3 the yaw does not flip when backing and the `camera` rule turns the wrong way while
+  reversing; type 1 (two paddles) is not supported. Measured table: docs/robot-control-plan.md, S4.6.4.
 - Options by environment variable: `SITL_DIR` (binary folder), `SITL_HOME` (lat,lon,alt,heading),
   `SITL_INSTANCE` (0–9; ports move by 10 × instance).
 - Mission Planner's own command line (from its program text) is the same apart from the frame:

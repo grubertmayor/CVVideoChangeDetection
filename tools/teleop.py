@@ -8,7 +8,7 @@ Joystick (robot.joystick + robot.control_input, mapping from `pixi run joy_probe
 telemetry, streams, journal and teleop together. A status block 5 times a second (overwritten in place
 when the console supports it, else appended):
 
-    LINK CONNECTED  RTT 3 ms  loss 0.0%  | ARMED MANUAL
+    LINK CONNECTED  RTT 3 ms  loss 0.0%  | ARMED MANUAL | >>> REVERSE <<<
     THR +0.50 STR -0.20 -> z 500 y -200 | 25.0 Hz p95 41 ms | надсилаю
     BAT 12.3 V 80% | SPD 1.20 m/s | HDG 123
 
@@ -54,7 +54,8 @@ STATUS_HZ = 5
 RECORD_HZ = 20
 VFR_HUD_HZ = 10.0                 # speed / heading for the measurements (the default 2 Hz is too coarse)
 CONNECTED = (LinkState.CONNECTED, LinkState.DEGRADED, LinkState.LOST)
-RECORD_FIELDS = ('t', 'link', 'joystick', 'thr_in', 'str_in', 'blocked', 'neutral', 'sending', 'x', 'y', 'z', 'r',
+RECORD_FIELDS = ('t', 'link', 'joystick', 'thr_in', 'str_in', 'blocked', 'neutral', 'reverse',
+                 'sending', 'x', 'y', 'z', 'r',
                  'sent_age', 'armed', 'mode', 'speed', 'speed_age', 'heading', 'rate_hz', 'p95_ms')
 
 
@@ -174,7 +175,7 @@ class TeleopTool:
                                settings=JournalSettings(journal_file=args.journal or ''))
         self.journal.subscribe('entry', lambda entry: self.console.line(entry.line()))
         self.teleop = Teleop(self.link, self.telemetry, self.journal, self.mapper,
-                             TeleopSettings(control_rate_hz=args.rate))
+                             TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering))
         self._lock = threading.Lock()
         self.was_connected = self.was_lost = False
         self.link.subscribe('state', self._on_state)
@@ -200,6 +201,10 @@ class TeleopTool:
                                                                                  tp.armed is not None else '')
         mode = (tp.mode or '--') + ('?' if tp.mode_stale and tp.mode else '')
         line1 = 'LINK {}  RTT {}  loss {} | {} {}'.format(s.state.value, rtt, loss, armed, mode)
+        if tp.reverse:
+            line1 += ' | >>> REVERSE <<<'                     # S4.6.4: impossible to miss
+        if tp.reverse_pending:
+            line1 += ' | реверс зміниться, коли стіки будуть у центрі'
         if tp.robot_blocked:
             line1 += ' | УВАГА: ' + tp.robot_blocked
         if tp.last_fields:
@@ -246,7 +251,7 @@ class TeleopTool:
                 out.writerow([
                     '{:.3f}'.format(now - self.t0), self.link.state.value, int(c.connected),
                     '{:.3f}'.format(c.throttle), '{:.3f}'.format(c.steering), c.throttle_blocked or c.steering_blocked or '',
-                    int(tp.neutral_until_arm),
+                    int(tp.neutral_until_arm), int(tp.reverse),
                     int(tp.sending and not self._teleop_closed),
                     *[fields.get(k, '') for k in ('x', 'y', 'z', 'r')],
                     '{:.3f}'.format(tp.last_sent_age_s) if tp.last_sent_age_s is not None else '',
@@ -373,6 +378,9 @@ def parse_args(argv=None):
     parser.add_argument('--sysid', type=int, default=0, help='target vehicle sysid (default 0 = the first)')
     parser.add_argument('--rate', type=float, default=TeleopSettings.control_rate_hz,
                         help='MANUAL_CONTROL per second (10..50, default 25)')
+    parser.add_argument('--reverse-steering', choices=('camera', 'mirror'), default=TeleopSettings.reverse_steering,
+                        help='steering with REVERSE on: camera = the rear view turns with the stick (default), '
+                             'mirror = the steering sign inverted (S4.6.4)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
                         help='write the event journal as JSON Lines (default ' + DEFAULT_JOURNAL_FILE + ')')
     parser.add_argument('--record', default='', metavar='FILE', help='CSV samples every 50 ms for measurements')

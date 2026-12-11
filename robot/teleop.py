@@ -88,6 +88,7 @@ ARM_AFTER_MODE_MAX_AGE_S = 2.0        # ... nor one whose MANUAL was accepted la
 # a held output is 0 but the stick is still off centre (it has not passed through zero yet): no ARM
 THROTTLE_HOLDS = (HOLD_CONNECT, HOLD_ARM, HOLD_DEADMAN)
 STEERING_HOLDS = (HOLD_STEER_CONNECT, HOLD_STEER_ARM)
+REVERSE_PENDING = 'реверс змінюється: стіки в центр'
 NO_LINK = 'немає зв’язку з роботом'
 JOYSTICK_OFF = 'пульт відключено'
 DISARMED_NOTE = 'DISARM: нейтраль до наступного ARM'
@@ -131,6 +132,8 @@ class TeleopStatus:
     steering_blocked: str = None
     arm_blocked: str = None            # the last local ARM rejection (until the next accepted ARM)
     neutral_until_arm: bool = False    # S4.6.3: neutral after a DISARM / stop until an ARM is accepted
+    reverse: bool = False              # S4.6.4: REVERSE in effect
+    reverse_pending: bool = False      # the reverse switch changed; neutral until both sticks are centred
 
 
 class Teleop:
@@ -270,8 +273,8 @@ class Teleop:
         self._arm_label = (c.labels or {}).get('arm') or self._arm_label
         for request in requests:
             kind = request[0]
-            if kind == NOTE:
-                self.journal.add(WARNING, 'teleop', request.note)
+            if kind == NOTE and getattr(request, 'source', None) is None:
+                self.journal.add(WARNING, 'teleop', request.note)      # e.g. an old mapping file's entries
                 continue
             self._journal_request(request)
             if kind == 'arm':
@@ -296,7 +299,9 @@ class Teleop:
             if neutral:
                 fields, note = profiles.neutral_fields(profile), DISARMED_NOTE
             else:
-                fields = profiles.manual_control_fields(profile, c.throttle, c.steering)
+                throttle, steering = profiles.reverse_output(profile, c.throttle, c.steering, c.reverse,
+                                                             self.settings.reverse_steering)
+                fields = profiles.manual_control_fields(profile, throttle, steering)
         elif not self._ever_connected:
             why_not = NOT_SENDING_JOYSTICK
         else:
@@ -389,6 +394,8 @@ class Teleop:
             reason = NO_LINK
         elif not c.connected:
             reason = JOYSTICK_OFF
+        elif c.reverse_pending:                   # a stick is off centre; the outputs are held at 0
+            reason = REVERSE_PENDING
         elif c.throttle != 0.0 or c.throttle_blocked in THROTTLE_HOLDS:
             reason = THROTTLE_NOT_ZERO
         elif c.steering != 0.0 or c.steering_blocked in STEERING_HOLDS:
@@ -556,7 +563,8 @@ class Teleop:
                    mode=snap.mode.value if snap.mode.known else link.mode_name,
                    mode_stale=snap.mode.stale if snap.mode.known else link.vehicle_state_stale)
         if c is not None:
-            out.update(throttle_in=c.throttle, steering_in=c.steering,
+            out.update(throttle_in=c.throttle, steering_in=c.steering, reverse=c.reverse,
+                       reverse_pending=c.reverse_pending,
                        throttle_blocked=c.throttle_blocked, steering_blocked=c.steering_blocked)
         if disarm_result not in (None, 'ACCEPTED') and link.armed and not link.vehicle_state_stale:
             # S4.6.3: no retry, but the operator must see that the STOP did not take

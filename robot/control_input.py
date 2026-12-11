@@ -64,9 +64,13 @@ DEFAULT_THRESHOLDS = {2: [0.0], 3: [-0.5, 0.5]}
 ANALOG = ('throttle', 'steering')
 SWITCHES = ('arm', 'deadman')
 BUTTON_MODES = ('toggle', 'hold')
-DEFAULT_BUTTON_MODE = {'camera_swap': 'toggle'}     # any other aux function: hold
+DEFAULT_BUTTON_MODE = {'camera_swap': 'toggle', 'reverse': 'toggle'}     # any other aux function: hold
 CAMERA_SWAP = 'camera_swap'
 CAMERA_SWAP_REQUEST = 'camera_swap_request'
+REVERSE = 'reverse'               # aux function and its request kind (S4.6.4)
+REVERSE_ON_NOTE, REVERSE_OFF_NOTE = 'РЕВЕРС увімкнено', 'реверс вимкнено'
+BLOCK_REVERSE = 'реверс зміниться, коли стіки будуть у центрі'
+REVERSE_CANCELLED_NOTE = 'реверс не змінено'
 HOLD_CONNECT = 'чекаю газ 0 після підключення'
 HOLD_ARM = 'чекаю газ 0 після ARM'
 HOLD_DEADMAN = 'чекаю газ 0 після dead-man'
@@ -84,6 +88,7 @@ KEYBOARD = 'Клавіатура'
 STOP = 'stop'                     # the software stop: teleop sends neutral + DISARM
 STOP_NOTE = 'СТОП'
 NOTE = 'note'                     # a request that only carries a journal note (teleop journals it, ПОПЕРЕДЖЕННЯ)
+NOTE_OPERATOR = 'note'            # the same kind with a source: journaled as the operator's (ІНФО)
 # function -> its name; ignored in old files: mode (S4.6.2, MANUAL is set on ARM), estop (S4.6.3, DISARM = stop)
 REMOVED_FUNCTIONS = {'mode': 'РЕЖИМ', 'estop': 'АВАРІЙНА ЗУПИНКА'}
 IGNORED_NOTE = ('Файл пульта: функцію {} більше не використовується (режим MANUAL ставить програма під час ARM, '
@@ -369,6 +374,8 @@ class ControlInput:
     arm_switch: bool = False
     arm_switch_needs_reset: bool = False
     arm_unusable: bool = False        # a mapping without a usable arm control: a stop block cannot wait for an ARM
+    reverse: bool = False             # S4.6.4: REVERSE in effect (teleop applies the steering rule)
+    reverse_pending: bool = False     # the switch changed, waiting for both sticks in the dead zone (neutral)
     arm_requests: int = 0             # counters of arm / disarm edges (take_requests() gives the events)
     disarm_requests: int = 0
     deadman: bool = None              # None = not mapped
@@ -406,6 +413,8 @@ class ControlMapper:
         self._camera_swap_requests = 0
         self._deadman_prev = None
         self._labels_cache = (None, {})   # (mapping, its labels())
+        self._reverse = False             # in effect; survives reconnects and new mappings
+        self._reverse_pending = False
         self._noted = set()               # device GUIDs whose ignored entries were noted
 
     def attach(self, poller):
@@ -490,7 +499,8 @@ class ControlMapper:
         if m is None:
             return ControlInput(t=state.t, connected=self._connected, device=device, throttle_blocked=BLOCK_UNMAPPED,
                                 steering_blocked=BLOCK_UNMAPPED, arm_requests=self._arm_requests,
-                                disarm_requests=self._disarm_requests,
+                                disarm_requests=self._disarm_requests, reverse=self._reverse,
+                                reverse_pending=self._reverse_pending,
                                 camera_swapped=self._toggles.get(CAMERA_SWAP, False),
                                 camera_swap_requests=self._camera_swap_requests)
         # arm: requests on edges only; ON at the first read needs a reset. DISARM is the stop (S4.6.3): an
@@ -516,6 +526,14 @@ class ControlMapper:
             # still pass zero (the robot can only be re-armed from elsewhere, e.g. a GCS)
             self._stop = None
             self._hold, self._steer_hold = HOLD_ARM, HOLD_STEER_ARM
+        aux = {}
+        for name in m.aux:
+            before = self._toggles.get(name, False)
+            aux[name] = self._button(m, name, state)
+            if name == CAMERA_SWAP and aux[name] != before:
+                self._camera_swap_requests += 1
+                self._requests.append(Request(CAMERA_SWAP_REQUEST, state.t,
+                                              _source(m, CAMERA_SWAP, self._labels_of(m))))
         # analog
         def analog(am, scale):
             if am is None:
@@ -527,6 +545,8 @@ class ControlMapper:
             return shape(raw, am, cal, s.dead_zone, s.expo, scale)
         throttle = analog(m.throttle, s.throttle_scale)
         steering = analog(m.steering, s.steering_scale) or 0.0
+        # not mapped (a device / mapping without it): kept as it is, never changed behind the operator's back
+        self._update_reverse(m, aux.get(REVERSE, self._reverse), not throttle and not steering, state.t)
         deadman = self._switch_on(m.deadman, state)
         blocked = None
         if throttle is None:
@@ -550,22 +570,34 @@ class ControlMapper:
         steering_blocked = self._stop or self._steer_hold
         if steering_blocked:
             steering = 0.0
-        aux = {}
-        for name in m.aux:
-            before = self._toggles.get(name, False)
-            aux[name] = self._button(m, name, state)
-            if name == CAMERA_SWAP and aux[name] != before:
-                self._camera_swap_requests += 1
-                self._requests.append(Request(CAMERA_SWAP_REQUEST, state.t,
-                                              _source(m, CAMERA_SWAP, self._labels_of(m))))
+        if self._reverse_pending:
+            throttle, steering = 0.0, 0.0
+            blocked = blocked or BLOCK_REVERSE
+            steering_blocked = steering_blocked or BLOCK_REVERSE
         return ControlInput(t=state.t, throttle=throttle, steering=steering, throttle_blocked=blocked,
                             steering_blocked=steering_blocked,
                             arm_switch=bool(arm), arm_switch_needs_reset=bool(self._needs_reset),
-                            arm_unusable=arm is None,
+                            arm_unusable=arm is None, reverse=self._reverse,
+                            reverse_pending=self._reverse_pending,
                             arm_requests=self._arm_requests, disarm_requests=self._disarm_requests,
                             deadman=deadman, aux=aux, camera_swapped=self._toggles.get(CAMERA_SWAP, False),
                             camera_swap_requests=self._camera_swap_requests, labels=self._labels_of(m),
                             connected=self._connected, device=device)
+
+    def _update_reverse(self, m, wanted, centred, t):
+        """S4.6.4: a reverse change applies only with throttle AND steering in the dead zone (lock held)."""
+        source = _source(m, REVERSE, self._labels_of(m))
+        if wanted == self._reverse:
+            if self._reverse_pending:                     # switched back before the sticks were centred
+                self._reverse_pending = False
+                self._requests.append(Request(NOTE_OPERATOR, t, source, REVERSE_CANCELLED_NOTE))
+            return
+        if centred:
+            self._reverse, self._reverse_pending = wanted, False
+            self._requests.append(Request(REVERSE, t, source, REVERSE_ON_NOTE if wanted else REVERSE_OFF_NOTE))
+        elif not self._reverse_pending:
+            self._reverse_pending = True
+            self._requests.append(Request(NOTE_OPERATOR, t, source, BLOCK_REVERSE))
 
     def _labels_of(self, m):
         """m.labels(), built once per mapping object (every read would rebuild it under the lock)."""

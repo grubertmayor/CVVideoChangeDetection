@@ -72,6 +72,9 @@ class Profile:
     # RAW_IMU is "raw units" in MAVLink: (m/s^2, deg/s) per unit where verified, None = shown raw
     raw_imu_scale: tuple = None
     manual: ManualAxes = None       # None: MANUAL_CONTROL mapping unknown (no teleoperation)
+    # S4.6.4: steering + turns the robot clockwise at throttle >= 0 but anticlockwise while backing (car-like):
+    # measured on ArduPilot Rover 4.7.3 SITL with PILOT_STEER_TYPE 0 (default) and 2; not with 3
+    yaw_flips_backing: bool = False
 
     def mode_number(self, name):
         """custom_mode of a mode name (any case), None if this profile has no such mode."""
@@ -106,7 +109,8 @@ ARDUPILOT_RAW_IMU_SCALE = (9.80665 / 1000.0, 0.001 * 180.0 / math.pi)
 ARDUPILOT_ROVER_MANUAL = ManualAxes('z', 'y', verified=True,
                                     note='ArduPilot Rover 4.7.3 SITL: z газ, y кермо; лише від sysid MAV_GCS_SYSID')
 ARDUPILOT_ROVER = Profile('ArduPilot', ARDUPILOT_ROVER_MODES, manual_mode=0, hold_mode=4,
-                          raw_imu_scale=ARDUPILOT_RAW_IMU_SCALE, manual=ARDUPILOT_ROVER_MANUAL)
+                          raw_imu_scale=ARDUPILOT_RAW_IMU_SCALE, manual=ARDUPILOT_ROVER_MANUAL,
+                          yaw_flips_backing=True)
 ARDUPILOT_OTHER = Profile('ArduPilot', {}, raw_imu_scale=ARDUPILOT_RAW_IMU_SCALE)   # mode numbers as they are
 # PX4: mode numbers are shown as they are; manual MANUAL (main 1) and hold AUTO.LOITER (main 4, sub 3)
 # from the PX4 sources, not checked on a PX4 SITL yet (docs/robot_sim.md)
@@ -132,6 +136,36 @@ def identify(autopilot, mav_type):
     if autopilot == mavlink.MAV_AUTOPILOT_PX4:
         return PX4
     return GENERIC
+
+
+REVERSE_RULES = ('camera', 'mirror')
+# ArduPilot SITL (S4.6.4): z -20..-65 still turned clockwise (treated as zero throttle), z <= -70 anticlockwise;
+# a backing throttle below this is sent as 0, so the yaw sign never depends on which side of that edge it is
+BACKING_SNAP = 0.10
+
+
+def reverse_output(profile, throttle, steering, reverse, rule='camera'):
+    """(throttle, steering) to send for stick values (-1..1) with REVERSE on or off (pure, S4.6.4).
+
+    REVERSE: right stick up drives towards where the rear camera looks, so throttle is inverted. Steering:
+    - 'camera': left stick right turns the rear camera's view right = clockwise from above, as in normal
+      driving, pivoting and moving. Where the autopilot flips the yaw while backing (yaw_flips_backing:
+      ArduPilot with PILOT_STEER_TYPE 0 / 2) steering is inverted while the sent throttle is < 0, and a
+      backing throttle under BACKING_SNAP is sent as 0; elsewhere (Generic, PX4 unverified) it is unchanged.
+    - 'mirror': steering is plainly inverted (the rear view turns left on right stick while moving)."""
+    if rule not in REVERSE_RULES:
+        raise ValueError('reverse rule must be one of {}, got {!r}'.format(', '.join(REVERSE_RULES), rule))
+    if not reverse:
+        return throttle, steering
+    throttle = -throttle
+    if rule == 'mirror':
+        return throttle, -steering
+    if profile is not None and profile.yaw_flips_backing:
+        if -BACKING_SNAP < throttle < 0:
+            throttle = 0.0
+        if throttle < 0:
+            steering = -steering
+    return throttle, steering
 
 
 def neutral_fields(profile):

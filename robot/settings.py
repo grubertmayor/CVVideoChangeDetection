@@ -171,6 +171,7 @@ class TeleopSettings:
     control_rate_hz: float = 25.0       # MANUAL_CONTROL per second, own thread, monotonic schedule
     neutral_on_loss_s: float = 0.5      # joystick lost: neutral this long, then silence (robot timeout takes over)
     our_command_window_s: float = 2.0   # a mode / arm change this soon after our command is "нашою командою"
+    reverse_steering: str = 'camera'    # S4.6.4: steering with REVERSE on: camera | mirror (profiles.reverse_output)
 
     def validate(self):
         if not 10 <= self.control_rate_hz <= 50:
@@ -179,6 +180,8 @@ class TeleopSettings:
             raise ValueError('neutral_on_loss_s must be 0..5, got {}'.format(self.neutral_on_loss_s))
         if not 0.5 <= self.our_command_window_s <= 10:
             raise ValueError('our_command_window_s must be 0.5..10, got {}'.format(self.our_command_window_s))
+        if self.reverse_steering not in ('camera', 'mirror'):
+            raise ValueError("reverse_steering must be 'camera' or 'mirror', got {!r}".format(self.reverse_steering))
         return self
 
 
@@ -194,6 +197,13 @@ TELEOP_TOOLTIPS = {
                             '«нашою командою», пізніша — «змінено не нами». Більше — менше хибних «не нами» при '
                             'повільному зв’язку, але чужу зміну можна прийняти за свою. Діапазон 0.5..10 с, '
                             'типово 2 с. [ПРИПУЩЕННЯ]',
+    'reverse_steering': 'NEW. Кермо в режимі РЕВЕРС (їдемо туди, куди дивиться задня камера; газ інвертується). '
+                        'camera — лівий стік вправо повертає картинку задньої камери вправо, і на місці, і в русі '
+                        '(для ArduPilot кермо інвертується, коли робот їде назад, бо автопілот сам міняє напрям '
+                        'повороту; потрібен PILOT_STEER_TYPE 0 або 2; газ назад менше 10 % повного ходу — після '
+                        'throttle_scale — надсилається як 0, а знак керма змінюється на цій межі, як і в самого '
+                        'автопілота). mirror — знак керма просто інвертується '
+                        '(у русі картинка повертає в протилежний бік). Значення: camera | mirror, типово camera.',
 }
 
 

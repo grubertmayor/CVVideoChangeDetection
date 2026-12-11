@@ -102,6 +102,35 @@ class TeleopToolTest(WatchdogTestCase):
         self.assertTrue(any(r['blocked'].startswith('СТОП') for r in rows))
         self.assertTrue(any(r['sending'] == '0' for r in rows[-10:]))   # observed after quit, not sending
 
+    def test_status_shows_reverse(self):
+        # S4.6.4: REVERSE prominently on the first line; a pending change says why the output is neutral
+        import types
+        from robot.link import LinkState
+        from robot.teleop import TeleopStatus
+        from tools.teleop import TeleopTool
+        tool = object.__new__(TeleopTool)
+        tool.link = types.SimpleNamespace(status=lambda: types.SimpleNamespace(state=LinkState.CONNECTED,
+                                                                               rtt_last_s=0.003, loss_window=0.0))
+        unknown = types.SimpleNamespace(known=False)
+        tool.telemetry = types.SimpleNamespace(snapshot=lambda: types.SimpleNamespace(
+            battery_voltage=unknown, battery_remaining=unknown, ground_speed=unknown, heading=unknown))
+        for status, first, third in (
+                (TeleopStatus(armed=True, mode='MANUAL', reverse=True), '| >>> REVERSE <<<', ''),
+                (TeleopStatus(armed=True, mode='MANUAL'), None, ''),
+                (TeleopStatus(armed=True, mode='MANUAL', reverse_pending=True,
+                              throttle_blocked='роззброєно перемикачем ARM'), None, 'газ: роззброєно')):
+            tool.teleop = types.SimpleNamespace(status=lambda status=status: status)
+            lines = tool.status_lines()
+            if first:
+                self.assertIn(first, lines[0])
+            else:
+                self.assertNotIn('REVERSE', lines[0])
+            self.assertIn(third, lines[2])
+            self.assertEqual('реверс зміниться' in lines[0], status.reverse_pending)   # seen under another block
+        args = __import__('tools.teleop', fromlist=['x']).parse_args(['tcp:127.0.0.1:5762', '--reverse-steering',
+                                                                       'mirror'])
+        self.assertEqual(args.reverse_steering, 'mirror')
+
     def test_status_block_in_place_uses_cursor_moves(self):
         from tools.teleop import Console
         out = []
@@ -148,7 +177,8 @@ class TeleopToolTest(WatchdogTestCase):
     def test_bad_arguments(self):
         from tools import teleop
         for argv in (['tcp_client', '127.0.0.1'], ['bogus', 'h', '1'], ['tcp:127.0.0.1:5762', '--rate', '60'],
-                     ['tcp:127.0.0.1:5762', '--seconds', '-1']):
+                     ['tcp:127.0.0.1:5762', '--seconds', '-1'],
+                     ['tcp:127.0.0.1:5762', '--reverse-steering', 'flip']):
             with self.subTest(argv=argv):
                 self.assertEqual(teleop.main(argv, write=lambda t: None, keys=None), teleop.EXIT_SETUP)
 

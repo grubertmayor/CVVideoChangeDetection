@@ -315,6 +315,8 @@ class ArmTest(Base):
         from robot.link import LinkState
         cases = [(dict(throttle=0.3), None, 'Арм відхилено: газ не в нулі'),
                  (dict(throttle_blocked='чекаю газ 0 після ARM'), None, 'Арм відхилено: газ не в нулі'),
+                 (dict(reverse_pending=True, throttle_blocked='реверс зміниться, коли стіки будуть у центрі'), None,
+                  'Арм відхилено: реверс змінюється: стіки в центр'),
                  (dict(steering_blocked='чекаю кермо 0 після підключення'), None, 'Арм відхилено: кермо не в нулі'),
                  (dict(steering=-0.3), None, 'Арм відхилено: кермо не в нулі'),
                  (dict(connected=False), None, 'Арм відхилено: пульт відключено'),
@@ -397,6 +399,69 @@ class ArmTest(Base):
         self.assertAlmostEqual(self.teleop.status().rate_hz, 25.0, delta=2.5)     # the burst is not in the rate
         self.assertEqual(self.arm_cmds(), [])
         self.assertEqual(self.link.cmds(), [])
+
+
+# --- reverse (S4.6.4) ------------------------------------------------------------------------------
+class ReverseRuleTest(WatchdogTestCase):
+    """profiles.reverse_output: what teleop sends with REVERSE on (throttle, steering in -1..1)."""
+
+    def test_rules(self):
+        from robot import profiles
+        from robot.profiles import reverse_output
+        A, G, P = profiles.ARDUPILOT_ROVER, profiles.GENERIC, profiles.PX4
+        cases = [
+            # profile, rule, reverse, (thr, str) in -> out
+            (A, 'camera', False, (0.5, 0.5), (0.5, 0.5)),      # normal: untouched
+            (A, 'camera', True, (0.0, 0.5), (0.0, 0.5)),       # pivot: CW as in normal
+            (A, 'camera', True, (0.5, 0.5), (-0.5, -0.5)),     # backing: ArduPilot flips its yaw, we flip back
+            (A, 'camera', True, (0.05, 0.5), (0.0, 0.5)),      # tiny backing throttle snapped to 0 (z -20..-65 = 0)
+            (A, 'camera', True, (0.1, 0.5), (-0.1, -0.5)),
+            (A, 'camera', True, (-0.5, 0.5), (0.5, 0.5)),      # stick back in reverse = forward
+            (A, 'camera', True, (-0.05, -0.5), (0.05, -0.5)),
+            (G, 'camera', True, (0.5, 0.5), (-0.5, 0.5)),      # fake_robot: yaw sign independent of throttle
+            (G, 'camera', True, (0.05, 0.5), (-0.05, 0.5)),
+            (P, 'camera', True, (0.5, 0.5), (-0.5, 0.5)),      # PX4: unverified, as Generic
+            (A, 'mirror', True, (0.5, 0.5), (-0.5, -0.5)),
+            (A, 'mirror', True, (0.0, 0.5), (0.0, -0.5)),
+            (G, 'mirror', True, (0.5, 0.5), (-0.5, -0.5)),
+        ]
+        for profile, rule, rev, given, expected in cases:
+            with self.subTest(profile=profile.name, rule=rule, reverse=rev, given=given):
+                out = reverse_output(profile, *given, reverse=rev, rule=rule)
+                self.assertEqual(tuple(round(v, 6) for v in out), expected)
+        self.assertTrue(A.yaw_flips_backing)
+        self.assertFalse(G.yaw_flips_backing)
+        with self.assertRaises(ValueError):
+            reverse_output(A, 0.5, 0.5, reverse=True, rule='other')
+
+
+class ReverseTest(Base):
+    def test_sent_fields_follow_the_rule_and_status_shows_it(self):
+        from robot import profiles
+        for rule, expected in (('camera', (-500, -500)), ('mirror', (-500, -500))):
+            with self.subTest(rule=rule):
+                self.rig(profiles.ARDUPILOT_ROVER, reverse_steering=rule)
+                self.control.set(throttle=0.5, steering=0.5, reverse=True)
+                self.assertTrue(wait_for(lambda: self.last() is not None and self.last().z == expected[0], 1))
+                self.assertEqual((self.last().z, self.last().y), expected)
+                self.assertTrue(self.teleop.status().reverse)
+                self.teleop.close()
+        self.rig(profiles.ARDUPILOT_ROVER, reverse_steering='mirror')
+        self.control.set(throttle=0.0, steering=0.5, reverse=True)
+        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().y == -500, 1))
+
+    def test_reverse_journal_and_setting(self):
+        from robot.settings import TELEOP_TOOLTIPS, TeleopSettings
+        self.rig()
+        self.control.request('reverse', 'Пульт: SB', 'РЕВЕРС увімкнено')
+        self.assertTrue(wait_for(lambda: self.journal.operator(), 1))
+        self.assertEqual(self.journal.operator(), [('ІНФО', 'Пульт: SB → РЕВЕРС увімкнено')])
+        self.assertEqual(TeleopSettings().reverse_steering, 'camera')
+        with self.assertRaises(ValueError):
+            TeleopSettings(reverse_steering='flip').validate()
+        tip = TELEOP_TOOLTIPS['reverse_steering']
+        for word in ('NEW', 'camera', 'mirror', 'типово camera'):
+            self.assertIn(word, tip)
 
 
 # --- DISARM is the stop (S4.6.3) ------------------------------------------------------------------

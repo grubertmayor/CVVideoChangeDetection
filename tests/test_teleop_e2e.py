@@ -8,7 +8,7 @@ import os
 import time
 
 from tests import WatchdogTestCase
-from tests.test_control_input import ARM, ESTOP, GUID, MODE, SD, STR, THR, TX12, buttons_mapping
+from tests.test_control_input import ARM, ESTOP, GUID, MODE, REV, SD, STR, THR, TX12, buttons_mapping
 from tests.test_robot_link import wait_for
 
 SF_UP, SF_DOWN = -1.0, 1.0
@@ -31,7 +31,7 @@ SC_TOP, SC_MIDDLE = -1.0, 0.0
 
 
 class Rig:
-    def __init__(self, case, *robot_args, sf=SF_UP, sc=SC_TOP, cpu_load=False, **teleop_settings):
+    def __init__(self, case, *robot_args, sf=SF_UP, sc=SC_TOP, cpu_load=False, mapping_=None, **teleop_settings):
         import shutil
         import tempfile
         from robot.control_input import ControlMapper, MappingStore
@@ -46,7 +46,7 @@ class Rig:
         folder = tempfile.mkdtemp()
         case.addCleanup(shutil.rmtree, folder, True)
         store = MappingStore(folder)
-        store.save(buttons_mapping())
+        store.save(mapping_ or buttons_mapping())
         self.fake = FakeJoystickSource()
         self.fake.plug(**TX12)
         for index, value in ((ARM, sf), (MODE, sc), (ESTOP, -1.0), (THR, 0.0), (STR, 0.0)):
@@ -262,6 +262,56 @@ class DisarmTest(WatchdogTestCase):
         rig.arm()                                                      # SF up -> down
         rig.drive(thr=0.5)
         self.assertTrue(wait_for(lambda: rig.robot.speed > 0.3, 3))
+
+
+# --- reverse (S4.6.4) ------------------------------------------------------------------------------
+class ReverseTest(WatchdogTestCase):
+    """fake_robot (Generic): right stick up drives towards the rear camera; left stick right turns its view
+    right, i.e. clockwise from above (yaw rate > 0), pivoting and driving."""
+
+    def rig(self, rule='camera'):
+        from tests.test_control_input import reverse_mapping
+        rig = Rig(self, mapping_=reverse_mapping(), reverse_steering=rule)
+        rig.arm()
+        return rig
+
+    def test_camera_rule_on_fake_robot(self):
+        rig = self.rig()
+        rig.axis(REV, 1.0)                                             # SB down at standstill
+        self.assertTrue(wait_for(lambda: rig.teleop.status().reverse, 1))
+        self.assertTrue(rig.entries('Пульт: SB → РЕВЕРС увімкнено'), rig.texts())
+        rig.drive(thr=0.0, steer=0.6)                                  # pivot right
+        self.assertTrue(wait_for(lambda: rig.robot.yaw_rate > 0.3, 2))
+        rig.drive(thr=0.0, steer=0.0)
+        time.sleep(0.3)
+        rig.drive(thr=0.6, steer=0.0)                                  # towards the rear camera
+        self.assertTrue(wait_for(lambda: rig.robot.speed < -0.3, 3))
+        rig.drive(thr=0.6, steer=0.6)                                  # driving, stick right
+        self.assertTrue(wait_for(lambda: rig.robot.yaw_rate > 0.3, 2))
+        rig.drive(thr=0.6, steer=-0.6)
+        self.assertTrue(wait_for(lambda: rig.robot.yaw_rate < -0.3, 2))
+
+    def test_mirror_rule_on_fake_robot(self):
+        rig = self.rig('mirror')
+        rig.axis(REV, 1.0)
+        self.assertTrue(wait_for(lambda: rig.teleop.status().reverse, 1))
+        rig.drive(thr=0.6, steer=0.6)
+        self.assertTrue(wait_for(lambda: rig.robot.speed < -0.3 and rig.robot.yaw_rate < -0.3, 3))
+
+    def test_toggle_while_driving_waits_for_neutral(self):
+        rig = self.rig()
+        rig.drive(thr=0.6)
+        self.assertTrue(wait_for(lambda: rig.robot.speed > 0.3, 3))
+        rig.axis(REV, 1.0)
+        self.assertTrue(wait_for(lambda: rig.robot.manual_x == 0, 1))
+        self.assertTrue(rig.entries('Пульт: SB → реверс зміниться, коли стіки будуть у центрі'), rig.texts())
+        self.assertFalse(rig.teleop.status().reverse)
+        time.sleep(0.3)
+        self.assertEqual(rig.robot.manual_x, 0)
+        rig.drive(thr=0.0)
+        self.assertTrue(wait_for(lambda: rig.teleop.status().reverse, 1))
+        rig.drive(thr=0.6)
+        self.assertTrue(wait_for(lambda: rig.robot.manual_x < -300, 1))
 
 
 # --- joystick lost --------------------------------------------------------------------------------

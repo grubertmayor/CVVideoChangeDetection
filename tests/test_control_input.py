@@ -361,6 +361,108 @@ class DisarmBlockTest(WatchdogTestCase):
         self.assertGreater(rig.push(thr=0.5).throttle, 0.4)
 
 
+REV = MODE                        # the reverse switch in these tests (the user's SB: found in S4.6.6)
+PENDING = 'реверс зміниться, коли стіки будуть у центрі'
+
+
+def reverse_mapping(button=False):
+    """buttons_mapping() plus reverse: a 3-position switch, down = reverse (SB), or a toggle button (SD)."""
+    m = buttons_mapping()
+    raw = m.to_dict()
+    raw['aux']['reverse'] = ({'source': {'kind': 'button', 'index': SD}, 'on': [1], 'label': 'SD'} if button else
+                             {'source': {'kind': 'axis_switch', 'index': REV, 'positions': 3}, 'on': [2],
+                              'label': 'SB'})
+    from robot.control_input import DeviceMapping
+    return DeviceMapping.from_dict(raw)
+
+
+class ReverseTest(WatchdogTestCase):
+    """S4.6.4: the reverse switch; a change applies only with throttle AND steering in the dead zone."""
+
+    def armed(self, mapping_=None):
+        rig = Rig(self, mapping_ or reverse_mapping())
+        rig.connect()
+        rig.push(arm=1.0)
+        rig.mapper.take_requests()
+        return rig
+
+    def requests(self, rig):
+        return [(r[0], r.source, r.note) for r in rig.mapper.take_requests()]
+
+    def test_switch_with_centred_sticks_applies_at_once(self):
+        rig = self.armed()
+        c = rig.push(rev=1.0)
+        self.assertEqual((c.reverse, c.reverse_pending), (True, False))
+        self.assertEqual(self.requests(rig), [('reverse', 'Пульт: SB', 'РЕВЕРС увімкнено')])
+        c = rig.push(thr=0.5, str=0.3)
+        self.assertGreater(c.throttle, 0.4)                       # the stick value: teleop applies the rule
+        self.assertEqual((c.throttle_blocked, c.steering_blocked), (None, None))
+        rig.push(thr=0.0, str=0.0)
+        c = rig.push(rev=0.0)                                     # SB middle = normal
+        self.assertFalse(c.reverse)
+        self.assertEqual(self.requests(rig), [('reverse', 'Пульт: SB', 'реверс вимкнено')])
+
+    def test_change_while_driving_waits_for_centred_sticks_with_neutral(self):
+        rig = self.armed()
+        rig.push(thr=0.5, str=0.3)
+        c = rig.push(rev=1.0)
+        self.assertEqual((c.reverse, c.reverse_pending, c.throttle, c.steering, c.throttle_blocked,
+                          c.steering_blocked), (False, True, 0.0, 0.0, PENDING, PENDING))
+        self.assertEqual(self.requests(rig), [('note', 'Пульт: SB', PENDING)])
+        c = rig.push(thr=0.0)                                     # steering still off centre
+        self.assertEqual((c.reverse, c.reverse_pending), (False, True))
+        self.assertEqual(self.requests(rig), [])                  # one note per wait
+        c = rig.push(str=0.02)                                    # inside the dead zone
+        self.assertEqual((c.reverse, c.reverse_pending, c.throttle_blocked), (True, False, None))
+        self.assertEqual(self.requests(rig), [('reverse', 'Пульт: SB', 'РЕВЕРС увімкнено')])
+        self.assertGreater(rig.push(thr=0.5).throttle, 0.4)
+
+    def test_switched_back_before_centring_cancels(self):
+        rig = self.armed()
+        rig.push(thr=0.5)
+        rig.push(rev=1.0)
+        rig.mapper.take_requests()
+        c = rig.push(rev=-1.0)
+        self.assertEqual((c.reverse, c.reverse_pending, c.throttle_blocked), (False, False, None))
+        self.assertGreater(c.throttle, 0.4)
+        self.assertEqual(self.requests(rig), [('note', 'Пульт: SB', 'реверс не змінено')])
+
+    def test_button_toggles(self):
+        rig = self.armed(reverse_mapping(button=True))
+        self.assertEqual(rig.mapper.mapping.button_mode('reverse'), 'toggle')
+        press(rig, SD)
+        self.assertTrue(rig.push().reverse)
+        press(rig, SD)
+        self.assertFalse(rig.push().reverse)
+        self.assertEqual([r.note for r in rig.mapper.take_requests()], ['РЕВЕРС увімкнено', 'реверс вимкнено'])
+
+    def test_kept_across_a_reconnect_and_not_tied_to_arm(self):
+        rig = self.armed()
+        rig.push(rev=1.0)
+        rig.push(arm=-1.0)                                        # DISARM: reverse stays
+        self.assertTrue(rig.push().reverse)
+        rig.mapper.on_disconnected(rig.info(), 'removed')
+        self.assertTrue(rig.connect().reverse)
+        self.assertEqual(rig.mapper.snapshot().camera_swapped, False)    # no camera action
+
+    def test_unmapped_is_normal(self):
+        rig = self.armed(buttons_mapping())
+        c = rig.push(rev=1.0)
+        self.assertEqual((c.reverse, c.reverse_pending), (False, False))
+
+    def test_kept_by_a_mapping_without_reverse_and_while_unmapped(self):
+        # review: a mapping without the function must not switch REVERSE off behind the operator's back
+        rig = self.armed()
+        rig.push(rev=1.0)
+        rig.mapper.take_requests()
+        rig.mapper.set_mapping(buttons_mapping())
+        rig.push(thr=0.0, str=0.0)
+        self.assertTrue(rig.push().reverse)
+        self.assertEqual([r for r in rig.mapper.take_requests() if r[0] == 'reverse'], [])
+        rig.mapper.set_mapping(None)
+        self.assertTrue(rig.push().reverse)
+
+
 class SoftwareStopTest(WatchdogTestCase):
     """S4.6.3: the console's Space key (later the UI STOP button): neutral + DISARM, not latched: driving
     again needs SF DISARM -> ARM."""
