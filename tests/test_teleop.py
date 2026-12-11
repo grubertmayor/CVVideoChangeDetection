@@ -760,14 +760,14 @@ class ManualModeTest(Base):
         control.set(throttle=0.5)
         time.sleep(0.3)
         self.link.custom_mode = 4                                         # a failsafe / another GCS: HOLD
-        hint = 'Режим HOLD змінено не нами; щоб їхати: SF вгору → вниз'
+        hint = 'Режим HOLD змінено не нами; щоб їхати: SF: DISARM → ARM'
         self.assertTrue(wait_for(lambda: hint in self.journal.texts(), 1), self.journal.texts())
         time.sleep(0.5)
         self.assertEqual(self.journal.texts().count(hint), 1)
         self.assertEqual(self.link.cmds(), [])                              # never switched back by itself
         self.assertEqual(self.last().z, 500)                                # MANUAL_CONTROL still sent
         st = self.teleop.status()
-        self.assertEqual(st.robot_blocked, 'робот у режимі HOLD, не MANUAL: щоб їхати, SF вгору → вниз')
+        self.assertEqual(st.robot_blocked, 'робот у режимі HOLD, не MANUAL: щоб їхати, SF: DISARM → ARM')
         self.link.custom_mode = 0
         self.assertIsNone(self.teleop.status().robot_blocked)
 

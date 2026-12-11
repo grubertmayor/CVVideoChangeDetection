@@ -282,7 +282,7 @@ class TeleopTool:
                 return
             if key == ' ':
                 self.mapper.software_stop(source=KEY_SPACE)
-                self.console.line('{} Space: СТОП (нейтраль + DISARM; щоб їхати: SF вгору → вниз)'.format(stamp()))
+                self.console.line('{} Space: СТОП (нейтраль + DISARM; щоб їхати: SF: DISARM → ARM)'.format(stamp()))
             elif key in ('q', 'Q', 'й', 'Й'):
                 self.console.line('{} q: вихід (нейтраль, без роззброєння)'.format(stamp()))
                 self._quit.set()

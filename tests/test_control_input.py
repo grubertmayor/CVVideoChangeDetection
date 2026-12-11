@@ -260,9 +260,9 @@ def press(rig, button, reads=3):
 
 
 DISARMED = 'роззброєно перемикачем ARM'
-STOPPED = 'СТОП: щоб їхати, перемикач ARM вгору → вниз'
+STOPPED = 'СТОП: щоб їхати, перемикач ARM: DISARM → ARM'
 THR_HOLD, STEER_HOLD = 'чекаю газ 0 після ARM', 'чекаю кермо 0 після ARM'
-START = 'старт: щоб їхати, перемикач ARM вгору → вниз'
+START = 'старт: щоб їхати, перемикач ARM: DISARM → ARM'
 
 
 class DisarmBlockTest(WatchdogTestCase):

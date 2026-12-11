@@ -31,7 +31,7 @@ Commands (thread 'teleop-cmd', so a COMMAND_LONG waiting for its ACK never delay
   an ARM that waited longer than ARM_REQUEST_MAX_AGE_S is dropped.
 - The robot leaving MANUAL by itself while armed (an autopilot failsafe -> HOLD, another GCS) is NOT
   undone: switching back would cancel a failsafe. It is journaled once («Режим HOLD змінено не нами; щоб
-  їхати: SF вгору → вниз») and status().robot_blocked says why the robot does not move; MANUAL_CONTROL is
+  їхати: SF: DISARM → ARM») and status().robot_blocked says why the robot does not move; MANUAL_CONTROL is
   still sent (harmless in HOLD). The next ARM (SF up -> down) sets MANUAL again.
 - A 'note' request (an old mapping file's removed functions) is journaled as ПОПЕРЕДЖЕННЯ.
 - DISARM is the stop (S4.6.3; there is no estop): a DISARM request (the arm switch ON -> OFF) or a 'stop'
@@ -442,7 +442,7 @@ class Teleop:
         self._enqueue(('arm', time.perf_counter()))
 
     def _arm_hint(self):
-        return '{} вгору → вниз'.format(self._arm_label or 'перемикач ARM')
+        return '{}: DISARM → ARM'.format(self._arm_label or 'перемикач ARM')
 
     def _watch_mode(self, profile, now):
         """The robot left MANUAL by itself while armed: journal it once, never switch back (S4.6.2)."""
