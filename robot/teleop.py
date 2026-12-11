@@ -19,22 +19,26 @@ When it sends:
 - estop ON -> neutral, always.
 
 Commands (thread 'teleop-cmd', so a COMMAND_LONG waiting for its ACK never delays MANUAL_CONTROL):
-- ARM request (an edge from ControlInput.take_requests()): executed only with the link CONNECTED or
+- ARM request (an edge from ControlInput.take_requests()): MANUAL first (S4.6.2): unless the robot is
+  known to be in its profile's manual mode already, MAV_CMD_DO_SET_MODE MANUAL is sent (with ACK) before the
+  ARM; a mode the robot did not accept, a DISARM requested meanwhile, or sticks that left the centre
+  meanwhile cancel the ARM. Executed only with the link CONNECTED or
   DEGRADED, the joystick connected, estop OFF and throttle and steering output 0 with the sticks centred
   (a stick held at 0 until it passes through zero, e.g. after estop OFF, counts as off centre); otherwise rejected
   locally («Арм відхилено: ...» in the journal) and the switch needs a fresh OFF -> ON edge. The checks
   run again when the ARM leaves the command queue (it may wait behind a slow command on a bad link), and
   an ARM that waited longer than ARM_REQUEST_MAX_AGE_S is dropped.
+- The robot leaving MANUAL by itself while armed (an autopilot failsafe -> HOLD, another GCS) is NOT
+  undone: switching back would cancel a failsafe. It is journaled once («Режим HOLD змінено не нами; щоб
+  їхати: SF вгору → вниз») and status().robot_blocked says why the robot does not move; MANUAL_CONTROL is
+  still sent (harmless in HOLD). The next ARM (SF up -> down) sets MANUAL again.
+- A 'note' request (an old mapping file's removed functions) is journaled as ПОПЕРЕДЖЕННЯ.
 - DISARM request: sent at once, never blocked locally; it drops a pending ARM.
 - Estop ON edge: neutral at once (send loop), then DISARM and mode HOLD (each with ACK; DISARM first so a
   HOLD without an ACK cannot delay it); a DENIED / FAILED DISARM is retried once with the force magic
   21196 when estop_force_disarm (journaled). Estop already ON at the first tick is not an edge (neutral
-  only, journaled). While estop is ON the mode switch sends nothing. Estop
-  OFF does nothing on the robot (re-arm needs a fresh arm switch edge, ControlMapper).
-- Mode switch: a position change sends MAV_CMD_DO_SET_MODE for the mapped mode name (profile numbers);
-  a spare position (no name) does nothing; a name the profile lacks is journaled. Start / reconnect
-  never apply the switch: status().mode_mismatch says «режим на пульті X, у робота Y» while they differ
-  (not while our mode command is within our_command_window_s).
+  only, journaled). Estop OFF does nothing on the robot (re-arm needs a fresh arm switch edge,
+  ControlMapper).
 - Every arm / mode command is announced to the journal first (expect_armed / expect_mode with
   our_command_window_s), so the robot's change is journaled «нашою командою»; its result goes to
   journal.command() (DENIED / FAILED paired with the robot's STATUSTEXT).
@@ -58,7 +62,7 @@ import time
 
 from robot import profiles
 from robot.control_input import (CAMERA_SWAP_REQUEST, HOLD_CONNECT, HOLD_DEADMAN, HOLD_ESTOP, HOLD_STEER_CONNECT,
-                                 HOLD_STEER_ESTOP, JOYSTICK)
+                                 HOLD_STEER_ESTOP, JOYSTICK, NOTE)
 from robot.journal import ERROR, INFO, OPERATOR, WARNING
 from robot.link import CommandTimeout, LinkState, _RateLimitedLog, enum_name
 from robot.mavlink_v2 import mavlink
@@ -80,6 +84,7 @@ CHECK_EVERY = 5                       # the unverified-profile check runs every 
 
 ARM_REJECTED = 'Арм відхилено: {}'
 ARM_REQUEST_MAX_AGE_S = 1.0           # an ARM that waited longer in the command queue is not sent
+ARM_AFTER_MODE_MAX_AGE_S = 2.0        # ... nor one whose MANUAL was accepted later than this after the request
 # a held output is 0 but the stick is still off centre (it has not passed through zero yet): no ARM
 THROTTLE_HOLDS = (HOLD_CONNECT, HOLD_ESTOP, HOLD_DEADMAN)
 STEERING_HOLDS = (HOLD_STEER_CONNECT, HOLD_STEER_ESTOP)
@@ -118,7 +123,7 @@ class TeleopStatus:
     armed_stale: bool = True
     mode: str = None
     mode_stale: bool = True
-    mode_mismatch: str = None          # «режим на пульті MANUAL, у робота HOLD»
+    robot_blocked: str = None          # armed but not in MANUAL: why the robot does not move, what to do
     estop: bool = False
     last_command: str = None
     last_result: str = None
@@ -142,7 +147,7 @@ class Teleop:
         self._send_thread = None
         self._cmd_thread = None
         self._errors = _RateLimitedLog()
-        self._pending = []                 # ('arm',) / ('disarm',) / ('estop',) / ('mode', number, name)
+        self._pending = []                 # ('arm', t) / ('disarm',) / ('estop',)
         self._running_cmd = None
         status = link.status()
         self._target = status.target
@@ -159,8 +164,10 @@ class Teleop:
         self._joystick_lost_at = None      # perf_counter when the joystick went away (after being connected)
         self._ever_connected = False
         self._estop_prev = None            # None until the first tick
-        self._mode_prev = None             # mode switch position at the previous connected tick
-        self._mode_cmd_at = None           # perf_counter of our last mode command
+        self._mode_cmd = None              # (custom_mode, perf_counter) of our last mode command
+        self._mode_seen = None             # the robot's custom_mode at the previous check (tick thread)
+        self._disarm_at = 0.0              # perf_counter of the last DISARM / estop request
+        self._arm_label = None             # the arm control's name for the hints («SF»)
         self._link_lost_noted = False
         self._warned_targets = set()
         self._unverified_since = None
@@ -266,15 +273,24 @@ class Teleop:
         self._estop_prev = c.estop
         if estop_edge:
             self._enqueue(('estop',))
+        if estop_edge:
+            self._disarm_at = time.perf_counter()     # not the tick's start: an ARM stamped later in it
+        self._arm_label = (c.labels or {}).get('arm') or self._arm_label
         for request in requests:
             kind = request[0]
+            if kind == NOTE:
+                self.journal.add(WARNING, 'teleop', request.note)
+                continue
             if not (kind == 'disarm' and estop_edge and not getattr(request, 'note', None)):
                 self._journal_request(request)        # an SF disarm in the estop's tick is not sent
             if kind == 'arm':
                 self._arm_request(c, state)
-            elif kind == 'disarm' and not estop_edge:     # the estop sequence disarms by itself
-                self._enqueue(('disarm',))
-        self._mode_switch(c, profile, now)
+            elif kind == 'disarm':
+                self._disarm_at = time.perf_counter()     # not the tick's start: an ARM stamped later in it
+                if not estop_edge:                     # the estop sequence disarms by itself
+                    self._enqueue(('disarm',))
+        if self._tick_n % CHECK_EVERY == 0:
+            self._watch_mode(profile, now)
         # what to send
         fields, note, why_not = None, None, None
         if target is None:
@@ -402,37 +418,32 @@ class Teleop:
             self._arm_blocked = None
         self._enqueue(('arm', time.perf_counter()))
 
-    def _mode_switch(self, c, profile, now):
-        if not c.connected or c.mode_position is None:
-            self._mode_prev = None                 # (re)connect: record the position, never apply it
+    def _arm_hint(self):
+        return '{} вгору → вниз'.format(self._arm_label or 'перемикач ARM')
+
+    def _watch_mode(self, profile, now):
+        """The robot left MANUAL by itself while armed: journal it once, never switch back (S4.6.2)."""
+        if profile is None or profile.manual_mode is None:
             return
-        prev, self._mode_prev = self._mode_prev, c.mode_position
-        if prev is not None and prev != c.mode_position:
-            label = (c.labels or {}).get('mode')
-            self._operator('{}: {}'.format(JOYSTICK, label) if label else None,
-                           'режим {}'.format(c.mode_name.upper() if c.mode_name else
-                                             'не призначено (положення {})'.format(c.mode_position)))
-        if prev is None or prev == c.mode_position or not c.mode_name or profile is None:
+        link = self.link.status()
+        if link.vehicle_state_stale or link.custom_mode is None:
             return
-        if c.estop:                                # estop keeps HOLD: the switch is only recorded
-            self.journal.add(WARNING, 'teleop', 'Режим {} не надіслано: аварійна зупинка'.format(c.mode_name))
-            return
-        number = profile.mode_number(c.mode_name)
-        if number is None:
-            self.journal.add(WARNING, 'teleop', 'Режим {} не підтримується профілем {}: перемикач не діє'.format(
-                c.mode_name, profile.name))
-            return
+        prev, self._mode_seen = self._mode_seen, link.custom_mode
         with self._lock:
-            self._mode_cmd_at = now
-        self._enqueue(('mode', number, c.mode_name.upper()))
+            mode_cmd = self._mode_cmd
+        # ours only when the robot went to the mode we asked for (a failsafe HOLD right after our MANUAL is not)
+        ours = (mode_cmd is not None and mode_cmd[0] == link.custom_mode
+                and now - mode_cmd[1] < self.settings.our_command_window_s)
+        if (prev == profile.manual_mode and link.custom_mode != profile.manual_mode and link.armed
+                and not ours):
+            self.journal.add(WARNING, 'teleop', 'Режим {} змінено не нами; щоб їхати: {}'.format(
+                profile.mode_name(link.custom_mode), self._arm_hint()))
 
     def _enqueue(self, item):
         kind = item[0]
         with self._cmd_cond:
             if kind in ('estop', 'disarm'):
                 self._pending = [p for p in self._pending if p[0] not in ('arm', 'disarm')]
-            if kind == 'mode':
-                self._pending = [p for p in self._pending if p[0] != 'mode']
             if item not in self._pending:
                 self._pending.append(item)
             self._cmd_cond.notify_all()
@@ -465,12 +476,10 @@ class Teleop:
                 self._reject_arm('запит застарів ({:.1f} с у черзі)'.format(age))
             elif reason is not None:
                 self._reject_arm(reason, ' (поки команда чекала в черзі)')
-            else:
+            elif self._ensure_manual(item[1]):
                 self._arm(True)
         elif kind == 'disarm':
             self._arm(False)
-        elif kind == 'mode':
-            self._set_mode(item[1], item[2])
         elif kind == 'estop':
             # DISARM first: a HOLD without an ACK (up to attempts x timeout) must not delay it
             result = self._arm(False)
@@ -482,6 +491,31 @@ class Teleop:
             if profile is not None and profile.hold_mode is not None:
                 self._set_mode(profile.hold_mode, 'HOLD')
 
+    def _ensure_manual(self, requested_at):
+        """MANUAL before an ARM (S4.6.2): skipped when the robot is known to be in it; True = go on and arm."""
+        profile = self._profile()
+        if profile is None or profile.manual_mode is None:
+            return True
+        link = self.link.status()
+        if link.custom_mode == profile.manual_mode and not link.vehicle_state_stale:
+            return True
+        result = self._set_mode(profile.manual_mode, 'MANUAL')
+        if result != 'ACCEPTED':
+            self._reject_arm('режим MANUAL не встановлено ({})'.format(result))
+            return False
+        age = time.perf_counter() - requested_at
+        if age > ARM_AFTER_MODE_MAX_AGE_S:         # a slow link: the operator's request is too old by now
+            self._reject_arm('режим MANUAL встановлено надто пізно ({:.1f} с після запиту)'.format(age))
+            return False
+        if self._disarm_at > requested_at:
+            self.journal.add(WARNING, 'teleop', 'ARM скасовано: DISARM під час встановлення режиму MANUAL')
+            return False
+        reason = self._arm_block_reason(self.control.snapshot(), self.link.state)
+        if reason is not None:
+            self._reject_arm(reason, ' (поки встановлювався режим MANUAL)')
+            return False
+        return True
+
     def _arm(self, arm, force=False):
         name = 'ARM' if arm else ('DISARM (примусово)' if force else 'DISARM')
         self.journal.expect_armed(arm, within_s=self.settings.our_command_window_s)
@@ -492,6 +526,8 @@ class Teleop:
         profile = self._profile()
         if profile is None:
             return None
+        with self._lock:
+            self._mode_cmd = (number, time.perf_counter())
         self.journal.expect_mode(number, within_s=self.settings.our_command_window_s)
         return self._command('MODE ' + name, mavlink.MAV_CMD_DO_SET_MODE, *profile.set_mode_params(number))
 
@@ -519,7 +555,6 @@ class Teleop:
                        skipped_slots=self._skipped, last_command=self._last_command,
                        last_result=self._last_result, command_pending=self._running_cmd or (
                            self._pending[0][0] if self._pending else None), arm_blocked=self._arm_blocked)
-            mode_cmd_at = self._mode_cmd_at
         ivals = sorted(b - a for a, b in zip(times, times[1:]))
         if ivals:
             out.update(rate_hz=len(ivals) / (times[-1] - times[0]) if times[-1] > times[0] else None,
@@ -536,11 +571,9 @@ class Teleop:
         if c is not None:
             out.update(throttle_in=c.throttle, steering_in=c.steering, estop=c.estop,
                        throttle_blocked=c.throttle_blocked, steering_blocked=c.steering_blocked)
-            in_flight = mode_cmd_at is not None and now - mode_cmd_at < self.settings.our_command_window_s
-            if (self.settings.mode_mismatch_warn and c.connected and c.mode_name and profile is not None
-                    and link.custom_mode is not None and not link.vehicle_state_stale and not in_flight):
-                wanted = profile.mode_number(c.mode_name)
-                if wanted is not None and wanted != link.custom_mode:
-                    out['mode_mismatch'] = 'режим на пульті {}, у робота {}'.format(
-                        c.mode_name.upper(), profile.mode_name(link.custom_mode))
+        if (profile is not None and profile.manual_mode is not None and link.armed and not link.vehicle_state_stale
+                and not (c is not None and c.estop)                  # our own estop HOLD: nothing to re-arm
+                and link.custom_mode is not None and link.custom_mode != profile.manual_mode):
+            out['robot_blocked'] = 'робот у режимі {}, не MANUAL: щоб їхати, {}'.format(
+                profile.mode_name(link.custom_mode), self._arm_hint())
         return TeleopStatus(**out)

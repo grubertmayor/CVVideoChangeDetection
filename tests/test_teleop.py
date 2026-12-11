@@ -25,7 +25,7 @@ class StubLink:
         self.results = {}                  # cmd -> list of MAV_RESULT to return in order (default ACCEPTED)
         self.command_delay_s = 0.0
         self.send_delay_once_s = 0.0
-        self.custom_mode = None
+        self.custom_mode = profile.manual_mode            # S4.6.2: in MANUAL unless a test says otherwise
         self.armed = False
         self.listeners = {}
         self._lock = threading.Lock()
@@ -462,17 +462,6 @@ class EstopTest(Base):
         self.assertTrue(wait_for(lambda: self.link.cmds(), 1))
         self.assertEqual(self.link.cmds()[0], (m.MAV_CMD_COMPONENT_ARM_DISARM, (0,)))
 
-    def test_mode_switch_ignored_while_estop(self):
-        from robot import profiles
-        control = StubControl(mode_position=1, mode_name='HOLD')
-        self.rig(profiles.ARDUPILOT_ROVER, control=control)
-        control.set(estop=True)
-        self.assertTrue(wait_for(lambda: len(self.link.cmds()) == 2, 1))
-        control.set(mode_position=0, mode_name='MANUAL')
-        time.sleep(0.3)
-        self.assertEqual(len(self.link.cmds()), 2)
-        self.assertTrue(any('MANUAL не надіслано' in t for t in self.journal.texts()), self.journal.texts())
-
     def test_close_sends_a_requested_disarm_once(self):
         m = StubLink().mavlink
         self.rig()
@@ -509,77 +498,141 @@ class EstopTest(Base):
         self.assertEqual(arms, [])
 
 
-# --- mode switch ------------------------------------------------------------------------------------
-class ModeTest(Base):
-    def test_no_auto_apply_then_edge_sends_mode(self):
+# --- MANUAL is set by the program (S4.6.2) ---------------------------------------------------------
+class ManualModeTest(Base):
+    def mode_and_arm(self):
+        m = self.link.mavlink
+        return [(c, p) for c, p in self.link.cmds() if c in (m.MAV_CMD_DO_SET_MODE, m.MAV_CMD_COMPONENT_ARM_DISARM)]
+
+    def test_arm_sets_manual_first(self):
         from robot import profiles
         m = StubLink().mavlink
-        control = StubControl(mode_position=1, mode_name='HOLD')
-        self.rig(profiles.ARDUPILOT_ROVER, control=control)
-        time.sleep(0.3)
-        self.assertEqual(self.link.cmds(), [])                          # start: the switch is not applied
-        control.set(mode_position=0, mode_name='MANUAL')
+        self.rig(profiles.ARDUPILOT_ROVER)
+        self.link.custom_mode = 4                                        # HOLD
+        self.control.request('arm', 'Пульт: SF')
+        self.assertTrue(wait_for(lambda: len(self.mode_and_arm()) == 2, 1), self.link.cmds())
+        self.assertEqual(self.mode_and_arm(), [(m.MAV_CMD_DO_SET_MODE, (m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 0)),
+                                               (m.MAV_CMD_COMPONENT_ARM_DISARM, (1,))])
+        self.assertEqual([c[0] for c in self.journal.of('expect_mode')], [0])
+        self.assertTrue(wait_for(lambda: self.journal.of('command') == [('MODE MANUAL', 'ACCEPTED'),
+                                                                        ('ARM', 'ACCEPTED')], 1))
+
+    def test_already_in_manual_only_arms(self):
+        from robot import profiles
+        m = StubLink().mavlink
+        self.rig(profiles.ARDUPILOT_ROVER)                               # custom_mode 0 = MANUAL
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: self.mode_and_arm(), 1))
+        time.sleep(0.2)
+        self.assertEqual(self.mode_and_arm(), [(m.MAV_CMD_COMPONENT_ARM_DISARM, (1,))])
+
+    def test_unknown_mode_is_set_too(self):
+        from robot import profiles
+        m = StubLink().mavlink
+        self.rig(profiles.ARDUPILOT_ROVER)
+        self.link.custom_mode = None
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: len(self.mode_and_arm()) == 2, 1))
+        self.assertEqual(self.mode_and_arm()[0][0], m.MAV_CMD_DO_SET_MODE)
+
+    def test_mode_refused_no_arm(self):
+        from robot import profiles
+        m = StubLink().mavlink
+        self.rig(profiles.ARDUPILOT_ROVER)
+        self.link.custom_mode = 4
+        self.link.results[m.MAV_CMD_DO_SET_MODE] = [m.MAV_RESULT_DENIED]
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: any('режим MANUAL не встановлено (DENIED)' in t
+                                             for t in self.journal.texts()), 1), self.journal.texts())
+        time.sleep(0.2)
+        self.assertEqual([p for c, p in self.mode_and_arm() if c == m.MAV_CMD_COMPONENT_ARM_DISARM], [])
+        self.assertIn('режим MANUAL не встановлено', self.teleop.status().arm_blocked)
+
+    def test_disarm_while_the_mode_is_set_cancels_the_arm(self):
+        from robot import profiles
+        m = StubLink().mavlink
+        self.rig(profiles.ARDUPILOT_ROVER)
+        self.link.custom_mode = 4
+        self.link.command_delay_s = 0.3
+        self.control.request('arm')
         self.assertTrue(wait_for(lambda: self.link.cmds(), 1))
-        self.assertEqual(self.link.cmds(), [(m.MAV_CMD_DO_SET_MODE, (m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 0))])
-        self.assertEqual(self.journal.of('expect_mode'), [(0, 2.0)])
-        self.assertTrue(wait_for(lambda: self.journal.of('command') == [('MODE MANUAL', 'ACCEPTED')], 1))
+        self.control.request('disarm')
+        self.assertTrue(wait_for(lambda: len(self.link.cmds()) >= 2, 2))
+        time.sleep(0.5)
+        self.assertEqual([p for c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)], [(0,)])
 
-    def test_spare_position_does_nothing_unless_mapped(self):
+    def test_sticks_moved_while_the_mode_is_set_reject_the_arm(self):
+        from robot import profiles
+        self.rig(profiles.ARDUPILOT_ROVER)
+        self.link.custom_mode = 4
+        self.link.command_delay_s = 0.3
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: self.link.cmds(), 1))
+        self.control.set(throttle=0.5)
+        self.assertTrue(wait_for(lambda: any('Арм відхилено: газ не в нулі' in t for t in self.journal.texts()), 2))
+        m = self.link.mavlink
+        self.assertEqual([p for c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)], [])
+
+    def test_external_hold_is_not_overridden(self):
+        from robot import profiles
+        control = StubControl(labels={'arm': 'SF'})
+        self.rig(profiles.ARDUPILOT_ROVER, control=control)
+        self.link.armed = True
+        control.set(throttle=0.5)
+        time.sleep(0.3)
+        self.link.custom_mode = 4                                         # a failsafe / another GCS: HOLD
+        hint = 'Режим HOLD змінено не нами; щоб їхати: SF вгору → вниз'
+        self.assertTrue(wait_for(lambda: hint in self.journal.texts(), 1), self.journal.texts())
+        time.sleep(0.5)
+        self.assertEqual(self.journal.texts().count(hint), 1)
+        self.assertEqual(self.link.cmds(), [])                              # never switched back by itself
+        self.assertEqual(self.last().z, 500)                                # MANUAL_CONTROL still sent
+        st = self.teleop.status()
+        self.assertEqual(st.robot_blocked, 'робот у режимі HOLD, не MANUAL: щоб їхати, SF вгору → вниз')
+        self.link.custom_mode = 0
+        self.assertIsNone(self.teleop.status().robot_blocked)
+
+    def test_same_tick_disarm_cancels_an_arm_waiting_for_its_mode(self):
+        # review: [arm, disarm] in one tick; the ARM was already taken by the command thread
         from robot import profiles
         m = StubLink().mavlink
-        control = StubControl(mode_position=0, mode_name='MANUAL')
-        self.rig(profiles.ARDUPILOT_ROVER, control=control)
-        time.sleep(0.15)
-        control.set(mode_position=2, mode_name=None)
-        time.sleep(0.3)
-        self.assertEqual(self.link.cmds(), [])
-        control.set(mode_position=1, mode_name='HOLD')
-        time.sleep(0.15)
-        control.set(mode_position=2, mode_name='ACRO')                 # spare mapped to ACRO in the file
-        self.assertTrue(wait_for(lambda: (m.MAV_CMD_DO_SET_MODE, (m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 1))
-                                 in self.link.cmds(), 1), self.link.cmds())
-
-    def test_unknown_mode_name_is_journaled(self):
-        control = StubControl(mode_position=0, mode_name='MANUAL')
-        self.rig(control=control)                                       # Generic has no ACRO
-        time.sleep(0.15)
-        control.set(mode_position=2, mode_name='ACRO')
-        self.assertTrue(wait_for(lambda: any('ACRO' in t for t in self.journal.texts()), 1))
-        time.sleep(0.1)
-        self.assertEqual(self.link.cmds(), [])
-
-    def test_mismatch_flag(self):
-        from robot import profiles
-        control = StubControl(mode_position=0, mode_name='MANUAL')
-        self.rig(profiles.ARDUPILOT_ROVER, control=control)
+        self.rig(profiles.ARDUPILOT_ROVER)
         self.link.custom_mode = 4
-        time.sleep(0.1)
-        self.assertEqual(self.teleop.status().mode_mismatch, 'режим на пульті MANUAL, у робота HOLD')
-        self.link.custom_mode = 0
-        self.assertIsNone(self.teleop.status().mode_mismatch)
-        self.link.custom_mode = 4
-        control.set(mode_position=1, mode_name='HOLD')                  # an edge: the robot follows
-        time.sleep(0.1)
-        self.assertIsNone(self.teleop.status().mode_mismatch)
+        self.link.command_delay_s = 0.2
+        self.control.request('arm')
+        self.control.request('disarm')
+        time.sleep(1.0)
+        self.assertNotIn((1,), [p for c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)])
 
-    def test_mismatch_off_by_setting(self):
+    def test_slow_mode_ack_drops_the_arm(self):
         from robot import profiles
-        control = StubControl(mode_position=0, mode_name='MANUAL')
-        self.rig(profiles.ARDUPILOT_ROVER, control=control, mode_mismatch_warn=False)
+        m = StubLink().mavlink
+        self.rig(profiles.ARDUPILOT_ROVER)
         self.link.custom_mode = 4
-        time.sleep(0.1)
-        self.assertIsNone(self.teleop.status().mode_mismatch)
+        self.link.command_delay_s = 2.2                                  # MANUAL accepted after 2.2 s
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: any('надто пізно' in t for t in self.journal.texts()), 4),
+                        self.journal.texts())
+        self.assertEqual([p for c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)], [])
 
-    def test_reconnect_does_not_apply_the_switch(self):
+    def test_failsafe_right_after_our_manual_is_not_ours(self):
         from robot import profiles
-        control = StubControl(mode_position=0, mode_name='MANUAL')
-        self.rig(profiles.ARDUPILOT_ROVER, control=control)
-        time.sleep(0.1)
-        control.set(connected=False, mode_position=None, mode_name=None)
-        time.sleep(0.1)
-        control.set(connected=True, mode_position=1, mode_name='HOLD')  # moved while unplugged
-        time.sleep(0.3)
-        self.assertEqual(self.link.cmds(), [])
+        self.rig(profiles.ARDUPILOT_ROVER)
+        self.link.custom_mode = 4
+        self.control.request('arm')
+        self.assertTrue(wait_for(lambda: len(self.link.cmds()) == 2, 1))
+        self.link.custom_mode, self.link.armed = 0, True                  # MANUAL, armed (ours)
+        time.sleep(0.5)
+        self.link.custom_mode = 4                                         # failsafe HOLD 0.5 s later
+        self.assertTrue(wait_for(lambda: any(t.startswith('Режим HOLD змінено не нами')
+                                             for t in self.journal.texts()), 1), self.journal.texts())
+
+    def test_old_mapping_note_is_journaled(self):
+        self.rig()
+        self.control.request('note', None, 'Файл пульта: функція РЕЖИМ більше не використовується')
+        self.assertTrue(wait_for(lambda: 'Файл пульта: функція РЕЖИМ більше не використовується'
+                                 in self.journal.texts(), 1))
+        self.assertEqual(self.journal.operator(), [])
 
 
 # --- the operator's actions in the journal (S4.6.1) ---------------------------------------------------
@@ -605,14 +658,11 @@ class OperatorJournalTest(Base):
         self.assertLess(texts.index('Пульт: SF → ARM (запит)'),
                         next(i for i, t in enumerate(texts) if t.startswith('Арм відхилено')))
 
-    def test_estop_and_mode_switch_are_journaled(self):
+    def test_estop_is_journaled(self):
         from robot import profiles
-        control = StubControl(mode_position=0, mode_name='MANUAL', labels={'mode': 'SC', 'estop': 'SD'})
+        control = StubControl(labels={'estop': 'SD'})
         self.rig(profiles.ARDUPILOT_ROVER, control=control)
         time.sleep(0.1)
-        control.set(mode_position=1, mode_name='HOLD')
-        self.assertTrue(wait_for(lambda: ('ІНФО', 'Пульт: SC → режим HOLD') in self.journal.operator(), 1),
-                        self.journal.texts())
         control.set(estop=True)
         control.request('disarm', 'Клавіатура: Пробіл', 'аварійна зупинка увімкнена')
         self.assertTrue(wait_for(lambda: ('ІНФО', 'Клавіатура: Пробіл → аварійна зупинка увімкнена')
@@ -642,8 +692,9 @@ class SettingsTest(WatchdogTestCase):
     def test_defaults_ranges_and_tooltips(self):
         from robot.settings import TELEOP_TOOLTIPS, TeleopSettings
         s = TeleopSettings().validate()
-        self.assertEqual((s.control_rate_hz, s.neutral_on_loss_s, s.mode_mismatch_warn, s.estop_force_disarm,
-                          s.our_command_window_s), (25.0, 0.5, True, True, 2.0))
+        self.assertEqual((s.control_rate_hz, s.neutral_on_loss_s, s.estop_force_disarm, s.our_command_window_s),
+                         (25.0, 0.5, True, 2.0))
+        self.assertFalse(hasattr(s, 'mode_mismatch_warn'))               # S4.6.2: no mode switch
         for bad in (dict(control_rate_hz=9), dict(control_rate_hz=51), dict(neutral_on_loss_s=-0.1),
                     dict(our_command_window_s=0.1)):
             with self.assertRaises(ValueError):
@@ -670,7 +721,9 @@ class FakeRobotTest(WatchdogTestCase):
         journal = Journal(link)
         texts = lambda: [e.text for e in journal.entries()]  # noqa: E731
         self.assertTrue(wait_for(lambda: any(t.startswith('Стан:') for t in texts()), 3))    # its first HEARTBEAT
-        control = StubControl(mode_position=0, mode_name='MANUAL')
+        robot._set_mode(1, time.perf_counter())                       # HOLD: ARM sets MANUAL first (S4.6.2)
+        self.assertTrue(wait_for(lambda: link.status().custom_mode == 1, 3))       # its HEARTBEAT (1 Hz)
+        control = StubControl()
         teleop = Teleop(link, telemetry, journal, control, TeleopSettings()).start()
         self.addCleanup(teleop.close)
         control.request('arm')
@@ -679,10 +732,9 @@ class FakeRobotTest(WatchdogTestCase):
         self.assertTrue(wait_for(lambda: robot.speed > 0.3 and robot.manual_x == 600, 3), (robot.speed,))
         control.set(throttle=0.0, steering=0.5)
         self.assertTrue(wait_for(lambda: robot.yaw_rate > 0.1, 3))               # turns right
-        control.set(mode_position=1, mode_name='HOLD')
-        self.assertTrue(wait_for(lambda: robot.mode == 1, 3))
         self.assertTrue(wait_for(lambda: any(t.startswith('Озброєно') and 'нашою командою' in t for t in texts())
-                                 and any('HOLD' in t and 'нашою командою' in t for t in texts()), 3), texts())
+                                 and any('HOLD → MANUAL' in t and 'нашою командою' in t for t in texts()), 3),
+                        texts())
         teleop.close()
         self.assertTrue(robot.armed)                                  # close() does not disarm
         journal.close()

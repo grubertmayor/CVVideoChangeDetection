@@ -517,14 +517,9 @@ class CameraToggleTest(WatchdogTestCase):
 
 
 class ModeAuxTest(WatchdogTestCase):
-    def test_mode_positions_and_aux(self):
+    def test_aux(self):
         rig = Rig(self, mapping())
         c = rig.connect()
-        self.assertEqual((c.mode_position, c.mode_name), (0, 'MANUAL'))
-        c = rig.push(mode=0.0)
-        self.assertEqual((c.mode_position, c.mode_name), (1, 'HOLD'))
-        c = rig.push(mode=1.0)
-        self.assertEqual((c.mode_position, c.mode_name), (2, None))           # spare
         self.assertEqual(c.aux, {'camera_swap': False})
         rig.axes[CAM] = 0.0
         rig.buttons[CAM] = True
@@ -533,8 +528,8 @@ class ModeAuxTest(WatchdogTestCase):
     def test_unmapped_device_gives_neutral_output(self):
         rig = Rig(self)
         c = rig.connect()
-        self.assertEqual((c.connected, c.throttle, c.steering, c.mode_position, c.estop, c.throttle_blocked),
-                         (True, 0.0, 0.0, None, False, 'пульт не налаштовано'))
+        self.assertEqual((c.connected, c.throttle, c.steering, c.estop, c.throttle_blocked),
+                         (True, 0.0, 0.0, False, 'пульт не налаштовано'))
 
 
 class DisconnectTest(WatchdogTestCase):
@@ -599,7 +594,7 @@ class DisconnectTest(WatchdogTestCase):
             fake.set_axis(GUID, index, value)
         self.assertTrue(wait_for(lambda: mapper.snapshot().connected, 1))
         c = mapper.snapshot()
-        self.assertEqual((c.mode_name, c.device, c.throttle), ('HOLD', TX12['name'], 0.0))   # stick left forward
+        self.assertEqual((c.device, c.throttle), (TX12['name'], 0.0))   # stick left forward
         self.assertEqual(c.throttle_blocked, 'чекаю газ 0 після підключення')
 
 
@@ -656,7 +651,7 @@ class OperatorSourceTest(WatchdogTestCase):
         with self.assertLogs('robot.control_input', 'WARNING'):
             rig.mapper.set_mapping(unmapped)
             rig.push()
-        self.assertEqual([(r[0], r.source, r.note) for r in rig.mapper.take_requests()],
+        self.assertEqual([(r[0], r.source, r.note) for r in rig.mapper.take_requests() if r[0] != 'note'],
                          [('estop_off', 'Програма', 'аварійну зупинку знято: у мапінгу немає її контролу')])
 
     def test_requests_unpack_as_kind_and_time(self):
@@ -760,6 +755,32 @@ class MappingFileTest(WatchdogTestCase):
         m.estop.button_mode = 'hold'
         MappingStore(folder).save(m)
         self.assertEqual(MappingStore(folder).load(GUID).button_mode('estop'), 'hold')
+
+    def test_old_mode_switch_is_ignored_with_one_note_and_dropped_on_save(self):
+        # S4.6.2: no mode function any more (MANUAL is set by the program on ARM)
+        from robot.control_input import MappingStore
+        m = mapping()                                               # has a 'mode' entry
+        self.assertEqual(m.ignored, ['mode'])
+        self.assertFalse(hasattr(m, 'mode'))
+        self.assertNotIn('mode', m.to_dict())
+        self.assertNotIn('ignored', m.to_dict())
+        self.assertNotIn('modes', m.to_dict()['arm'])
+        rig = Rig(self)
+        old = m.to_dict()
+        old['mode'] = {'source': {'kind': 'axis_switch', 'index': MODE, 'positions': 3},
+                       'modes': ['MANUAL', 'HOLD', '']}              # the file as S3..S4.6.1 wrote it
+        with open(rig.store.path(GUID), 'w', encoding='utf-8') as f:
+            json.dump(old, f)
+        rig.connect()
+        notes = [r for r in rig.mapper.take_requests() if r[0] == 'note']
+        self.assertEqual(len(notes), 1)
+        self.assertIn('РЕЖИМ', notes[0].note)
+        self.assertIn('joy_probe --learn', notes[0].note)
+        rig.mapper.on_disconnected(rig.info(), 'removed')
+        rig.connect()                                               # a reconnect: not again
+        self.assertEqual([r for r in rig.mapper.take_requests() if r[0] == 'note'], [])
+        MappingStore(rig.folder).save(MappingStore(rig.folder).load(GUID))
+        self.assertEqual(MappingStore(rig.folder).load(GUID).ignored, [])
 
     def test_bad_button_mode_is_rejected(self):
         from robot.control_input import DeviceMapping

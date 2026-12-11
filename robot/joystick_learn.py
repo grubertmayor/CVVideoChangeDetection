@@ -25,12 +25,10 @@ FUNCTIONS = (
     ('throttle', 'ГАЗ', 'analog', 'правий стік вперед / назад (CH2)'),
     ('steering', 'КЕРМО', 'analog', 'лівий стік вліво / вправо (CH1)'),
     ('arm', 'ОЗБРОЄННЯ', 'switch', 'перемикач SF (озброює лише нижнє положення, CH5)'),
-    ('mode', 'РЕЖИМ', 'mode', 'перемикач SC: верх = MANUAL, середина = HOLD, низ = запасне (CH6)'),
     ('estop', 'АВАРІЙНА ЗУПИНКА', 'switch', 'кнопка SD (CH7)'),
     ('camera_swap', 'ЗАПАСНА: зміна камери', 'switch', 'кнопка SA (CH8)'),
 )
 DEADMAN = ('deadman', 'DEAD-MAN', 'switch', 'кнопка, яку треба тримати під час руху')
-DEFAULT_MODES = ['MANUAL', 'HOLD', '']
 
 
 @dataclasses.dataclass
@@ -103,14 +101,11 @@ def thresholds(centers):
     return [round((a + b) / 2, 4) for a, b in zip(centers, centers[1:])]
 
 
-def learn_switch(pick, final_state=None, rest_state=None, modes=None):
+def learn_switch(pick, final_state=None, rest_state=None):
     """A SwitchMap from a pick. An axis with 2 or 3 held positions becomes `axis N as switch`; ON is the
     position the control was left in (arm: "leave it in the ARM position") or, for a momentary control
-    that went back, every position but the rest one. `modes` makes it the mode switch: modes[0] goes to
-    the position the switch was left in, the next ones to the positions nearest to it (TX12 SC left up:
-    up = MANUAL, middle = HOLD, down = spare, whichever axis end "up" is)."""
+    that went back, every position but the rest one."""
     src = pick.source
-    made_up_middle = False
     if src.kind == 'axis':
         rest_values = [rest_state.axes[src.index]] * MIN_CLUSTER_SAMPLES if rest_state is not None else []
         centers = switch_positions(pick.values + rest_values)
@@ -121,19 +116,8 @@ def learn_switch(pick, final_state=None, rest_state=None, modes=None):
             # a 3-position switch flicked past its middle, or a real 2-position one: either way a middle
             # value (TX12: exactly 0.0) must be a position of its own, not land on a threshold
             centers = [centers[0], (centers[0] + centers[1]) / 2, centers[1]]
-            made_up_middle = True
         src = Source('axis_switch', src.index, positions=len(centers), thresholds=thresholds(centers))
     src.validate()
-    if modes is not None:
-        count = src.positions if src.kind == 'axis_switch' else 2
-        first = src.position(final_state) if final_state is not None else 0
-        order = sorted(range(count), key=lambda p: (abs(p - first), p))
-        if made_up_middle:                 # never seen: a 2-position switch names both ends, middle spare
-            order = [p for p in order if p != 1]
-        names = [''] * count
-        for position, name in zip(order, modes):
-            names[position] = name
-        return SwitchMap(src, list(range(count)), names)
     rest_pos = src.position(rest_state) if rest_state is not None else 0
     final_pos = src.position(final_state) if final_state is not None else None
     if final_pos is not None and final_pos != rest_pos:

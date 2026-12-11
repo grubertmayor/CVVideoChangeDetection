@@ -227,7 +227,6 @@ class EstopTest(WatchdogTestCase):
         time.sleep(0.3)
         self.assertFalse(rig.robot.armed)                              # SF still down: no arm
         self.assertEqual(rig.robot.manual_x, 0)                        # throttle held until it passes zero
-        rig.robot._set_mode(0, time.perf_counter())                   # MANUAL again (SC edge in practice)
         rig.axis(ARM, SF_UP)
         time.sleep(0.1)
         rig.axis(ARM, SF_DOWN)                                         # fresh edge, but throttle not at zero
@@ -295,18 +294,16 @@ class JoystickLostTest(WatchdogTestCase):
 
 # --- modes ----------------------------------------------------------------------------------------
 class ModeTest(WatchdogTestCase):
-    def test_no_auto_apply_then_edges(self):
-        rig = Rig(self, sc=SC_MIDDLE)                                 # SC at HOLD, the robot in MANUAL
-        time.sleep(0.5)
+    def test_arm_from_hold_sets_manual_first(self):
+        # S4.6.2: no mode switch; the program sets MANUAL on every ARM
+        rig = Rig(self)
+        rig.robot._set_mode(1, time.perf_counter())                   # HOLD
+        self.assertTrue(wait_for(lambda: rig.link.status().custom_mode == 1, 3))     # its HEARTBEAT (1 Hz)
+        rig.arm()
         self.assertEqual(rig.robot.mode, 0)
-        self.assertTrue(wait_for(lambda: rig.teleop.status().mode_mismatch ==
-                                 'режим на пульті HOLD, у робота MANUAL', 2), rig.teleop.status())
-        rig.axis(MODE, SC_TOP)                                         # an edge: MANUAL (already)
-        time.sleep(0.3)
-        rig.axis(MODE, SC_MIDDLE)
-        self.assertTrue(wait_for(lambda: rig.robot.mode == 1, 2))
-        self.assertTrue(wait_for(lambda: rig.entries('Режим MANUAL → HOLD (нашою командою)'), 3), rig.texts())
-        self.assertTrue(wait_for(lambda: rig.teleop.status().mode_mismatch is None, 2))
+        self.assertTrue(wait_for(lambda: rig.entries('Режим HOLD → MANUAL (нашою командою)'), 3), rig.texts())
+        rig.drive(thr=0.6)
+        self.assertTrue(wait_for(lambda: rig.robot.speed > 0.4, 3))
 
     def test_failsafe_mode_change_is_not_ours(self):
         rig = Rig(self)
@@ -314,6 +311,9 @@ class ModeTest(WatchdogTestCase):
         self.assertTrue(wait_for(lambda: rig.entries('Озброєно (нашою командою)'), 3), rig.texts())
         rig.robot._set_mode(1, time.perf_counter())                   # another GCS / the autopilot itself
         self.assertTrue(wait_for(lambda: rig.entries('Режим MANUAL → HOLD (змінено не нами)'), 3), rig.texts())
+        self.assertTrue(wait_for(lambda: rig.entries('Режим HOLD змінено не нами; щоб їхати'), 3), rig.texts())
+        time.sleep(0.5)
+        self.assertEqual(rig.robot.mode, 1)                            # not switched back by teleop
 
 
 # --- close ----------------------------------------------------------------------------------------

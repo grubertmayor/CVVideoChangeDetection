@@ -201,8 +201,8 @@ class TeleopTool:
         mode = (tp.mode or '--') + ('?' if tp.mode_stale and tp.mode else '')
         line1 = 'LINK {}  RTT {}  loss {} | {} {} | ESTOP {}'.format(
             s.state.value, rtt, loss, armed, mode, 'ON' if tp.estop else 'off')
-        if tp.mode_mismatch:
-            line1 += ' | УВАГА: ' + tp.mode_mismatch
+        if tp.robot_blocked:
+            line1 += ' | УВАГА: ' + tp.robot_blocked
         if tp.last_fields:
             f = tp.last_fields
             sent = 'x {} y {} z {} r {}'.format(f['x'], f['y'], f['z'], f['r'])

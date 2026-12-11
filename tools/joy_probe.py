@@ -3,9 +3,9 @@ ControlInput, and the learn / calibrate flows. Nothing is sent to a robot.
 
     pixi run joy_probe --list                      # devices: name, GUID, axes, buttons, hats
     pixi run joy_probe --seconds 30                # live view, 10 lines/s: raw axes (bars), buttons, hats
-                                                   # and the mapped line THR / STR / ARM / MODE / ESTOP / conn
+                                                   # and the mapped line THR / STR / ARM / ESTOP / conn
                                                    # / CAM main|swapped
-    pixi run joy_probe --learn                     # assign throttle, steering, arm, mode, estop, spare
+    pixi run joy_probe --learn                     # assign throttle, steering, arm, estop, camera swap
     pixi run joy_probe --learn --with-deadman      # ... and a dead-man control
     pixi run joy_probe --calibrate                 # centre (hands off) and full range per axis
     pixi run joy_probe --device TX12               # a name part or a GUID ('' = the first device)
@@ -23,10 +23,11 @@ import datetime  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
-from robot.control_input import CAMERA_SWAP, ControlMapper, DeviceMapping, MappingStore  # noqa: E402
+from robot.control_input import (CAMERA_SWAP, IGNORED_NOTE, REMOVED_FUNCTIONS, ControlMapper,  # noqa: E402
+                                 DeviceMapping, MappingStore)
 from robot.joystick import JoystickPoller  # noqa: E402
-from robot.joystick_learn import (DEADMAN, DEFAULT_MODES, FUNCTIONS, calibrate, learn_analog,  # noqa: E402
-                                  learn_switch, pick_control)
+from robot.joystick_learn import (DEADMAN, FUNCTIONS, calibrate, learn_analog, learn_switch,  # noqa: E402
+                                  pick_control)
 from robot.settings import JoystickSettings  # noqa: E402
 
 EXIT_OK, EXIT_NO_DEVICE, EXIT_SETUP = 0, 2, 6
@@ -61,10 +62,9 @@ def raw_line(state):
 
 def control_line(c, deadman_mapped=False):
     arm = ('on' if c.arm_switch else 'off') + ('(reset needed)' if c.arm_switch_needs_reset else '')
-    mode = '--' if c.mode_position is None else '{}({})'.format(c.mode_position, c.mode_name or 'spare')
     dm = 'DM {} '.format('on' if c.deadman else 'off') if deadman_mapped else ''
-    line = 'THR {:+.2f} STR {:+.2f} ARM {} MODE {} {}ESTOP {}  conn {}'.format(
-        c.throttle, c.steering, arm, mode, dm, 'ON' if c.estop else 'off', 'yes' if c.connected else 'no')
+    line = 'THR {:+.2f} STR {:+.2f} ARM {} {}ESTOP {}  conn {}'.format(
+        c.throttle, c.steering, arm, dm, 'ON' if c.estop else 'off', 'yes' if c.connected else 'no')
     if CAMERA_SWAP in c.aux:
         line += '  CAM ' + ('swapped' if c.camera_swapped else 'main')
     other = sorted((k, v) for k, v in c.aux.items() if k != CAMERA_SWAP)
@@ -168,6 +168,7 @@ class Probe:
         else:
             where = self.store.path(device.guid) if mapping else 'немає (pixi run joy_probe --learn)'
         self.out('mapping: {}'.format(where))
+        self.note_ignored(mapping)
         while end is None or time.perf_counter() < end:
             state = self.poller.state()
             if state is not None:
@@ -185,9 +186,10 @@ class Probe:
             return EXIT_NO_DEVICE
         mapping = self.store.load(device.guid) or DeviceMapping(device.guid, device.name)
         mapping.name = device.name
+        self.note_ignored(mapping)
         functions = list(FUNCTIONS)
         if self.args.with_deadman:
-            functions.insert(5, DEADMAN)
+            functions.insert(4, DEADMAN)
         assigned = []
         for key, label, kind, recommended in functions:
             entry = self.learn_one(key, label, kind, recommended, assigned)
@@ -198,7 +200,7 @@ class Probe:
             before = mapping.estop if key == 'estop' else mapping.aux.get(key)
             if before is not None and hasattr(entry, 'button_mode'):
                 entry.button_mode = before.button_mode       # keep a toggle / hold the user set in the file
-            if key in ('throttle', 'steering', 'arm', 'deadman', 'mode', 'estop'):
+            if key in ('throttle', 'steering', 'arm', 'deadman', 'estop'):
                 setattr(mapping, key, entry)
             else:
                 mapping.aux[key] = entry
@@ -210,11 +212,15 @@ class Probe:
         self.out('Збережено: {}'.format(path))
         return EXIT_OK
 
+    def note_ignored(self, mapping):
+        """S4.6.2: an old file's removed functions (they are dropped when the mapping is saved again)."""
+        if mapping is not None and mapping.ignored:
+            self.out(IGNORED_NOTE.format(', '.join(REMOVED_FUNCTIONS[k] for k in mapping.ignored)))
+
     def learn_one(self, key, label, kind, recommended, assigned):
         how = {'throttle': 'штовхніть стік ВПЕРЕД до упору і відпустіть',
                'steering': 'поверніть стік ВПРАВО до упору і відпустіть',
                'arm': 'перемкніть кілька разів і залиште в положенні «озброїти»',
-               'mode': 'пройдіть усі положення, у кожному ~1 с, і залиште в положенні MANUAL',
                'deadman': 'натисніть і відпустіть'}.get(key, 'натисніть / перемкніть і поверніть назад')
         for _attempt in range(3):
             self.out('Не торкайтесь пульта…')
@@ -230,17 +236,13 @@ class Probe:
                     far = max(pick.values, key=lambda v: abs(v - rest[-1].axes[pick.source.index]))
                     entry = learn_analog(pick, invert=far < rest[-1].axes[pick.source.index])
                 else:
-                    entry = learn_switch(pick, final_state=moved[-1], rest_state=rest[-1],
-                                         modes=DEFAULT_MODES if kind == 'mode' else None)
+                    entry = learn_switch(pick, final_state=moved[-1], rest_state=rest[-1])
             except ValueError as exc:
                 self.out('Не вийшло: {}; ще раз.'.format(exc))
                 continue
             text = entry.source.describe()
             if kind == 'analog':
                 text += ', інверсія' if entry.invert else ''
-            elif kind == 'mode':
-                text += ', положення → режим: ' + ', '.join('{}={}'.format(i, m or 'запасне')
-                                                         for i, m in enumerate(entry.modes))
             else:
                 text += ', увімкнено в положенні {}'.format(','.join(str(p) for p in entry.on))
             answer = self.ask('{}: {}. Так? [Т/н/п(ропустити)] '.format(label, text)).strip().lower()

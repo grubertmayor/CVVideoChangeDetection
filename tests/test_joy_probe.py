@@ -67,16 +67,6 @@ class LearnLogicTest(WatchdogTestCase):
         two = [-1.0] * 5 + [1.0] * 5
         estop = learn_switch(Pick(Source('axis', 0), 2.0, two), final_state=rest, rest_state=rest)   # went back
         self.assertEqual((estop.source.positions, estop.on), (3, [1, 2]))           # end to end: middle kept
-        mode = learn_switch(Pick(Source('axis', 0), 2.0, values), rest_state=rest, modes=['MANUAL', 'HOLD', ''])
-        self.assertEqual(mode.modes, ['MANUAL', 'HOLD', ''])
-        # MANUAL is the position the switch was left in, whichever end of the axis that is (TX12: up = +1)
-        up = learn_switch(Pick(Source('axis', 0), 2.0, values), final_state=states([[1.0]])[0], rest_state=rest,
-                          modes=['MANUAL', 'HOLD', ''])
-        self.assertEqual(up.modes, ['', 'HOLD', 'MANUAL'])
-        # a real 2-position switch as MODE: both ends get a mode (the made-up middle stays spare)
-        two_mode = learn_switch(Pick(Source('axis', 0), 2.0, [-1.0] * 5 + [1.0] * 5),
-                                final_state=states([[1.0]])[0], rest_state=rest, modes=['MANUAL', 'HOLD', ''])
-        self.assertEqual(two_mode.modes, ['HOLD', '', 'MANUAL'])
         # a 3-position switch flicked past its middle looks like 2 end positions: the middle (exactly 0.0
         # on the TX12) must not count as ON (arm = down = -1 only)
         flick = [1.0] * 5 + [-1.0] * 5
@@ -134,13 +124,14 @@ class ProbeTest(ProbeCase):
         self.assertRegex(text, r'Radiomaster TX12 Joystick +' + GUID + r' +8 +24 +0')
 
     def test_live_view_shows_raw_and_mapped_lines(self):
-        from robot.control_input import DeviceMapping, MappingStore
-        MappingStore(self.folder).save(DeviceMapping.from_dict({
-            'guid': GUID, 'throttle': {'source': {'kind': 'axis', 'index': 1}},
-            'steering': {'source': {'kind': 'axis', 'index': 0}},
-            'arm': {'source': {'kind': 'axis_switch', 'index': 4, 'positions': 3}, 'on': [2]},
-            'mode': {'source': {'kind': 'axis_switch', 'index': 5, 'positions': 3}, 'modes': ['MANUAL', 'HOLD', '']},
-            'estop': {'source': {'kind': 'axis_switch', 'index': 6, 'positions': 2}, 'on': [1]}}))
+        with open(os.path.join(self.folder, 'joystick_{}.json'.format(GUID)), 'w', encoding='utf-8') as f:
+            json.dump({                                             # an S4.5 file, with the old mode switch
+                'guid': GUID, 'throttle': {'source': {'kind': 'axis', 'index': 1}},
+                'steering': {'source': {'kind': 'axis', 'index': 0}},
+                'arm': {'source': {'kind': 'axis_switch', 'index': 4, 'positions': 3}, 'on': [2]},
+                'mode': {'source': {'kind': 'axis_switch', 'index': 5, 'positions': 3},
+                         'modes': ['MANUAL', 'HOLD', '']},
+                'estop': {'source': {'kind': 'axis_switch', 'index': 6, 'positions': 2}, 'on': [1]}}, f)
         self.fake.set_axis(GUID, 4, 1.0)                           # SF already in ARM at start
         self.fake.set_axis(GUID, 5, 0.0)
 
@@ -152,7 +143,9 @@ class ProbeTest(ProbeCase):
         code, lines = self.run_probe('--seconds', '1.2')
         self.assertEqual(code, 0)
         text = '\n'.join(lines)
-        self.assertIn('THR +0.00 STR +0.00 ARM on(reset needed) MODE 1(HOLD) ESTOP off  conn yes', text)
+        self.assertIn('THR +0.00 STR +0.00 ARM on(reset needed) ESTOP off  conn yes', text)
+        self.assertNotIn('MODE', text)                              # S4.6.2: no mode switch
+        self.assertIn('функцію РЕЖИМ більше не використовується', text)    # the old file's entry
         self.assertRegex(text, r'THR \+0\.00 .*throttle: чекаю газ 0 після підключення|THR \+0\.42')
         self.assertNotIn(' DM ', text)                             # no dead-man mapped
         self.assertIn('mapping: ' + os.path.join(self.folder, 'joystick_{}.json'.format(GUID)), text)
@@ -189,7 +182,6 @@ class ProbeTest(ProbeCase):
             'ГАЗ': [(1, 0.9), (1, 0.0)],                            # right stick vertical (axis 1)
             'КЕРМО': [(0, -0.8), (0, 0.0)],                         # left stick horizontal (axis 0)
             'ОЗБРОЄННЯ': [(4, 0.0), (4, 1.0)],                      # SF: middle, then down (= ARM) and left
-            'РЕЖИМ': [(5, 0.0), (5, 1.0), (5, -1.0)],               # SC: all three positions
             'АВАРІЙНА': [(6, 1.0), (6, -1.0)],                      # SD: pressed and released
             'зміна камери': [(7, 1.0), (7, -1.0)],                  # SA
         }
@@ -204,7 +196,7 @@ class ProbeTest(ProbeCase):
                             time.sleep(0.25)
                     threading.Thread(target=play, daemon=True).start()
         code, lines = self.run_probe('--learn', '--learn-seconds', '1.2', '--rest-seconds', '0.4',
-                                     answers=['т'] * 6 + ['т'], on_line=on_line)
+                                     answers=['т'] * 5 + ['т'], on_line=on_line)
         text = '\n'.join(lines)
         self.assertEqual(code, 0, text)
         self.assertIn('рекомендовано: правий стік вперед / назад', text)
@@ -216,7 +208,8 @@ class ProbeTest(ProbeCase):
         self.assertEqual(saved['steering']['source']['index'], 0)
         self.assertEqual((saved['arm']['source']['kind'], saved['arm']['source']['positions'], saved['arm']['on']),
                          ('axis_switch', 3, [2]))
-        self.assertEqual((saved['mode']['source']['positions'], saved['mode']['modes']), (3, ['MANUAL', 'HOLD', '']))
+        self.assertNotIn('mode', saved)
+        self.assertNotIn('РЕЖИМ', text)                             # S4.6.2: not asked for any more
         self.assertEqual((saved['estop']['source']['positions'], saved['estop']['on']), (3, [1, 2]))
         self.assertEqual(saved['aux']['camera_swap']['source']['index'], 7)
         self.assertIsNone(saved['deadman'])

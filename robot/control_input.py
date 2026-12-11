@@ -14,8 +14,9 @@ alone does not say it («аварійна зупинка увімкнена»).
 Mapping (DeviceMapping, per device GUID): each function has a Source: `axis N`, `button N`, `hat N dir`,
 or `axis N as switch` (2 or 3 positions, thresholds). Analog functions (throttle, steering): invert,
 per-axis calibration (min, center, max), dead zone, expo, output scale (None = the JoystickSettings
-default). Switch functions (arm, deadman, estop, aux): which positions mean ON; the mode switch: position ->
-robot mode name (stage 4). Estop and aux functions also have button_mode: 'toggle' (each OFF -> ON edge flips
+default). Switch functions (arm, deadman, estop, aux): which positions mean ON. There is no mode switch
+(S4.6.2: MANUAL is set by teleop on every ARM); an old file's `mode` entry is ignored, noted once per device
+(a 'note' request) and dropped when the mapping is saved again. Estop and aux functions also have button_mode: 'toggle' (each OFF -> ON edge flips
 the function; release and holding change nothing) or 'hold' (ON while the control is ON). Defaults
 (DEFAULT_BUTTON_MODE): toggle for estop and camera_swap on a button / hat (momentary SD / SA on the TX12), hold
 on an axis switch (it latches by itself: switch ON = stopped stays true) and for other aux; files without the
@@ -79,6 +80,10 @@ KEYBOARD = 'Клавіатура'
 ESTOP_ON_NOTE = 'аварійна зупинка увімкнена'
 ESTOP_OFF_NOTE = 'аварійна зупинка вимкнена'
 ESTOP_OFF = 'estop_off'
+NOTE = 'note'                     # a request that only carries a journal note (teleop journals it, ПОПЕРЕДЖЕННЯ)
+REMOVED_FUNCTIONS = {'mode': 'РЕЖИМ'}    # function -> its name; ignored in old files (S4.6.2)
+IGNORED_NOTE = ('Файл пульта: функцію {} більше не використовується (режим MANUAL ставить програма під час ARM); '
+                'запис ігнорується, повторне збереження (pixi run joy_probe --learn) його прибере')
 PROGRAM = 'Програма'
 ESTOP_CLEARED_NOTE = 'аварійну зупинку знято: у мапінгу немає її контролу'
 SETTLE_S = 0.5                    # a slider is journaled once it stayed put this long ...
@@ -191,7 +196,6 @@ class AnalogMap:
 class SwitchMap:
     source: Source
     on: list = dataclasses.field(default_factory=lambda: [1])   # positions meaning ON
-    modes: list = None                # the mode switch: position -> robot mode name ('' = spare)
     button_mode: str = None           # estop / aux: 'toggle' | 'hold'; None = DEFAULT_BUTTON_MODE for the function
     label: str = None                 # the control's name on the radio for the journal (TX12: 'SF'); None = A5
 
@@ -210,11 +214,11 @@ class DeviceMapping:
     steering: AnalogMap = None
     arm: SwitchMap = None
     deadman: SwitchMap = None
-    mode: SwitchMap = None
     estop: SwitchMap = None
     aux: dict = dataclasses.field(default_factory=dict)          # name -> SwitchMap (e.g. camera_swap)
     calibration: dict = dataclasses.field(default_factory=dict)  # str(axis) -> [min, center, max]
     version: int = MAPPING_VERSION
+    ignored: list = dataclasses.field(default_factory=list)      # removed functions found in the file (not saved)
 
     @classmethod
     def from_dict(cls, data):
@@ -234,7 +238,7 @@ class DeviceMapping:
         def switch(d):
             if not d:
                 return None
-            return SwitchMap(source(d.get('source')), [int(p) for p in d.get('on', [1])], d.get('modes'),
+            return SwitchMap(source(d.get('source')), [int(p) for p in d.get('on', [1])],
                              d.get('button_mode'), _label(d.get('label'))).validate()
 
         calibration = {}
@@ -245,21 +249,22 @@ class DeviceMapping:
             calibration[str(axis)] = [lo, center, hi]
         return cls(guid=str(data.get('guid', '')), name=str(data.get('name', '')),
                    throttle=analog(data.get('throttle')), steering=analog(data.get('steering')),
-                   arm=switch(data.get('arm')), deadman=switch(data.get('deadman')), mode=switch(data.get('mode')),
+                   arm=switch(data.get('arm')), deadman=switch(data.get('deadman')),
                    estop=switch(data.get('estop')),
                    aux={str(k): switch(v) for k, v in (data.get('aux') or {}).items() if v},
-                   calibration=calibration, version=int(data.get('version', MAPPING_VERSION)))
+                   calibration=calibration, version=int(data.get('version', MAPPING_VERSION)),
+                   ignored=[k for k in REMOVED_FUNCTIONS if data.get(k)])
 
     def entry(self, key):
         """The mapping entry of any function (None when not mapped)."""
-        if key in ('throttle', 'steering', 'arm', 'deadman', 'mode', 'estop'):
+        if key in ('throttle', 'steering', 'arm', 'deadman', 'estop'):
             return getattr(self, key)
         return self.aux.get(key)
 
     def labels(self):
         """Function -> the control's name for the journal: its label, else its short name (A5, B1)."""
         out = {}
-        for key in ('throttle', 'steering', 'arm', 'deadman', 'mode', 'estop', *self.aux):
+        for key in ('throttle', 'steering', 'arm', 'deadman', 'estop', *self.aux):
             entry = self.entry(key)
             if entry is not None:
                 out[key] = entry.label or entry.source.short()
@@ -280,6 +285,7 @@ class DeviceMapping:
 
     def to_dict(self):
         out = dataclasses.asdict(self)
+        out.pop('ignored')
         out['version'] = MAPPING_VERSION
         for key in ['estop'] + list(self.aux):               # written explicitly, so the user can change it
             entry = out['estop'] if key == 'estop' else out['aux'][key]
@@ -365,8 +371,6 @@ class ControlInput:
     arm_requests: int = 0             # counters of arm / disarm edges (take_requests() gives the events)
     disarm_requests: int = 0
     deadman: bool = None              # None = not mapped
-    mode_position: int = None
-    mode_name: str = None             # None for a spare position
     estop: bool = False
     aux: dict = dataclasses.field(default_factory=dict)       # name -> state (a toggle: its flipped state)
     camera_swapped: bool = False
@@ -402,6 +406,7 @@ class ControlMapper:
         self._estop_button = False        # the mapped estop control's own state at the last read
         self._estop_on = False            # the effective estop (control or software) at the last read
         self._labels_cache = (None, {})   # (mapping, its labels())
+        self._noted = set()               # device GUIDs whose ignored entries were noted
 
     def attach(self, poller):
         poller.subscribe('connected', self.on_connected)
@@ -417,6 +422,7 @@ class ControlMapper:
         """A new mapping (learn / calibrate); the same safety resets as a reconnect."""
         with self._lock:
             self._mapping = mapping
+            self._note_ignored(mapping)
             self._arm_prev = None
             self._pressed_prev = {}
             self._hold, self._steer_hold = HOLD_CONNECT, HOLD_STEER_CONNECT
@@ -430,10 +436,19 @@ class ControlMapper:
             if mapping is None and self._mapping is not None and self._mapping.guid == info.guid:
                 mapping = self._mapping
             self._mapping, self._device, self._connected = mapping, info, True
+            self._note_ignored(mapping)
             self._arm_prev = None
             self._pressed_prev = {}
             self._deadman_prev = None
             self._hold, self._steer_hold = HOLD_CONNECT, HOLD_STEER_CONNECT
+
+    def _note_ignored(self, mapping):
+        """Once per device: a 'note' request naming the old file's removed functions (lock held)."""
+        if mapping is None or not mapping.ignored or mapping.guid in self._noted:
+            return
+        self._noted.add(mapping.guid)
+        names = ', '.join(REMOVED_FUNCTIONS[k] for k in mapping.ignored)
+        self._requests.append(Request(NOTE, time.perf_counter(), None, IGNORED_NOTE.format(names)))
 
     def on_disconnected(self, info, reason):
         with self._lock:
@@ -544,12 +559,6 @@ class ControlMapper:
         steering_blocked = BLOCK_ESTOP if estop else self._steer_hold
         if steering_blocked:
             steering = 0.0
-        mode_position = mode_name = None
-        if m.mode is not None:
-            mode_position = m.mode.source.position(state)
-            names = m.mode.modes or []
-            if mode_position is not None and mode_position < len(names):
-                mode_name = names[mode_position] or None
         aux = {}
         for name in m.aux:
             before = self._toggles.get(name, False)
@@ -562,7 +571,7 @@ class ControlMapper:
                             steering_blocked=steering_blocked,
                             arm_switch=bool(arm), arm_switch_needs_reset=bool(self._needs_reset),
                             arm_requests=self._arm_requests, disarm_requests=self._disarm_requests,
-                            deadman=deadman, mode_position=mode_position, mode_name=mode_name,
+                            deadman=deadman,
                             estop=estop, aux=aux, camera_swapped=self._toggles.get(CAMERA_SWAP, False),
                             camera_swap_requests=self._camera_swap_requests, labels=self._labels_of(m),
                             connected=self._connected, device=device)
