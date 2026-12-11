@@ -61,7 +61,7 @@ MAPPING_VERSION = 1
 KINDS = ('axis', 'button', 'hat', 'axis_switch')
 HAT_BITS = {'up': 1, 'right': 2, 'down': 4, 'left': 8}
 DEFAULT_THRESHOLDS = {2: [0.0], 3: [-0.5, 0.5]}
-ANALOG = ('throttle', 'steering')
+ANALOG = ('throttle', 'steering', 'smoothing')
 SWITCHES = ('arm', 'deadman')
 BUTTON_MODES = ('toggle', 'hold')
 DEFAULT_BUTTON_MODE = {'camera_swap': 'toggle', 'reverse': 'toggle'}     # any other aux function: hold
@@ -71,6 +71,8 @@ REVERSE = 'reverse'               # aux function and its request kind (S4.6.4)
 REVERSE_ON_NOTE, REVERSE_OFF_NOTE = 'РЕВЕРС увімкнено', 'реверс вимкнено'
 BLOCK_REVERSE = 'реверс зміниться, коли стіки будуть у центрі'
 REVERSE_CANCELLED_NOTE = 'реверс не змінено'
+SMOOTHING = 'smoothing'           # analog function (the S1 slider) and its request kind (S4.6.5)
+SMOOTHING_NOTE = 'згладжування {:.0f} %'
 HOLD_CONNECT = 'чекаю газ 0 після підключення'
 HOLD_ARM = 'чекаю газ 0 після ARM'
 HOLD_DEADMAN = 'чекаю газ 0 після dead-man'
@@ -117,6 +119,7 @@ class Settle:
     def __init__(self, stable_s=SETTLE_S, min_change=SETTLE_CHANGE, noise=SETTLE_NOISE):
         self.stable_s, self.min_change, self.noise = stable_s, min_change, noise
         self._anchor = self._since = self._reported = None
+        self.stable = None            # the last value that stayed put for stable_s (journaled or not)
 
     def update(self, value, t):
         if self._anchor is None or abs(value - self._anchor) > self.noise:
@@ -124,6 +127,7 @@ class Settle:
             return None
         if t - self._since < self.stable_s:
             return None
+        self.stable = value
         if self._reported is not None and abs(value - self._reported) < self.min_change:
             return None
         self._reported = value
@@ -221,6 +225,7 @@ class DeviceMapping:
     steering: AnalogMap = None
     arm: SwitchMap = None
     deadman: SwitchMap = None
+    smoothing: AnalogMap = None       # S4.6.5: a slider (S1): bottom = expo 0 .. top = expo_max
     aux: dict = dataclasses.field(default_factory=dict)          # name -> SwitchMap (e.g. camera_swap)
     calibration: dict = dataclasses.field(default_factory=dict)  # str(axis) -> [min, center, max]
     version: int = MAPPING_VERSION
@@ -256,20 +261,21 @@ class DeviceMapping:
         return cls(guid=str(data.get('guid', '')), name=str(data.get('name', '')),
                    throttle=analog(data.get('throttle')), steering=analog(data.get('steering')),
                    arm=switch(data.get('arm')), deadman=switch(data.get('deadman')),
+                   smoothing=analog(data.get('smoothing')),
                    aux={str(k): switch(v) for k, v in (data.get('aux') or {}).items() if v},
                    calibration=calibration, version=int(data.get('version', MAPPING_VERSION)),
                    ignored=[k for k in REMOVED_FUNCTIONS if data.get(k)])
 
     def entry(self, key):
         """The mapping entry of any function (None when not mapped)."""
-        if key in ('throttle', 'steering', 'arm', 'deadman'):
+        if key in ('throttle', 'steering', 'arm', 'deadman', 'smoothing'):
             return getattr(self, key)
         return self.aux.get(key)
 
     def labels(self):
         """Function -> the control's name for the journal: its label, else its short name (A5, B1)."""
         out = {}
-        for key in ('throttle', 'steering', 'arm', 'deadman', *self.aux):
+        for key in ('throttle', 'steering', 'arm', 'deadman', 'smoothing', *self.aux):
             entry = self.entry(key)
             if entry is not None:
                 out[key] = entry.label or entry.source.short()
@@ -344,9 +350,9 @@ class MappingStore:
         return path
 
 
-def shape(raw, m, calibration, dead_zone, expo, scale):
+def shape(raw, m, calibration, dead_zone, expo, scale, force_expo=None):
     """An analog function's output: calibration -> -1..1, invert, dead zone, expo, scale (per-function
-    values in `m` override the given defaults)."""
+    values in `m` override the given defaults; force_expo, the smoothing slider's, overrides both)."""
     lo, center, hi = calibration or (-1.0, 0.0, 1.0)
     if raw >= center:
         n = (raw - center) / (hi - center) if hi > center else 0.0
@@ -359,7 +365,7 @@ def shape(raw, m, calibration, dead_zone, expo, scale):
     if abs(n) <= dz:
         return 0.0
     n = (abs(n) - dz) / (1.0 - dz) * (1 if n > 0 else -1)
-    e = expo if m.expo is None else m.expo
+    e = force_expo if force_expo is not None else (expo if m.expo is None else m.expo)
     n = (1.0 - e) * n + e * n ** 3
     return n * (scale if m.scale is None else m.scale)
 
@@ -376,6 +382,9 @@ class ControlInput:
     arm_unusable: bool = False        # a mapping without a usable arm control: a stop block cannot wait for an ARM
     reverse: bool = False             # S4.6.4: REVERSE in effect (teleop applies the steering rule)
     reverse_pending: bool = False     # the switch changed, waiting for both sticks in the dead zone (neutral)
+    smoothing: float = None           # S4.6.5: the S1 slider, 0..1 of its travel (None = not read: settings' expo)
+    expo: float = None                # the slider's expo (before the factors; it overrides the settings' and the
+                                      # mapping file's expo); None without a slider value
     arm_requests: int = 0             # counters of arm / disarm edges (take_requests() gives the events)
     disarm_requests: int = 0
     deadman: bool = None              # None = not mapped
@@ -414,6 +423,7 @@ class ControlMapper:
         self._deadman_prev = None
         self._labels_cache = (None, {})   # (mapping, its labels())
         self._reverse = False             # in effect; survives reconnects and new mappings
+        self._settle = Settle()           # the slider's journal filter; .stable: kept while it cannot be read
         self._reverse_pending = False
         self._noted = set()               # device GUIDs whose ignored entries were noted
 
@@ -535,16 +545,19 @@ class ControlMapper:
                 self._requests.append(Request(CAMERA_SWAP_REQUEST, state.t,
                                               _source(m, CAMERA_SWAP, self._labels_of(m))))
         # analog
-        def analog(am, scale):
+        def analog(am, scale, force_expo=None):
             if am is None:
                 return None
             raw = am.source.value(state)
             if raw is None:
                 return None
             cal = m.calibration.get(str(am.source.index)) if am.source.kind == 'axis' else None
-            return shape(raw, am, cal, s.dead_zone, s.expo, scale)
-        throttle = analog(m.throttle, s.throttle_scale)
-        steering = analog(m.steering, s.steering_scale) or 0.0
+            return shape(raw, am, cal, s.dead_zone, s.expo, scale, force_expo)
+        smoothing = self._read_smoothing(m, state)
+        expo = None if smoothing is None else smoothing * s.expo_max
+        throttle = analog(m.throttle, s.throttle_scale, None if expo is None else expo * s.expo_throttle_factor)
+        steering = analog(m.steering, s.steering_scale,
+                          None if expo is None else expo * s.expo_steering_factor) or 0.0
         # not mapped (a device / mapping without it): kept as it is, never changed behind the operator's back
         self._update_reverse(m, aux.get(REVERSE, self._reverse), not throttle and not steering, state.t)
         deadman = self._switch_on(m.deadman, state)
@@ -578,11 +591,28 @@ class ControlMapper:
                             steering_blocked=steering_blocked,
                             arm_switch=bool(arm), arm_switch_needs_reset=bool(self._needs_reset),
                             arm_unusable=arm is None, reverse=self._reverse,
-                            reverse_pending=self._reverse_pending,
+                            reverse_pending=self._reverse_pending, smoothing=smoothing,
+                            expo=expo,
                             arm_requests=self._arm_requests, disarm_requests=self._disarm_requests,
                             deadman=deadman, aux=aux, camera_swapped=self._toggles.get(CAMERA_SWAP, False),
                             camera_swap_requests=self._camera_swap_requests, labels=self._labels_of(m),
                             connected=self._connected, device=device)
+
+    def _read_smoothing(self, m, state):
+        """S4.6.5: the slider as 0..1 (live), journaled once per settle; without it the last settled value
+        (None until it was read: the settings' expo applies). Lock held."""
+        am = m.smoothing
+        raw = None if am is None else am.source.value(state)
+        if raw is None:
+            return self._settle.stable
+        cal = m.calibration.get(str(am.source.index)) if am.source.kind == 'axis' else None
+        plain = dataclasses.replace(am, dead_zone=0.0, expo=0.0, scale=1.0)   # the file's values do not apply
+        value = (shape(raw, plain, cal, 0.0, 0.0, 1.0) + 1.0) / 2.0
+        settled = self._settle.update(value, state.t)
+        if settled is not None:
+            self._requests.append(Request(SMOOTHING, state.t, _source(m, SMOOTHING, self._labels_of(m)),
+                                          SMOOTHING_NOTE.format(settled * 100)))
+        return value
 
     def _update_reverse(self, m, wanted, centred, t):
         """S4.6.4: a reverse change applies only with throttle AND steering in the dead zone (lock held)."""

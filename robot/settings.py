@@ -141,6 +141,9 @@ class JoystickSettings:
     deadman_required: bool = False      # throttle only while a mapped dead-man is held (off: self-centring gimbals)
     throttle_scale: float = 1.0         # max |throttle| sent (stage 4)
     steering_scale: float = 1.0         # max |steering|
+    expo_max: float = 0.8               # S4.6.5: expo with the smoothing slider (S1) at the top; bottom = 0
+    expo_throttle_factor: float = 1.0   # the slider's expo x this for throttle
+    expo_steering_factor: float = 1.0   # ... and x this for steering
     joystick_mapping_dir: str = ''      # where joystick_<GUID>.json mappings live; '' = default_robot_settings_dir()
 
     def validate(self):
@@ -157,6 +160,9 @@ class JoystickSettings:
         for name in ('throttle_scale', 'steering_scale'):
             if not 0 < getattr(self, name) <= 1:
                 raise ValueError('{} must be > 0 and <= 1, got {}'.format(name, getattr(self, name)))
+        for name in ('expo_max', 'expo_throttle_factor', 'expo_steering_factor'):
+            if not 0 <= getattr(self, name) <= 1:
+                raise ValueError('{} must be 0..1, got {}'.format(name, getattr(self, name)))
         return self
 
     def mapping_dir(self):
@@ -172,6 +178,8 @@ class TeleopSettings:
     neutral_on_loss_s: float = 0.5      # joystick lost: neutral this long, then silence (robot timeout takes over)
     our_command_window_s: float = 2.0   # a mode / arm change this soon after our command is "нашою командою"
     reverse_steering: str = 'camera'    # S4.6.4: steering with REVERSE on: camera | mirror (profiles.reverse_output)
+    throttle_slew_per_s: float = 0.0    # S4.6.5: max rise of |throttle| per second (0 = off); towards 0: never limited
+    steering_slew_per_s: float = 0.0    # the same for steering
 
     def validate(self):
         if not 10 <= self.control_rate_hz <= 50:
@@ -180,6 +188,9 @@ class TeleopSettings:
             raise ValueError('neutral_on_loss_s must be 0..5, got {}'.format(self.neutral_on_loss_s))
         if not 0.5 <= self.our_command_window_s <= 10:
             raise ValueError('our_command_window_s must be 0.5..10, got {}'.format(self.our_command_window_s))
+        for name in ('throttle_slew_per_s', 'steering_slew_per_s'):
+            if not 0 <= getattr(self, name) <= 20:
+                raise ValueError('{} must be 0..20, got {}'.format(name, getattr(self, name)))
         if self.reverse_steering not in ('camera', 'mirror'):
             raise ValueError("reverse_steering must be 'camera' or 'mirror', got {!r}".format(self.reverse_steering))
         return self
@@ -204,6 +215,24 @@ TELEOP_TOOLTIPS = {
                         'throttle_scale — надсилається як 0, а знак керма змінюється на цій межі, як і в самого '
                         'автопілота). mirror — знак керма просто інвертується '
                         '(у русі картинка повертає в протилежний бік). Значення: camera | mirror, типово camera.',
+    'throttle_slew_per_s': 'NEW. Наскільки швидко може зростати газ, частка повного ходу за секунду: 2.0 — від 0 до '
+                           'повного за 0.5 с. Менше — плавніший розгін, але повільніша реакція; 0 — вимкнено. '
+                           'Обмежується лише зростання: до нуля (гальмування, відпущений стік) — завжди одразу. '
+                           'Діапазон 0..20 /с, типово 0 (вимкнено). [ПРИПУЩЕННЯ]',
+    'steering_slew_per_s': 'NEW. Наскільки швидко може зростати кермо, частка повного ходу за секунду (як '
+                           'throttle_slew_per_s, для керма). Менше — плавніший початок повороту; 0 — вимкнено. До '
+                           'нуля — завжди одразу. Діапазон 0..20 /с, типово 0 (вимкнено). [ПРИПУЩЕННЯ]',
+}
+
+# S4.6.5 joystick settings (the older JoystickSettings keys predate the tooltip rule; the UI stage adds them)
+JOYSTICK_TOOLTIPS = {
+    'expo_max': 'NEW. Згладжування (expo) газу й керма, коли повзунок S1 угорі; унизу — 0 (лінійно), між ними — '
+                'пропорційно. Більше — точніше біля центру стіка, але різкіше біля краю. Діапазон 0..1, типово '
+                '0.8. Поки повзунок не прочитано, діє `expo`. [ПРИПУЩЕННЯ]',
+    'expo_throttle_factor': 'NEW. Частка згладжування повзунка S1 для газу: 1 — повністю, 0 — газ лінійний. '
+                            'Діапазон 0..1, типово 1.0.',
+    'expo_steering_factor': 'NEW. Частка згладжування повзунка S1 для керма: 1 — повністю, 0 — кермо лінійне. '
+                            'Діапазон 0..1, типово 1.0.',
 }
 
 

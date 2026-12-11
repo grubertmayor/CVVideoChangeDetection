@@ -134,6 +134,21 @@ class TeleopStatus:
     neutral_until_arm: bool = False    # S4.6.3: neutral after a DISARM / stop until an ARM is accepted
     reverse: bool = False              # S4.6.4: REVERSE in effect
     reverse_pending: bool = False      # the reverse switch changed; neutral until both sticks are centred
+    smoothing: float = None            # S4.6.5: the S1 slider 0..1 (None = not read: the settings' expo)
+    expo: float = None                 # the expo it gives
+
+
+def slew(prev, new, rate_per_s, dt):
+    """S4.6.5: `new` with the rise of |value| limited to rate_per_s (0 = off); towards zero is never
+    limited, and a sign change first goes to 0 at once (pure)."""
+    if rate_per_s <= 0:
+        return new
+    if prev * new < 0:
+        prev = 0.0
+    if abs(new) <= abs(prev):
+        return new
+    step = rate_per_s * max(0.0, dt)
+    return prev + max(-step, min(step, new - prev))
 
 
 class Teleop:
@@ -167,6 +182,7 @@ class Teleop:
         self._joystick_lost_at = None      # perf_counter when the joystick went away (after being connected)
         self._ever_connected = False
         self._neutral = False              # after a DISARM / stop request until an ARM is ACCEPTED (self._lock)
+        self._slew_prev, self._slew_t = (0.0, 0.0), None     # S4.6.5: last slewed stick values (tick thread)
         self._disarm_result = None         # the result of the last DISARM (status: a STOP that did not take)
         self._mode_cmd = None              # (custom_mode, perf_counter) of our last mode command
         self._mode_seen = None             # the robot's custom_mode at the previous check (tick thread)
@@ -288,6 +304,7 @@ class Teleop:
             self._watch_mode(profile, now)
         # what to send
         fields, note, why_not = None, None, None
+        sent = (0.0, 0.0)                          # stick throttle / steering after the slew (its next start)
         if target is None:
             why_not = NOT_SENDING_NO_TARGET
         elif profile.manual is None:
@@ -299,9 +316,13 @@ class Teleop:
             if neutral:
                 fields, note = profiles.neutral_fields(profile), DISARMED_NOTE
             else:
-                throttle, steering = profiles.reverse_output(profile, c.throttle, c.steering, c.reverse,
-                                                             self.settings.reverse_steering)
-                fields = profiles.manual_control_fields(profile, throttle, steering)
+                # the slew runs on the stick values, before the reverse rule: every message sent keeps the
+                # rule (S4.6.4: no ArduPilot backing throttle under 0.10, steering flipped only while backing)
+                dt = now - self._slew_t if self._slew_t is not None else 0.0
+                sent = (slew(self._slew_prev[0], c.throttle, self.settings.throttle_slew_per_s, dt),
+                        slew(self._slew_prev[1], c.steering, self.settings.steering_slew_per_s, dt))
+                fields = profiles.manual_control_fields(profile, *profiles.reverse_output(
+                    profile, sent[0], sent[1], c.reverse, self.settings.reverse_steering))
         elif not self._ever_connected:
             why_not = NOT_SENDING_JOYSTICK
         else:
@@ -311,9 +332,10 @@ class Teleop:
                 fields, note = profiles.neutral_fields(profile), JOYSTICK_OFF
             else:
                 why_not = NOT_SENDING_LOST
+        self._slew_prev, self._slew_t = sent, now       # neutral / silence: the next rise starts from 0
         if fields is not None:
             self._send_fields(fields, target)
-            self._check_unverified(c, profile, target, now)
+            self._check_unverified(sent[0], profile, target, now)
         with self._lock:
             self._input = c
             self._sending, self._not_sending, self._output_note = fields is not None, why_not, note
@@ -345,7 +367,8 @@ class Teleop:
         elif state in LIVE:
             self._link_lost_noted = False
 
-    def _check_unverified(self, c, profile, target, now):
+    def _check_unverified(self, throttle, profile, target, now):
+        """`throttle`: the one sent (after the slew), not the stick's."""
         if profile.manual.verified:
             return
         key = (target.sysid, target.compid)
@@ -357,7 +380,7 @@ class Teleop:
         snap = self.telemetry.snapshot()
         speed = snap.ground_speed
         status = self.link.status()
-        driving = (abs(c.throttle) >= UNVERIFIED_THROTTLE and not self._neutral and status.armed
+        driving = (abs(throttle) >= UNVERIFIED_THROTTLE and not self._neutral and status.armed
                    and not status.vehicle_state_stale and status.custom_mode == profile.manual_mode)
         if not driving or speed.value is None or speed.stale or speed.value >= UNVERIFIED_SPEED:
             self._unverified_since = None
@@ -367,7 +390,7 @@ class Teleop:
         elif now - self._unverified_since >= UNVERIFIED_S:
             self._unverified_reported.add(key)
             self.journal.add(ERROR, 'teleop', 'Профіль {}: робот, схоже, ігнорує MANUAL_CONTROL (газ {:.0f} % '
-                             '{:.0f} с, швидкість {:.2f} м/с). {}'.format(profile.name, c.throttle * 100,
+                             '{:.0f} с, швидкість {:.2f} м/с). {}'.format(profile.name, throttle * 100,
                                                                            UNVERIFIED_S, speed.value,
                                                                            profile.manual.note))
 
@@ -564,7 +587,7 @@ class Teleop:
                    mode_stale=snap.mode.stale if snap.mode.known else link.vehicle_state_stale)
         if c is not None:
             out.update(throttle_in=c.throttle, steering_in=c.steering, reverse=c.reverse,
-                       reverse_pending=c.reverse_pending,
+                       reverse_pending=c.reverse_pending, smoothing=c.smoothing, expo=c.expo,
                        throttle_blocked=c.throttle_blocked, steering_blocked=c.steering_blocked)
         if disarm_result not in (None, 'ACCEPTED') and link.armed and not link.vehicle_state_stale:
             # S4.6.3: no retry, but the operator must see that the STOP did not take

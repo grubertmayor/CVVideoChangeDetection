@@ -115,7 +115,7 @@ class TeleopToolTest(WatchdogTestCase):
         tool.telemetry = types.SimpleNamespace(snapshot=lambda: types.SimpleNamespace(
             battery_voltage=unknown, battery_remaining=unknown, ground_speed=unknown, heading=unknown))
         for status, first, third in (
-                (TeleopStatus(armed=True, mode='MANUAL', reverse=True), '| >>> REVERSE <<<', ''),
+                (TeleopStatus(armed=True, mode='MANUAL', reverse=True, smoothing=0.4), '| >>> REVERSE <<<', ''),
                 (TeleopStatus(armed=True, mode='MANUAL'), None, ''),
                 (TeleopStatus(armed=True, mode='MANUAL', reverse_pending=True,
                               throttle_blocked='роззброєно перемикачем ARM'), None, 'газ: роззброєно')):
@@ -127,9 +127,13 @@ class TeleopToolTest(WatchdogTestCase):
                 self.assertNotIn('REVERSE', lines[0])
             self.assertIn(third, lines[2])
             self.assertEqual('реверс зміниться' in lines[0], status.reverse_pending)   # seen under another block
+            self.assertIn('згладж. 40 %' if status.smoothing else 'згладж. --', lines[1])   # S4.6.5
         args = __import__('tools.teleop', fromlist=['x']).parse_args(['tcp:127.0.0.1:5762', '--reverse-steering',
                                                                        'mirror'])
         self.assertEqual(args.reverse_steering, 'mirror')
+        args = __import__('tools.teleop', fromlist=['x']).parse_args([
+            'tcp:127.0.0.1:5762', '--expo-max', '0.5', '--throttle-slew', '2', '--steering-slew', '3'])
+        self.assertEqual((args.expo_max, args.throttle_slew, args.steering_slew), (0.5, 2.0, 3.0))
 
     def test_status_block_in_place_uses_cursor_moves(self):
         from tools.teleop import Console
@@ -178,7 +182,8 @@ class TeleopToolTest(WatchdogTestCase):
         from tools import teleop
         for argv in (['tcp_client', '127.0.0.1'], ['bogus', 'h', '1'], ['tcp:127.0.0.1:5762', '--rate', '60'],
                      ['tcp:127.0.0.1:5762', '--seconds', '-1'],
-                     ['tcp:127.0.0.1:5762', '--reverse-steering', 'flip']):
+                     ['tcp:127.0.0.1:5762', '--reverse-steering', 'flip'],
+                     ['tcp:127.0.0.1:5762', '--expo-max', '2'], ['tcp:127.0.0.1:5762', '--throttle-slew', '30']):
             with self.subTest(argv=argv):
                 self.assertEqual(teleop.main(argv, write=lambda t: None, keys=None), teleop.EXIT_SETUP)
 

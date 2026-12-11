@@ -9,7 +9,7 @@ telemetry, streams, journal and teleop together. A status block 5 times a second
 when the console supports it, else appended):
 
     LINK CONNECTED  RTT 3 ms  loss 0.0%  | ARMED MANUAL | >>> REVERSE <<<
-    THR +0.50 STR -0.20 -> z 500 y -200 | 25.0 Hz p95 41 ms | надсилаю
+    THR +0.50 STR -0.20 -> z 500 y -200 | згладж. 40 % | 25.0 Hz p95 41 ms | надсилаю
     BAT 12.3 V 80% | SPD 1.20 m/s | HDG 123
 
 Journal lines are printed as they arrive. Keys (Windows console): Space = STOP (neutral + DISARM, works
@@ -156,7 +156,8 @@ class TeleopTool:
         write = write or (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
         self.console = Console(write, enable_vt(sys.stdout) if in_place is None else in_place)
         self.keys = keys
-        js = JoystickSettings(joystick_device=args.device or '', joystick_mapping_dir=args.mapping_dir or '')
+        js = JoystickSettings(joystick_device=args.device or '', joystick_mapping_dir=args.mapping_dir or '',
+                              expo_max=args.expo_max)
         self.js = js.validate()
         if joystick_factory is None:
             from robot.joystick import SdlJoystickSource
@@ -175,7 +176,9 @@ class TeleopTool:
                                settings=JournalSettings(journal_file=args.journal or ''))
         self.journal.subscribe('entry', lambda entry: self.console.line(entry.line()))
         self.teleop = Teleop(self.link, self.telemetry, self.journal, self.mapper,
-                             TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering))
+                             TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering,
+                                            throttle_slew_per_s=args.throttle_slew,
+                                            steering_slew_per_s=args.steering_slew))
         self._lock = threading.Lock()
         self.was_connected = self.was_lost = False
         self.link.subscribe('state', self._on_state)
@@ -216,8 +219,10 @@ class TeleopTool:
                 if tp.rate_hz is not None and tp.interval_p95_s is not None else 'n/a')
         what = ('надсилаю' + (' нейтраль: ' + tp.output_note if tp.output_note else '')) if tp.sending \
             else 'не надсилаю: {}'.format(tp.not_sending)
-        line2 = 'THR {} STR {} -> {} | {} | {}'.format(fmt_signed(tp.throttle_in), fmt_signed(tp.steering_in),
-                                                         sent, rate, what)
+        smooth = ('згладж. {:.0f} %'.format(tp.smoothing * 100) if tp.smoothing is not None
+                  else 'згладж. --')
+        line2 = 'THR {} STR {} -> {} | {} | {} | {}'.format(fmt_signed(tp.throttle_in), fmt_signed(tp.steering_in),
+                                                              sent, smooth, rate, what)
         notes = [n for n in (tp.throttle_blocked and 'газ: ' + tp.throttle_blocked,
                              tp.steering_blocked and 'кермо: ' + tp.steering_blocked, tp.arm_blocked) if n]
         line3 = 'BAT {} V {}% | SPD {} m/s | HDG {}{}'.format(
@@ -381,6 +386,12 @@ def parse_args(argv=None):
     parser.add_argument('--reverse-steering', choices=('camera', 'mirror'), default=TeleopSettings.reverse_steering,
                         help='steering with REVERSE on: camera = the rear view turns with the stick (default), '
                              'mirror = the steering sign inverted (S4.6.4)')
+    parser.add_argument('--expo-max', type=float, default=JoystickSettings.expo_max,
+                        help='expo with the S1 slider at the top, 0..1 (default 0.8; S4.6.5)')
+    parser.add_argument('--throttle-slew', type=float, default=TeleopSettings.throttle_slew_per_s, metavar='PER_S',
+                        help='max throttle rise per second, 0..20 (default 0 = off; S4.6.5)')
+    parser.add_argument('--steering-slew', type=float, default=TeleopSettings.steering_slew_per_s, metavar='PER_S',
+                        help='max steering rise per second, 0..20 (default 0 = off; S4.6.5)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
                         help='write the event journal as JSON Lines (default ' + DEFAULT_JOURNAL_FILE + ')')
     parser.add_argument('--record', default='', metavar='FILE', help='CSV samples every 50 ms for measurements')
@@ -388,7 +399,9 @@ def parse_args(argv=None):
                         help='keep the link and the recording S seconds after teleop stopped')
     args = parser.parse_args(argv)
     try:
-        TeleopSettings(control_rate_hz=args.rate).validate()
+        TeleopSettings(control_rate_hz=args.rate, throttle_slew_per_s=args.throttle_slew,
+                       steering_slew_per_s=args.steering_slew).validate()
+        JoystickSettings(expo_max=args.expo_max).validate()
         if args.journal is not None:
             JournalSettings(journal_file=args.journal).validate()
         if args.seconds < 0 or args.observe_after_quit < 0:

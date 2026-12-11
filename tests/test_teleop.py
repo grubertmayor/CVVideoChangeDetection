@@ -464,6 +464,105 @@ class ReverseTest(Base):
             self.assertIn(word, tip)
 
 
+# --- slew limits (S4.6.5) ---------------------------------------------------------------------------
+class SlewTest(Base):
+    def xs(self, since):
+        return [(t, m.x) for t, m in self.link.sent if t >= since and m.get_type() == 'MANUAL_CONTROL']
+
+    def test_rise_is_limited_fall_is_not(self):
+        self.rig(throttle_slew_per_s=2.0)                               # Generic: x = throttle
+        t0 = time.perf_counter()
+        self.control.set(throttle=1.0)
+        self.assertTrue(wait_for(lambda: self.last().x == 1000, 2))
+        rise = self.xs(t0)
+        full_at = next(t for t, x in rise if x == 1000) - t0
+        self.assertGreater(full_at, 0.4)                                # 1.0 at 2.0 /s: 0.5 s
+        self.assertLess(full_at, 0.7)
+        steps = [b - a for (_, a), (_, b) in zip(rise, rise[1:])]
+        self.assertLessEqual(max(steps), 130)                           # 2.0/s x 40-60 ms
+        t1 = time.perf_counter()
+        self.control.set(throttle=0.0)
+        self.assertTrue(wait_for(lambda: self.last().x == 0, 0.2))      # towards zero: at once
+        self.assertEqual([x for t, x in self.xs(t1)][0], 0)
+
+    def test_sign_change_goes_to_zero_at_once_then_rises(self):
+        self.rig(throttle_slew_per_s=2.0, steering_slew_per_s=4.0)
+        self.control.set(throttle=1.0, steering=1.0)
+        self.assertTrue(wait_for(lambda: self.last().x == 1000 and self.last().y == 1000, 2))
+        t1 = time.perf_counter()
+        self.control.set(throttle=-1.0, steering=-1.0)
+        self.assertTrue(wait_for(lambda: self.last().x == -1000, 2))
+        first = [(m.x, m.y) for t, m in self.link.sent if t >= t1 and m.get_type() == 'MANUAL_CONTROL'][0]
+        self.assertTrue(-130 <= first[0] <= 0 and -250 <= first[1] <= 0, first)
+
+    def test_reverse_rule_holds_while_ramping(self):
+        # review: the slew runs on the stick values, so the ArduPilot reverse rule (no backing throttle under
+        # 0.10, steering flipped only while backing) holds for every message sent during the ramp
+        from robot import profiles
+        self.rig(profiles.ARDUPILOT_ROVER, throttle_slew_per_s=2.0)
+        t0 = time.perf_counter()
+        self.control.set(throttle=1.0, steering=0.5, reverse=True)
+        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().z == -1000, 2))
+        sent = [(m.z, m.y) for t, m in self.link.sent if t >= t0 and m.get_type() == 'MANUAL_CONTROL']
+        self.assertGreater(len(sent), 5)
+        for z, y in sent:
+            self.assertFalse(-100 < z < 0, sent)
+            self.assertEqual(y, -500 if z < 0 else 500, sent)
+
+    def test_unverified_check_uses_the_sent_throttle(self):
+        # review: a slow slew keeps the sent throttle low; that is not "the robot ignores MANUAL_CONTROL"
+        import dataclasses
+        from robot import profiles
+        from robot.telemetry import Field
+        self.rig(profiles.PX4, throttle_slew_per_s=0.02)
+        self.teleop.telemetry.snap = dataclasses.replace(self.teleop.telemetry.snap,
+                                                         ground_speed=Field(0.0, 'm/s', stale=False))
+        self.link.armed = True
+        self.control.set(throttle=0.8)
+        time.sleep(3.6)
+        self.assertFalse([t for t in self.journal.texts() if 'ігнорує MANUAL_CONTROL' in t], self.journal.texts())
+
+    def test_off_by_default(self):
+        self.rig()
+        self.control.set(throttle=1.0)
+        t0 = time.perf_counter()
+        self.assertTrue(wait_for(lambda: self.last() is not None and self.last().x == 1000, 0.15))
+        self.assertLess(time.perf_counter() - t0, 0.15)
+
+    def test_neutral_resets_the_ramp(self):
+        self.rig(throttle_slew_per_s=2.0)
+        self.control.set(throttle=1.0)
+        self.assertTrue(wait_for(lambda: self.last().x == 1000, 2))
+        self.control.request('disarm')                                  # neutral
+        self.assertTrue(wait_for(lambda: self.last().x == 0, 0.5))
+        self.control.set(throttle=0.0)
+        self.control.request('arm')                                     # accepted by the stub at once
+        self.assertTrue(wait_for(lambda: not self.teleop.status().neutral_until_arm, 1))
+        t1 = time.perf_counter()
+        self.control.set(throttle=1.0)
+        self.assertTrue(wait_for(lambda: self.last().x == 1000, 2))
+        self.assertGreater(time.perf_counter() - t1, 0.35)              # ramps again from 0
+
+    def test_settings(self):
+        from robot.settings import TELEOP_TOOLTIPS, TeleopSettings
+        s = TeleopSettings()
+        self.assertEqual((s.throttle_slew_per_s, s.steering_slew_per_s), (0.0, 0.0))
+        for name in ('throttle_slew_per_s', 'steering_slew_per_s'):
+            for bad in (-1.0, 21.0):
+                with self.assertRaises(ValueError):
+                    TeleopSettings(**{name: bad}).validate()
+            self.assertIn('0..20', TELEOP_TOOLTIPS[name])
+            self.assertIn('NEW.', TELEOP_TOOLTIPS[name])
+
+    def test_status_shows_smoothing(self):
+        self.rig()
+        self.control.set(smoothing=0.4, expo=0.32)
+        self.assertTrue(wait_for(lambda: self.teleop.status().smoothing == 0.4, 1))
+        self.control.request('smoothing', 'Пульт: S1', 'згладжування 40 %')
+        self.assertTrue(wait_for(lambda: self.journal.operator(), 1))
+        self.assertEqual(self.journal.operator(), [('ІНФО', 'Пульт: S1 → згладжування 40 %')])
+
+
 # --- DISARM is the stop (S4.6.3) ------------------------------------------------------------------
 class DisarmTest(Base):
     FORCED = (0, 21196)

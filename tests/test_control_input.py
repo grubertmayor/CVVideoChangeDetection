@@ -58,11 +58,12 @@ class Rig:
         self.mapper.on_connected(self.info())
         return self.push()
 
-    def push(self, **axes):
+    def push(self, t=None, **axes):
         from robot.joystick import JoystickState
         for name, value in axes.items():
             self.axes[globals()[name.upper()]] = value
-        self.mapper.on_state(JoystickState(tuple(self.axes), tuple(self.buttons), tuple(self.hats), time.perf_counter()))
+        self.mapper.on_state(JoystickState(tuple(self.axes), tuple(self.buttons), tuple(self.hats),
+                                           time.perf_counter() if t is None else t))
         return self.mapper.snapshot()
 
 
@@ -461,6 +462,109 @@ class ReverseTest(WatchdogTestCase):
         self.assertEqual([r for r in rig.mapper.take_requests() if r[0] == 'reverse'], [])
         rig.mapper.set_mapping(None)
         self.assertTrue(rig.push().reverse)
+
+
+S1 = ESTOP                        # the smoothing slider in these tests (the user's S1 axis: found in S4.6.6)
+
+
+def smoothing_mapping():
+    m = buttons_mapping()
+    raw = m.to_dict()
+    raw['smoothing'] = {'source': {'kind': 'axis', 'index': S1}, 'label': 'S1'}
+    from robot.control_input import DeviceMapping
+    return DeviceMapping.from_dict(raw)
+
+
+def expo_of(stick, expo, dead_zone=0.05):
+    n = (abs(stick) - dead_zone) / (1 - dead_zone)
+    return ((1 - expo) * n + expo * n ** 3) * (1 if stick > 0 else -1)
+
+
+class SmoothingTest(WatchdogTestCase):
+    """S4.6.5: expo from the S1 slider: bottom 0 .. top expo_max, times expo_throttle / steering_factor."""
+
+    def armed(self, mapping_=None, **settings):
+        rig = Rig(self, mapping_ or smoothing_mapping(), **settings)
+        rig.connect()
+        rig.push(arm=1.0)
+        rig.mapper.take_requests()
+        return rig
+
+    def test_slider_sets_the_expo_live(self):
+        rig = self.armed()
+        for slider, expo in ((-1.0, 0.0), (1.0, 0.8), (0.0, 0.4)):
+            with self.subTest(slider=slider):
+                c = rig.push(s1=slider, thr=0.5, str=-0.5)
+                self.assertAlmostEqual(c.throttle, expo_of(0.5, expo), places=6)
+                self.assertAlmostEqual(c.steering, expo_of(-0.5, expo), places=6)
+                self.assertAlmostEqual(c.smoothing, (slider + 1) / 2)
+                self.assertAlmostEqual(c.expo, expo)
+
+    def test_factors_and_max(self):
+        rig = self.armed(expo_max=0.6, expo_throttle_factor=0.5, expo_steering_factor=0.0)
+        c = rig.push(s1=1.0, thr=0.5, str=0.5)
+        self.assertAlmostEqual(c.throttle, expo_of(0.5, 0.3), places=6)
+        self.assertAlmostEqual(c.steering, expo_of(0.5, 0.0), places=6)
+
+    def test_settings_expo_until_the_slider_is_read(self):
+        rig = self.armed(buttons_mapping(), expo=0.5)                 # no slider mapped
+        c = rig.push(thr=0.5)
+        self.assertAlmostEqual(c.throttle, expo_of(0.5, 0.5), places=6)
+        self.assertIsNone(c.smoothing)
+
+    def test_journal_once_per_settle(self):
+        rig = self.armed()
+        t = time.perf_counter()
+        notes = []
+        for dt, slider in ((0.0, -0.2), (0.3, -0.2), (0.6, -0.2), (0.9, -0.2),       # 40 %, settled at 0.5 s
+                           (1.0, -0.18), (1.6, -0.18),                               # +1 %: noise, no record
+                           (1.7, 0.4), (1.8, 0.5), (2.0, 0.5), (2.4, 0.5)):          # moved: 75 % after 0.5 s
+            rig.push(t=t + dt, s1=slider)
+            notes += [(r[0], r.source, r.note) for r in rig.mapper.take_requests()]
+        self.assertEqual(notes, [('smoothing', 'Пульт: S1', 'згладжування 40 %'),
+                                 ('smoothing', 'Пульт: S1', 'згладжування 75 %')])
+
+    def test_last_settled_value_is_kept_without_the_slider(self):
+        rig = self.armed()
+        t = time.perf_counter()
+        rig.push(t=t, s1=1.0)
+        rig.push(t=t + 0.6, s1=1.0)                                   # settled at 100 %
+        rig.push(t=t + 0.7, s1=-1.0)                                  # moved, not settled yet
+        rig.mapper.set_mapping(buttons_mapping())                    # a mapping without the slider
+        c = rig.push(thr=0.0)
+        c = rig.push(thr=0.5)
+        self.assertAlmostEqual(c.smoothing, 1.0)
+        self.assertAlmostEqual(c.throttle, expo_of(0.5, 0.8), places=6)
+
+    def test_small_stable_move_is_kept_without_the_slider(self):
+        # review: a stable value below the 5 % journal step is still the one kept when the slider goes
+        rig = self.armed()
+        t = time.perf_counter()
+        for dt, slider in ((0.0, -0.2), (0.6, -0.2), (0.7, -0.12), (1.3, -0.12)):    # 40 %, then 44 %
+            rig.push(t=t + dt, s1=slider)
+        self.assertEqual([r.note for r in rig.mapper.take_requests()], ['згладжування 40 %'])
+        rig.mapper.set_mapping(buttons_mapping())
+        self.assertAlmostEqual(rig.push().smoothing, 0.44)
+
+    def test_slider_ignores_dead_zone_and_scale_in_the_file(self):
+        from robot.control_input import DeviceMapping
+        raw = smoothing_mapping().to_dict()
+        raw['smoothing'].update(dead_zone=0.2, scale=0.5)
+        rig = self.armed(DeviceMapping.from_dict(raw))
+        self.assertAlmostEqual(rig.push(s1=1.0).smoothing, 1.0)
+        self.assertAlmostEqual(rig.push(s1=-0.1).smoothing, 0.45)
+        self.assertIsNone(Rig(self, buttons_mapping()).connect().expo)     # no slider: no slider expo
+
+    def test_settings_ranges_and_tooltips(self):
+        from robot.settings import JOYSTICK_TOOLTIPS, JoystickSettings
+        s = JoystickSettings()
+        self.assertEqual((s.expo_max, s.expo_throttle_factor, s.expo_steering_factor), (0.8, 1.0, 1.0))
+        for name in ('expo_max', 'expo_throttle_factor', 'expo_steering_factor'):
+            for bad in (-0.1, 1.1):
+                with self.assertRaises(ValueError):
+                    JoystickSettings(**{name: bad}).validate()
+            self.assertTrue(JOYSTICK_TOOLTIPS[name].startswith('NEW.'))
+            self.assertIn('0..1', JOYSTICK_TOOLTIPS[name])
 
 
 class SoftwareStopTest(WatchdogTestCase):
