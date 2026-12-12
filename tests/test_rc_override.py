@@ -248,3 +248,105 @@ class TeleopRcTest(WatchdogTestCase):
     def test_link_drops_old_overrides(self):
         from robot.link import DROPPABLE
         self.assertIn('RC_CHANNELS_OVERRIDE', DROPPABLE)
+
+
+class ArmRuleTest(WatchdogTestCase):
+    """S6.7.3: pass-through outputs follow the override while DISARMED (SITL 4.7.3, ARMING_REQUIRE 1): the ARM is
+    a software gate unless the safety switch can block the outputs while disarmed."""
+
+    def test_rule_per_robot(self):
+        from robot.rc_override import arm_rule, choose_plan
+        cases = {'pass-through 2': (sets.passthrough2(), 'software'),
+                 'pass-through 4': (sets.passthrough4(), 'software'),
+                 'scaled': (sets.scaled2(mask=5), 'software'), 'RCPassThru': (sets.rcpassthru(), 'software'),
+                 'needs arm': (sets.needs_arm(), 'autopilot'),
+                 'safety at boot': (sets.passthrough2(BRD_SAFETY_DEFLT=1), 'autopilot'),
+                 'classic': (sets.classic_skid(), 'autopilot'), 'mixed': (sets.mixed(), 'autopilot')}
+        for name, (params, rule) in cases.items():
+            with self.subTest(name):
+                config = config_for(params)
+                self.assertEqual(arm_rule(config)[0], rule)
+                self.assertEqual(choose_plan('auto', config).arm, rule if choose_plan('auto', config).method ==
+                                 'rc_override' else 'autopilot')
+        self.assertEqual(arm_rule(config_for({}, readable=False))[0], 'autopilot')
+        self.assertIn('safety', arm_rule(config_for(sets.needs_arm()))[1])
+
+
+class SoftwareArmTest(WatchdogTestCase):
+    def _teleop(self, plan, settings=None):
+        from robot import profiles
+        from robot.settings import TeleopSettings
+        from robot.teleop import Teleop
+        from tests.test_teleop import StubControl, StubJournal, StubLink, StubTelemetry
+        link = StubLink(profiles.ARDUPILOT_ROVER)
+        control, journal = StubControl(), StubJournal()
+        teleop = Teleop(link, StubTelemetry(), journal, control, settings or TeleopSettings())
+        teleop.set_plan(plan)
+        teleop.start()
+        self.addCleanup(teleop.close)
+        return teleop, link, control, journal
+
+    def _rc(self, link, since=0.0):
+        return [m for m in link.manual(since) if m.get_type() == 'RC_CHANNELS_OVERRIDE']
+
+    def test_software_gate(self):
+        from robot.control_input import STOP
+        from robot.rc_override import ChannelMap, ControlPlan, RcMapping
+        mapping = RcMapping('tank', (ChannelMap(1, 'left'), ChannelMap(3, 'right')))
+        teleop, link, control, journal = self._teleop(ControlPlan('rc_override', mapping, arm='software'))
+        control.request(STOP)                                    # start disarmed: trim only
+        control.set(throttle=0.4)
+        time.sleep(0.2)
+        self.assertEqual({(m.chan1_raw, m.chan3_raw) for m in self._rc(link)[-3:]}, {(1500, 1500)})
+        control.set(throttle=0.0)
+        control.request('arm')
+        self.assertTrue(wait_for(lambda: 'керування дозволено (програмний ARM)' in journal.texts(), 1), journal.texts())
+        control.set(throttle=0.4)
+        self.assertTrue(wait_for(
+            lambda: (self._rc(link)[-1].chan1_raw, self._rc(link)[-1].chan3_raw) == (1700, 1700), 1))
+        self.assertEqual(link.cmds(), [])                         # the autopilot is never armed nor set to MANUAL
+        self.assertEqual(teleop.status().last_command, 'ARM (програмний)')
+        control.request('disarm')
+        self.assertTrue(wait_for(lambda: (self._rc(link)[-1].chan1_raw, self._rc(link)[-1].chan3_raw) == (1500, 1500),
+                                 0.5))
+        self.assertTrue(wait_for(lambda: any('програмний DISARM' in t for t in journal.texts()), 1))
+        t = time.perf_counter()
+        time.sleep(0.3)
+        self.assertEqual({(m.chan1_raw, m.chan3_raw) for m in self._rc(link, t)}, {(1500, 1500)})   # trim held
+        self.assertEqual(link.cmds(), [])
+
+    def test_software_disarm_also_stops_an_armed_autopilot(self):
+        # armed by someone else (Mission Planner): our DISARM is still the stop, sent with the force magic
+        from robot.rc_override import ChannelMap, ControlPlan, RcMapping
+        mapping = RcMapping('tank', (ChannelMap(1, 'left'), ChannelMap(3, 'right')))
+        teleop, link, control, journal = self._teleop(ControlPlan('rc_override', mapping, arm='software'))
+        link.armed = True
+        control.request('disarm')
+        self.assertTrue(wait_for(lambda: link.cmds(link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM), 1))
+        self.assertEqual(link.cmds(link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM)[0][1][:2], (0, 21196))
+
+    def test_force_arm_lists_the_bypassed_prearm_problems(self):
+        from robot.rc_override import ControlPlan
+        from robot.settings import TeleopSettings
+        teleop, link, control, journal = self._teleop(ControlPlan('manual_control'), TeleopSettings(arm_force=True))
+        for fn in link.listeners.get('statustext', []):
+            fn(2, 'Arm: 3D Accel calibration needed', (1, 1))
+            fn(2, 'PreArm: Battery 1 unhealthy', (1, 1))
+            fn(6, 'EKF3 IMU0 is using GPS', (1, 1))
+        control.request('arm')
+        self.assertTrue(wait_for(lambda: link.cmds(link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM), 1))
+        self.assertEqual(link.cmds(link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM)[0][1][:2], (1, 21196))
+        warning = [t for t in journal.texts() if t.startswith('Примусовий ARM')]
+        self.assertEqual(len(warning), 1)
+        self.assertIn('3D Accel calibration needed', warning[0])
+        self.assertIn('Battery 1 unhealthy', warning[0])
+        self.assertNotIn('EKF3', warning[0])
+
+    def test_force_arm_off_by_default(self):
+        from robot.rc_override import ControlPlan
+        from robot.settings import TeleopSettings
+        self.assertFalse(TeleopSettings().arm_force)
+        teleop, link, control, journal = self._teleop(ControlPlan('manual_control'))
+        control.request('arm')
+        self.assertTrue(wait_for(lambda: link.cmds(link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM), 1))
+        self.assertEqual(link.cmds(link.mavlink.MAV_CMD_COMPONENT_ARM_DISARM)[0][1], (1,))

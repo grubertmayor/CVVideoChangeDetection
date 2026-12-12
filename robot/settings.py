@@ -197,6 +197,7 @@ class TeleopSettings:
     throttle_slew_per_s: float = 0.0    # S4.6.5: max rise of |throttle| per second (0 = off); towards 0: never limited
     steering_slew_per_s: float = 0.0    # the same for steering
     control_method: str = 'auto'        # S6.7.2: auto | manual_control | rc_override (robot.rc_override.choose_plan)
+    arm_force: bool = False             # S6.7.3: ARM with the force magic 21196 (bypasses the pre-arm checks)
 
     def validate(self):
         if not 10 <= self.control_rate_hz <= 50:
@@ -347,6 +348,10 @@ TELEOP_TOOLTIPS = {
                       'на підставці (pixi run robot_setup). manual_control — завжди MANUAL_CONTROL (контракт S5). '
                       'rc_override — завжди RC override за збереженим мапінгом або припущенням. Значення: auto | '
                       'manual_control | rc_override, типово auto.',
+    'arm_force': 'NEW. Примусовий ARM (S6.7.3): ARM автопілота з «магічним» значенням 21196, яке обходить його '
+                 'перевірки перед ARM (pre-arm: калібрування, батарея, радіо…). Лише для способу manual_control; у '
+                 'журнал пишеться попередження зі списком проблем, які обходимо. Увімкнено — робот можна озброїти з '
+                 'несправним датчиком; вимкнено — автопілот сам вирішує. Значення: так / ні, типово ні.',
     'steering_slew_per_s': 'NEW. Наскільки швидко може зростати кермо, частка повного ходу за секунду (як '
                            'throttle_slew_per_s, для керма). Менше — плавніший початок повороту; 0 — вимкнено. До '
                            'нуля — завжди одразу. Діапазон 0..20 /с, типово 0 (вимкнено). [ПРИПУЩЕННЯ]',

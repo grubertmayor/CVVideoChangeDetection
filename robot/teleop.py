@@ -145,6 +145,7 @@ class TeleopStatus:
     link_quality_text: str = None      # «Зв'язок поганий: RTT 900 мс, втрати 12 %»
     control_method: str = None         # S6.7.2: manual_control / rc_override / wait / blocked (None = no plan)
     last_rc: dict = None               # S6.7.2: the last RC_CHANNELS_OVERRIDE {rc: pwm} of our channels
+    software_arm: bool = False         # S6.7.3: our ARM is a software gate (the autopilot stays as it is)
 
 
 def slew(prev, new, rate_per_s, dt):
@@ -215,6 +216,9 @@ class Teleop:
         self._plan_noted = set()
         self._reconfirm = False          # a new connection: trim and no ARM until the configuration is read again
         self._last_rc = None
+        # S6.7.3: the pre-arm problems the autopilot reported (for a forced ARM's warning)
+        self._prearm_texts = []
+        self._unsubscribe.append(link.subscribe('statustext', self._on_statustext))
 
     def set_plan(self, plan):
         """S6.7.2: a robot.rc_override.ControlPlan (manual_control / rc_override / wait / blocked); thread-safe.
@@ -230,6 +234,13 @@ class Teleop:
         if note_new:
             self.journal.add(WARNING if plan.mapping is not None and not plan.mapping.verified else INFO,
                              'teleop', plan.note)
+
+    def _on_statustext(self, severity, text, src):
+        text = (text or '').strip()
+        if text.startswith(('PreArm:', 'Arm:')):
+            with self._lock:
+                if text not in self._prearm_texts:
+                    self._prearm_texts = (self._prearm_texts + [text])[-10:]
 
     def reconfirm(self):
         """S6.7.2: a new connection may reach another robot: RC override sends trim and ARM waits until the next
@@ -275,7 +286,7 @@ class Teleop:
         plan = self._plan_now()
         rc = plan is not None and plan.method == 'rc_override'
         if self._target is not None and rc:
-            for _ in range(CLOSE_NEUTRAL_COUNT):             # trim on our channels, never a release (0)
+            for _ in range(CLOSE_NEUTRAL_COUNT):             # S6.7.3: trim on our channels, never a release
                 self._send_rc(rc_override.trim_values(plan.mapping), stats=False)
         elif (self._target is not None and profile is not None and profile.manual is not None
                 and (plan is None or plan.method == 'manual_control')):
@@ -620,10 +631,23 @@ class Teleop:
                 self._reject_arm('запит застарів ({:.1f} с у черзі)'.format(age))
             elif reason is not None:
                 self._reject_arm(reason, ' (поки команда чекала в черзі)')
+            elif self._software_arm():
+                with self._lock:              # S6.7.3: the autopilot is not armed; sticks go out from now on
+                    self._neutral, self._disarm_result = False, None
+                    self._last_command, self._last_result = 'ARM (програмний)', 'ACCEPTED'
+                self.journal.add(INFO, 'teleop', 'керування дозволено (програмний ARM)')
             elif self._ensure_manual(item[1]) and self._arm(True) == 'ACCEPTED':
                 with self._lock:
                     self._neutral, self._disarm_result = False, None
         elif kind == 'disarm':
+            if self._software_arm():
+                # trim is already sent since the request's tick; an autopilot armed by someone else is stopped too
+                self.journal.add(INFO, 'teleop', 'керування заборонено (програмний DISARM): trim на наших каналах')
+                with self._lock:
+                    self._last_command, self._last_result = 'DISARM (програмний)', 'ACCEPTED'
+                link = self.link.status()
+                if not link.armed:
+                    return
             result = self._arm(False)
             with self._lock:
                 self._disarm_result = result
@@ -653,10 +677,22 @@ class Teleop:
             return False
         return True
 
+    def _software_arm(self):
+        plan = self._plan_now()
+        return plan is not None and plan.method == 'rc_override' and plan.arm == 'software'
+
     def _arm(self, arm):
-        """ARM, or DISARM with the force magic always (S4.6.3: DISARM is the stop, also while moving)."""
+        """ARM, or DISARM with the force magic always (S4.6.3: DISARM is the stop, also while moving). S6.7.3:
+        arm_force arms with the magic too, after a journal warning listing the pre-arm problems bypassed."""
         self.journal.expect_armed(arm, within_s=self.settings.our_command_window_s)
         params = (1,) if arm else (0, FORCE_DISARM_MAGIC)
+        plan = self._plan_now()
+        if arm and self.settings.arm_force and (plan is None or plan.method == 'manual_control'):
+            with self._lock:
+                problems = list(self._prearm_texts)
+            self.journal.add(WARNING, 'teleop', 'Примусовий ARM (21196): обходжу перевірки автопілота{}'.format(
+                ': ' + '; '.join(problems) if problems else ' (повідомлень PreArm не було)'))
+            params = (1, FORCE_DISARM_MAGIC)
         return self._command('ARM' if arm else 'DISARM', mavlink.MAV_CMD_COMPONENT_ARM_DISARM, *params)
 
     def _set_mode(self, number, name):
@@ -694,7 +730,9 @@ class Teleop:
                            self._pending[0][0] if self._pending else None), arm_blocked=self._arm_blocked,
                        neutral_until_arm=self._neutral,
                        last_rc=dict(self._last_rc) if self._last_rc else None,
-                       control_method=self._plan.method if self._plan is not None else None)
+                       control_method=self._plan.method if self._plan is not None else None,
+                       software_arm=self._plan is not None and self._plan.method == 'rc_override'
+                       and self._plan.arm == 'software')
             disarm_result = self._disarm_result
         ivals = sorted(b - a for a, b in zip(times, times[1:]))
         if ivals:

@@ -184,7 +184,8 @@ class TeleopTool:
         self.teleop = Teleop(self.link, self.telemetry, self.journal, self.mapper,
                              TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering,
                                             throttle_slew_per_s=args.throttle_slew,
-                                            steering_slew_per_s=args.steering_slew, control_method=args.control))
+                                            steering_slew_per_s=args.steering_slew, control_method=args.control,
+                                            arm_force=args.arm_force))
         # S6.7.1: the robot's own configuration (motor outputs, failsafe), read after CONNECTED, own thread
         self.vehicle = VehicleConfigWatch(self.link, self.journal, self.telemetry)
         # S6.7.2: the control method from it (--control), the RC mapping from the robot settings folder
@@ -245,6 +246,8 @@ class TeleopTool:
         line1 += ' | {} {}'.format(armed, mode)
         if tp.control_method == 'rc_override':
             line1 += ' | RC override'                             # S6.7.2: the method in use
+        if tp.software_arm:                                      # S6.7.3: our gate, not the autopilot's arm
+            line1 += ' | програмний {}'.format('DISARM' if tp.neutral_until_arm else 'ARM')
         if tp.reverse:
             line1 += ' | >>> REVERSE <<<'                     # S4.6.4: impossible to miss
         if tp.reverse_pending:
@@ -464,6 +467,9 @@ def parse_args(argv=None):
     parser.add_argument('--control', choices=CONTROL_METHODS, default=TeleopSettings.control_method,
                         help='auto = from the robot\'s parameters (rover functions -> MANUAL_CONTROL, RC pass-through '
                              '-> RC_CHANNELS_OVERRIDE), manual_control, rc_override (default auto; S6.7.2)')
+    parser.add_argument('--force-arm', dest='arm_force', action='store_true',
+                        help='ARM with the force value 21196, bypassing the autopilot pre-arm checks (manual_control '
+                             'only; the bypassed problems are journaled; S6.7.3)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
                         help='write the event journal as JSON Lines (default ' + DEFAULT_JOURNAL_FILE + ')')
     parser.add_argument('--no-tailscale', dest='tailscale', action='store_false',

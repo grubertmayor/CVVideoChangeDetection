@@ -229,9 +229,35 @@ class ControlPlan:
     mapping: RcMapping = None
     why: str = None               # wait / blocked: shown to the operator, ARM refused
     note: str = None              # journal once (e.g. the guess)
+    arm: str = 'autopilot'        # autopilot / software (S6.7.3)
 
 
 WAIT_CONFIG = ControlPlan('wait', why='читаю конфігурацію робота')
+BRD_SAFETY_OFF_ON_DISARM = 8      # BRD_SAFETYOPTION bit 3: the safety switch goes on (outputs off) at DISARM
+
+
+def arm_rule(config):
+    """S6.7.3: ('software' | 'autopilot', why) for an rc_override robot (pure).
+
+    Measured on Rover 4.7.3 SITL (docs/robot_sim.md, "RC override"): RCINn / RCINnScaled / RCPassThru outputs follow
+    the override while DISARMED, also with ARMING_REQUIRE 1, so our ARM is a software gate and the autopilot is not
+    armed (its pre-arm checks refused the ARM on the real robot). The autopilot is armed as before when the
+    outputs may be blocked while disarmed: a safety switch on at boot (BRD_SAFETY_DEFLT 1) or forced on at DISARM
+    (BRD_SAFETYOPTION bit 3), parameters not read, or rover motor functions (manual_control)."""
+    from robot import vehicle_config as vc
+    if config is None or config.outputs.method != vc.RC_OVERRIDE:
+        return 'autopilot', 'виходи моторів — функції ровера: потрібен ARM автопілота'
+    if not config.outputs.readable or not config.params:
+        return 'autopilot', 'параметри не прочитано'
+    params = config.params
+    if int(params.get('BRD_SAFETY_DEFLT', 0) or 0) == 1:
+        return 'autopilot', ('кнопка safety вмикається при старті (BRD_SAFETY_DEFLT 1): виходи заблоковані, доки її '
+                             'не натиснуто; ARM автопілота')
+    if int(params.get('BRD_SAFETYOPTION', 0) or 0) & BRD_SAFETY_OFF_ON_DISARM:
+        return 'autopilot', ('safety вмикається при DISARM (BRD_SAFETYOPTION біт 3): виходи можуть бути заблоковані '
+                             'без ARM; ARM автопілота')
+    return 'software', 'прохідні канали працюють і без ARM автопілота (виміряно на SITL 4.7.3)'
+
 
 def choose_plan(control, config, stored=None):
     """ControlPlan from --control (auto / manual_control / rc_override), the robot's VehicleConfig (S6.7.1, None
@@ -250,12 +276,13 @@ def choose_plan(control, config, stored=None):
     if method == vc.UNKNOWN and control == 'auto' and (stored is None or not stored.verified):
         return ControlPlan('blocked', why='спосіб керування невідомий ({}): пройдіть перевірку на підставці '
                                           '(pixi run robot_setup) або --control'.format(outputs.reason))
+    arm = arm_rule(config)[0]
     if stored is not None:
         return ControlPlan('rc_override', stored, note='мапінг каналів RC: {}{}'.format(
-            stored.describe(), '' if stored.verified else ' — ' + GUESS_NOTE))
+            stored.describe(), '' if stored.verified else ' — ' + GUESS_NOTE), arm=arm)
     mapping = guess_mapping(outputs, config.params)
     if mapping is None:
         return ControlPlan('blocked', why='немає прохідних каналів RC для керування: пройдіть перевірку на '
                                           'підставці (pixi run robot_setup)')
     return ControlPlan('rc_override', mapping, note='мапінг каналів RC (припущення): {} — {}'.format(
-        mapping.describe(), GUESS_NOTE))
+        mapping.describe(), GUESS_NOTE), arm=arm)
