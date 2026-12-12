@@ -48,6 +48,7 @@ from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
+from robot.vehicle_config import VehicleConfigWatch  # noqa: E402
 from tools.mav_probe import fmt_field, redact  # noqa: E402
 
 EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
@@ -183,6 +184,8 @@ class TeleopTool:
                              TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering,
                                             throttle_slew_per_s=args.throttle_slew,
                                             steering_slew_per_s=args.steering_slew))
+        # S6.7.1: the robot's own configuration (motor outputs, failsafe), read after CONNECTED, own thread
+        self.vehicle = VehicleConfigWatch(self.link, self.journal, self.telemetry)
         # S6.6: the Tailscale path to a 100.x robot (direct / DERP relay), every 30 s on its own thread
         self.tailscale = None
         if args.tailscale:
@@ -326,6 +329,7 @@ class TeleopTool:
             for part in (self.poller, self.streams, self.link, self.teleop):
                 part.start()
                 started.append(part)
+            self.vehicle.start()
             if self.tailscale is not None:
                 self.tailscale.start()
             if a.record:
@@ -340,6 +344,7 @@ class TeleopTool:
             self.console.line('{} Ctrl+C: вихід (нейтраль, без роззброєння)'.format(stamp()))
         finally:
             self._quit.set()
+            self.vehicle.close()
             if self.tailscale is not None:
                 self.tailscale.close()
             summary = None

@@ -98,14 +98,15 @@ class CommandTimeout(TimeoutError):
 class _RateLimitedLog:
     """Logs the 1st, 10th, 100th and every 1000th occurrence of each kind of error."""
 
-    def __init__(self):
+    def __init__(self, prefix='MAVLink link: '):
         self.counts = collections.Counter()
+        self.prefix = prefix
 
     def __call__(self, kind, text, *args):
         self.counts[kind] += 1
         n = self.counts[kind]
         if n in (1, 10, 100) or n % 1000 == 0:
-            log.warning('MAVLink link: ' + text + ' (%d so far)', *args, n)
+            log.warning(self.prefix + text + ' (%d so far)', *args, n)
 
 
 @dataclasses.dataclass
