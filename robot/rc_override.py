@@ -37,6 +37,8 @@ MAPPING_FILE = 'rc_mapping.json'
 CONTROL_CHOICES = CONTROL_METHODS
 
 GUESS_NOTE = 'потрібна перевірка на підставці'
+SOURCE_TEXT = {'guess': 'припущення', 'stand_test': 'перевірка на підставці', 'user': 'задано вручну'}
+ROLE_TEXT = {'left': 'ліві', 'right': 'праві', 'throttle': 'газ', 'steering': 'кермо'}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -109,12 +111,22 @@ class RcMapping:
 
     def describe(self):
         """«tank: ліві RC1, RC3; праві RC5, RC6» for the journal."""
-        names = {'left': 'ліві', 'right': 'праві', 'throttle': 'газ', 'steering': 'кермо'}
+        names = ROLE_TEXT
         parts = []
         for role in ROLES[self.mixing]:
             chans = ['RC{}{}'.format(c.rc, ' (реверс)' if c.reverse else '') for c in self.channels if c.role == role]
             parts.append('{} {}'.format(names[role], ', '.join(chans)))
         return '{}: {}'.format(self.mixing, '; '.join(parts))
+
+    def origin(self):
+        """«задано вручну, не перевірено» for the journal / robot_setup --show."""
+        return '{}, {}'.format(SOURCE_TEXT.get(self.source, self.source),
+                               'перевірено на підставці' if self.verified else 'не перевірено')
+
+    def details(self):
+        """One line per channel: «RC3 газ: 1100 / 1500 / 1900 мкс, реверс»."""
+        return ['RC{} {}: {} / {} / {} мкс{}'.format(c.rc, ROLE_TEXT[c.role], c.pwm_min, c.pwm_trim, c.pwm_max,
+                                                    ', реверс' if c.reverse else '') for c in self.channels]
 
 
 def _clip(v):
@@ -167,6 +179,69 @@ def _param_pwm(params, rc):
     return int(lo), int(mid), int(hi)
 
 
+def special_channels(params):
+    """{rc: why} for RC channels that must not be driven: an RCn_OPTION switch (e.g. 153 = ARM/DISARM) or the
+    flight mode channel MODE_CH. Pure; only what the parameters say."""
+    special = {}
+    for rc in range(1, N_FIELDS + 1):
+        option = int(params.get('RC{}_OPTION'.format(rc), 0) or 0)
+        if option:
+            special[rc] = ('RC{0}_OPTION {1}: канал — перемикач функції (153 = ARM/DISARM); сигнал на ньому '
+                           'може озброїти робота або змінити його стан'.format(rc, option))
+    mode_ch = int(params.get('MODE_CH', 0) or 0)
+    if mode_ch:
+        special[mode_ch] = 'MODE_CH {}: канал перемикання режимів; сигнал на ньому змінить режим робота'.format(
+            mode_ch)
+    return special
+
+
+def manual_mapping(mixing, roles, reverse=(), pwm=None, params=None, allow_special=False):
+    """(RcMapping, warnings) the operator set by hand (S6.8.1, robot_setup --manual): roles {role: [rc, ...]},
+    reverse [rc], pwm {rc: (min, trim, max)} (else RCn_MIN/TRIM/MAX, else 1000/1500/2000). source 'user', not
+    verified until robot_setup --check passes. ValueError (Ukrainian, for the operator) when it cannot be driven
+    as asked; a special channel (special_channels) only with allow_special, then with a warning."""
+    params = params or {}
+    pwm = dict(pwm or {})
+    if mixing not in ROLES:
+        raise ValueError('змішування має бути tank або direct, а не {!r}'.format(mixing))
+    wrong = [r for r in roles if roles[r] and r not in ROLES[mixing]]
+    if wrong:
+        raise ValueError('для {} ролі {}; {} тут не підходить'.format(
+            mixing, ' і '.join('--' + r for r in ROLES[mixing]), ', '.join('--' + r for r in wrong)))
+    missing = [r for r in ROLES[mixing] if not roles.get(r)]
+    if missing:
+        raise ValueError('для {} потрібен канал для {}'.format(mixing, ', '.join('--' + r for r in missing)))
+    order = [(rc, role) for role in ROLES[mixing] for rc in roles[role]]
+    seen = set()
+    for rc, _role in order:
+        if not 1 <= rc <= N_FIELDS:
+            raise ValueError('канал RC{}: має бути 1..{}'.format(rc, N_FIELDS))
+        if rc in seen:
+            raise ValueError('канал RC{} вказано двічі'.format(rc))
+        seen.add(rc)
+    for name, chans in (('--reverse', list(reverse)), ('--pwm', list(pwm))):
+        stray = [rc for rc in chans if rc not in seen]
+        if stray:
+            raise ValueError('{}: канал {} не є серед каналів керування'.format(
+                name, ', '.join('RC{}'.format(rc) for rc in stray)))
+    warnings = []
+    special = special_channels(params)
+    for rc, _role in order:
+        if rc in special:
+            if not allow_special:
+                raise ValueError('RC{}: {}. Не використовую його; якщо це справді канал мотора — --allow-special'
+                                 .format(rc, special[rc]))
+            warnings.append('Увага, RC{}: {} (дозволено --allow-special)'.format(rc, special[rc]))
+    channels = []
+    for rc, role in order:
+        lo, mid, hi = pwm.get(rc) or _param_pwm(params, rc)
+        if not PWM_LIMITS[0] <= lo < mid < hi <= PWM_LIMITS[1]:
+            raise ValueError('RC{}: потрібно {} <= min < trim < max <= {}, а задано {} / {} / {}'.format(
+                rc, PWM_LIMITS[0], PWM_LIMITS[1], lo, mid, hi))
+        channels.append(ChannelMap(rc, role, int(lo), int(mid), int(hi), reverse=rc in set(reverse)))
+    return RcMapping(mixing, tuple(channels), verified=False, source='user').validate(), warnings
+
+
 def guess_mapping(outputs, params):
     """A first guess for an rc_override robot (S6.7.1 Outputs): its pass-through RC channels in ascending order,
     the first half left, the rest right (tank), PWM from RCn_MIN/TRIM/MAX (else 1000/1500/2000), no reverse.
@@ -215,11 +290,23 @@ class RcMappingStore:
         mapping.validate()
         data = self._all()
         data[key] = mapping.to_json()
+        self._write(data)
+
+    def _write(self, data):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = self.path + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=1, sort_keys=True, ensure_ascii=False)
         os.replace(tmp, self.path)
+
+    def delete(self, key):
+        """Forget the robot's mapping; True if there was one."""
+        data = self._all()
+        if key not in data:
+            return False
+        del data[key]
+        self._write(data)
+        return True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -279,8 +366,8 @@ def choose_plan(control, config, stored=None):
                                           '(pixi run robot_setup) або --control'.format(outputs.reason))
     arm = arm_rule(config)[0]
     if stored is not None:
-        return ControlPlan('rc_override', stored, note='мапінг каналів RC: {}{}'.format(
-            stored.describe(), '' if stored.verified else ' — ' + GUESS_NOTE), arm=arm)
+        return ControlPlan('rc_override', stored, note='мапінг каналів RC ({}): {}{}'.format(
+            stored.origin(), stored.describe(), '' if stored.verified else ' — ' + GUESS_NOTE), arm=arm)
     mapping = guess_mapping(outputs, config.params)
     if mapping is None:
         return ControlPlan('blocked', why='немає прохідних каналів RC для керування: пройдіть перевірку на '
