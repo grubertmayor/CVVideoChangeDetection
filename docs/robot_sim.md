@@ -802,6 +802,19 @@ HEARTBEAT from a sysid / compid other than the robot's is journaled once per pai
 шле HEARTBEAT з неправильним CRC (sysid X, compid Y), не автопілот; на керування не впливає». The link state is not
 touched.
 
+S6.9.3: another program that sends control commands to the robot (RC_CHANNELS_OVERRIDE, MANUAL_CONTROL, COMMAND_LONG
+ARM/DISARM to our robot or to all; from a bad frame's header only for a sender already heard in valid frames) is
+journaled once per sysid / compid and kind as a WARNING: «Інша
+програма (sysid 255 compid 1 …) теж керує роботом: …; її команди можуть перекривати наші». ArduPilot takes RC override
+from any sender with sysid MAV_GCS_SYSID (255), so two programs overwrite each other: control from one program at a time
+(docs/robot_params.md, «Одна програма за раз»). Our own sysid / compid cannot be told from us and is not reported.
+
+S6.9.3, dropout causes: 'override' only when RC_CHANNELS shows none of the values we sent within its age + 0.3 s (it
+comes at 10 Hz and lags our 20+ Hz sends); then a value sent within RCn_DZ of trim is 'rc_dz' (the scaled output is trim
+by design). robot1 2026-12-12, t = 121.8 s: the stick returned to the centre, 1518 was sent
+(inside RC1_DZ 30), RC_CHANNELS still showed the previous 1532: reported as «override не дійшов», now «у мертвій зоні
+RC1_DZ 30».
+
 ### Manual channel roles, `--check` and driving (S6.8.7)
 
 `python -m tools.sim.manual_probe --mixing tank --left 1,3 --right 5,6` / `--mixing direct --throttle 3 --steering

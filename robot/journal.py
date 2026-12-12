@@ -154,6 +154,7 @@ class Journal:
         try:                                   # S6.7.6; a link without the event (a test stub) is fine
             self._unsubscribe.append(link.subscribe('bad_data', self._on_bad_data))
             self._unsubscribe.append(link.subscribe('foreign_heartbeat', self._on_foreign_heartbeat))
+            self._unsubscribe.append(link.subscribe('foreign_control', self._on_foreign_control))
         except ValueError:
             pass
         if streams is not None:
@@ -306,6 +307,15 @@ class Journal:
         """S6.7.6: pymavlink's reason and the source address (the link sends it at most once per 30 s)."""
         self._add(WARNING, 'link', 'Пошкоджені дані MAVLink (BAD_DATA) від {}: {}; усього {} (можливі причини: '
                   'docs/robot_sim.md, розділ BAD_DATA)'.format(source, reason, count), time.perf_counter())
+        self._drain()
+
+    def _on_foreign_control(self, sysid, compid, kind, source):
+        """S6.9.3: another program sends control commands to the robot (once per source and kind)."""
+        ours = ' — той самий sysid, що й у нас' if sysid == getattr(self.link.settings, 'gcs_sysid', None) else ''
+        self._add(WARNING, 'link', 'Інша програма (sysid {} compid {}{}) теж керує роботом: надсилає {} (від {}); її '
+                                   'команди можуть перекривати наші. Керувати має одна програма: закрийте іншу або '
+                                   'вимкніть у ній керування'.format(sysid, compid, ours, kind, source),
+                  time.perf_counter())
         self._drain()
 
     def _on_foreign_heartbeat(self, sysid, compid, source):

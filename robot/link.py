@@ -56,7 +56,12 @@ from robot.settings import LinkSettings
 
 log = logging.getLogger(__name__)
 
-EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect', 'bad_data', 'foreign_heartbeat')
+EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect', 'bad_data', 'foreign_heartbeat',
+          'foreign_control')
+# S6.9.3: control messages another program may send to the robot (by msgid, also read from a bad frame's header);
+# COMMAND_LONG only as ARM/DISARM (other commands, e.g. stream requests, are not control)
+FOREIGN_CONTROL = {mavlink.MAVLINK_MSG_ID_RC_CHANNELS_OVERRIDE: 'RC_CHANNELS_OVERRIDE',
+                   mavlink.MAVLINK_MSG_ID_MANUAL_CONTROL: 'MANUAL_CONTROL'}
 BAD_DATA_EVENT_S = 30.0       # S6.7.6: 'bad_data' (count, reason, source) at most once per this, the first at once
 _TICK_S = 0.05
 HOLD_GAP_FACTOR = 2.0        # S6.9.2: control_hold waits at least this many usual gaps between vehicle messages
@@ -496,6 +501,7 @@ class MavLink:
         self._bad_data_last = (None, None)     # (reason, source)
         self._bad_data_header = None           # S6.8.6: FrameHeader.text()
         self._foreign_hb = set()               # (sysid, compid) of bad HEARTBEATs journaled once
+        self._foreign_control = set()          # S6.9.3: (sysid, compid, kind) of another program's commands, once
         self._bad_data_event = None            # perf_counter of the last 'bad_data' event
         self._last_target_rx = None           # S6.4: time of the last target message
         self._rx_gaps = collections.deque()   # (time, gap) between target messages
@@ -928,6 +934,10 @@ class MavLink:
                     and pair != (target.sysid, target.compid) and pair not in self._foreign_hb):
                 self._foreign_hb.add(pair)
                 self._events.append(('foreign_heartbeat', (pair[0], pair[1], source)))
+            # the header of a bad frame may be the corrupted part: only a sender already heard in valid frames
+            if (pair is not None and header.msgid in FOREIGN_CONTROL and pair in self._sources
+                    and (target is None or pair != (target.sysid, target.compid))):
+                self._note_foreign_control(pair, FOREIGN_CONTROL[header.msgid], source)
             event_reason = '{}; кадр: {}'.format(reason, header_text) if header_text else reason
             match = _BAD_MSGID.search(reason or '')
             if match:
@@ -938,6 +948,15 @@ class MavLink:
                 self._events.append(('bad_data', (self._bad_data, event_reason, source)))
         self._errors('bad_data', 'BAD_DATA from %s: %s', source, event_reason)
         self._deliver()
+
+    def _note_foreign_control(self, pair, kind, source):
+        """S6.9.3 (lock held): another program (not us: our own messages never come back) sends control commands
+        to the robot; 'foreign_control' (sysid, compid, kind, source) once per source and kind."""
+        ours = (self.settings.gcs_sysid, self.settings.gcs_compid)
+        if (pair[0], pair[1], kind) in self._foreign_control or tuple(pair) == ours:   # cannot be told from ours
+            return
+        self._foreign_control.add((pair[0], pair[1], kind))
+        self._events.append(('foreign_control', (pair[0], pair[1], kind, source)))
 
     def _handle(self, msg, now):
         mtype = msg.get_type()
@@ -960,6 +979,13 @@ class MavLink:
                 self._on_heartbeat(msg, key, stats, now)         # may choose this source as the target
             target = self._target
             is_target = target is not None and key == (target.sysid, target.compid)
+            # to our robot (or to all): commands for another vehicle on the same port are not about us
+            to_us = target is not None and getattr(msg, 'target_system', getattr(msg, 'target', 0)) in (0, target.sysid)
+            if not is_target and to_us and msg.get_msgId() in FOREIGN_CONTROL:
+                self._note_foreign_control(key, FOREIGN_CONTROL[msg.get_msgId()], self._source_text())
+            elif (not is_target and to_us and mtype == 'COMMAND_LONG'
+                    and msg.command == mavlink.MAV_CMD_COMPONENT_ARM_DISARM):
+                self._note_foreign_control(key, 'COMMAND_LONG ARM/DISARM', self._source_text())
             if is_target:
                 self._loss_events.append((now, gap))
                 self._trim(self._loss_events, now)

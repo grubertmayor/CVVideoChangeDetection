@@ -14,6 +14,10 @@ the round trip after the stick leaves the centre, ~1 s on a bad link, is not one
 - 'override': the robot's RC input (RC_CHANNELS) is not what we sent: the override did not arrive / was overridden;
 - 'rc_dz': what we sent is inside the channel's RCn_DZ: ArduPilot itself outputs trim (RCINnScaled);
 - 'unknown': messages from the robot kept arriving: maybe only packets to the robot were lost.
+S6.9.3 (robot1 2026-12-12: «вхід RC1 1532 ≠ надіслано 1518: override не дійшов», 121 ms, the stick going back to
+the centre): RC_CHANNELS arrives at 10 Hz, so its input may be one of our earlier values: 'override' only when the
+input is none of what we sent within the sample's age plus RECENT_SENT_S; then 1518 inside RC1_DZ 30 is 'rc_dz'
+(ArduPilot gives trim).
 A gap of at least RC_FS_TIMEOUT while we sent a non-trim value is reported too (kind 'gap'): over a symmetric gap no
 telemetry shows the trim, and our overrides restore the outputs before the next SERVO_OUTPUT_RAW, so a dropout
 during the gap itself is never seen.
@@ -23,6 +27,7 @@ import dataclasses
 from robot.rc_monitor import SAME_US, outputs_of
 
 FRESH_S = 0.5
+RECENT_SENT_S = 0.3               # S6.9.3: an RC_CHANNELS input equal to what we sent this recently is ours
 LOOP_STALL_S = 0.2
 FAILSAFE_SHARE = 0.9
 RECENT_GAP_S = 2.0
@@ -64,6 +69,7 @@ class DropoutWatch:
         self.params = params or {}
         self.outputs = {c.rc: [o for o, _kind in outputs_of(self.params, c.rc)] for c in mapping.channels}
         self.trim_in = {c.rc: c.pwm_trim for c in mapping.channels}
+        self._sent_history = []       # S6.9.3: (t, {rc: pwm}) of the last FRESH_S + RECENT_SENT_S
         self.fs_timeout = float(self.params.get('RC_FS_TIMEOUT', 1.0) or 1.0)
         self._active = {}             # rc -> (start t, cause, cause text, output)
         self._followed = set()        # rc whose outputs were seen off trim since the stick left the centre
@@ -110,15 +116,25 @@ class DropoutWatch:
             return 'failsafe', CAUSE_TEXT['failsafe'].format(gap=self._last_gap[1] * 1000, fs=self.fs_timeout)
         sent = s.sent[rc]
         rc_in = (s.rc_in or {}).get(rc)
-        if rc_in is not None and (s.rc_age_s is None or s.rc_age_s <= FRESH_S) and abs(rc_in - sent) > SAME_US:
+        if rc_in is not None and (s.rc_age_s is None or s.rc_age_s <= FRESH_S) and not self._ours(s, rc, rc_in):
             return 'override', CAUSE_TEXT['override'].format(rc=rc, rc_in=rc_in, sent=sent)
         dz = int(round(self.params.get('RC{}_DZ'.format(rc), 0) or 0))
         if dz and abs(sent - self.trim_in[rc]) <= dz:
             return 'rc_dz', CAUSE_TEXT['rc_dz'].format(rc=rc, sent=sent, dz=dz)
         return 'unknown', CAUSE_TEXT['unknown']
 
+    def _ours(self, s, rc, rc_in):
+        """S6.9.3: rc_in is a value we sent within the RC_CHANNELS sample's age + RECENT_SENT_S."""
+        since = s.t - (s.rc_age_s or 0.0) - RECENT_SENT_S
+        return any(abs(sent.get(rc, -10000) - rc_in) <= SAME_US for t, sent in self._sent_history if t >= since)
+
     def update(self, s):
         """Events (Event) this sample ends: dropouts with their length and cause, gaps while driving."""
+        if s.sent:
+            self._sent_history.append((s.t, dict(s.sent)))
+            keep = s.t - FRESH_S - RECENT_SENT_S
+            while self._sent_history and self._sent_history[0][0] < keep:
+                self._sent_history.pop(0)
         events = self._track_gap(s)
         fresh = s.servo is not None and (s.servo_age_s is None or s.servo_age_s <= FRESH_S)
         if not fresh:
