@@ -44,13 +44,14 @@ from robot.joystick import JoystickPoller  # noqa: E402
 from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot.journal import INFO, WARNING, Journal  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
-from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings,  # noqa: E402
+from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, RC_ARM_MODES, TRANSPORTS, JournalSettings,  # noqa: E402
                             JoystickSettings, TelemetrySettings, TeleopSettings, parse_connection,
                             parse_expo_levels, settings_for)
 from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
-from robot.rc_override import WAIT_CONFIG, ControlPlan, RcMappingStore, choose_plan  # noqa: E402
+from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, WAIT_CONFIG,  # noqa: E402
+                                ControlPlan, RcMappingStore, choose_plan)
 from robot.dropout import DropoutWatch, Sample  # noqa: E402
 from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
@@ -196,7 +197,7 @@ class TeleopTool:
                              TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering,
                                             throttle_slew_per_s=args.throttle_slew,
                                             steering_slew_per_s=args.steering_slew, control_method=args.control,
-                                            arm_force=args.arm_force))
+                                            arm_force=args.arm_force, rc_arm=args.rc_arm))
         # S6.7.1: the robot's own configuration (motor outputs, failsafe), read after CONNECTED, own thread
         self.vehicle = VehicleConfigWatch(self.link, self.journal, self.telemetry)
         # S6.7.2: the control method from it (--control), the RC mapping from the robot settings folder
@@ -274,13 +275,30 @@ class TeleopTool:
         if stand is not None:
             self.teleop.set_plan(ControlPlan('blocked', why='перевірка на підставці'))
             return
-        plan = choose_plan(self.args.control, config, self.rc_store.load(config.key))
+        plan = choose_plan(self.args.control, config, self.rc_store.load(config.key), rc_arm=self.args.rc_arm)
         need_ack = (audit is not None and audit.level == 'critical' and plan.method in ('manual_control', 'rc_override')
                     and not self.ack_store.acked(config.key))
         if need_ack:
             plan = dataclasses.replace(plan, ack_needed=loss_audit.ACK_NEEDED)
             self._ask(loss_audit.ACK_PROMPT, self._on_ack)
+        elif plan.arm == 'force' and plan.method == 'rc_override' and not self._force_acked(config.key):
+            plan = dataclasses.replace(plan, ack_needed=FORCE_ACK_NEEDED)
+            self._ask(FORCE_ACK_PROMPT, self._on_force_ack)
         self.teleop.set_plan(plan)
+
+    def _force_acked(self, key):
+        return self.ack_store.acked(key + FORCE_ACK_SUFFIX)
+
+    def _on_force_ack(self, answer):
+        """S6.8.5: --arm force, «так» once per robot."""
+        with self._lock:
+            config = self._config
+        if answer.strip().lower() == loss_audit.CONFIRM_WORD and config is not None:
+            self.ack_store.ack(config.key + FORCE_ACK_SUFFIX)
+            self.journal.add(WARNING, 'operator', 'Оператор підтвердив примусовий ARM (21196) для {}'.format(config.key))
+        else:
+            self.console.line('{} примусовий ARM не підтверджено: ARM заблоковано'.format(stamp()))
+        self._replan()
 
     def _on_ack(self, answer):
         with self._lock:
@@ -333,6 +351,11 @@ class TeleopTool:
         if config is None or running:
             self.console.line('{} S: {}'.format(stamp(), 'вже триває' if running else 'конфігурацію ще не прочитано'))
             return
+        # S6.8.5: as teleop; --arm is for RC override robots, a manual_control robot keeps the stand test's rule
+        arm = None if self.args.rc_arm == 'auto' or config.outputs.method == 'manual_control' else self.args.rc_arm
+        if arm == 'force' and not self._force_acked(config.key):
+            self.console.line('{} S: спершу підтвердіть примусовий ARM («так»)'.format(stamp()))
+            return
         self.mapper.software_stop(source='Клавіатура: S')               # our DISARM first: trim / neutral
         answers = queue.Queue()
 
@@ -351,7 +374,7 @@ class TeleopTool:
         test = StandTest(self.link, config, ask, lambda text: self.console.line('{} {}'.format(stamp(), text)),
                          pulse_s=self.stand_pulse_s, monitor=monitor,
                          mapping=self.rc_store.load(config.key),       # S6.8.2: a stored mapping is checked
-                         offer_deadband=True)
+                         offer_deadband=True, arm=arm)
         with self._lock:
             self._stand = test
         self._replan()
@@ -745,6 +768,10 @@ def parse_args(argv=None):
     parser.add_argument('--control', choices=CONTROL_METHODS, default=TeleopSettings.control_method,
                         help='auto = from the robot\'s parameters (rover functions -> MANUAL_CONTROL, RC pass-through '
                              '-> RC_CHANNELS_OVERRIDE), manual_control, rc_override (default auto; S6.7.2)')
+    parser.add_argument('--arm', dest='rc_arm', choices=RC_ARM_MODES, default=TeleopSettings.rc_arm,
+                        help='ARM for RC override robots: auto (software gate unless the outputs may be blocked while '
+                             'disarmed), software, autopilot (its pre-arm checks), force (21196, asks «так» once per '
+                             'robot; S6.8.5). DISARM always disarms an armed autopilot.')
     parser.add_argument('--force-arm', dest='arm_force', action='store_true',
                         help='ARM with the force value 21196, bypassing the autopilot pre-arm checks (manual_control '
                              'only; the bypassed problems are journaled; S6.7.3)')

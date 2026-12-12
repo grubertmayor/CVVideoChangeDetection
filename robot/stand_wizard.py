@@ -278,12 +278,15 @@ class StandTest:
     def _arm(self, on):
         if self.arm == 'software':
             return True
+        force = self.arm == 'force'               # S6.8.5: --arm force, confirmed by the caller
         try:
             if on:
                 profile = self.link.status().target.profile
                 if profile.manual_mode is not None:
                     self.link.command(mavlink.MAV_CMD_DO_SET_MODE, *profile.set_mode_params(profile.manual_mode))
-                ack = self.link.command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
+                if force:
+                    self.say('Примусовий ARM (21196): перевірки автопілота обійдено')
+                ack = self.link.command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, *((1, FORCE_DISARM_MAGIC) if force else (1,)))
             else:
                 ack = self.link.command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, FORCE_DISARM_MAGIC)
         except CommandTimeout:

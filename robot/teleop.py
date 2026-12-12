@@ -685,11 +685,14 @@ class Teleop:
 
     def _arm(self, arm):
         """ARM, or DISARM with the force magic always (S4.6.3: DISARM is the stop, also while moving). S6.7.3:
-        arm_force arms with the magic too, after a journal warning listing the pre-arm problems bypassed."""
+        arm_force arms with the magic too, after a journal warning listing the pre-arm problems bypassed; S6.8.5:
+        so does an rc_override plan with arm 'force'."""
         self.journal.expect_armed(arm, within_s=self.settings.our_command_window_s)
         params = (1,) if arm else (0, FORCE_DISARM_MAGIC)
         plan = self._plan_now()
-        if arm and self.settings.arm_force and (plan is None or plan.method == 'manual_control'):
+        force = ((self.settings.arm_force and (plan is None or plan.method == 'manual_control'))
+                 or (plan is not None and plan.method == 'rc_override' and plan.arm == 'force'))
+        if arm and force:
             with self._lock:
                 problems = list(self._prearm_texts)
             self.journal.add(WARNING, 'teleop', 'Примусовий ARM (21196): обходжу перевірки автопілота{}'.format(

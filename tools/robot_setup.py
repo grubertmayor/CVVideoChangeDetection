@@ -6,6 +6,7 @@
     pixi run robot_setup udp_client 100.64.0.218 14550 --manual tank --left 1,3 --right 5,6 [--reverse 3,6]
     pixi run robot_setup udp_client 100.64.0.218 14550 --show | --forget
     pixi run robot_setup udp_client 100.64.0.218 14550 --check [--amplitude 30]
+    pixi run robot_setup udp_client 100.64.0.218 14550 --check --arm force     # ARM with 21196, asks «так» once
 
 --manual (S6.8.1) saves the channel roles the operator gives (source user, not verified), PWM per channel from
 --pwm RC:MIN:TRIM:MAX, else the robot's RCn_MIN/TRIM/MAX, else 1000/1500/2000. A channel with an RCn_OPTION (an
@@ -36,8 +37,10 @@ import time  # noqa: E402
 from robot import vehicle_config as vc  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
 from robot.rc_monitor import RcMonitor  # noqa: E402
-from robot.rc_override import MAX_DEADBAND, ROLES, RcMappingStore, manual_mapping  # noqa: E402
-from robot.settings import TRANSPORTS, parse_connection, settings_for  # noqa: E402
+from robot import link_loss_audit as loss_audit  # noqa: E402
+from robot.rc_override import (FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAX_DEADBAND, ROLES, RcMappingStore,  # noqa: E402
+                               manual_mapping)
+from robot.settings import RC_ARM_MODES, TRANSPORTS, parse_connection, settings_for  # noqa: E402
 from robot.stand_wizard import AMPLITUDE_RANGE, STEP_SHARE, StandTest  # noqa: E402
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_NO_ROBOT, EXIT_SETUP = 0, 1, 2, 6
@@ -114,6 +117,9 @@ def parse_args(argv=None):
     p.add_argument('--amplitude', type=float, default=STEP_SHARE * 100,
                    help='pulse, percent of the half-range, {:.0f}..{:.0f} (default {:.0f})'.format(
                        AMPLITUDE_RANGE[0] * 100, AMPLITUDE_RANGE[1] * 100, STEP_SHARE * 100))
+    p.add_argument('--arm', dest='rc_arm', choices=RC_ARM_MODES, default='auto',
+                   help='ARM during the test, as teleop --arm: auto, software, autopilot, force (21196, asks «так» '
+                        'once per robot; S6.8.5)')
     p.add_argument('--show', action='store_true', help='print the stored mapping of this robot')
     p.add_argument('--forget', action='store_true', help='delete the stored mapping of this robot (asks first)')
     args = p.parse_args(argv)
@@ -153,6 +159,19 @@ def parse_args(argv=None):
     return args
 
 
+def _force_ok(args, config, ask, say):
+    """S6.8.5: --arm force needs «так» once per robot (the same record as teleop --arm force)."""
+    acks = loss_audit.AckStore(args.mapping_dir or None)
+    key = config.key + FORCE_ACK_SUFFIX
+    if acks.acked(key):
+        return True
+    if ask(FORCE_ACK_PROMPT + ' ').strip().lower() != loss_audit.CONFIRM_WORD:
+        say('Примусовий ARM (21196) не підтверджено: перевірку не почато')
+        return False
+    acks.ack(key)
+    return True
+
+
 def main(argv=None, ask=input, say=print):
     try:
         args = parse_args(argv)
@@ -190,6 +209,10 @@ def main(argv=None, ask=input, say=print):
                 say('Для {} мапінгу немає: спершу --manual direct|tank ... (або перевірка без --check)'.format(
                     config.key))
                 return EXIT_NOT_DONE
+        # --arm is for RC override robots; a manual_control robot keeps the stand test's own rule
+        arm = None if args.rc_arm == 'auto' or config.outputs.method == vc.MANUAL_CONTROL else args.rc_arm
+        if arm == 'force' and not _force_ok(args, config, ask, say):
+            return EXIT_NOT_DONE
         monitor = RcMonitor(link) if config.outputs.method != vc.MANUAL_CONTROL else None
         try:
             results = monitor.start() if monitor is not None else {}
@@ -197,7 +220,8 @@ def main(argv=None, ask=input, say=print):
                 say('Робот не дав RC_CHANNELS / SERVO_OUTPUT_RAW ({}): без діагностики входів і виходів'.format(
                     ', '.join('{} {}'.format(k, v) for k, v in results.items())))
             test = StandTest(link, config, ask, say, pulse_s=args.pulse, share=args.amplitude / 100.0,
-                             channels=args.channel_list, monitor=monitor, mapping=stored, offer_deadband=True)
+                             channels=args.channel_list, monitor=monitor, mapping=stored, offer_deadband=True,
+                             arm=arm)
             mapping = test.run()
         except KeyboardInterrupt:
             say('Ctrl+C: зупинено (trim / нейтраль)')

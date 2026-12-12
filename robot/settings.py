@@ -11,6 +11,7 @@ import os
 #   tcp_client - we connect to HOST:PORT (ArduPilot SITL, mavlink-router TCP server)
 TRANSPORTS = ('udp_client', 'udp_listen', 'tcp_client')
 CONTROL_METHODS = ('auto', 'manual_control', 'rc_override')      # S6.7.2
+RC_ARM_MODES = ('auto', 'software', 'autopilot', 'force')         # S6.8.5
 
 # pymavlink connection-string prefixes -> transport
 PYMAVLINK_PREFIXES = {'udpout': 'udp_client', 'udpin': 'udp_listen', 'udp': 'udp_listen', 'tcp': 'tcp_client'}
@@ -198,6 +199,7 @@ class TeleopSettings:
     steering_slew_per_s: float = 0.0    # the same for steering
     control_method: str = 'auto'        # S6.7.2: auto | manual_control | rc_override (robot.rc_override.choose_plan)
     arm_force: bool = False             # S6.7.3: ARM with the force magic 21196 (bypasses the pre-arm checks)
+    rc_arm: str = 'auto'                # S6.8.5: ARM for rc_override: auto | software | autopilot | force
 
     def validate(self):
         if not 10 <= self.control_rate_hz <= 50:
@@ -211,6 +213,8 @@ class TeleopSettings:
                 raise ValueError('{} must be 0..20, got {}'.format(name, getattr(self, name)))
         if self.reverse_steering not in ('camera', 'mirror'):
             raise ValueError("reverse_steering must be 'camera' or 'mirror', got {!r}".format(self.reverse_steering))
+        if self.rc_arm not in RC_ARM_MODES:
+            raise ValueError('rc_arm must be one of {}, got {!r}'.format(', '.join(RC_ARM_MODES), self.rc_arm))
         if self.control_method not in CONTROL_METHODS:
             raise ValueError('control_method must be one of {}, got {!r}'.format(', '.join(CONTROL_METHODS),
                                                                                  self.control_method))
@@ -352,6 +356,13 @@ TELEOP_TOOLTIPS = {
                  'перевірки перед ARM (pre-arm: калібрування, батарея, радіо…). Лише для способу manual_control; у '
                  'журнал пишеться попередження зі списком проблем, які обходимо. Увімкнено — робот можна озброїти з '
                  'несправним датчиком; вимкнено — автопілот сам вирішує. Значення: так / ні, типово ні.',
+    'rc_arm': 'NEW. ARM для роботів з RC override (S6.8.5). auto — за конфігурацією робота: програмний ARM (автопілот '
+              'не озброюється; на SITL з копією robot1 виходи RCINnScaled ідуть за override і без ARM), ARM '
+              'автопілота — якщо виходи без ARM можуть бути заблоковані (BRD_SAFETY_DEFLT 1 або BRD_SAFETYOPTION біт '
+              '3). software — завжди програмний ARM. autopilot — завжди ARM автопілота з його перевірками (pre-arm). '
+              'force — ARM автопілота з 21196 (обходить перевірки; один раз на робота треба ввести «так»; у журнал — '
+              'список обійдених проблем). DISARM завжди роззброює автопілот, якщо він озброєний. Значення: auto | '
+              'software | autopilot | force, типово auto.',
     'steering_slew_per_s': 'NEW. Наскільки швидко може зростати кермо, частка повного ходу за секунду (як '
                            'throttle_slew_per_s, для керма). Менше — плавніший початок повороту; 0 — вимкнено. До '
                            'нуля — завжди одразу. Діапазон 0..20 /с, типово 0 (вимкнено). [ПРИПУЩЕННЯ]',

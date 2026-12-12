@@ -361,11 +361,17 @@ class ControlPlan:
     mapping: RcMapping = None
     why: str = None               # wait / blocked: shown to the operator, ARM refused
     note: str = None              # journal once (e.g. the guess)
-    arm: str = 'autopilot'        # autopilot / software (S6.7.3)
+    arm: str = 'autopilot'        # autopilot / software (S6.7.3) / force (S6.8.5: autopilot ARM with 21196)
     ack_needed: str = None        # S6.7.4: the operator must accept the link-loss risk first (ARM refused till then)
 
 
 WAIT_CONFIG = ControlPlan('wait', why='читаю конфігурацію робота')
+# S6.8.5: --arm force, confirmed once per robot (robot.link_loss_audit.AckStore, key + FORCE_ACK_SUFFIX)
+FORCE_ACK_SUFFIX = ':force-arm'
+FORCE_ACK_NEEDED = 'підтвердіть примусовий ARM: введіть «так» і Enter у консолі'
+FORCE_ACK_PROMPT = ('--arm force: примусовий ARM автопілота (21196) обходить його перевірки перед ARM (калібрування, '
+                    'батарея, радіо…); робот можна буде озброїти з несправністю. Введіть «так» і Enter '
+                    '(запам’ятовується для цього робота).')
 BRD_SAFETY_OFF_ON_DISARM = 8      # BRD_SAFETYOPTION bit 3: the safety switch goes on (outputs off) at DISARM
 
 
@@ -392,12 +398,16 @@ def arm_rule(config):
     return 'software', 'прохідні канали працюють і без ARM автопілота (виміряно на SITL 4.7.3)'
 
 
-def choose_plan(control, config, stored=None):
+def choose_plan(control, config, stored=None, rc_arm='auto'):
     """ControlPlan from --control (auto / manual_control / rc_override), the robot's VehicleConfig (S6.7.1, None
-    while not read) and its stored mapping (S6.7.5 / edited; None = none). Pure."""
+    while not read), its stored mapping (S6.7.5 / edited; None = none) and --arm for rc_override (S6.8.5: auto =
+    arm_rule; software / autopilot / force as given). Pure."""
     from robot import vehicle_config as vc
+    from robot.settings import RC_ARM_MODES
     if control not in CONTROL_CHOICES:
         raise ValueError('control must be one of {}, got {!r}'.format(', '.join(CONTROL_CHOICES), control))
+    if rc_arm not in RC_ARM_MODES:
+        raise ValueError('rc_arm must be one of {}, got {!r}'.format(', '.join(RC_ARM_MODES), rc_arm))
     if control == 'manual_control':
         return ControlPlan('manual_control')
     if config is None:
@@ -409,7 +419,7 @@ def choose_plan(control, config, stored=None):
     if method == vc.UNKNOWN and control == 'auto' and (stored is None or not stored.verified):
         return ControlPlan('blocked', why='спосіб керування невідомий ({}): пройдіть перевірку на підставці '
                                           '(pixi run robot_setup) або --control'.format(outputs.reason))
-    arm = arm_rule(config)[0]
+    arm = arm_rule(config)[0] if rc_arm == 'auto' else rc_arm
     if stored is not None:
         extra = '; '.join(t for t in (stored.hints(), stored.deadband_text()) if t)
         return ControlPlan('rc_override', stored, note='мапінг каналів RC ({}): {}{}{}'.format(
