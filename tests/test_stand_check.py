@@ -277,3 +277,28 @@ class TeleopCheckKeyTest(WatchdogTestCase):
         self.assertTrue(wait_for(lambda: tool._stand is None, 5), rig.text())
         self.assertTrue(tool.rc_store.load(config.key).verified)
         self.assertIn('Перевірка пройдена', rig.text())
+
+
+class NoReceiverRcChannelsTest(WatchdogTestCase):
+    def test_chancount_zero_still_gives_the_override_inputs(self):
+        """S6.8.7: without a receiver (robot1) ArduPilot sends RC_CHANNELS with chancount 0 but the override values
+        in the channels (SITL r1_fixed: chancount 0, chan1 1600, chan3 1500, chan2 0); 0 / 65535 = no value."""
+        from robot import rc_monitor
+        from tools.mavlink_v2 import mavlink
+
+        class Link:
+            def subscribe(self, event, fn):
+                return lambda: None
+
+            def target_ids(self):
+                return 1, 1
+        monitor = rc_monitor.RcMonitor(Link())
+        chans = [1600, 0, 1500, 0, 1500, 1500, 65535] + [0] * 11
+        msg = mavlink.MAVLink_rc_channels_message(0, 0, *chans, 255)
+        msg._header = mavlink.MAVLink_header(msg.id, srcSystem=1, srcComponent=1)
+        monitor._on_message(msg, 1.0)
+        self.assertEqual(monitor.snapshot().rc_in, {1: 1600, 3: 1500, 5: 1500, 6: 1500})
+        msg = mavlink.MAVLink_rc_channels_message(0, 2, 1400, 1450, *([0] * 16), 255)   # a receiver: chancount
+        msg._header = mavlink.MAVLink_header(msg.id, srcSystem=1, srcComponent=1)
+        monitor._on_message(msg, 2.0)
+        self.assertEqual(monitor.snapshot().rc_in, {1: 1400, 2: 1450})

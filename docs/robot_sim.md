@@ -740,6 +740,89 @@ from (`LinkStatus.bad_data_reason`, `.bad_data_source`), journals the first one 
 | `invalid MAVLink message length` / `Unable to unpack` | truncated packets: a lossy bridge, a UDP MTU limit |
 | `invalid incompat_flags` | a MAVLink 2 feature the client does not support |
 
+## robot1 follow-up on SITL (S6.8, measured 2026-12-12)
+
+All runs: Rover 4.7.3 SITL with the robot1 replica after `P` (`.sim/r1_fixed.parm`: RCINnScaled 140/142/144/145,
+`SERVO_RC_FS_MSK 53`, no receiver, `ARMING_REQUIRE 1`, `BRD_SAFETYOPTION 3`, `RC7_OPTION 153`, `RC_FS_TIMEOUT 1.0`).
+
+### Jerky driving on a weak link (S6.8.4)
+
+`python -m tools.sim.jerk_probe --profile bad|lte_weak [--relay-args "..."] --seconds 120 --out .sim/jerk/X.json`
+runs teleop (fake TX12, `--record`, `--journal`) through `tools/lossy_relay.py` (UDP 14570 → SITL TCP 5763) with a
+mapping direct throttle RC3 / steering RC1, ARMs, and sends a triangle throttle 0.25..0.8 (period 8 s) after 3 s;
+an observer on TCP 5762 (not through the relay) records SERVO_OUTPUT_RAW and RC_CHANNELS. A dropout = output 2
+within 3 µs of 1500 while the command is above trim (the start latency excluded). Each dropout's cause: the uplink
+gap before it (RC3 input unchanged; ≥ 0.9 × RC_FS_TIMEOUT → RC failsafe), our send stall (record `sent_age` >
+0.2 s), trim sent by teleop itself, RCn_DZ, else other. "DERP-like" = `--delay-ms 60 --jitter-ms 20 --loss 0.01
+--outage-every 10 --outage-min 0.7 --outage-max 3`.
+
+| Profile, 120 s | Uplink gaps 0.2-0.5 / 0.5-1 / 1-1.5 / 1.5-3 / >3 s (max) | Dropouts by cause | Output at trim, total |
+|---|---|---|---|
+| bad | 17 / 0 / 0 / 0 / 0 (0.28 s) | none | 0 s |
+| lte_weak, before | 3 / 1 / 0 / 0 / 2 (7.78 s) | link gap → RC failsafe 2 | 10.04 s |
+| lte_weak, after the fix | 4 / 1 / 0 / 0 / 1 (3.39 s) | link gap → RC failsafe 1, teleop trim 1 (0.84 s) | 3.19 s |
+| DERP-like, before | 0 / 0 / 1 / 6 / 3 (7.58 s) | link gap → RC failsafe 6; teleop's own trim 4 (1.6-7.5 s each, after LOST → CONNECTED) | 27.67 s |
+| DERP-like, after the fix | 2 / 0 / 1 / 6 / 0 (2.85 s) | link gap → RC failsafe 7; teleop trim / RC DZ / other 3 (0.16-0.25 s) | 9.70 s |
+
+Our send loop never stalled (max `sent_age` 0.05-0.07 s in every run). When the link came back the output jumped
+from trim to the commanded value: 79-370 µs.
+
+Finding: after every LOST → CONNECTED teleop sent trim until the configuration was read again (S6.7.2: maybe
+another robot); through DERP-like outages that read took 1.6-7.5 s, longer than the outage itself. Fix (S6.8.4):
+`VehicleConfigWatch.on_same_robot` — the reconnect got the same board uid (a fresh AUTOPILOT_VERSION) → teleop goes
+on at once; no uid or another uid → it still waits. The remaining dropouts are uplink gaps ≥ RC_FS_TIMEOUT: that is
+the link-loss stop working as designed. Raising `RC_FS_TIMEOUT` would hide only the 1.0-1.5 s gaps (1 of 7 in the
+DERP-like run, estimated from the gap distribution, not run) and add the same time of driving on a real cut, so no
+parameter change is proposed.
+
+### Arming an RC override robot (S6.8.5)
+
+`python -m tools.sim.arm_probe --out .sim/arm/r1_fixed.json` (override from sysid 255 on TCP 5763, commands on
+5760, observer on 5762):
+
+| Step | Result |
+|---|---|
+| DISARMED, override RC1 / RC3 1700 | outputs 1 and 2 → 1729: they follow without ARM |
+| override stops | outputs at trim after 1.03 s (RC failsafe, mask 53) |
+| override again while the RC failsafe is active | outputs follow after 0.08 s |
+| RC7 (`RC7_OPTION 153`) 1100 → 1900 by override | not armed; «Arm: 3D Accel calibration needed», «PreArm: no motor, sail or scripting outputs defined»: the switch runs the arming checks |
+| MAVLink ARM (param2 0) | MAV_RESULT_FAILED, the same texts |
+| MAVLink ARM param2 2989 | ACCEPTED, armed |
+| MAVLink ARM param2 21196 | ACCEPTED, «Throttle armed» |
+| DISARM param2 21196 | ACCEPTED each time |
+
+So the software ARM (`--arm auto`) stays the default for such robots; `--arm force` (21196, «так» once per robot)
+arms the autopilot past its checks when that is wanted; RC7 is never used by default.
+
+### BAD_DATA headers (S6.8.6)
+
+pymavlink's BAD_DATA carries the whole bad frame; `robot.link.frame_header` reads its header (MAVLink 1 / 2, sysid,
+compid, seq, len, msgID) into `LinkStatus.bad_data_header`, the journal line and `mav_probe`'s summary. A bad
+HEARTBEAT from a sysid / compid other than the robot's is journaled once per pair: «на цьому порту ще одна програма
+шле HEARTBEAT з неправильним CRC (sysid X, compid Y), не автопілот; на керування не впливає». The link state is not
+touched.
+
+### Manual channel roles, `--check` and driving (S6.8.7)
+
+`python -m tools.sim.manual_probe --mixing tank --left 1,3 --right 5,6` / `--mixing direct --throttle 3 --steering
+1` runs `robot_setup --manual ... --check` in-process (answers to «що робили колеса?» from the outputs during each
+pulse: tank — left wheels = outputs 1, 2, right = 3, 4; direct — a mixing ESC, throttle output 2, steering output
+1), then teleop with the saved mapping: ARM (SF), throttle 0.5 for 4 s, steering 0.5 for 3 s, DISARM.
+
+| Mapping | `--check` | Journal in teleop | Throttle 0.5: outputs (µs from trim) / speed | Steering 0.5: outputs / speed |
+|---|---|---|---|---|
+| tank: left RC1, RC3; right RC5, RC6 | 4 of 4 right («вв», «нн», «вн», «нв»), exit 0 | «мапінг каналів RC (задано вручну, перевірено на підставці)», software ARM | 1, 2: +214; 3, 4: +236 / 1.65 m/s | 1, 2: +214; 3, 4: −236 / 0.09 m/s (turn in place) |
+| direct: throttle RC3, steering RC1 | 4 of 4 right, exit 0, 7.7 s | the same | 2: +214 / 0.03 m/s | 1: +214 / 0.88 m/s |
+
+The direct run shows the outputs only: SITL's skid physics reads outputs 1 and 3 as left / right, so a "mixing
+ESC" robot cannot be driven in SITL (throttle on output 2 does not move it; steering on output 1 drives the left
+side).
+
+Found here: without a receiver ArduPilot sends RC_CHANNELS with `chancount 0` but the override values in the
+channels (`chan1_raw 1600`, unused 0). The stand-test diagnostics (S6.8.2) used `chancount` and showed «вхід ?»
+on such robots (robot1 has no receiver); `rc_monitor.rc_channels_values` now takes every channel with a value
+then. After the fix: «RC3 надіслано 1620 → вхід 1620 → вихід 2 1621».
+
 ## SITL on another machine over Tailscale (manual, not automated)
 
 1. On the machine with SITL: start `tools\sim\run_ardupilot_rover.bat` and allow `ArduRover.elf` in

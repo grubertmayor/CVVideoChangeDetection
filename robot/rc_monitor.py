@@ -118,6 +118,16 @@ def diagnose(rc, sent, snap, params, moved=None):
     return line, 'вихід змінився'
 
 
+def rc_channels_values(msg):
+    """{rc: pwm} of RC_CHANNELS. Without a receiver ArduPilot sends chancount 0 but the override values in the
+    channels (S6.8.7, SITL robot1 replica): then every channel with a value (not 0 / UINT16_MAX)."""
+    count = msg.chancount if msg.chancount else 18
+    values = {ch: getattr(msg, 'chan{}_raw'.format(ch)) for ch in range(1, min(count, 18) + 1)}
+    if msg.chancount:
+        return values
+    return {ch: v for ch, v in values.items() if v not in (0, 65535)}
+
+
 class RcMonitor:
     """The target's RC_CHANNELS / SERVO_OUTPUT_RAW while a stand test or a recording needs them."""
 
@@ -174,7 +184,7 @@ class RcMonitor:
             return
         with self._lock:
             if mtype == 'RC_CHANNELS':
-                values = {ch: getattr(msg, 'chan{}_raw'.format(ch)) for ch in range(1, min(msg.chancount, 18) + 1)}
+                values = rc_channels_values(msg)
                 self._snap = dataclasses.replace(self._snap, rc_in=values, rc_t=now)
             elif getattr(msg, 'port', 0) == 0:
                 values = {o: getattr(msg, 'servo{}_raw'.format(o), 0) for o in range(1, 17)}
