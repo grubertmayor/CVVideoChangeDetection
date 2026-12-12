@@ -102,6 +102,9 @@ NOT_SENDING_NO_MAPPING = 'профіль {} не має MANUAL_CONTROL'
 NOT_SENDING_JOYSTICK = 'пульт не підключено'
 NOT_SENDING_LOST = 'пульт відключено: тиша, робот зупиниться за своїм таймаутом'
 NOT_SENDING_CLOSED = 'зупинено'
+# S6.9.2: TCP and the robot silent (robot.link.MavLink.control_hold): one neutral, then no stick commands
+TCP_HOLD_NOTE = 'TCP: тиша від робота: нейтраль (остання команда перед паузою)'
+TCP_HOLD_WHY = 'TCP: тиша від робота: команди не накопичую, керування відновиться з першими даними від робота'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -200,6 +203,7 @@ class Teleop:
         self._disarm_at = 0.0              # perf_counter of the last DISARM / stop request
         self._arm_label = None             # the arm control's name for the hints («SF»)
         self._link_lost_noted = False
+        self._tcp_held = False             # S6.9.2: the neutral before a TCP hold was sent (send thread only)
         self._warned_targets = set()
         self._unverified_since = None
         self._unverified_reported = set()
@@ -288,11 +292,11 @@ class Teleop:
         rc = plan is not None and plan.method == 'rc_override'
         if self._target is not None and rc:
             for _ in range(CLOSE_NEUTRAL_COUNT):             # S6.7.3: trim on our channels, never a release
-                self._send_rc(rc_override.trim_values(plan.mapping), stats=False)
+                self._send_rc(rc_override.trim_values(plan.mapping), stats=False, force=True)
         elif (self._target is not None and profile is not None and profile.manual is not None
                 and (plan is None or plan.method == 'manual_control')):
             for _ in range(CLOSE_NEUTRAL_COUNT):
-                self._send_fields(profiles.neutral_fields(profile), stats=False)
+                self._send_fields(profiles.neutral_fields(profile), stats=False, force=True)
         if self._cmd_thread is not None and self._cmd_thread is not threading.current_thread():
             self._cmd_thread.join(max(0.0, CLOSE_BUDGET_S - 0.05 - (time.perf_counter() - t0)))
         for unsubscribe in self._unsubscribe:
@@ -411,11 +415,26 @@ class Teleop:
                 fields, note = self._neutral_out(profile, plan), JOYSTICK_OFF
             else:
                 why_not = NOT_SENDING_LOST
+        force = False
+        if fields is not None and self._tcp_hold():
+            sent = (0.0, 0.0)
+            if not self._tcp_held:                 # S6.9.2: the backlog's newest command is neutral
+                self._tcp_held, force = True, True
+                fields, note = self._neutral_out(profile, plan), TCP_HOLD_NOTE
+                self.journal.add(WARNING, 'teleop', 'TCP: від робота нічого {:.1f} с: надіслано нейтраль, команди '
+                                                    'стіків призупинено, щоб вони не накопичувались у з’єднанні; '
+                                                    'керування відновиться з першими даними від робота'.format(
+                                                        self.link.settings.tcp_hold_silence_s))
+            else:
+                fields, why_not = None, TCP_HOLD_WHY
+        elif self._tcp_held and fields is not None:
+            self._tcp_held = False
+            self.journal.add(INFO, 'teleop', 'TCP: робот знову на зв’язку: керування відновлено')
         self._slew_prev, self._slew_t = sent, now       # neutral / silence: the next rise starts from 0
         if fields is not None and rc:
-            self._send_rc(fields, target)
+            self._send_rc(fields, target, force=force)
         elif fields is not None:
-            self._send_fields(fields, target)
+            self._send_fields(fields, target, force=force)
             self._check_unverified(sent[0], profile, target, now)
         with self._lock:
             self._input = c
@@ -431,18 +450,29 @@ class Teleop:
             return rc_override.trim_values(plan.mapping)
         return profiles.neutral_fields(profile)
 
-    def _send_rc(self, pwms, target=None, stats=True):
+    def _tcp_hold(self):
+        """S6.9.2: the link holds stick commands (TCP, the robot silent); False for links without the hold."""
+        hold = getattr(self.link, 'control_hold', None)
+        return bool(hold()) if hold is not None else False
+
+    def _link_send(self, msg, force):
+        """S6.9.2: stick commands are held on TCP silence; a neutral (force) is never held or dropped."""
+        if getattr(self.link, 'control_hold', None) is None:       # links without the hold (test doubles)
+            return self.link.send(msg)
+        return self.link.send(msg, force=True) if force else self.link.send(msg, hold=True)
+
+    def _send_rc(self, pwms, target=None, stats=True, force=False):
         """S6.7.2: one RC_CHANNELS_OVERRIDE: our channels from pwms, every other channel untouched."""
         target = target or self._target
-        ok = self.link.send(rc_override.override_message(target.sysid, target.compid, pwms))
+        ok = self._link_send(rc_override.override_message(target.sysid, target.compid, pwms), force)
         return self._count_send(ok, rc=dict(pwms), stats=stats)
 
-    def _send_fields(self, fields, target=None, stats=True):
+    def _send_fields(self, fields, target=None, stats=True, force=False):
         """One MANUAL_CONTROL; stats=False (close()'s neutral burst) keeps it out of `sent` and the rate."""
         target = target or self._target
         msg = mavlink.MAVLink_manual_control_message(target.sysid, fields['x'], fields['y'], fields['z'],
                                                      fields['r'], 0)
-        ok = self.link.send(msg)
+        ok = self._link_send(msg, force)
         return self._count_send(ok, fields=dict(fields), stats=stats)
 
     def _count_send(self, ok, fields=None, rc=None, stats=True):
@@ -463,7 +493,10 @@ class Teleop:
     def _note_link(self, state):
         if state == LinkState.LOST and not self._link_lost_noted:
             self._link_lost_noted = True
-            self.journal.add(WARNING, 'teleop', 'Зв’язок втрачено: продовжую надсилати керування з пульта')
+            tcp = getattr(getattr(self.link, 'settings', None), 'transport', None) == 'tcp_client'
+            self.journal.add(WARNING, 'teleop', 'Зв’язок втрачено: команди стіків призупинено (TCP), відновляться з '
+                                                'першими даними від робота' if tcp else
+                             'Зв’язок втрачено: продовжую надсилати керування з пульта')
         elif state in LIVE:
             self._link_lost_noted = False
 

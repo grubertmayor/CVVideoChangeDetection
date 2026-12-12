@@ -35,6 +35,10 @@ class LinkSettings:
     tcp_connect_timeout_s: float = 3.0
     reconnect_min_s: float = 0.5        # TCP reconnect backoff, doubled up to reconnect_max_s
     reconnect_max_s: float = 5.0
+    # S6.9.2, TCP only (robot1 2026-12-12: an outage left a socket open and silent for 38 s; commands sent meanwhile
+    # wait in the TCP buffers and arrive as a burst when it ends). NEW
+    tcp_stale_reconnect_s: float = 5.0  # nothing from the vehicle on the open socket this long: close it, reconnect
+    tcp_hold_silence_s: float = 0.7     # nothing from the vehicle this long: one neutral, then no stick commands
     timesync_interval_s: float = 2.0    # RTT probe (TIMESYNC request)
     stats_window_s: float = 10.0        # "last N s" figures in LinkStatus
     command_timeout_s: float = 1.5      # per COMMAND_LONG attempt
@@ -66,6 +70,10 @@ class LinkSettings:
                 raise ValueError('{} must be > 0'.format(name))
         if self.command_attempts < 1:
             raise ValueError('command_attempts must be >= 1')
+        if not 0 <= self.tcp_stale_reconnect_s <= 600:
+            raise ValueError('tcp_stale_reconnect_s must be 0..600 s (0 = off), got {}'.format(self.tcp_stale_reconnect_s))
+        if not 0 <= self.tcp_hold_silence_s <= 10:
+            raise ValueError('tcp_hold_silence_s must be 0..10 s (0 = off), got {}'.format(self.tcp_hold_silence_s))
         return self
 
     @property
@@ -308,6 +316,25 @@ LINK_QUALITY_TOOLTIPS = {
     'quality_better_hold_s': 'NEW. Якість зв’язку: скільки секунд краща оцінка має триматися, перш ніж її покаже '
                              'статус і запише журнал. Більше — менше миготіння «добрий ↔ поганий». Діапазон 0..30 с, '
                              'типово 3 с. [ПРИПУЩЕННЯ]',
+}
+
+
+# S6.9.2 link settings (the older LinkSettings keys predate the tooltip rule; the UI stage adds them)
+LINK_TOOLTIPS = {
+    'tcp_stale_reconnect_s': 'NEW. Лише TCP: якщо від робота нічого не надходить стільки секунд на відкритому '
+                             'з’єднанні (зв’язок LOST або сервер робота «завис»), програма сама закриває з’єднання '
+                             '(разом зі старими командами в ньому) і перепідключається з паузою, як після розриву. '
+                             'Менше — швидше вихід із «завислого» з’єднання, але частіші перепідключення на поганому '
+                             'зв’язку; більше — довше чекаємо, що старе з’єднання оживе; 0 — вимкнено. Діапазон '
+                             '0..600 с, типово 5 с. [ПРИПУЩЕННЯ]',
+    'tcp_hold_silence_s': 'NEW. Лише TCP: якщо від робота нічого не надходить стільки секунд, програма надсилає '
+                          'одну нейтраль (trim) і припиняє надсилати команди стіків, доки робот знову не озветься; '
+                          'так команди не накопичуються в TCP і не приходять пачкою після обриву. Менше — менше '
+                          'старих команд після короткого обриву, але коротка тиша посеред їзди зупинить робота; '
+                          'більше — навпаки. Діапазон 0..10 с, типово 0.7 с (найдовша тиша в нормальній їзді '
+                          'robot1 2026-12-12 — 0.58 с; робот сам іде в trim через RC_FS_TIMEOUT 1 с); 0 — вимкнено. '
+                          'Не менше двох звичайних інтервалів між повідомленнями робота (робот лише з HEARTBEAT '
+                          '1 Гц: 2 с).',
 }
 
 

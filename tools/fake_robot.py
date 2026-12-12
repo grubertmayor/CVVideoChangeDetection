@@ -222,21 +222,35 @@ class TcpListen:
     name = 'tcp-listen'
 
     def __init__(self, host, port):
-        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server.bind((host, port))
-        self.server.listen(1)
-        self.server.setblocking(False)
+        self.host = host
+        self.server = self._listen(host, port)
         self.port = self.server.getsockname()[1]
         self.client = None
         self._new = False
         self._accepted = 0                         # connections accepted so far (S6.9.2: no duplicates)
 
+    @staticmethod
+    def _listen(host, port):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((host, port))
+        server.listen(1)
+        server.setblocking(False)
+        return server
+
+    def pause(self, paused):
+        """S6.9 outage: no listener (a GCS's connect fails, as with the network down), back on the same port after."""
+        if paused and self.server is not None:
+            self.server.close()
+            self.server = None
+        elif not paused and self.server is None:
+            self.server = self._listen(self.host, self.port)
+
     def fileno_list(self):
-        return [self.server] + ([self.client] if self.client else [])
+        return ([self.server] if self.server else []) + ([self.client] if self.client else [])
 
     def receive(self, ready):
-        if self.server in ready:
+        if self.server is not None and self.server in ready:
             try:
                 conn, _addr = self.server.accept()
             except (BlockingIOError, InterruptedError):
@@ -304,7 +318,8 @@ class TcpListen:
     def close(self):
         if self.client is not None:
             self.client.close()
-        self.server.close()
+        if self.server is not None:
+            self.server.close()
 
 
 def open_transport(args):
@@ -395,6 +410,7 @@ class FakeRobot:
         self.mute = False                         # True: keeps the connection and reads, sends nothing (stuck server)
         self._outage_until = 0.0                  # outage(): nothing read or sent until then
         self._drop_request = None                 # drop_client(): the run thread closes the TCP client
+        self.override_log = None                  # a list: (perf_counter, chan1..8) of every RC override handled
         # statistics
         self.rx_counts = {}
         self.tx_counts = {}
@@ -443,6 +459,8 @@ class FakeRobot:
                 reset, self._drop_request = self._drop_request, None
                 self.transport.drop(reset=reset)
             outage = self.in_outage(now)
+            if isinstance(self.transport, TcpListen):
+                self.transport.pause(outage)
             if outage and isinstance(self.transport, TcpListen):
                 time.sleep(timeout)                    # not read: the GCS's data waits in the TCP buffers
                 ready = []
@@ -549,6 +567,8 @@ class FakeRobot:
     def _override(self, msg, now):
         """ArduPilot handle_rc_channels_override: 1..8 UINT16_MAX untouched, 0 releases; 9..18 0 / UINT16_MAX
         untouched, UINT16_MAX - 1 releases. No receiver: a released channel keeps its last value."""
+        if self.override_log is not None:
+            self.override_log.append((now, tuple(getattr(msg, 'chan{}_raw'.format(ch)) for ch in range(1, 9))))
         if self.params.get('RC_OVERRIDE_TIME', 3.0) == 0:
             return                                     # overrides disabled
         for ch in range(1, 19):

@@ -46,6 +46,7 @@ import select
 import socket
 import statistics
 import struct
+import sys
 import threading
 import time
 
@@ -58,7 +59,12 @@ log = logging.getLogger(__name__)
 EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect', 'bad_data', 'foreign_heartbeat')
 BAD_DATA_EVENT_S = 30.0       # S6.7.6: 'bad_data' (count, reason, source) at most once per this, the first at once
 _TICK_S = 0.05
+HOLD_GAP_FACTOR = 2.0        # S6.9.2: control_hold waits at least this many usual gaps between vehicle messages
 TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
+# struct linger {l_onoff, l_linger}: u_short pair on Windows, int pair elsewhere; (1, 0) = close with RST
+LINGER_RESET = struct.pack('HH', 1, 0) if sys.platform == 'win32' else struct.pack('ii', 1, 0)
+TCP_SNDBUF = 4096            # S6.9.2: the kernel's send buffer for our TCP socket (Windows' default grows to 64 KB+:
+                             # 15 s of commands); full -> MANUAL_CONTROL / RC override dropped, the newest goes next
 DROPPABLE = frozenset({'MANUAL_CONTROL', 'RC_CHANNELS_OVERRIDE'})   # only the newest matters: dropped (S6.2, S6.7.2)
 RATE_WINDOW_S = 1.0          # rx/tx rates: the last second, ending now
 
@@ -254,6 +260,7 @@ class LinkStatus:
     hint: str = None
     send_errors: int = 0
     send_blocked: int = 0                      # MANUAL_CONTROL dropped: the TCP socket was full (S6.2)
+    control_held: int = 0                      # S6.9.2: stick commands not sent: TCP silence (control_hold)
     connects: int = 0
     reconnecting: bool = False                 # the socket closed after a connection; reopening it
     reconnect_attempts: int = 0                # attempts to reopen since it closed
@@ -274,6 +281,9 @@ HINTS = {
     'tcp_timeout': "TCP {addr}: немає відповіді за {timeout:.0f} с: перевірте IP, мережу, брандмауер; через "
                    'Tailscale: tailscale ping {host}.',
     'tcp_reset': "TCP {addr}: з'єднання розірвано віддаленою стороною; перепідключення.",
+    'tcp_stale': "TCP {addr}: {error} на відкритому з'єднанні: закриваю його (старі команди в ньому відкидаються) "
+                 "і перепідключаюсь. Якщо так повторюється — сервер робота «завис»: див. docs/robot_params.md, "
+                 "«Зв'язок не повертається».",
     'resolve_failed': "Не вдається знайти адресу '{host}': перевірте ім'я або IP (для імені Tailscale — що "
                       'Tailscale запущено).',
     'socket_error': 'Помилка сокета для {addr}: {error}.',
@@ -353,6 +363,10 @@ class _TcpClient:
     def __init__(self, settings, stop, tick=None):
         addr = _resolve(settings.host, settings.port, socket.SOCK_STREAM)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:                                      # S6.9.2: before connect, so the window is set from the start
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, TCP_SNDBUF)
+        except OSError as exc:                    # not fatal: the hold (tcp_hold_silence_s) still bounds the backlog
+            log.warning('MAVLink link: SO_SNDBUF %d not set: %s', TCP_SNDBUF, exc)
         sock.setblocking(False)
         err = sock.connect_ex(addr)
         if err not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, 'WSAEWOULDBLOCK', -1)):
@@ -436,7 +450,16 @@ class _TcpClient:
             del self._out[:sent]
         return bool(self._out)
 
-    def close(self):
+    def close(self, abort=False):
+        """S6.9.2: shutdown + close; abort=True resets the connection (RST): what still waits in our send buffer
+        (old commands after an outage) is thrown away, and a robot server stuck writing to us gets an error."""
+        try:
+            if abort:
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RESET)
+            else:
+                self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:                           # already reset / not connected: close() below still frees it
+            pass
         self.sock.close()
 
 
@@ -488,6 +511,8 @@ class MavLink:
         self._send_errors = 0
         self._blocked_closed = 0              # send_blocked of TCP sockets already closed
         self._received_since_connect = False
+        self._held = 0                        # S6.9.2: stick commands not sent while control_hold()
+        self._target_rx_on_socket = None      # S6.9.2: last vehicle message on the current socket
 
     # -- lifecycle --------------------------------------------------------------------------------
     def start(self):
@@ -528,8 +553,16 @@ class MavLink:
         return unsubscribe
 
     # -- sending ----------------------------------------------------------------------------------
-    def send(self, msg):
-        """Send a MAVLink message; never raises: False when it could not be sent (counted, logged)."""
+    def send(self, msg, hold=False, force=False):
+        """Send a MAVLink message; never raises: False when it could not be sent (counted, logged). S6.9.2: with
+        hold (teleop's stick commands) a droppable message (MANUAL_CONTROL / RC override) is not sent on TCP while
+        control_hold() (it would only wait in the TCP buffers); force (a neutral: the hold starting, close()) is
+        never dropped by a full TCP socket either, it waits in the outbox like a command."""
+        droppable = msg.get_type() in DROPPABLE and not force
+        if droppable and hold and self.control_hold():
+            with self._lock:
+                self._held += 1
+            return False
         try:
             with self._send_lock:
                 data = msg.pack(self._tx)
@@ -537,7 +570,7 @@ class MavLink:
                 transport = self._transport
                 if transport is None:
                     return False
-                sent = transport.send(data, droppable=msg.get_type() in DROPPABLE)
+                sent = transport.send(data, droppable=droppable)
             if sent:
                 with self._lock:
                     self._count_traffic('tx', len(data), time.perf_counter())
@@ -547,6 +580,23 @@ class MavLink:
         except (mavlink.MAVError, struct.error, ValueError, TypeError, AttributeError) as exc:  # malformed
             self._send_error('cannot pack %s: %s', getattr(msg, 'get_type', lambda: '?')(), exc)
         return False
+
+    def control_hold(self):
+        """S6.9.2: True on TCP while nothing came from the vehicle for tcp_hold_silence_s (also on a new socket that
+        has not delivered a message yet): stick commands sent now would wait in the TCP buffers and reach the
+        robot late, as a burst. Never on UDP (a lost datagram is simply gone)."""
+        s = self.settings
+        if s.transport != 'tcp_client' or not s.tcp_hold_silence_s:
+            return False
+        with self._lock:
+            last = self._last_target_rx
+            if last is None or self._transport is None:
+                return False                      # never heard (nothing is driven yet) / no socket (send fails)
+            gaps = sorted(g for _t, g in self._rx_gaps)
+        # a robot that sends only HEARTBEAT (1 Hz) is silent 1 s between messages: never shorter than twice the
+        # usual gap (the median: one long outage does not move it)
+        usual = gaps[len(gaps) // 2] if gaps else 0.0
+        return time.perf_counter() - last > max(s.tcp_hold_silence_s, HOLD_GAP_FACTOR * usual)
 
     def _send_error(self, text, *args):
         with self._lock:
@@ -665,6 +715,7 @@ class MavLink:
                 other_sources=others, hint_code=self._hint[0], hint=self._hint[1],
                 send_errors=self._send_errors,
                 send_blocked=getattr(self._transport, 'blocked', 0) + self._blocked_closed,
+                control_held=self._held,
                 connects=self._connects, reconnecting=self._reconnecting,
                 reconnect_attempts=self._reconnect_attempts, reconnect_in_s=reconnect_in)
 
@@ -701,13 +752,15 @@ class MavLink:
                 self._reconnecting, self._reconnect_attempts, self._next_retry_at = False, 0, None
                 for stats in self._sources.values():        # a new stream: sequence numbers restart
                     stats.last_seq = None
+                self._target_rx_on_socket = None
                 # a fresh HEARTBEAT is awaited; the outage is not a heartbeat interval
                 self._hb_this_connection = False
                 self._update_state(self._connected_at)
             self._deliver()
             failure = self._serve(transport)
+            stale = failure is not None and failure[0] == 'tcp_stale'
             with self._lock:
-                self._close_transport()
+                self._close_transport(abort=stale)       # S6.9.2: stale -> RST, the old commands are dropped
             if self._stop.is_set() or failure is None:
                 break
             # the socket closed or failed: reopen the same transport after the backoff
@@ -715,7 +768,7 @@ class MavLink:
             self._errors(code, '%s %s closed: %s', self.settings.transport, self.settings.address, reason)
             with self._lock:
                 self._reconnecting, self._reconnect_attempts = True, 0
-                if self._received_since_connect:
+                if self._received_since_connect:     # a server that accepts but never speaks: backoff doubles
                     backoff = self.settings.reconnect_min_s
             self._tick()                               # DEGRADED at once once heard, else CONNECTING
             self._set_hint_from(code, {'error': reason}, backoff)
@@ -753,11 +806,14 @@ class MavLink:
             return _TcpClient(self.settings, self._stop, tick=self._tick)
         return _Udp(self.settings, listen=transport == 'udp_listen')
 
-    def _close_transport(self):
+    def _close_transport(self, abort=False):
         if self._transport is not None:
             self._blocked_closed += getattr(self._transport, 'blocked', 0)
             try:
-                self._transport.close()
+                if abort:
+                    self._transport.close(abort=True)
+                else:
+                    self._transport.close()
             except OSError as exc:
                 self._errors('close', 'close failed: %s', exc)
             self._transport = None
@@ -811,7 +867,21 @@ class MavLink:
             self._deliver()
             if closed is not None:
                 return 'tcp_reset', closed
+            stale = self._stale_s(now)
+            if stale is not None:
+                return 'tcp_stale', 'немає даних від робота {:.1f} с'.format(stale)
         return None
+
+    def _stale_s(self, now):
+        """S6.9.2: seconds without a vehicle message on this TCP socket (since it opened, if none yet) once that is
+        over tcp_stale_reconnect_s, else None."""
+        s = self.settings
+        if s.transport != 'tcp_client' or not s.tcp_stale_reconnect_s:
+            return None
+        with self._lock:
+            since = max(self._connected_at or now, self._target_rx_on_socket or 0.0)
+        quiet = now - since
+        return quiet if quiet > s.tcp_stale_reconnect_s else None
 
     def _send_timesync(self, now):
         with self._lock:
@@ -896,7 +966,7 @@ class MavLink:
                 if self._last_target_rx is not None:
                     self._rx_gaps.append((now, now - self._last_target_rx))
                     self._trim(self._rx_gaps, now)
-                self._last_target_rx = now
+                self._last_target_rx = self._target_rx_on_socket = now
             if mtype == 'COMMAND_ACK':
                 self._acks.append((now, msg))
                 self._ack_cond.notify_all()

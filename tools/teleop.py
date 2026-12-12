@@ -45,7 +45,7 @@ from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot.journal import INFO, WARNING, Journal  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
 from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, RC_ARM_MODES, TRANSPORTS, JournalSettings,  # noqa: E402
-                            JoystickSettings, TelemetrySettings, TeleopSettings, parse_connection,
+                            JoystickSettings, LinkSettings, TelemetrySettings, TeleopSettings, parse_connection,
                             parse_expo_levels, settings_for)
 from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
@@ -821,6 +821,12 @@ def parse_args(argv=None):
                         help='write the event journal as JSON Lines (default ' + DEFAULT_JOURNAL_FILE + ')')
     parser.add_argument('--no-tailscale', dest='tailscale', action='store_false',
                         help='do not check the Tailscale path to a 100.x robot (tailscale ping every 30 s)')
+    parser.add_argument('--tcp-stale-reconnect', type=float, default=LinkSettings.tcp_stale_reconnect_s, metavar='S',
+                        help='TCP: nothing from the robot this long on the open socket -> close it (old commands '
+                             'dropped) and reconnect; 0 = off (default %(default)s s)')
+    parser.add_argument('--tcp-hold-silence', type=float, default=LinkSettings.tcp_hold_silence_s, metavar='S',
+                        help='TCP: nothing from the robot this long -> one neutral, then no stick commands until it '
+                             'answers again (no backlog in the socket); 0 = off (default %(default)s s)')
     parser.add_argument('--record', default='', metavar='FILE', help='CSV samples every 50 ms for measurements')
     parser.add_argument('--observe-after-quit', type=float, default=0.0, metavar='S',
                         help='keep the link and the recording S seconds after teleop stopped')
@@ -833,7 +839,8 @@ def parse_args(argv=None):
             JournalSettings(journal_file=args.journal).validate()
         if args.seconds < 0 or args.observe_after_quit < 0:
             raise ValueError('--seconds and --observe-after-quit must be >= 0')
-        overrides = {'target_sysid': args.sysid}
+        overrides = {'target_sysid': args.sysid, 'tcp_stale_reconnect_s': args.tcp_stale_reconnect,
+                     'tcp_hold_silence_s': args.tcp_hold_silence}
         if len(args.connection) == 3:
             if args.connection[0] not in TRANSPORTS:
                 raise ValueError('transport must be one of {}, got {!r}'.format(', '.join(TRANSPORTS),
