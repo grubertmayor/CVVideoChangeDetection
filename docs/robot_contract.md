@@ -34,6 +34,35 @@ system id (`MAV_GCS_SYSID` in Rover 4.7, `SYSID_MYGCS` before; default 255), wha
 Component 25 rather than Mission Planner's 190, so that two GCS on one robot tell each other's
 packets apart (docs/robot_sim.md, "Two GCS on one autopilot").
 
+## Robots outside the contract: RC_CHANNELS_OVERRIDE (S6.7)
+
+A robot "as it is" may not meet items 2 and 5: an ArduPilot board whose motor outputs are RC pass-through
+(`SERVOn_FUNCTION` RCIN1..16 = 51..66, RCIN1Scaled..16Scaled = 140..155, RCPassThru = 1) ignores the throttle and
+steering that MANUAL_CONTROL sets. After CONNECTED the client reads the robot's parameters
+(`robot/vehicle_config.py`, PARAM_REQUEST_READ, never blocking control) and picks the method
+(`--control auto`, default):
+
+| Motor outputs found | Method | ARM |
+|---|---|---|
+| rover functions (ThrottleLeft/Right 73/74, Throttle 70 + GroundSteering 26) | MANUAL_CONTROL (this contract) | the autopilot's |
+| RC pass-through channels | RC_CHANNELS_OVERRIDE on those channels only, mapping per robot (`rc_mapping.json`) | a software gate: the autopilot is not armed, unless a safety switch can block the outputs while disarmed (`BRD_SAFETY_DEFLT` 1 or `BRD_SAFETYOPTION` bit 3) |
+| none | blocked until the stand test (`pixi run robot_setup`) or `--control` | – |
+| parameters not readable (PX4, Generic, custom firmware) | MANUAL_CONTROL (this contract); link-loss audit «невідомо» | the autopilot's |
+
+RC_CHANNELS_OVERRIDE semantics (ArduPilot 4.7.3 `GCS_MAVLINK::handle_rc_channels_override`): channels 1–8:
+`UINT16_MAX` (65535) = leave the channel alone, `0` = release it to the receiver; channels 9–18: `0` and
+`UINT16_MAX` = leave alone, `UINT16_MAX - 1` = release. The client sets only its own channels and sends 65535 / 0
+for every other one, so the mode switch, an arm switch or a camera channel are never touched. It never sends a
+release: with no receiver a released channel keeps its last value (measured, docs/robot_sim.md, "RC override on
+any robot"). DISARM, Space and quit send the channels' trim and keep sending it. Only the GCS sysid
+(`MAV_GCS_SYSID`, 255) is accepted; the override expires after `RC_OVERRIDE_TIME` (stock 3 s, -1 never, 0 overrides
+disabled).
+
+The link-loss behaviour of such a robot is whatever its parameters say. The client journals it at connect
+(«При обриві зв'язку робот триматиме останню команду ≈ N с, потім …»), marks more than 1.5 s, a mode change or
+"without limit" КРИТИЧНО, and offers the minimal parameter fix on `P` (written only after the operator types «так»;
+docs/robot_params.md).
+
 ## Recommended for custom firmware: apply only fresh MANUAL_CONTROL (S6.2)
 
 MANUAL_CONTROL has no timestamp. On a link that reorders packets an older one, applied after a newer one, sets the
@@ -74,4 +103,6 @@ NED yaw grows). ArduPilot and PX4 use their own conventions: see `docs/robot_sim
 | `--hold-after-arm S` | test option: HOLD by itself S s after each ARM, `STATUSTEXT` "Test: HOLD S s after ARM" (a mode-changing autopilot failsafe or another GCS, for the client's "змінено не нами") |
 | TIMESYNC | a request (`tc1` = 0) is answered with the robot's clock and the request's `ts1`, through the link impairment (the client's RTT probe); `--no-timesync` turns it off |
 | Leaving HOLD | only by an explicit mode change to MANUAL; the robot stays armed |
+| `--outputs passthrough\|rover` (S6.7.7) | an ArduPilot-like robot: HEARTBEAT `MAV_AUTOPILOT_ARDUPILOTMEGA` (modes MANUAL 0, HOLD 4, GUIDED 15; MANUAL_CONTROL z = throttle), AUTOPILOT_VERSION 4.7.3, stock ArduRover values of the parameters the client reads (PARAM_REQUEST_READ / PARAM_SET with the echo, unknown names PARAM_ERROR), no receiver. `passthrough`: RCIN1 on output 1 (left), RCIN3 on output 3 (right); RC_CHANNELS_OVERRIDE drives them also disarmed and in any mode; on a loss the last value is held without limit (stock); RCINnScaled with its `SERVO_RC_FS_MSK` bit goes to trim `RC_FS_TIMEOUT` after the last override. `rover`: ThrottleLeft/Right, MANUAL_CONTROL needs ARM; on a loss after `RC_FS_TIMEOUT` → HOLD ("Radio Failsafe", stock `FS_ACTION` 2) or neutral (`FS_ACTION` 0). `--param NAME=VALUE` changes one value |
+| `--prearm-fail "A;B"` (S6.7.7) | ARM refused (`MAV_RESULT_FAILED`) with `STATUSTEXT` "PreArm: A", "PreArm: B"; a forced ARM (param2 21196) is accepted |
 | Battery | 3S, resting voltage from `--battery-start-v` (12.6 V) down at `--battery-drain` V/s (floor 10.5 V), sag 0.8 V at full throttle; remaining % from the resting voltage (S5.3; it followed the sag before); no battery action |

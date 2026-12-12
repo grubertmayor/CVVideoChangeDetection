@@ -33,6 +33,21 @@ Link loss (S5, docs/robot_contract.md item 5): armed in MANUAL with no MANUAL_CO
 STATUSTEXT "Control timeout: motors neutral" per loss; the next MANUAL_CONTROL is obeyed at once. A lost GCS
 HEARTBEAT changes nothing (ArduPilot FS_GCS_ENABLE 0). `--hold-after-arm S` (test option): HOLD by itself S s
 after each ARM, as an autopilot with a mode-changing failsafe or another GCS would.
+
+ArduPilot-like robots (S6.7.7, `--outputs passthrough|rover`): HEARTBEAT says ArduPilot Rover (modes MANUAL 0,
+HOLD 4, GUIDED 15; MANUAL_CONTROL z = throttle, y = steering), AUTOPILOT_VERSION 4.7.3 on request, and the
+parameters robot.vehicle_config reads are answered (PARAM_REQUEST_READ, PARAM_SET with the echo; unknown names
+PARAM_ERROR). `--param NAME=VALUE` changes one. No RC receiver. Stock ArduPilot behaviour, as measured on SITL
+4.7.3 (docs/robot_sim.md, S6.7.4):
+- passthrough: SERVO1_FUNCTION 51 (RCIN1, left side), SERVO3_FUNCTION 53 (RCIN3, right side), RC_OVERRIDE_TIME 3.
+  RC_CHANNELS_OVERRIDE drives the outputs also DISARMED; 0 releases a channel 1..8 and UINT16_MAX leaves it
+  untouched; with no receiver a released / expired override keeps the last value: on a link loss the robot drives
+  on without limit. A scaled function (140..155, RCINnScaled) with its SERVO_RC_FS_MSK bit goes to trim
+  RC_FS_TIMEOUT after the last override (FS_THR_ENABLE not 0).
+- rover: SERVO1_FUNCTION 73 / SERVO3_FUNCTION 74 (ThrottleLeft / Right), MANUAL_CONTROL needs ARM; on a loss
+  after RC_FS_TIMEOUT: FS_ACTION 0 -> neutral (the S5 contract), else HOLD ("Radio Failsafe"), stock FS_ACTION 2.
+`--prearm-fail "text;text"`: ARM is refused (MAV_RESULT_FAILED) with one STATUSTEXT "PreArm: text" each, unless
+forced (param2 21196), like ArduPilot.
 """
 import argparse
 import math
@@ -54,6 +69,30 @@ MODE_MANUAL = 0
 MODE_HOLD = 1
 MODE_GUIDED = 2          # drives straight on at --initial-speed (like a GCS "fly to here")
 MODE_NAMES = {MODE_MANUAL: 'MANUAL', MODE_HOLD: 'HOLD', MODE_GUIDED: 'GUIDED'}
+ARDUPILOT_MODES = {MODE_MANUAL: 0, MODE_HOLD: 4, MODE_GUIDED: 15}     # --outputs: our mode -> custom_mode
+FORCE_ARM = 21196
+ARDUPILOT_VERSION = (4 << 24) | (7 << 16) | (3 << 8) | 255           # 4.7.3 official
+FUNC_RCPASSTHRU, FUNC_THROTTLE_LEFT, FUNC_THROTTLE_RIGHT = 1, 73, 74
+RAW_RCIN, SCALED_RCIN = 51, 140                                     # RCIN1 / RCIN1Scaled (+ rc - 1)
+
+
+def ardupilot_params(outputs):
+    """Stock ArduRover 4.7.3 values of the parameters robot.vehicle_config reads, with the outputs of `outputs`."""
+    params = {'RC_OVERRIDE_TIME': 3.0, 'RC_FS_TIMEOUT': 1.0, 'FS_THR_ENABLE': 1, 'FS_THR_VALUE': 910, 'FS_ACTION': 2,
+              'FS_TIMEOUT': 1.5, 'FS_GCS_ENABLE': 0, 'SERVO_RC_FS_MSK': 0, 'RC_OPTIONS': 32, 'RC_PROTOCOLS': 1,
+              'RCMAP_ROLL': 1, 'RCMAP_THROTTLE': 3, 'MAV_GCS_SYSID': 255, 'ARMING_SKIPCHK': 0, 'ARMING_REQUIRE': 1,
+              'BRD_SAFETY_DEFLT': 0, 'BRD_SAFETYOPTION': 3, 'BRD_SAFETY_MASK': 0, 'PILOT_STEER_TYPE': 0,
+              'MODE_CH': 8}
+    for i in range(1, 17):
+        params.update({'SERVO{}_FUNCTION'.format(i): 0, 'SERVO{}_MIN'.format(i): 1100,
+                       'SERVO{}_TRIM'.format(i): 1500, 'SERVO{}_MAX'.format(i): 1900,
+                       'SERVO{}_REVERSED'.format(i): 0, 'RC{}_MIN'.format(i): 1100, 'RC{}_TRIM'.format(i): 1500,
+                       'RC{}_MAX'.format(i): 1900, 'RC{}_REVERSED'.format(i): 0, 'RC{}_OPTION'.format(i): 0})
+    if outputs == 'passthrough':
+        params.update(SERVO1_FUNCTION=RAW_RCIN, SERVO3_FUNCTION=RAW_RCIN + 2)
+    else:
+        params.update(SERVO1_FUNCTION=FUNC_THROTTLE_LEFT, SERVO3_FUNCTION=FUNC_THROTTLE_RIGHT)
+    return params
 
 TICK_HZ = 50
 ARM_THROTTLE_LIMIT = 50          # |x| above this (of 1000) denies ARM
@@ -292,6 +331,16 @@ class FakeRobot:
         self.control_ref = now                    # start of the control-timeout window
         self.throttle_out = 0.0
         self.steer_out = 0.0
+        # S6.7.7 --outputs: parameters, RC channels (no receiver: 0 until overridden), outputs (PWM)
+        self.ardupilot = args.outputs is not None
+        self.params = ardupilot_params(args.outputs) if self.ardupilot else {}
+        self.params.update(args.param)
+        if self.ardupilot:
+            self.args.control_timeout = float(self.params['RC_FS_TIMEOUT'])
+        self.rc_in = [0] * 19                     # 1..18
+        self.last_override = None
+        self._prearm_failed = False
+        self.servo_out = [0] * 17                 # 1..16
         # model state (NED, m, rad)
         self.north = 0.0
         self.east = 0.0
@@ -403,10 +452,23 @@ class FakeRobot:
             # its ts1 echoed; the impairment applies both ways, so the RTT is 2 x the delay
             if msg.tc1 == 0 and self.args.timesync:
                 self._send(mavlink.MAVLink_timesync_message(int((now - self.t_boot) * 1e9) + 1, msg.ts1))
+        elif mtype == 'PARAM_REQUEST_READ' and self.ardupilot:
+            self._param_reply(_param_name(msg.param_id))
+        elif mtype == 'PARAM_SET' and self.ardupilot:
+            name = _param_name(msg.param_id)
+            if name in self.params:
+                self.params[name] = msg.param_value
+                if name == 'RC_FS_TIMEOUT':
+                    self.args.control_timeout = float(msg.param_value)
+            self._param_reply(name)
+        elif mtype == 'RC_CHANNELS_OVERRIDE' and self.ardupilot:
+            self._override(msg, now)
         elif mtype == 'MANUAL_CONTROL':
             if self.args.fresh_only and self._stale(msg, now):
                 return
-            self.manual_x = clamp(msg.x, -1000, 1000)
+            if self.ardupilot and self.args.outputs == 'passthrough':
+                return                                 # pass-through outputs: MANUAL_CONTROL moves no motor here
+            self.manual_x = clamp(msg.z if self.ardupilot else msg.x, -1000, 1000)
             self.manual_y = clamp(msg.y, -1000, 1000)
             self.last_manual = now
             self.failsafe = None                       # control is back: obeyed at once (rule 2)
@@ -415,11 +477,65 @@ class FakeRobot:
         elif mtype == 'COMMAND_LONG':
             self._command(msg, now)
         elif mtype == 'SET_MODE':
-            self._set_mode(msg.custom_mode, now)
+            self._set_mode(self._mode_from_wire(msg.custom_mode), now)
         elif mtype == 'REQUEST_DATA_STREAM':
             hz = msg.req_message_rate if msg.start_stop else 0
             for name in DATA_STREAMS.get(msg.req_stream_id, ()):
                 self._set_rate(name, hz, now)          # only the messages this robot has
+
+    def _param_reply(self, name):
+        if name in self.params:
+            names = sorted(self.params)
+            self._send(mavlink.MAVLink_param_value_message(
+                name.encode(), float(self.params[name]), mavlink.MAV_PARAM_TYPE_REAL32, len(names),
+                names.index(name)))
+        elif hasattr(mavlink, 'MAVLink_param_error_message'):
+            self._send(mavlink.MAVLink_param_error_message(0, 0, name.encode(), -1,
+                                                           mavlink.MAV_PARAM_ERROR_DOES_NOT_EXIST))
+
+    def _override(self, msg, now):
+        """ArduPilot handle_rc_channels_override: 1..8 UINT16_MAX untouched, 0 releases; 9..18 0 / UINT16_MAX
+        untouched, UINT16_MAX - 1 releases. No receiver: a released channel keeps its last value."""
+        if self.params.get('RC_OVERRIDE_TIME', 3.0) == 0:
+            return                                     # overrides disabled
+        for ch in range(1, 19):
+            value = getattr(msg, 'chan{}_raw'.format(ch), 0)
+            if ch <= 8 and value in (0, 65535) or ch > 8 and value in (0, 65535, 65534):
+                continue
+            self.rc_in[ch] = value
+        self.last_override = now
+        if self.mode == MODE_MANUAL:
+            self.control_ref = now                     # an override is RC input: no radio failsafe while it comes
+
+    def _update_outputs(self, now):
+        """Pass-through outputs from the RC channels (stock: raw holds forever; scaled + mask bit -> trim)."""
+        lost = self.last_override is None or now - self.last_override > float(self.params['RC_FS_TIMEOUT'])
+        fs = lost and int(self.params.get('FS_THR_ENABLE', 1)) != 0
+        mask = int(self.params.get('SERVO_RC_FS_MSK', 0))
+        for out in range(1, 17):
+            func = int(self.params.get('SERVO{}_FUNCTION'.format(out), 0))
+            if RAW_RCIN <= func < RAW_RCIN + 16:
+                self.servo_out[out] = self.rc_in[func - RAW_RCIN + 1]
+            elif func == FUNC_RCPASSTHRU:
+                self.servo_out[out] = self.rc_in[out]
+            elif SCALED_RCIN <= func < SCALED_RCIN + 16:
+                rc = func - SCALED_RCIN + 1
+                if fs and mask & (1 << (rc - 1)):
+                    self.servo_out[out] = int(self.params.get('SERVO{}_TRIM'.format(out), 1500))
+                else:
+                    self.servo_out[out] = self.rc_in[rc]
+            else:
+                self.servo_out[out] = 0
+
+    def _side(self, out):
+        pwm = self.servo_out[out]
+        return 0.0 if not pwm else clamp((pwm - 1500) / 400.0, -1.0, 1.0)
+
+    def _mode_from_wire(self, custom_mode):
+        if not self.ardupilot:
+            return custom_mode
+        back = {v: k for k, v in ARDUPILOT_MODES.items()}
+        return back.get(int(custom_mode), -1)
 
     def _stale(self, msg, now):
         """S6.2 (c) --fresh-only: a MANUAL_CONTROL older than the last applied one from the same sender (its
@@ -441,8 +557,10 @@ class FakeRobot:
         result = mavlink.MAV_RESULT_UNSUPPORTED
         if cmd == mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
             result = self._arm(msg.param1 >= 0.5, now, force=msg.param2 == FORCE_DISARM)    # NaN: not forced
+            if result == mavlink.MAV_RESULT_DENIED and self.ardupilot and self._prearm_failed:
+                result = mavlink.MAV_RESULT_FAILED              # ArduPilot: pre-arm checks failed
         elif cmd == mavlink.MAV_CMD_DO_SET_MODE:
-            result = self._set_mode(int(msg.param2), now)
+            result = self._set_mode(self._mode_from_wire(int(msg.param2)), now)
         elif cmd == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL and not self.args.message_interval:
             result = mavlink.MAV_RESULT_UNSUPPORTED     # --reject-message-interval: REQUEST_DATA_STREAM only
         elif cmd == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL:
@@ -458,6 +576,13 @@ class FakeRobot:
                     hz = 1e6 / interval_us
                 self._set_rate(name, hz, now)
                 result = mavlink.MAV_RESULT_ACCEPTED
+        elif cmd == mavlink.MAV_CMD_REQUEST_MESSAGE and self.ardupilot and \
+                int(msg.param1) == mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION:
+            self._send(mavlink.MAVLink_autopilot_version_message(
+                capabilities=0, flight_sw_version=ARDUPILOT_VERSION, middleware_sw_version=0, os_sw_version=0,
+                board_version=0, flight_custom_version=b'\0' * 8, middleware_custom_version=b'\0' * 8,
+                os_custom_version=b'\0' * 8, vendor_id=0, product_id=0, uid=0xFA4E0000 + self.port))
+            result = mavlink.MAV_RESULT_ACCEPTED
         elif cmd == mavlink.MAV_CMD_REQUEST_MESSAGE:
             name = MSG_NAMES.get(int(msg.param1))
             if name is not None and name in self.messages:
@@ -483,6 +608,12 @@ class FakeRobot:
             return mavlink.MAV_RESULT_ACCEPTED
         if self.armed:
             return mavlink.MAV_RESULT_ACCEPTED
+        self._prearm_failed = False
+        if self.args.prearm_fail and not force:
+            for text in self.args.prearm_fail:
+                self._statustext('PreArm: ' + text, mavlink.MAV_SEVERITY_CRITICAL)
+            self._prearm_failed = True
+            return mavlink.MAV_RESULT_DENIED
         prearm_left = self.args.prearm_seconds - (now - self.t_boot)
         if prearm_left > 0:
             self._statustext('PreArm: initialising ({:.0f} s left)'.format(math.ceil(prearm_left)),
@@ -534,6 +665,12 @@ class FakeRobot:
                                  mavlink.MAV_SEVERITY_WARNING)
         if not self.armed or self.mode != MODE_MANUAL or self.failsafe:
             return
+        if now - self.control_ref > self.args.control_timeout and self.ardupilot and \
+                int(self.params.get('FS_ACTION', 0)) != 0 and int(self.params.get('FS_THR_ENABLE', 1)) != 0:
+            self.mode = MODE_HOLD                      # stock ArduPilot: radio failsafe -> FS_ACTION (2 = HOLD)
+            self.manual_x = self.manual_y = 0
+            self._statustext('Radio Failsafe', mavlink.MAV_SEVERITY_WARNING)
+            return
         if now - self.control_ref > self.args.control_timeout:
             self.failsafe = CONTROL_TIMEOUT_TEXT
             # the sticks from before the loss are gone: an ARM or a mode change during the loss must not
@@ -544,7 +681,11 @@ class FakeRobot:
     def _step(self, dt, now):
         self._check_failsafe(now)
         driving = self.armed and self.mode == MODE_MANUAL and not self.failsafe
-        if driving:
+        if self.ardupilot and self.args.outputs == 'passthrough':
+            self._update_outputs(now)                  # pass-through: armed or not, any mode
+            left, right = self._side(1), self._side(3)
+            self.throttle_out, self.steer_out = (left + right) / 2.0, (left - right) / 2.0
+        elif driving:
             self.throttle_out = self.manual_x / 1000.0
             self.steer_out = self.manual_y / 1000.0
         elif self.armed and self.mode == MODE_GUIDED and self.args.max_speed > 0:
@@ -621,6 +762,10 @@ class FakeRobot:
             state = mavlink.MAV_STATE_ACTIVE if self.armed else mavlink.MAV_STATE_STANDBY
             if self.failsafe:
                 state = mavlink.MAV_STATE_CRITICAL
+            if self.ardupilot:
+                return mavlink.MAVLink_heartbeat_message(
+                    mavlink.MAV_TYPE_GROUND_ROVER, mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, base,
+                    ARDUPILOT_MODES[self.mode], state, 3)
             return mavlink.MAVLink_heartbeat_message(
                 mavlink.MAV_TYPE_GROUND_ROVER, mavlink.MAV_AUTOPILOT_GENERIC, base, self.mode, state, 3)
         if name == 'SYS_STATUS':
@@ -753,11 +898,21 @@ def parse_args(argv=None):
     parser.add_argument('--reject-message-interval', dest='message_interval', action='store_false',
                         help='answer SET_MESSAGE_INTERVAL with UNSUPPORTED (REQUEST_DATA_STREAM still works)')
     parser.add_argument('--quiet', action='store_true', help='no status line')
+    parser.add_argument('--outputs', choices=('passthrough', 'rover'), default=None,
+                        help='S6.7.7: an ArduPilot-like robot with readable parameters: pass-through outputs '
+                             '(RCIN1 / RCIN3, RC_CHANNELS_OVERRIDE, works disarmed) or rover functions '
+                             '(ThrottleLeft / Right, MANUAL_CONTROL); stock link-loss behaviour (default: Generic)')
+    parser.add_argument('--param', action='append', default=[], type=_param_arg, metavar='NAME=VALUE',
+                        help='with --outputs: one parameter value (repeatable)')
+    parser.add_argument('--prearm-fail', type=_prearm_arg, default=(), metavar='"TEXT;TEXT"',
+                        help='ARM refused with STATUSTEXT "PreArm: TEXT" each, unless forced (21196)')
     add_impairment_arguments(parser)               # with --profile (tools/link_impairment.py PROFILES)
     args = parse_impairment_args(parser, argv)
     if args.listen is None and args.push is None:
         args.listen = 'udp:14560'
     args.stop_message = dict(args.stop_message)
+    if args.param and args.outputs is None:
+        parser.error('--param needs --outputs')
     if not 1 <= args.cells <= 10:
         parser.error('--cells must be 1..10')
     return args
@@ -772,6 +927,24 @@ def _rate_arg(text):
     except ValueError:
         raise argparse.ArgumentTypeError('expected NAME=HZ with NAME one of {}, got {!r}'.format(
             ', '.join(sorted(MSG_IDS)), text)) from None
+
+
+def _param_arg(text):
+    name, sep, value = text.partition('=')
+    try:
+        if not sep or not name:
+            raise ValueError
+        return name.strip().upper(), float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected NAME=VALUE, got {!r}'.format(text)) from None
+
+
+def _prearm_arg(text):
+    return tuple(t.strip() for t in text.split(';') if t.strip())
+
+
+def _param_name(param_id):
+    return (param_id.decode('ascii', 'replace') if isinstance(param_id, bytes) else str(param_id)).rstrip('\x00')
 
 
 def _stop_arg(text):

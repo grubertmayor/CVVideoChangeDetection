@@ -703,6 +703,28 @@ Scaled outputs apply `SERVOn_REVERSED` and the RC reverse (`AP_SRV_Channel::pwm_
 norm_input_dz`), raw ones do not: the `P` fix sets `SERVOn_REVERSED = RCn_REVERSED` where they differ so that the
 direction stays as before (robot1: `SERVO2_REVERSED 1 → 0`, because RC3 is not reversed).
 
+### Driving through teleop on SITL (S6.7.7, measured 2026-12-12)
+
+`tools/sim/teleop_drive.py` runs `tools/teleop.py` itself with a fake TX12 and typed keys against the SITL
+(TCP 5762) and observes as above: summary and audit from the journal, `P` + «так» (`--fix`), the stand test (`S`,
+answers from the outputs seen during each pulse), the risk prompt «так», ARM (SF up), throttle stick 0.5 for 4 s,
+DISARM (SF down), ARM again, 3 s, then the link cut (teleop's link sends nothing) for 8 s. No receiver in all runs.
+JSON in `.sim/drive/`.
+
+| Robot | Method / ARM | Stand test → mapping | Driving | DISARM: outputs trim / stopped | Cut: outputs trim / stopped | During the cut |
+|---|---|---|---|---|---|---|
+| classic rover, S5 contract (`ardupilot_rover_contract.parm`) | MANUAL_CONTROL / autopilot ARM | – | 1.79 m/s, ARMED MANUAL | 0.03 / 0.85 s | 1.17 / 1.71 s | ARMED MANUAL, «Radio Failsafe» |
+| 2-ch raw RCIN1/RCIN3, stock | RC override / software ARM (DISARMED HOLD throughout) | tank: left RC1, right RC3 | 1.91 m/s | 0.04 / 0.82 s | **never / never** | 1.88 m/s at 8 s |
+| 2-ch after `P` (140/142, mask 5) | RC override / software | (guess, same) | 1.77 m/s | 0.10 / 0.81 s | 1.05 / 1.77 s | |
+| robot1 replica (4-ch raw), as is | RC override / software (its own ARM is refused) | tank: left RC1, RC3; right RC5, RC6 | 1.52 m/s | 0.03 / 0.78 s | **never / never** | 1.49 m/s at 8 s |
+| robot1 replica after `P` (6 changes incl. `SERVO2_REVERSED 1 → 0`, mask 53) | RC override / software | tank: left RC1, RC3; right RC5, RC6 — all four outputs forward on «газ уперед» (direction kept) | 1.82 m/s | 0.04 / 0.85 s | 1.04 / 1.81 s | |
+
+The S5 contract run (`python -m tools.sim_smoke tcp:127.0.0.1:5762`, contract + no receiver) still passes: loss
+while driving → stopped 2.12 s, MANUAL, «Radio Failsafe»; DISARM accepted in 0.024 s; BAD_DATA 0. The first run
+right after a `--wipe` start showed a speed of ≥ 0.1 m/s for 3 s after DISARM with the outputs at trim in 0.08 s;
+the same drive a minute later stopped in 0.78 s: the EKF speed is not valid in the first tens of seconds (as in D0
+of docs/robot_params.md), so the runs above start 45 s after SITL.
+
 ### BAD_DATA: what the reason means (S6.7.6)
 
 The link counts a packet pymavlink cannot decode as BAD_DATA, keeps pymavlink's reason and the address it came
