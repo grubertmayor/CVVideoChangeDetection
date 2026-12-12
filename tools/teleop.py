@@ -51,6 +51,7 @@ from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
 from robot.rc_override import WAIT_CONFIG, ControlPlan, RcMappingStore, choose_plan  # noqa: E402
+from robot.dropout import DropoutWatch, Sample  # noqa: E402
 from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
@@ -65,7 +66,12 @@ VFR_HUD_HZ = 10.0                 # speed / heading for the measurements (the de
 CONNECTED = (LinkState.CONNECTED, LinkState.DEGRADED, LinkState.LOST)
 RECORD_FIELDS = ('t', 'link', 'joystick', 'thr_in', 'str_in', 'blocked', 'neutral', 'reverse',
                  'sending', 'x', 'y', 'z', 'r',
-                 'sent_age', 'armed', 'mode', 'speed', 'speed_age', 'heading', 'rate_hz', 'p95_ms')
+                 'sent_age', 'armed', 'mode', 'speed', 'speed_age', 'heading', 'rate_hz', 'p95_ms',
+                 # S6.8.4 (rc_override): what we sent, what the robot's RC inputs / outputs show, the link
+                 'rc_sent', 'rc_in', 'servo_out', 'servo_age_ms', 'rtt_ms', 'silence_ms', 'tx_100ms', 'rx_100ms',
+                 'dropout')
+WATCH_HZ = 10.0                   # S6.8.4: output dropout watch (RC_CHANNELS / SERVO_OUTPUT_RAW at RcMonitor's 10 Hz)
+MONITOR_RETRY_S = 3.0             # no RC_CHANNELS for this long: ask again (a reboot forgets the request)
 
 
 def stamp():
@@ -204,8 +210,11 @@ class TeleopTool:
         self._stand = None                   # S6.7.5: the stand test running (StandTest), teleop sends nothing
         self.stand_pulse_s = 1.0
         self.stand_monitor = True              # S6.8.2: RC input / output diagnostics during the stand test
+        self._watch_state = (None, None, None)  # S6.8.4: (Sample, {rc: dropout cause}, outputs {rc: [out]})
+        self._watch_thread = None
         self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
         self.vehicle.subscribe(self._on_vehicle_config)
+        self.vehicle.on_same_robot(self._on_same_robot)
         self.link.subscribe('state', self._on_link_state)
         # S6.6: the Tailscale path to a 100.x robot (direct / DERP relay), every 30 s on its own thread
         self.tailscale = None
@@ -230,6 +239,17 @@ class TeleopTool:
         """S6.7.2: a new connection (not a DEGRADED -> CONNECTED recovery): confirm the robot before RC override."""
         if new == LinkState.CONNECTED and old != LinkState.DEGRADED:
             self.teleop.reconfirm()
+
+    def _on_same_robot(self, key):
+        """S6.8.4: the reconnect reached the same board (uid): RC override goes on at once, no trim while the
+        parameters are read again (seconds on a weak link: SITL, 1.6-7.5 s of our own trim per reconnect)."""
+        with self._lock:
+            config = self._config
+        if config is None or config.key != key:
+            return
+        self.journal.add(INFO, 'vehicle', 'Після перепідключення той самий робот ({}): керування продовжується, '
+                                          'параметри перечитую у фоні'.format(key))
+        self._replan()
 
     def _on_vehicle_config(self, config):
         """S6.7.2: the method for this robot; S6.7.4: its link-loss audit (reader thread)."""
@@ -446,7 +466,82 @@ class TeleopTool:
             line3 += ' | {} {}'.format(tp.last_command, tp.last_result)
         return [line1, line2, line3]
 
+    # -- output dropouts (S6.8.4) -------------------------------------------------------------------
+    def _sample(self, monitor, now):
+        tp = self.teleop.status()
+        s = self.link.status()
+        snap = monitor.snapshot()
+        sending = tp.sending and tp.last_rc
+        return Sample(t=now, sent=dict(tp.last_rc) if sending else None,
+                      sent_age_s=tp.last_sent_age_s if sending else None,
+                      rc_in=snap.rc_in, rc_age_s=now - snap.rc_t if snap.rc_t else None,
+                      servo=snap.servo, servo_age_s=now - snap.servo_t if snap.servo_t else None,
+                      link=s.state.value, rx_silence_s=s.rx_silence_s, rtt_s=s.rtt_last_s)
+
+    def _watch_outputs(self, stop):
+        """While driving by RC override: the robot's RC inputs / outputs at 10 Hz (RcMonitor), dropouts journaled."""
+        monitor = watch = None
+        asked = 0.0
+        try:
+            while not stop.wait(1.0 / WATCH_HZ):
+                now = time.perf_counter()
+                plan = self.teleop._plan_now()
+                with self._lock:
+                    config, stand = self._config, self._stand
+                active = (plan is not None and plan.method == 'rc_override' and plan.mapping is not None
+                          and config is not None and stand is None and self.link.state in CONNECTED[:2])
+                if not active:
+                    if monitor is not None:
+                        monitor.stop(wait=False)
+                        monitor = watch = None
+                        self._watch_state = (None, None, None)
+                    continue
+                if monitor is None:
+                    monitor = RcMonitor(self.link)
+                    monitor.start(wait=False)
+                    asked = now
+                rc_t = monitor.snapshot().rc_t
+                if (rc_t is None or now - rc_t > MONITOR_RETRY_S) and now - asked > MONITOR_RETRY_S:
+                    monitor.start(wait=False)
+                    asked = now
+                if watch is None or watch.mapping != plan.mapping:
+                    watch = DropoutWatch(plan.mapping, config.params)
+                sample = self._sample(monitor, now)
+                for event in watch.update(sample):
+                    self._dropout_journal(event)
+                self._watch_state = (sample, watch.active_causes(), watch.outputs)
+        finally:
+            if monitor is not None:
+                monitor.stop(wait=False)
+
+    def _dropout_journal(self, event):
+        """A dropout / gap into the journal; RCn_DZ ones (the stick passing its centre) once a minute at most."""
+        if event.cause == 'rc_dz':
+            now = time.perf_counter()
+            if now - getattr(self, '_rc_dz_journaled', -1e9) < 60.0:
+                return
+            self._rc_dz_journaled = now
+        self.journal.add(WARNING, 'vehicle', event.text)
+
     # -- recording ------------------------------------------------------------------------------
+    def _rc_columns(self):
+        """The S6.8.4 columns: '' when not driving by RC override."""
+        sample, causes, outputs = self._watch_state
+        tx, rx = self.link.recent_counts(0.1)
+        s = self.link.status()
+        rtt = '{:.0f}'.format(s.rtt_last_s * 1000) if s.rtt_last_s is not None else ''
+        silence = '{:.0f}'.format(s.rx_silence_s * 1000) if s.rx_silence_s is not None else ''
+        if sample is None:
+            return ['', '', '', '', rtt, silence, tx, rx, '']
+
+        def pairs(values, keys):
+            return ' '.join('{}:{}'.format(k, values[k]) for k in keys if values and k in values)
+        rcs = sorted(outputs)
+        outs = sorted({o for rc in rcs for o in outputs[rc]})
+        return [pairs(sample.sent, rcs), pairs(sample.rc_in, rcs), pairs(sample.servo, outs),
+                '{:.0f}'.format(sample.servo_age_s * 1000) if sample.servo_age_s is not None else '',
+                rtt, silence, tx, rx, ' '.join('RC{}:{}'.format(rc, c) for rc, c in sorted(causes.items()))]
+
     def _record(self, path, stop):
         try:
             directory = os.path.dirname(path)
@@ -479,7 +574,8 @@ class TeleopTool:
                     '{:.3f}'.format(t.ground_speed.age_s) if t.ground_speed.known else '',
                     '{:.1f}'.format(t.heading.value) if t.heading.known else '',
                     '{:.2f}'.format(tp.rate_hz) if tp.rate_hz else '',
-                    '{:.1f}'.format(tp.interval_p95_s * 1000) if tp.interval_p95_s else ''])
+                    '{:.1f}'.format(tp.interval_p95_s * 1000) if tp.interval_p95_s else '',
+                    *self._rc_columns()])
                 next_t += period
                 stop.wait(max(0.0, next_t - time.perf_counter()))
 
@@ -521,6 +617,7 @@ class TeleopTool:
             self.console.line('{} клавіатура консолі недоступна: Space / q не працюють (Ctrl+C = вихід)'.format(
                 stamp()))
         stop_record = threading.Event()
+        stop_watch = threading.Event()
         started = []
         try:
             for part in (self.poller, self.streams, self.link, self.teleop):
@@ -532,6 +629,9 @@ class TeleopTool:
             if a.record:
                 self._recorder = threading.Thread(target=self._record, args=(a.record, stop_record), daemon=True)
                 self._recorder.start()
+            self._watch_thread = threading.Thread(target=self._watch_outputs, args=(stop_watch,),
+                                                  name='teleop-outputs', daemon=True)
+            self._watch_thread.start()
             threading.Thread(target=self._keys, name='teleop-keys', daemon=True).start()
             end = self.t0 + a.seconds if a.seconds else None
             while not self._quit.is_set() and (end is None or time.perf_counter() < end):
@@ -563,6 +663,9 @@ class TeleopTool:
                 stop_record.set()
                 if self._recorder is not None:
                     self._recorder.join(2)
+                stop_watch.set()                          # S6.8.4: the monitor's streams off before the link closes
+                if self._watch_thread is not None:
+                    self._watch_thread.join(2)
                 for part in (self.streams, self.telemetry):
                     part.close()
                 self.link.close()

@@ -269,6 +269,32 @@ class WatchTest(WatchdogTestCase):
         self.assertEqual((got[1].key, got[1].firmware), ('sysid1-tcp 127.0.0.1:5762', 'ArduRover'))
         self.assertEqual(got[1].outputs.method, vc.MANUAL_CONTROL)
 
+    def test_same_board_after_a_reconnect_is_known_before_the_parameters(self):
+        """S6.8.4: the board uid (one AUTOPILOT_VERSION) tells the same robot is back; teleop goes on at once
+        instead of sending trim for the seconds a parameter read takes on a weak link."""
+        from robot.link import LinkState
+        link = ParamLink(sets.passthrough2())
+        self.addCleanup(link.close)
+        watch, _journal, got = self._watch(link, tempfile.mkdtemp())
+        same = []
+        watch.on_same_robot(same.append)
+        self._wait(got, 1)
+        link.silent = True                                   # parameters do not come back for now
+        t0 = time.perf_counter()
+        link.emit('state', LinkState.LOST, LinkState.CONNECTED, None)
+        deadline = t0 + 2
+        while not same and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(same, [got[0].key])
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        link.silent = False                                  # the full refresh still runs and publishes later
+        self._wait(got, 2)
+        n = len(got)
+        link.answers_version = False                         # another robot: no uid -> never "the same"
+        link.emit('state', LinkState.LOST, LinkState.CONNECTED, None)
+        self._wait(got, n + 1)
+        self.assertEqual(same, [got[0].key])
+
     def test_changed_key_parameter_reads_everything(self):
         from robot import vehicle_config as vc
         from robot.link import LinkState

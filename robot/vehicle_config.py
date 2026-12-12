@@ -360,6 +360,7 @@ class VehicleConfigWatch:
         self._hints_given = set()
         self._board = None
         self._version = None
+        self._same_listeners = []        # S6.8.4: fn(key) when a reconnect finds the same board
         self._retry_at = None
         self._errors = _RateLimitedLog('vehicle config: ')
         self._unsubscribe = [link.subscribe('state', self._on_state), link.subscribe('statustext', self._on_text),
@@ -476,6 +477,8 @@ class VehicleConfigWatch:
         if ardupilot:
             self._ask_version()          # the board uid for the cache key, the version for the summary
         key = self._key(target)
+        if reason == 'connected':        # _board was cleared above: a uid here is this connection's own answer
+            self._same_robot(key)
         with self._lock:
             version = self._version
         firmware = firmware_text(target.profile.name, target.mav_type, version)
@@ -519,6 +522,24 @@ class VehicleConfigWatch:
         finally:
             reader.close()
         self._publish(config)
+
+    def on_same_robot(self, fn):
+        """S6.8.4: fn(key) right after a reconnect that found the same board uid (AUTOPILOT_VERSION) as the
+        configuration published last: the same robot is back, before its parameters are read again (seconds on
+        a weak link). Never without a uid (an address alone may be another robot)."""
+        with self._lock:
+            self._same_listeners.append(fn)
+
+    def _same_robot(self, key):
+        with self._lock:
+            last, board, listeners = self._config, self._board, list(self._same_listeners)
+        if last is None or board is None or last.key != key:
+            return
+        for fn in listeners:
+            try:
+                fn(key)
+            except Exception as exc:          # a consumer's bug must not stop the watch
+                self._errors('listener', 'same-robot listener failed: %s', exc)
 
     def _publish(self, config):
         with self._lock:

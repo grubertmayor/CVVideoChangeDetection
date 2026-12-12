@@ -901,6 +901,12 @@ class MavLink:
             self._rtt_sources.add(source)
             self._trim(self._rtt, now)
 
+    def recent_counts(self, window_s=0.1):
+        """(packets sent, messages received) in the last window_s seconds (S6.8.4 --record), at most RATE_WINDOW_S."""
+        now = time.perf_counter()
+        with self._lock:
+            return tuple(sum(1 for t, _n in self._traffic[kind] if now - t < window_s) for kind in ('tx', 'msgs'))
+
     def _count_traffic(self, kind, n, now):
         dq = self._traffic[kind]
         dq.append((now, n))
