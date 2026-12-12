@@ -112,8 +112,9 @@ def bad_data_line(s):
     reason = s.bad_data_reason or 'unknown'
     low = reason.lower()
     cause = next((text for key, text in BAD_DATA_CAUSES if key in low), 'see docs/robot_sim.md, BAD_DATA')
-    return 'BAD_DATA summary: {} from {}, last: {}; likely: {}'.format(s.bad_data, s.bad_data_source or 'unknown',
-                                                                     reason, cause)
+    header = getattr(s, 'bad_data_header', None)            # S6.8.6
+    return 'BAD_DATA summary: {} from {}, last: {}{}; likely: {}'.format(
+        s.bad_data, s.bad_data_source or 'unknown', reason, ' [{}]'.format(header) if header else '', cause)
 
 
 class Probe:

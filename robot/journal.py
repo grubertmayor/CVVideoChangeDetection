@@ -153,6 +153,7 @@ class Journal:
                              link.subscribe('reconnect', self._on_reconnect)]
         try:                                   # S6.7.6; a link without the event (a test stub) is fine
             self._unsubscribe.append(link.subscribe('bad_data', self._on_bad_data))
+            self._unsubscribe.append(link.subscribe('foreign_heartbeat', self._on_foreign_heartbeat))
         except ValueError:
             pass
         if streams is not None:
@@ -305,6 +306,13 @@ class Journal:
         """S6.7.6: pymavlink's reason and the source address (the link sends it at most once per 30 s)."""
         self._add(WARNING, 'link', 'Пошкоджені дані MAVLink (BAD_DATA) від {}: {}; усього {} (можливі причини: '
                   'docs/robot_sim.md, розділ BAD_DATA)'.format(source, reason, count), time.perf_counter())
+        self._drain()
+
+    def _on_foreign_heartbeat(self, sysid, compid, source):
+        """S6.8.6: once per (sysid, compid) — the link sends it once."""
+        self._add(INFO, 'link', 'Від {}: на цьому порту ще одна програма шле HEARTBEAT з неправильним CRC (sysid {}, '
+                                'compid {}), не автопілот; на керування не впливає'.format(source, sysid, compid),
+                  time.perf_counter())
         self._drain()
 
     def _on_reconnect(self, attempt, error):

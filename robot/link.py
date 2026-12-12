@@ -55,7 +55,7 @@ from robot.settings import LinkSettings
 
 log = logging.getLogger(__name__)
 
-EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect', 'bad_data')
+EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect', 'bad_data', 'foreign_heartbeat')
 BAD_DATA_EVENT_S = 30.0       # S6.7.6: 'bad_data' (count, reason, source) at most once per this, the first at once
 _TICK_S = 0.05
 TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
@@ -71,6 +71,26 @@ NON_VEHICLE_TYPES = frozenset(
         'MAV_TYPE_WINCH')
     if hasattr(mavlink, name))
 _BAD_MSGID = re.compile(r'msgID (\d+)')
+
+
+class FrameHeader(collections.namedtuple('FrameHeader', 'version length seq sysid compid msgid')):
+    """S6.8.6: the header of a MAVLink frame (also a bad one: BAD_DATA carries the frame's bytes)."""
+
+    def text(self):
+        name = mavlink.mavlink_map.get(self.msgid)
+        return 'MAVLink{} sysid {} compid {} seq {} len {} msgID {}{}'.format(
+            self.version, self.sysid, self.compid, self.seq, self.length, self.msgid,
+            ' ({})'.format(name.msgname) if name is not None else '')
+
+
+def frame_header(data):
+    """FrameHeader of a MAVLink 1 (0xFE) or 2 (0xFD) frame from its first bytes, else None (no prefix / too short)."""
+    data = bytes(data or b'')
+    if len(data) >= 10 and data[0] == mavlink.PROTOCOL_MARKER_V2:
+        return FrameHeader(2, data[1], data[4], data[5], data[6], int.from_bytes(data[7:10], 'little'))
+    if len(data) >= 6 and data[0] == mavlink.PROTOCOL_MARKER_V1:
+        return FrameHeader(1, data[1], data[2], data[3], data[4], data[5])
+    return None
 
 
 def is_vehicle_heartbeat(msg):
@@ -217,6 +237,7 @@ class LinkStatus:
     bad_data_ids: dict = dataclasses.field(default_factory=dict)
     bad_data_reason: str = None                # S6.7.6: pymavlink's reason for the last BAD_DATA
     bad_data_source: str = None                # and the address it came from (host:port)
+    bad_data_header: str = None                # S6.8.6: FrameHeader.text() of the last bad frame
     rx_msgs_per_s: float = 0.0                 # last RATE_WINDOW_S, ending now
     rx_bytes_per_s: float = 0.0
     tx_bytes_per_s: float = 0.0
@@ -450,6 +471,8 @@ class MavLink:
         self._bad_data = 0
         self._bad_data_ids = {}
         self._bad_data_last = (None, None)     # (reason, source)
+        self._bad_data_header = None           # S6.8.6: FrameHeader.text()
+        self._foreign_hb = set()               # (sysid, compid) of bad HEARTBEATs journaled once
         self._bad_data_event = None            # perf_counter of the last 'bad_data' event
         self._last_target_rx = None           # S6.4: time of the last target message
         self._rx_gaps = collections.deque()   # (time, gap) between target messages
@@ -632,6 +655,7 @@ class MavLink:
                 received=stats.received if stats else 0, lost=stats.lost if stats else 0,
                 bad_data=self._bad_data, bad_data_ids=dict(self._bad_data_ids),
                 bad_data_reason=self._bad_data_last[0], bad_data_source=self._bad_data_last[1],
+                bad_data_header=self._bad_data_header,
                 rx_msgs_per_s=rates['msgs'], rx_bytes_per_s=rates['rx'], tx_bytes_per_s=rates['tx'],
                 rtt_source=rtt_source, rtt_last_s=recent[-1] if recent else None,
                 rtt_median_s=statistics.median(recent) if recent else None,
@@ -817,26 +841,38 @@ class MavLink:
         addr = getattr(self._transport, 'last_from', None) or (self.settings.host, self.settings.port)
         return '{}:{}'.format(addr[0], addr[1])
 
-    def _count_bad(self, reason, now):
-        """S6.7.6: count a BAD_DATA, keep its reason and source; the 'bad_data' event rate-limited."""
+    def _count_bad(self, reason, now, data=b''):
+        """S6.7.6: count a BAD_DATA, keep its reason and source; the 'bad_data' event rate-limited (its reason with
+        the frame header, S6.8.6). A bad HEARTBEAT from another sysid / compid than the target: 'foreign_heartbeat'
+        once per pair (another program on this port, not the autopilot). The link state is not touched."""
         source = self._source_text()
+        header = frame_header(data)
+        header_text = header.text() if header is not None else None
         with self._lock:
             self._bad_data += 1
             self._bad_data_last = (reason, source)
+            self._bad_data_header = header_text
+            target = self._target
+            pair = (header.sysid, header.compid) if header is not None else None
+            if (pair is not None and header.msgid == mavlink.MAVLINK_MSG_ID_HEARTBEAT and target is not None
+                    and pair != (target.sysid, target.compid) and pair not in self._foreign_hb):
+                self._foreign_hb.add(pair)
+                self._events.append(('foreign_heartbeat', (pair[0], pair[1], source)))
+            event_reason = '{}; кадр: {}'.format(reason, header_text) if header_text else reason
             match = _BAD_MSGID.search(reason or '')
             if match:
                 msg_id = int(match.group(1))
                 self._bad_data_ids[msg_id] = self._bad_data_ids.get(msg_id, 0) + 1
             if self._bad_data_event is None or now - self._bad_data_event >= BAD_DATA_EVENT_S:
                 self._bad_data_event = now
-                self._events.append(('bad_data', (self._bad_data, reason, source)))
-        self._errors('bad_data', 'BAD_DATA from %s: %s', source, reason)
+                self._events.append(('bad_data', (self._bad_data, event_reason, source)))
+        self._errors('bad_data', 'BAD_DATA from %s: %s', source, event_reason)
         self._deliver()
 
     def _handle(self, msg, now):
         mtype = msg.get_type()
         if mtype == 'BAD_DATA':
-            self._count_bad(getattr(msg, 'reason', '') or '', now)
+            self._count_bad(getattr(msg, 'reason', '') or '', now, getattr(msg, 'data', b''))
             return
         key = (msg.get_srcSystem(), msg.get_srcComponent())
         with self._lock:
