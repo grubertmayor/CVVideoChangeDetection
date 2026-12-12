@@ -151,6 +151,10 @@ class Journal:
         self._unsubscribe = [link.subscribe('message', self._on_message), link.subscribe('target', self._on_target),
                              link.subscribe('state', self._on_state), link.subscribe('hint', self._on_hint),
                              link.subscribe('reconnect', self._on_reconnect)]
+        try:                                   # S6.7.6; a link without the event (a test stub) is fine
+            self._unsubscribe.append(link.subscribe('bad_data', self._on_bad_data))
+        except ValueError:
+            pass
         if streams is not None:
             unsubscribe = streams.subscribe('report', self._on_streams)
             if callable(unsubscribe):
@@ -296,6 +300,12 @@ class Journal:
         if code is not None:
             self._add(WARNING, 'link', text, time.perf_counter())
             self._drain()
+
+    def _on_bad_data(self, count, reason, source):
+        """S6.7.6: pymavlink's reason and the source address (the link sends it at most once per 30 s)."""
+        self._add(WARNING, 'link', 'Пошкоджені дані MAVLink (BAD_DATA) від {}: {}; усього {} (можливі причини: '
+                  'docs/robot_sim.md, розділ BAD_DATA)'.format(source, reason, count), time.perf_counter())
+        self._drain()
 
     def _on_reconnect(self, attempt, error):
         now = time.perf_counter()

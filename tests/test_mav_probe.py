@@ -102,3 +102,26 @@ class ProbeTest(WatchdogTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BadDataSummaryTest(WatchdogTestCase):
+    """S6.7.6: the summary names the last BAD_DATA reason, its source and the likely causes."""
+
+    def test_line(self):
+        import functools
+        from robot.link import LinkState
+        from robot.link import LinkStatus as _Status
+        from tools import mav_probe
+        LinkStatus = functools.partial(_Status, LinkState.CONNECTED, 1.0, 'udp_client', '127.0.0.1:14550')
+        none = mav_probe.bad_data_line(LinkStatus())
+        self.assertEqual(none, 'BAD_DATA summary: none')
+        line = mav_probe.bad_data_line(LinkStatus(bad_data=7, bad_data_reason='invalid MAVLink CRC in msgID 30 0x1 '
+                                                  'should be 0x2', bad_data_source='100.64.0.218:14550'))
+        self.assertIn('7 from 100.64.0.218:14550, last: invalid MAVLink CRC in msgID 30', line)
+        self.assertIn('likely: ', line)
+        self.assertIn('MAVLink dialect', mav_probe.bad_data_line(LinkStatus(
+            bad_data=1, bad_data_reason='invalid MAVLink CRC in msgID 30', bad_data_source='x:1')))
+        self.assertIn('two programs', mav_probe.bad_data_line(LinkStatus(
+            bad_data=1, bad_data_reason='invalid MAVLink prefix', bad_data_source='x:1')))
+        self.assertIn('signing', mav_probe.bad_data_line(LinkStatus(
+            bad_data=1, bad_data_reason='Invalid signature', bad_data_source='x:1')))

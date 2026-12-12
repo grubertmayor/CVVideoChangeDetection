@@ -94,6 +94,28 @@ def telemetry_line(t):
         fmt_field(t.acc), fmt_field(t.ground_speed))
 
 
+BAD_DATA_CAUSES = (       # S6.7.6: pymavlink's reason -> what usually causes it (docs/robot_sim.md, BAD_DATA)
+    ('crc', 'bytes damaged on the way (weak radio, serial noise, wrong baud rate) or a message of another MAVLink '
+            'dialect / version (its CRC extra differs)'),
+    ('prefix', 'not MAVLink on this port: another protocol, two programs writing to the same port, a console'),
+    ('signature', 'MAVLink2 signing is on at the robot (we do not sign)'),
+    ('length', 'truncated packets: a lossy bridge or a UDP MTU limit'),
+    ('unpack', 'truncated packets: a lossy bridge or a UDP MTU limit'),
+    ('incompat', 'a MAVLink2 feature we do not support (incompat flags)'),
+)
+
+
+def bad_data_line(s):
+    """One line: how many BAD_DATA, from where, the last reason and its likely cause."""
+    if not s.bad_data:
+        return 'BAD_DATA summary: none'
+    reason = s.bad_data_reason or 'unknown'
+    low = reason.lower()
+    cause = next((text for key, text in BAD_DATA_CAUSES if key in low), 'see docs/robot_sim.md, BAD_DATA')
+    return 'BAD_DATA summary: {} from {}, last: {}; likely: {}'.format(s.bad_data, s.bad_data_source or 'unknown',
+                                                                     reason, cause)
+
+
 class Probe:
     def __init__(self, settings, seconds, out=print, clock=time.perf_counter, telemetry=False,
                  journal_file=None):
@@ -286,6 +308,10 @@ class Probe:
         return EXIT_LOST if self.was_lost else EXIT_OK
 
     def summary(self, s):
+        self._summary(s)
+        self.out(bad_data_line(s))
+
+    def _summary(self, s):
         self.out('== Link summary')
         target = '{}/{} {} {}'.format(s.target.sysid, s.target.compid, s.target.profile.name,
                                       s.target.type_name) if s.target else 'none'

@@ -703,6 +703,21 @@ Scaled outputs apply `SERVOn_REVERSED` and the RC reverse (`AP_SRV_Channel::pwm_
 norm_input_dz`), raw ones do not: the `P` fix sets `SERVOn_REVERSED = RCn_REVERSED` where they differ so that the
 direction stays as before (robot1: `SERVO2_REVERSED 1 → 0`, because RC3 is not reversed).
 
+### BAD_DATA: what the reason means (S6.7.6)
+
+The link counts a packet pymavlink cannot decode as BAD_DATA, keeps pymavlink's reason and the address it came
+from (`LinkStatus.bad_data_reason`, `.bad_data_source`), journals the first one and then at most one per 30 s
+(«Пошкоджені дані MAVLink (BAD_DATA) від 100.64.0.218:14550: invalid MAVLink CRC in msgID 30 …; усього 7»), and
+`mav_probe` prints one summary line with the likely cause. Likely causes by reason:
+
+| pymavlink reason | Likely cause |
+|---|---|
+| `invalid MAVLink CRC in msgID N` | bytes damaged on the way (weak radio, a serial line with noise or the wrong baud rate), or message N of another MAVLink dialect / version: its CRC extra differs (a custom or newer ArduPilot message) |
+| `invalid MAVLink prefix` / `Bad prefix` | not MAVLink on this port: another protocol, two programs writing to the same UDP port, a console or NMEA on the serial port |
+| `Invalid signature` | MAVLink 2 signing is on at the robot; the client does not sign |
+| `invalid MAVLink message length` / `Unable to unpack` | truncated packets: a lossy bridge, a UDP MTU limit |
+| `invalid incompat_flags` | a MAVLink 2 feature the client does not support |
+
 ## SITL on another machine over Tailscale (manual, not automated)
 
 1. On the machine with SITL: start `tools\sim\run_ardupilot_rover.bat` and allow `ArduRover.elf` in

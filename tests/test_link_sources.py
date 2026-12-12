@@ -129,3 +129,44 @@ class VehicleLossTest(WatchdogTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BadDataReasonTest(WatchdogTestCase):
+    """S6.7.6: BAD_DATA keeps pymavlink's reason and the source address; the journal says it, rate-limited."""
+
+    def test_reason_source_and_journal(self):
+        from robot.journal import Journal
+        from robot.link import MavLink
+        from robot.settings import LinkSettings
+        port = free_udp_port()
+        link = MavLink(LinkSettings(transport='udp_listen', host='127.0.0.1', port=port))
+        events = []
+        link.subscribe('bad_data', lambda *a: events.append(a))
+        journal = Journal(link)
+        self.addCleanup(journal.close)
+        link.start()
+        self.addCleanup(link.close)
+        inject = Injector(port)
+        self.addCleanup(inject.close)
+        att = mavlink.MAVLink_attitude_message(0, 0, 0, 0, 0, 0, 0)
+        for i in range(5):
+            inject.send(att, 1, 1, seq=i, corrupt=True)
+        deadline = time.perf_counter() + 2
+        while link.status().bad_data < 5 and time.perf_counter() < deadline:
+            time.sleep(0.02)
+        status = link.status()
+        self.assertEqual(status.bad_data, 5)
+        self.assertIn('invalid MAVLink CRC in msgID 30', status.bad_data_reason)
+        source = '127.0.0.1:{}'.format(inject.sock.getsockname()[1])
+        self.assertEqual(status.bad_data_source, source)
+        self.assertEqual(len(events), 1)                           # rate-limited: the first, then 1 per 30 s
+        count, reason, src = events[0]
+        self.assertEqual((count, src), (1, source))
+        deadline = time.perf_counter() + 2
+        while not any('BAD_DATA' in e.text for e in journal.entries()) and time.perf_counter() < deadline:
+            time.sleep(0.02)
+        texts = [e.text for e in journal.entries() if 'BAD_DATA' in e.text]
+        self.assertEqual(len(texts), 1)
+        self.assertIn('від {}'.format(source), texts[0])
+        self.assertIn('invalid MAVLink CRC in msgID 30', texts[0])
+        self.assertIn('docs/robot_sim.md', texts[0])

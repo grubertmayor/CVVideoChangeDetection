@@ -55,7 +55,8 @@ from robot.settings import LinkSettings
 
 log = logging.getLogger(__name__)
 
-EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect')
+EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect', 'bad_data')
+BAD_DATA_EVENT_S = 30.0       # S6.7.6: 'bad_data' (count, reason, source) at most once per this, the first at once
 _TICK_S = 0.05
 TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
 DROPPABLE = frozenset({'MANUAL_CONTROL', 'RC_CHANNELS_OVERRIDE'})   # only the newest matters: dropped (S6.2, S6.7.2)
@@ -214,6 +215,8 @@ class LinkStatus:
     lost: int = 0
     bad_data: int = 0
     bad_data_ids: dict = dataclasses.field(default_factory=dict)
+    bad_data_reason: str = None                # S6.7.6: pymavlink's reason for the last BAD_DATA
+    bad_data_source: str = None                # and the address it came from (host:port)
     rx_msgs_per_s: float = 0.0                 # last RATE_WINDOW_S, ending now
     rx_bytes_per_s: float = 0.0
     tx_bytes_per_s: float = 0.0
@@ -282,6 +285,7 @@ class _Udp:
     def __init__(self, settings, listen):
         self.listen = listen
         self.peer = None
+        self.last_from = None
         self.rx_packets = 0
         bind = ((settings.host or '0.0.0.0', settings.port) if listen else ('0.0.0.0', settings.local_port))
         if not listen:
@@ -305,6 +309,7 @@ class _Udp:
                 return chunks
             except ConnectionResetError:          # Windows: ICMP port unreachable of an earlier send
                 continue
+            self.last_from = addr                 # S6.7.6: the source of BAD_DATA
             if self.listen:
                 self.peer = addr                  # reply to where the robot sends from
             self.rx_packets += 1
@@ -444,6 +449,8 @@ class MavLink:
         self._loss_events = collections.deque()    # (time, gap) per target packet
         self._bad_data = 0
         self._bad_data_ids = {}
+        self._bad_data_last = (None, None)     # (reason, source)
+        self._bad_data_event = None            # perf_counter of the last 'bad_data' event
         self._last_target_rx = None           # S6.4: time of the last target message
         self._rx_gaps = collections.deque()   # (time, gap) between target messages
         self._acks = collections.deque(maxlen=256)  # (time, COMMAND_ACK)
@@ -624,6 +631,7 @@ class MavLink:
                 loss_window=loss_window, loss_total=stats.loss if stats else None,
                 received=stats.received if stats else 0, lost=stats.lost if stats else 0,
                 bad_data=self._bad_data, bad_data_ids=dict(self._bad_data_ids),
+                bad_data_reason=self._bad_data_last[0], bad_data_source=self._bad_data_last[1],
                 rx_msgs_per_s=rates['msgs'], rx_bytes_per_s=rates['rx'], tx_bytes_per_s=rates['tx'],
                 rtt_source=rtt_source, rtt_last_s=recent[-1] if recent else None,
                 rtt_median_s=statistics.median(recent) if recent else None,
@@ -799,21 +807,36 @@ class MavLink:
                 msgs = parser.parse_buffer(data) or []
             except mavlink.MAVError as exc:
                 msgs = []
-                with self._lock:
-                    self._bad_data += 1
+                self._count_bad(str(exc), now)
                 self._errors('parse', 'bad MAVLink data: %s', exc)
             for msg in msgs:
                 self._handle(msg, now)
 
+    def _source_text(self):
+        """Where the bytes came from: the UDP sender of the last datagram, else the configured peer."""
+        addr = getattr(self._transport, 'last_from', None) or (self.settings.host, self.settings.port)
+        return '{}:{}'.format(addr[0], addr[1])
+
+    def _count_bad(self, reason, now):
+        """S6.7.6: count a BAD_DATA, keep its reason and source; the 'bad_data' event rate-limited."""
+        source = self._source_text()
+        with self._lock:
+            self._bad_data += 1
+            self._bad_data_last = (reason, source)
+            match = _BAD_MSGID.search(reason or '')
+            if match:
+                msg_id = int(match.group(1))
+                self._bad_data_ids[msg_id] = self._bad_data_ids.get(msg_id, 0) + 1
+            if self._bad_data_event is None or now - self._bad_data_event >= BAD_DATA_EVENT_S:
+                self._bad_data_event = now
+                self._events.append(('bad_data', (self._bad_data, reason, source)))
+        self._errors('bad_data', 'BAD_DATA from %s: %s', source, reason)
+        self._deliver()
+
     def _handle(self, msg, now):
         mtype = msg.get_type()
         if mtype == 'BAD_DATA':
-            match = _BAD_MSGID.search(getattr(msg, 'reason', '') or '')
-            with self._lock:
-                self._bad_data += 1
-                if match:
-                    msg_id = int(match.group(1))
-                    self._bad_data_ids[msg_id] = self._bad_data_ids.get(msg_id, 0) + 1
+            self._count_bad(getattr(msg, 'reason', '') or '', now)
             return
         key = (msg.get_srcSystem(), msg.get_srcComponent())
         with self._lock:
