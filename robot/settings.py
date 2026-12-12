@@ -10,6 +10,7 @@ import os
 #   udp_listen - we listen on HOST:PORT (HOST = local address, 0.0.0.0 = all), the robot pushes to us
 #   tcp_client - we connect to HOST:PORT (ArduPilot SITL, mavlink-router TCP server)
 TRANSPORTS = ('udp_client', 'udp_listen', 'tcp_client')
+CONTROL_METHODS = ('auto', 'manual_control', 'rc_override')      # S6.7.2
 
 # pymavlink connection-string prefixes -> transport
 PYMAVLINK_PREFIXES = {'udpout': 'udp_client', 'udpin': 'udp_listen', 'udp': 'udp_listen', 'tcp': 'tcp_client'}
@@ -195,6 +196,7 @@ class TeleopSettings:
     reverse_steering: str = 'camera'    # S4.6.4: steering with REVERSE on: camera | mirror (profiles.reverse_output)
     throttle_slew_per_s: float = 0.0    # S4.6.5: max rise of |throttle| per second (0 = off); towards 0: never limited
     steering_slew_per_s: float = 0.0    # the same for steering
+    control_method: str = 'auto'        # S6.7.2: auto | manual_control | rc_override (robot.rc_override.choose_plan)
 
     def validate(self):
         if not 10 <= self.control_rate_hz <= 50:
@@ -208,6 +210,9 @@ class TeleopSettings:
                 raise ValueError('{} must be 0..20, got {}'.format(name, getattr(self, name)))
         if self.reverse_steering not in ('camera', 'mirror'):
             raise ValueError("reverse_steering must be 'camera' or 'mirror', got {!r}".format(self.reverse_steering))
+        if self.control_method not in CONTROL_METHODS:
+            raise ValueError('control_method must be one of {}, got {!r}'.format(', '.join(CONTROL_METHODS),
+                                                                                 self.control_method))
         return self
 
 
@@ -336,6 +341,12 @@ TELEOP_TOOLTIPS = {
                            'повного за 0.5 с. Менше — плавніший розгін, але повільніша реакція; 0 — вимкнено. '
                            'Обмежується лише зростання: до нуля (гальмування, відпущений стік) — завжди одразу. '
                            'Діапазон 0..20 /с, типово 0 (вимкнено). [ПРИПУЩЕННЯ]',
+    'control_method': 'NEW. Як керувати роботом (S6.7.2). auto — за конфігурацією, прочитаною з робота: виходи моторів '
+                      'з функціями ровера → MANUAL_CONTROL; прохідні канали RC (RCINn, RCINnScaled, RCPassThru) → '
+                      'RC_CHANNELS_OVERRIDE на цих каналах; нічого не знайдено → керування заблоковане до перевірки '
+                      'на підставці (pixi run robot_setup). manual_control — завжди MANUAL_CONTROL (контракт S5). '
+                      'rc_override — завжди RC override за збереженим мапінгом або припущенням. Значення: auto | '
+                      'manual_control | rc_override, типово auto.',
     'steering_slew_per_s': 'NEW. Наскільки швидко може зростати кермо, частка повного ходу за секунду (як '
                            'throttle_slew_per_s, для керма). Менше — плавніший початок повороту; 0 — вимкнено. До '
                            'нуля — завжди одразу. Діапазон 0..20 /с, типово 0 (вимкнено). [ПРИПУЩЕННЯ]',

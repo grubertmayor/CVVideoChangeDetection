@@ -41,12 +41,13 @@ from robot.control_input import ControlMapper, MappingStore, smoothing_level_tex
 from robot.joystick import JoystickPoller  # noqa: E402
 from robot.journal import INFO, WARNING, Journal  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
-from robot.settings import (DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings, JoystickSettings,  # noqa: E402
-                            TelemetrySettings, TeleopSettings, parse_connection, parse_expo_levels,
-                            settings_for)
+from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings,  # noqa: E402
+                            JoystickSettings, TelemetrySettings, TeleopSettings, parse_connection,
+                            parse_expo_levels, settings_for)
 from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
+from robot.rc_override import WAIT_CONFIG, ControlPlan, RcMappingStore, choose_plan  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from robot.vehicle_config import VehicleConfigWatch  # noqa: E402
 from tools.mav_probe import fmt_field, redact  # noqa: E402
@@ -183,9 +184,14 @@ class TeleopTool:
         self.teleop = Teleop(self.link, self.telemetry, self.journal, self.mapper,
                              TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering,
                                             throttle_slew_per_s=args.throttle_slew,
-                                            steering_slew_per_s=args.steering_slew))
+                                            steering_slew_per_s=args.steering_slew, control_method=args.control))
         # S6.7.1: the robot's own configuration (motor outputs, failsafe), read after CONNECTED, own thread
         self.vehicle = VehicleConfigWatch(self.link, self.journal, self.telemetry)
+        # S6.7.2: the control method from it (--control), the RC mapping from the robot settings folder
+        self.rc_store = RcMappingStore(args.mapping_dir or None)
+        self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
+        self.vehicle.subscribe(self._on_vehicle_config)
+        self.link.subscribe('state', self._on_link_state)
         # S6.6: the Tailscale path to a 100.x robot (direct / DERP relay), every 30 s on its own thread
         self.tailscale = None
         if args.tailscale:
@@ -204,6 +210,15 @@ class TeleopTool:
         with self._lock:
             self.was_connected = self.was_connected or new in CONNECTED
             self.was_lost = self.was_lost or new == LinkState.LOST
+
+    def _on_link_state(self, old, new, status):
+        """S6.7.2: a new connection (not a DEGRADED -> CONNECTED recovery): confirm the robot before RC override."""
+        if new == LinkState.CONNECTED and old != LinkState.DEGRADED:
+            self.teleop.reconfirm()
+
+    def _on_vehicle_config(self, config):
+        """S6.7.2: the method for this robot (reader thread)."""
+        self.teleop.set_plan(choose_plan(self.args.control, config, self.rc_store.load(config.key)))
 
     def _on_tailscale(self, old, new):
         """S6.6: a path change (direct / relay / region / no reply) goes to the journal."""
@@ -228,6 +243,8 @@ class TeleopTool:
         if ts is not None and ts.short():
             line1 += ' | ' + ts.short()                          # S6.6: TS direct 35 ms / TS relay fra 120 ms
         line1 += ' | {} {}'.format(armed, mode)
+        if tp.control_method == 'rc_override':
+            line1 += ' | RC override'                             # S6.7.2: the method in use
         if tp.reverse:
             line1 += ' | >>> REVERSE <<<'                     # S4.6.4: impossible to miss
         if tp.reverse_pending:
@@ -236,7 +253,9 @@ class TeleopTool:
             line1 += ' | !!! {} !!!'.format(tp.battery_warning)  # S5.3: warning only, no action on the robot
         if tp.robot_blocked:
             line1 += ' | УВАГА: ' + tp.robot_blocked
-        if tp.last_fields:
+        if tp.last_rc:                                           # S6.7.2: RC override on our channels
+            sent = ' '.join('RC{} {}'.format(rc, pwm) for rc, pwm in sorted(tp.last_rc.items()))
+        elif tp.last_fields:
             f = tp.last_fields
             sent = 'x {} y {} z {} r {}'.format(f['x'], f['y'], f['z'], f['r'])
         else:
@@ -442,6 +461,9 @@ def parse_args(argv=None):
                                           '0..0.5 (default 0.05; S5.3)')
     parser.add_argument('--battery-hold', type=float, default=TelemetrySettings.battery_hold_s, metavar='S',
                         help='battery warnings: seconds a level must hold, 0..60 (default 3; S5.3)')
+    parser.add_argument('--control', choices=CONTROL_METHODS, default=TeleopSettings.control_method,
+                        help='auto = from the robot\'s parameters (rover functions -> MANUAL_CONTROL, RC pass-through '
+                             '-> RC_CHANNELS_OVERRIDE), manual_control, rc_override (default auto; S6.7.2)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
                         help='write the event journal as JSON Lines (default ' + DEFAULT_JOURNAL_FILE + ')')
     parser.add_argument('--no-tailscale', dest='tailscale', action='store_false',

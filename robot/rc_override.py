@@ -1,0 +1,261 @@
+"""Control method rc_override (S6.7.2): sticks -> PWM on the robot's pass-through RC channels.
+
+    mapping = guess_mapping(outputs, params)            # from robot.vehicle_config (S6.7.1)
+    pwms = mix(mapping, throttle, steering)              # {rc: pwm}, only the mapped channels
+    msg = override_message(sysid, compid, pwms)          # RC_CHANNELS_OVERRIDE, others untouched
+    plan = choose_plan('auto', config, stored_mapping)   # which method teleop uses, or why it is blocked
+
+RC_CHANNELS_OVERRIDE field semantics (ArduPilot 4.7.3 GCS_MAVLINK::handle_rc_channels_override; MAVLink spec):
+channels 1-8: UINT16_MAX = ignore the field, 0 = release the channel (its override ends: back to the receiver,
+or, with no receiver ever seen, the channel keeps its last value); channels 9-16: 0 or UINT16_MAX = ignore,
+UINT16_MAX-1 = release; 17-18 are not used by ArduPilot. So a channel we do not drive is sent as UINT16_MAX (1-8)
+or 0 (9-18): never touched. We never send a release value (0 on 1-8, UINT16_MAX-1 on 9-18) for our channels
+either: stopping is trim, and a released channel could fall back to a stale value.
+
+Mixing: tank (each channel left or right; left = throttle + steering, right = throttle - steering, clipped to
+-1..1) or direct (each channel throttle or steering). A value v in -1..1 becomes trim + v * (max - trim) for
+v >= 0 and trim + v * (trim - min) below, after the channel's reverse. ArduPilot copies a raw RCINn
+pass-through's PWM unchanged to the output (SRV_Channel::output_ch), so the range we send is the ESC's range.
+"""
+import dataclasses
+import json
+import math
+import os
+
+from robot.link import _RateLimitedLog
+from robot.mavlink_v2 import mavlink
+from robot.settings import CONTROL_METHODS, default_robot_settings_dir
+
+TANK, DIRECT = 'tank', 'direct'
+ROLES = {TANK: ('left', 'right'), DIRECT: ('throttle', 'steering')}
+IGNORE_1_8 = 65535               # UINT16_MAX: channels 1-8 untouched
+IGNORE_9_18 = 0                  # channels 9-18 untouched
+N_FIELDS = 18
+PWM_LIMITS = (800, 2200)
+DEFAULT_PWM = (1000, 1500, 2000)
+MAPPING_FILE = 'rc_mapping.json'
+CONTROL_CHOICES = CONTROL_METHODS
+
+GUESS_NOTE = 'потрібна перевірка на підставці'
+
+
+@dataclasses.dataclass(frozen=True)
+class ChannelMap:
+    rc: int                       # 1..18
+    role: str                     # left / right (tank) or throttle / steering (direct)
+    pwm_min: int = DEFAULT_PWM[0]
+    pwm_trim: int = DEFAULT_PWM[1]
+    pwm_max: int = DEFAULT_PWM[2]
+    reverse: bool = False
+
+    def pwm(self, value):
+        """PWM for value -1..1 (NaN / inf / None -> trim), rounded, within min..max."""
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            v = 0.0
+        if not math.isfinite(v):
+            v = 0.0
+        v = max(-1.0, min(1.0, v)) * (-1 if self.reverse else 1)
+        raw = self.pwm_trim + v * ((self.pwm_max - self.pwm_trim) if v >= 0 else (self.pwm_trim - self.pwm_min))
+        return int(max(self.pwm_min, min(self.pwm_max, math.floor(raw + 0.5))))
+
+
+@dataclasses.dataclass(frozen=True)
+class RcMapping:
+    mixing: str                   # tank / direct
+    channels: tuple               # ChannelMap
+    verified: bool = False        # True after the stand test (S6.7.5)
+    source: str = 'guess'         # guess / stand_test / user
+
+    @property
+    def yaw_flips_backing(self):
+        """For profiles.reverse_output's camera rule: tank mixing turns the same way at any throttle sign; a
+        direct steering channel (a car-like servo) turns the other way while backing."""
+        return self.mixing == DIRECT
+
+    def validate(self):
+        if self.mixing not in ROLES:
+            raise ValueError('mixing must be tank or direct, got {!r}'.format(self.mixing))
+        if not self.channels:
+            raise ValueError('no channels')
+        seen = set()
+        for ch in self.channels:
+            if ch.role not in ROLES[self.mixing]:
+                raise ValueError('channel RC{}: role {!r} is not one of {} for {}'.format(
+                    ch.rc, ch.role, ', '.join(ROLES[self.mixing]), self.mixing))
+            if not 1 <= ch.rc <= N_FIELDS or ch.rc in seen:
+                raise ValueError('channel RC{}: must be 1..{} and listed once'.format(ch.rc, N_FIELDS))
+            seen.add(ch.rc)
+            if not PWM_LIMITS[0] <= ch.pwm_min < ch.pwm_trim < ch.pwm_max <= PWM_LIMITS[1]:
+                raise ValueError('channel RC{}: need {} <= min < trim < max <= {}, got {} / {} / {}'.format(
+                    ch.rc, PWM_LIMITS[0], PWM_LIMITS[1], ch.pwm_min, ch.pwm_trim, ch.pwm_max))
+        missing = [r for r in ROLES[self.mixing] if r not in {c.role for c in self.channels}]
+        if missing:
+            raise ValueError('{} mixing needs a channel for {}'.format(self.mixing, ', '.join(missing)))
+        return self
+
+    def to_json(self):
+        return {'mixing': self.mixing, 'verified': self.verified, 'source': self.source,
+                'channels': [dataclasses.asdict(c) for c in self.channels]}
+
+    @classmethod
+    def from_json(cls, data):
+        channels = tuple(ChannelMap(int(c['rc']), str(c['role']), int(c.get('pwm_min', DEFAULT_PWM[0])),
+                                    int(c.get('pwm_trim', DEFAULT_PWM[1])), int(c.get('pwm_max', DEFAULT_PWM[2])),
+                                    bool(c.get('reverse', False))) for c in data['channels'])
+        return cls(str(data['mixing']), channels, bool(data.get('verified', False)),
+                   str(data.get('source', 'user'))).validate()
+
+    def describe(self):
+        """«tank: ліві RC1, RC3; праві RC5, RC6» for the journal."""
+        names = {'left': 'ліві', 'right': 'праві', 'throttle': 'газ', 'steering': 'кермо'}
+        parts = []
+        for role in ROLES[self.mixing]:
+            chans = ['RC{}{}'.format(c.rc, ' (реверс)' if c.reverse else '') for c in self.channels if c.role == role]
+            parts.append('{} {}'.format(names[role], ', '.join(chans)))
+        return '{}: {}'.format(self.mixing, '; '.join(parts))
+
+
+def _clip(v):
+    return max(-1.0, min(1.0, v))
+
+
+def _unit(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return _clip(value) if math.isfinite(value) else 0.0
+
+
+def mix(mapping, throttle, steering):
+    """{rc: pwm} for throttle / steering in -1..1 (pure). Tank: left = t + s, right = t - s, clipped."""
+    t, s = _unit(throttle), _unit(steering)
+    if mapping.mixing == TANK:
+        values = {'left': _clip(t + s), 'right': _clip(t - s)}
+    else:
+        values = {'throttle': t, 'steering': s}
+    return {c.rc: c.pwm(values[c.role]) for c in mapping.channels}
+
+
+def trim_values(mapping):
+    """{rc: trim} — the stop (DISARM, quit, neutral)."""
+    return {c.rc: c.pwm_trim for c in mapping.channels}
+
+
+def override_fields(pwms):
+    """The 18 chanN_raw values: ours from pwms, every other channel untouched (UINT16_MAX on 1-8, 0 on 9-18)."""
+    fields = [IGNORE_1_8] * 8 + [IGNORE_9_18] * (N_FIELDS - 8)
+    for rc, pwm in pwms.items():
+        if not 1 <= rc <= N_FIELDS:
+            raise ValueError('RC channel must be 1..{}, got {}'.format(N_FIELDS, rc))
+        if not PWM_LIMITS[0] <= pwm <= PWM_LIMITS[1]:
+            raise ValueError('RC{} PWM {} outside {}..{}'.format(rc, pwm, *PWM_LIMITS))
+        fields[rc - 1] = int(pwm)
+    return fields
+
+
+def override_message(sysid, compid, pwms):
+    return mavlink.MAVLink_rc_channels_override_message(sysid, compid, *override_fields(pwms))
+
+
+def _param_pwm(params, rc):
+    lo, mid, hi = (params.get('RC{}_{}'.format(rc, s)) for s in ('MIN', 'TRIM', 'MAX'))
+    if None in (lo, mid, hi) or not PWM_LIMITS[0] <= lo < mid < hi <= PWM_LIMITS[1]:
+        return DEFAULT_PWM
+    return int(lo), int(mid), int(hi)
+
+
+def guess_mapping(outputs, params):
+    """A first guess for an rc_override robot (S6.7.1 Outputs): its pass-through RC channels in ascending order,
+    the first half left, the rest right (tank), PWM from RCn_MIN/TRIM/MAX (else 1000/1500/2000), no reverse.
+    Only a guess: which wheel each channel drives is checked on the stand (S6.7.5). None if no channel."""
+    rcs = outputs.rc_channels
+    if not rcs:
+        return None
+    if len(rcs) == 1:
+        lo, mid, hi = _param_pwm(params, rcs[0])
+        return RcMapping(DIRECT, (ChannelMap(rcs[0], 'throttle', lo, mid, hi),), source='guess')
+    half = (len(rcs) + 1) // 2
+    channels = tuple(ChannelMap(rc, 'left' if i < half else 'right', *_param_pwm(params, rc))
+                     for i, rc in enumerate(rcs))
+    return RcMapping(TANK, channels, source='guess').validate()
+
+
+class RcMappingStore:
+    """Per-robot mappings {key: mapping JSON} in the robot settings folder; editable by hand."""
+
+    def __init__(self, directory=None):
+        self.path = os.path.join(directory or default_robot_settings_dir(), MAPPING_FILE)
+        self._errors = _RateLimitedLog('rc mapping: ')
+
+    def _all(self):
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            self._errors('load', 'rc mapping file %s unreadable: %s', self.path, exc)
+            return {}
+
+    def load(self, key):
+        entry = self._all().get(key)
+        if entry is None:
+            return None
+        try:
+            return RcMapping.from_json(entry)
+        except (KeyError, TypeError, ValueError) as exc:
+            self._errors('entry', 'rc mapping for %s in %s ignored: %s', key, self.path, exc)
+            return None
+
+    def save(self, key, mapping):
+        mapping.validate()
+        data = self._all()
+        data[key] = mapping.to_json()
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = self.path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=1, sort_keys=True, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+
+@dataclasses.dataclass(frozen=True)
+class ControlPlan:
+    """What teleop sends: method manual_control / rc_override / wait / blocked."""
+    method: str
+    mapping: RcMapping = None
+    why: str = None               # wait / blocked: shown to the operator, ARM refused
+    note: str = None              # journal once (e.g. the guess)
+
+
+WAIT_CONFIG = ControlPlan('wait', why='читаю конфігурацію робота')
+
+def choose_plan(control, config, stored=None):
+    """ControlPlan from --control (auto / manual_control / rc_override), the robot's VehicleConfig (S6.7.1, None
+    while not read) and its stored mapping (S6.7.5 / edited; None = none). Pure."""
+    from robot import vehicle_config as vc
+    if control not in CONTROL_CHOICES:
+        raise ValueError('control must be one of {}, got {!r}'.format(', '.join(CONTROL_CHOICES), control))
+    if control == 'manual_control':
+        return ControlPlan('manual_control')
+    if config is None:
+        return WAIT_CONFIG
+    outputs = config.outputs
+    method = outputs.method if control == 'auto' else vc.RC_OVERRIDE
+    if method == vc.MANUAL_CONTROL:
+        return ControlPlan('manual_control')
+    if method == vc.UNKNOWN and control == 'auto' and (stored is None or not stored.verified):
+        return ControlPlan('blocked', why='спосіб керування невідомий ({}): пройдіть перевірку на підставці '
+                                          '(pixi run robot_setup) або --control'.format(outputs.reason))
+    if stored is not None:
+        return ControlPlan('rc_override', stored, note='мапінг каналів RC: {}{}'.format(
+            stored.describe(), '' if stored.verified else ' — ' + GUESS_NOTE))
+    mapping = guess_mapping(outputs, config.params)
+    if mapping is None:
+        return ControlPlan('blocked', why='немає прохідних каналів RC для керування: пройдіть перевірку на '
+                                          'підставці (pixi run robot_setup)')
+    return ControlPlan('rc_override', mapping, note='мапінг каналів RC (припущення): {} — {}'.format(
+        mapping.describe(), GUESS_NOTE))

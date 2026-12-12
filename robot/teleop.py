@@ -60,7 +60,7 @@ import statistics
 import threading
 import time
 
-from robot import profiles
+from robot import profiles, rc_override
 from robot.battery import BatteryWatch
 from robot.link_quality import BAD, GOOD, LinkQuality
 from robot.control_input import (CAMERA_SWAP_REQUEST, HOLD_ARM, HOLD_CONNECT, HOLD_DEADMAN, HOLD_STEER_ARM,
@@ -143,6 +143,8 @@ class TeleopStatus:
     battery_warning: str = None        # S5.3: «БАТАРЕЯ НИЗЬКА: 10.35 В (...), 40 %» while low / critical
     link_quality: str = None           # S6.4: good / poor / bad (held, robot/link_quality.py); None = no link
     link_quality_text: str = None      # «Зв'язок поганий: RTT 900 мс, втрати 12 %»
+    control_method: str = None         # S6.7.2: manual_control / rc_override / wait / blocked (None = no plan)
+    last_rc: dict = None               # S6.7.2: the last RC_CHANNELS_OVERRIDE {rc: pwm} of our channels
 
 
 def slew(prev, new, rate_per_s, dt):
@@ -208,6 +210,36 @@ class Teleop:
         # S6.4: link quality, updated every tick (an outage is bad within ~0.7 s), changes journaled
         self.quality = LinkQuality(quality_settings or LinkQualitySettings(), self.settings.control_rate_hz)
         self._quality_shown = (None, None)
+        # S6.7.2: the control method (None = MANUAL_CONTROL by the profile, as before S6.7)
+        self._plan = None
+        self._plan_noted = set()
+        self._reconfirm = False          # a new connection: trim and no ARM until the configuration is read again
+        self._last_rc = None
+
+    def set_plan(self, plan):
+        """S6.7.2: a robot.rc_override.ControlPlan (manual_control / rc_override / wait / blocked); thread-safe.
+        A change of method or mapping drops a granted ARM: the sticks are neutral until the next ARM."""
+        with self._lock:
+            old, self._plan = self._plan, plan
+            self._reconfirm = False
+            if old is not None and (old.method, old.mapping) != (plan.method, plan.mapping):
+                self._neutral = True
+            note_new = plan.note and plan.note not in self._plan_noted
+            if note_new:
+                self._plan_noted.add(plan.note)
+        if note_new:
+            self.journal.add(WARNING if plan.mapping is not None and not plan.mapping.verified else INFO,
+                             'teleop', plan.note)
+
+    def reconfirm(self):
+        """S6.7.2: a new connection may reach another robot: RC override sends trim and ARM waits until the next
+        set_plan() (the configuration read again); the same method and mapping then go on without a new ARM."""
+        with self._lock:
+            self._reconfirm = True
+
+    def _plan_now(self):
+        with self._lock:
+            return self._plan
 
     # -- lifecycle ------------------------------------------------------------------------------
     def start(self):
@@ -240,7 +272,13 @@ class Teleop:
         elif dropped:
             self.journal.add(WARNING, 'teleop', 'Закриття: не виконано команди {}'.format(', '.join(dropped)))
         profile = self._profile()
-        if self._target is not None and profile is not None and profile.manual is not None:
+        plan = self._plan_now()
+        rc = plan is not None and plan.method == 'rc_override'
+        if self._target is not None and rc:
+            for _ in range(CLOSE_NEUTRAL_COUNT):             # trim on our channels, never a release (0)
+                self._send_rc(rc_override.trim_values(plan.mapping), stats=False)
+        elif (self._target is not None and profile is not None and profile.manual is not None
+                and (plan is None or plan.method == 'manual_control')):
             for _ in range(CLOSE_NEUTRAL_COUNT):
                 self._send_fields(profiles.neutral_fields(profile), stats=False)
         if self._cmd_thread is not None and self._cmd_thread is not threading.current_thread():
@@ -322,16 +360,28 @@ class Teleop:
         # what to send
         fields, note, why_not = None, None, None
         sent = (0.0, 0.0)                          # stick throttle / steering after the slew (its next start)
+        plan = self._plan_now()
+        rc = plan is not None and plan.method == 'rc_override'
+        with self._lock:
+            reconfirm = self._reconfirm and rc
         if target is None:
             why_not = NOT_SENDING_NO_TARGET
-        elif profile.manual is None:
+        elif plan is not None and plan.method not in ('manual_control', 'rc_override'):
+            why_not = plan.why                     # S6.7.2: wait for the configuration / blocked
+        elif not rc and profile.manual is None:
             why_not = NOT_SENDING_NO_MAPPING.format(profile.name)
         elif c.connected:
             self._ever_connected, self._joystick_lost_at = True, None
             with self._lock:
                 neutral = self._neutral = self._neutral and not c.arm_unusable    # see ControlInput
-            if neutral:
-                fields, note = profiles.neutral_fields(profile), DISARMED_NOTE
+            if neutral or reconfirm:
+                fields, note = self._neutral_out(profile, plan), DISARMED_NOTE
+            elif rc:
+                dt = now - self._slew_t if self._slew_t is not None else 0.0
+                sent = (slew(self._slew_prev[0], c.throttle, self.settings.throttle_slew_per_s, dt),
+                        slew(self._slew_prev[1], c.steering, self.settings.steering_slew_per_s, dt))
+                fields = rc_override.mix(plan.mapping, *profiles.reverse_output(
+                    plan.mapping, sent[0], sent[1], c.reverse, self.settings.reverse_steering))
             else:
                 # the slew runs on the stick values, before the reverse rule: every message sent keeps the
                 # rule (S4.6.4: no ArduPilot backing throttle under 0.10, steering flipped only while backing)
@@ -346,11 +396,13 @@ class Teleop:
             if self._joystick_lost_at is None:
                 self._joystick_lost_at = now
             if now - self._joystick_lost_at < self.settings.neutral_on_loss_s:
-                fields, note = profiles.neutral_fields(profile), JOYSTICK_OFF
+                fields, note = self._neutral_out(profile, plan), JOYSTICK_OFF
             else:
                 why_not = NOT_SENDING_LOST
         self._slew_prev, self._slew_t = sent, now       # neutral / silence: the next rise starts from 0
-        if fields is not None:
+        if fields is not None and rc:
+            self._send_rc(fields, target)
+        elif fields is not None:
             self._send_fields(fields, target)
             self._check_unverified(sent[0], profile, target, now)
         with self._lock:
@@ -361,18 +413,33 @@ class Teleop:
         except Exception as exc:               # display only
             self._errors('quality', 'link quality check failed: %s', exc)
 
+    @staticmethod
+    def _neutral_out(profile, plan):
+        if plan is not None and plan.method == 'rc_override':
+            return rc_override.trim_values(plan.mapping)
+        return profiles.neutral_fields(profile)
+
+    def _send_rc(self, pwms, target=None, stats=True):
+        """S6.7.2: one RC_CHANNELS_OVERRIDE: our channels from pwms, every other channel untouched."""
+        target = target or self._target
+        ok = self.link.send(rc_override.override_message(target.sysid, target.compid, pwms))
+        return self._count_send(ok, rc=dict(pwms), stats=stats)
+
     def _send_fields(self, fields, target=None, stats=True):
         """One MANUAL_CONTROL; stats=False (close()'s neutral burst) keeps it out of `sent` and the rate."""
         target = target or self._target
         msg = mavlink.MAVLink_manual_control_message(target.sysid, fields['x'], fields['y'], fields['z'],
                                                      fields['r'], 0)
         ok = self.link.send(msg)
+        return self._count_send(ok, fields=dict(fields), stats=stats)
+
+    def _count_send(self, ok, fields=None, rc=None, stats=True):
         t = time.perf_counter()
         with self._lock:
             if not ok:                             # not sent (no socket): not counted as sent
                 self._send_failures += 1
                 return False
-            self._last_fields, self._last_sent_t = dict(fields), t
+            self._last_fields, self._last_rc, self._last_sent_t = fields, rc, t
             if not stats:
                 return ok
             self._sent += 1
@@ -461,7 +528,14 @@ class Teleop:
 
     def _arm_block_reason(self, c, state):
         reason = None
-        if state not in LIVE:
+        plan = self._plan_now()
+        with self._lock:
+            reconfirm = self._reconfirm
+        if plan is not None and plan.method not in ('manual_control', 'rc_override'):
+            reason = plan.why                      # S6.7.2: configuration not read yet / method unknown
+        elif reconfirm and plan.method == 'rc_override':
+            reason = rc_override.WAIT_CONFIG.why   # a new connection: the robot is confirmed first
+        elif state not in LIVE:
             reason = NO_LINK
         elif not c.connected:
             reason = JOYSTICK_OFF
@@ -618,7 +692,9 @@ class Teleop:
                        skipped_slots=self._skipped, last_command=self._last_command,
                        last_result=self._last_result, command_pending=self._running_cmd or (
                            self._pending[0][0] if self._pending else None), arm_blocked=self._arm_blocked,
-                       neutral_until_arm=self._neutral)
+                       neutral_until_arm=self._neutral,
+                       last_rc=dict(self._last_rc) if self._last_rc else None,
+                       control_method=self._plan.method if self._plan is not None else None)
             disarm_result = self._disarm_result
         ivals = sorted(b - a for a, b in zip(times, times[1:]))
         if ivals:

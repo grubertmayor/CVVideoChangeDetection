@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect')
 _TICK_S = 0.05
 TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
-DROPPABLE = frozenset({'MANUAL_CONTROL'})   # only the newest matters: dropped, never queued (S6.2)
+DROPPABLE = frozenset({'MANUAL_CONTROL', 'RC_CHANNELS_OVERRIDE'})   # only the newest matters: dropped (S6.2, S6.7.2)
 RATE_WINDOW_S = 1.0          # rx/tx rates: the last second, ending now
 
 # HEARTBEAT types that are never the vehicle we drive, even with an autopilot field set
