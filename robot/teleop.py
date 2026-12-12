@@ -546,6 +546,8 @@ class Teleop:
             reason = plan.why                      # S6.7.2: configuration not read yet / method unknown
         elif reconfirm and plan.method == 'rc_override':
             reason = rc_override.WAIT_CONFIG.why   # a new connection: the robot is confirmed first
+        elif plan is not None and plan.ack_needed:
+            reason = plan.ack_needed               # S6.7.4: the link-loss risk is not accepted yet
         elif state not in LIVE:
             reason = NO_LINK
         elif not c.connected:

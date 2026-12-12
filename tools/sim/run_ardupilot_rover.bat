@@ -11,6 +11,8 @@ rem Environment (optional):
 rem   SITL_DIR       folder with ArduRover.elf (default %USERPROFILE%\Documents\Mission Planner\sitl)
 rem   SITL_HOME      lat,lon,alt_m,heading_deg (default -35.363261,149.165230,584,353 = CMAC)
 rem   SITL_INSTANCE  0..9 (default 0); several instances need different numbers
+rem   SITL_CONTRACT  0 = stock ArduPilot parameters, without ardupilot_rover_contract.parm (S6.7: a robot
+rem                  "as it is"); default 1
 rem   SITL_EXTRA_PARM  one more .parm file, loaded last; e.g. tools\sim\ardupilot_rover_no_receiver.parm
 rem                  (no RC receiver). Saved parameters win: add --wipe when it changes.
 setlocal
@@ -33,6 +35,7 @@ rem the robot contract on top of the ArduPilot defaults: link-loss failsafe, bat
 rem (see the file and docs\robot_params.md)
 set "CONTRACT_PARM=%~dp0ardupilot_rover_contract.parm"
 set "DEFAULTS=%SITL_DIR%\rover.parm,%SITL_DIR%\rover-skid.parm,%CONTRACT_PARM%"
+if "%SITL_CONTRACT%"=="0" set "DEFAULTS=%SITL_DIR%\rover.parm,%SITL_DIR%\rover-skid.parm"
 if not defined SITL_EXTRA_PARM goto defaults_done
 rem absolute before pushd below: SITL resolves a relative path against .sim\...
 for %%F in ("%SITL_EXTRA_PARM%") do set "SITL_EXTRA_PARM=%%~fF"

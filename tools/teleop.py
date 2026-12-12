@@ -29,6 +29,7 @@ if __name__ == '__main__':      # before pymavlink / sdl2 are imported: one clea
 
 import argparse  # noqa: E402
 import csv  # noqa: E402
+import dataclasses  # noqa: E402
 import datetime  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
@@ -39,6 +40,7 @@ import time  # noqa: E402
 
 from robot.control_input import ControlMapper, MappingStore, smoothing_level_text  # noqa: E402
 from robot.joystick import JoystickPoller  # noqa: E402
+from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot.journal import INFO, WARNING, Journal  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
 from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings,  # noqa: E402
@@ -190,6 +192,12 @@ class TeleopTool:
         self.vehicle = VehicleConfigWatch(self.link, self.journal, self.telemetry)
         # S6.7.2: the control method from it (--control), the RC mapping from the robot settings folder
         self.rc_store = RcMappingStore(args.mapping_dir or None)
+        # S6.7.4: the link-loss audit of this robot, the operator's «так» to its risk, the P fix
+        self.ack_store = loss_audit.AckStore(args.mapping_dir or None)
+        self._config = self._audit = None
+        self._audited = set()
+        self._line = None                    # (prompt, on_answer): the keys are typed into a line until Enter
+        self._typed = ''
         self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
         self.vehicle.subscribe(self._on_vehicle_config)
         self.link.subscribe('state', self._on_link_state)
@@ -218,8 +226,98 @@ class TeleopTool:
             self.teleop.reconfirm()
 
     def _on_vehicle_config(self, config):
-        """S6.7.2: the method for this robot (reader thread)."""
-        self.teleop.set_plan(choose_plan(self.args.control, config, self.rc_store.load(config.key)))
+        """S6.7.2: the method for this robot; S6.7.4: its link-loss audit (reader thread)."""
+        audit = loss_audit.audit_config(config)
+        with self._lock:
+            self._config, self._audit = config, audit
+            first = (config.key, audit.text) not in self._audited
+            self._audited.add((config.key, audit.text))
+        if first:
+            self.journal.add(loss_audit.journal_level(audit), 'vehicle', audit.text)
+            if audit.level != 'unknown' and audit.receiver_text:
+                self.journal.add(INFO, 'vehicle', 'Обрив зв’язку ' + audit.receiver_text)
+        if audit.level == 'safe':
+            self.ack_store.clear(config.key)
+        self._replan()
+
+    def _replan(self):
+        with self._lock:
+            config, audit = self._config, self._audit
+        if config is None:
+            return
+        plan = choose_plan(self.args.control, config, self.rc_store.load(config.key))
+        need_ack = (audit is not None and audit.level == 'critical' and plan.method in ('manual_control', 'rc_override')
+                    and not self.ack_store.acked(config.key))
+        if need_ack:
+            plan = dataclasses.replace(plan, ack_needed=loss_audit.ACK_NEEDED)
+            self._ask(loss_audit.ACK_PROMPT, self._on_ack)
+        self.teleop.set_plan(plan)
+
+    def _on_ack(self, answer):
+        with self._lock:
+            config = self._config
+        if answer.strip().lower() == loss_audit.CONFIRM_WORD and config is not None:
+            self.ack_store.ack(config.key)
+            self.journal.add(WARNING, 'operator', 'Оператор підтвердив: «при обриві робот може їхати далі» ({})'.format(
+                config.key))
+        else:
+            self.console.line('{} не підтверджено: ARM заблоковано'.format(stamp()))
+        self._replan()
+
+    # -- typed lines (S6.7.4) -------------------------------------------------------------------
+    def _ask(self, prompt, on_answer):
+        with self._lock:
+            if self._line is not None and self._line[0] == prompt:
+                return
+            self._line, self._typed = (prompt, on_answer), ''
+        self.console.line('{} {}'.format(stamp(), prompt))
+
+    def _type(self, key):
+        """A key while a line is asked: True when it was taken (Space stays STOP, never typed)."""
+        with self._lock:
+            line = self._line
+            if line is None:
+                return False
+            if key in ('\r', '\n'):
+                answer, self._line, self._typed = self._typed, None, ''
+            elif key == '\x1b':
+                answer, self._line, self._typed = '', None, ''
+            elif key == '\x08':
+                self._typed = self._typed[:-1]
+                return True
+            else:
+                self._typed += key
+                return True
+        threading.Thread(target=self._answer, args=(line[1], answer), name='teleop-answer', daemon=True).start()
+        return True
+
+    def _answer(self, on_answer, answer):
+        try:
+            on_answer(answer)
+        except Exception as exc:          # an answer must never stop the keys
+            self.console.line('{} помилка: {}'.format(stamp(), exc))
+
+    def _fix_key(self):
+        """P: the minimal parameter changes that make a link loss safe; written only after «так»."""
+        with self._lock:
+            audit = self._audit
+        if audit is None:
+            self.console.line('{} P: конфігурацію робота ще не прочитано'.format(stamp()))
+            return
+        if not audit.fix:
+            self.console.line('{} P: {}'.format(stamp(), 'змінювати нічого не треба' if audit.level == 'safe' else
+                                                'програма не знає безпечних змін для цього робота'))
+            return
+        for line in loss_audit.fix_text(audit)[:-1]:
+            self.console.line(line)
+        self._ask(loss_audit.fix_text(audit)[-1], lambda answer: self._apply_fix(audit, answer))
+
+    def _apply_fix(self, audit, answer):
+        results = loss_audit.apply_fix(self.link, audit.fix, lambda: answer, self.journal)
+        if results is not None:
+            self.journal.add(INFO, 'vehicle', 'Параметри обриву записано; перечитую конфігурацію робота')
+            self.vehicle.refresh()
+        self._replan()
 
     def _on_tailscale(self, old, new):
         """S6.6: a path change (direct / relay / region / no reply) goes to the journal."""
@@ -256,6 +354,9 @@ class TeleopTool:
             line1 += ' | !!! {} !!!'.format(tp.battery_warning)  # S5.3: warning only, no action on the robot
         if tp.robot_blocked:
             line1 += ' | УВАГА: ' + tp.robot_blocked
+        audit = getattr(self, '_audit', None)
+        if audit is not None and audit.status_text:
+            line1 += ' | ' + audit.status_text                   # S6.7.4: persistent until the audit is safe
         if tp.last_rc:                                           # S6.7.2: RC override on our channels
             sent = ' '.join('RC{} {}'.format(rc, pwm) for rc, pwm in sorted(tp.last_rc.items()))
         elif tp.last_fields:
@@ -327,19 +428,23 @@ class TeleopTool:
             except (OSError, ValueError) as exc:
                 self.console.line('{} клавіатура недоступна: {}'.format(stamp(), exc))
                 return
-            if key == ' ':
+            if key == ' ':                                       # always STOP, also while a line is typed
                 self.mapper.software_stop(source=KEY_SPACE)
                 self.console.line('{} Space: СТОП (нейтраль + DISARM; щоб їхати: SF: DISARM → ARM)'.format(stamp()))
-            elif key in ('q', 'Q', 'й', 'Й'):
+            elif key in ('q', 'Q', 'й', 'Й'):                   # never typed into an answer
                 self.console.line('{} q: вихід (нейтраль, без роззброєння)'.format(stamp()))
                 self._quit.set()
+            elif key in ('p', 'P', 'з', 'З'):                   # also while the risk prompt waits
+                self._fix_key()
+            elif key is not None and self._type(key):
+                continue
             elif key is None:
                 time.sleep(0.02)
 
     def run(self):
         self.t0 = time.perf_counter()
         a = self.args
-        self.console.line('{} {} {} (our ids {}/{}); пульт: {}; Space = СТОП, q = вихід'.format(
+        self.console.line('{} {} {} (our ids {}/{}); пульт: {}; Space = СТОП, P = параметри обриву, q = вихід'.format(
             stamp(), a.settings.transport, redact(a.settings.address), a.settings.gcs_sysid, a.settings.gcs_compid,
             a.device or 'перший знайдений'))
         if self.keys is None:

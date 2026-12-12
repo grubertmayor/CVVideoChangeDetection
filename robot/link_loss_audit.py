@@ -1,0 +1,328 @@
+"""Link-loss safety audit (S6.7.4): what the robot does when our commands stop, from its own parameters.
+
+    audit = audit_config(config)        # robot.vehicle_config.VehicleConfig -> Audit (pure)
+    audit.level                         # 'safe' / 'critical' / 'unknown'
+    audit.text                          # «При обриві зв'язку робот триматиме останню команду ≈ 1.0 с, потім ...»
+    audit.fix                           # (ParamChange, ...) the smallest change that makes it safe; () if none
+    apply_fix(link, audit.fix, confirm, journal)   # PARAM_SET + read-back after the operator typed «так»
+
+ArduPilot Rover 4.7.3 (source of the SITL build; measured on SITL, docs/robot_sim.md "RC override"):
+- Our override lives RC_OVERRIDE_TIME. Then a channel takes the receiver's value if a receiver has sent frames
+  (since boot) and still sends them; otherwise nothing updates it and it KEEPS the last override value.
+- A raw pass-through output (RCINn 51..66, RCPassThru 1) copies that value: no failsafe at all. Measured: 2- and
+  4-channel pass-through, stock parameters, no receiver or receiver lost with us: 1700 µs held for the whole
+  8-10 s, the rover kept 1.6 m/s, DISARMED; RC_OVERRIDE_TIME 0.7 and SERVO_RC_FS_MSK change nothing on raw outputs.
+- A scaled pass-through output (RCINnScaled 140..155) goes to trim in an RC failsafe (FS_THR_ENABLE 1, no RC frame
+  for RC_FS_TIMEOUT) when its RC channel's bit is in SERVO_RC_FS_MSK. Measured: trim 1.06-1.08 s after the last
+  override with RC_FS_TIMEOUT 1.0, stopped 1.76-1.78 s; without the bit it holds like a raw one.
+- Rover motor functions (manual_control): the RC failsafe zeroes throttle and steering after RC_FS_TIMEOUT when
+  FS_THR_ENABLE is on; with it off the motors keep the last command (S5.4, D2).
+- FS_ACTION (after RC_FS_TIMEOUT + FS_TIMEOUT) changes the mode (2 = HOLD). For manual_control that stops our
+  control until the next ARM (S4.6.2): critical. For pass-through outputs the mode does not matter (measured:
+  HOLD at 2.58 s, the rover kept 1.6 m/s): information only.
+Critical: unbounded, longer than CRITICAL_RUN_ON_S, or (manual_control) a mode change.
+"""
+import dataclasses
+import threading
+import time
+
+from robot.journal import CRITICAL, INFO, WARNING
+from robot.mavlink_v2 import mavlink
+
+CRITICAL_RUN_ON_S = 1.5
+CONFIRM_WORD = 'так'
+FS_ACTIONS = {0: 'нічого', 1: 'RTL', 2: 'HOLD', 3: 'SmartRTL або RTL', 4: 'SmartRTL або HOLD', 5: 'Terminate',
+              6: 'Loiter або HOLD'}
+SET_TIMEOUT_S = 2.0
+SET_ATTEMPTS = 3
+
+
+@dataclasses.dataclass(frozen=True)
+class ParamChange:
+    name: str
+    old: float
+    new: float
+    why: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Audit:
+    level: str                    # safe / critical / unknown
+    method: str
+    run_on_s: float = None        # no receiver (or lost): how long the last command is kept; None = unbounded/unknown
+    unbounded: bool = False
+    mode_change: str = None       # «HOLD через 2.5 с» or None
+    text: str = ''                # the journal line
+    receiver_text: str = ''       # with a receiver that keeps sending
+    fix: tuple = ()               # ParamChange
+    fix_note: str = ''
+
+    @property
+    def status_text(self):
+        """Short, for the teleop status line (shown while not safe)."""
+        if self.level == 'safe':
+            return None
+        if self.level == 'unknown':
+            return 'ОБРИВ: поведінка невідома'
+        if self.unbounded:
+            return 'КРИТИЧНО: при обриві робот їде далі (без обмеження); P — виправити'
+        if self.run_on_s is not None and self.run_on_s > CRITICAL_RUN_ON_S:
+            return 'КРИТИЧНО: при обриві робот їде ще ≈ {:.1f} с; P — виправити'.format(self.run_on_s)
+        return 'КРИТИЧНО: при обриві {}; P — виправити'.format(self.mode_change)
+
+
+def _num(params, name, default=None):
+    value = params.get(name)
+    return default if value is None else float(value)
+
+
+def _fmt(value):
+    return '{:g}'.format(value)
+
+
+def audit_config(config):
+    """Audit from a VehicleConfig (S6.7.1; None = not read). Pure."""
+    from robot import vehicle_config as vc
+    if config is None:
+        return Audit('unknown', vc.UNKNOWN,
+                     text='Обрив зв’язку: поведінку ще не перевірено (конфігурацію не прочитано)')
+    outputs, params = config.outputs, config.params
+    if not outputs.readable:
+        return Audit('unknown', outputs.method, text='Обрив зв’язку: поведінка невідома — параметри робота не '
+                                                     'читаються; перевірте на підставці, що робот зупиняється сам '
+                                                     '(контракт, docs/robot_contract.md п. 5)')
+    if outputs.method == vc.UNKNOWN:
+        return Audit('unknown', outputs.method, text='Обрив зв’язку: поведінка невідома — виходи моторів не знайдено')
+    override_time = _num(params, 'RC_OVERRIDE_TIME', 3.0)
+    fs_timeout = _num(params, 'RC_FS_TIMEOUT', 1.0)
+    thr_enable = int(_num(params, 'FS_THR_ENABLE', 1))
+    action = int(_num(params, 'FS_ACTION', 2))
+    action_delay = _num(params, 'FS_TIMEOUT', 1.5)
+    mode_change = None
+    if thr_enable and action != 0:
+        mode_change = 'режим → {} через ≈ {:.1f} с'.format(FS_ACTIONS.get(action, str(action)),
+                                                            fs_timeout + action_delay)
+    if override_time < 0:
+        receiver_text = ('з увімкненим радіоприймачем: RC_OVERRIDE_TIME {} — наша команда не закінчується ніколи, '
+                         'робот їде далі'.format(_fmt(override_time)))
+    elif override_time == 0:
+        receiver_text = 'RC_OVERRIDE_TIME 0: автопілот ігнорує керування з програми'
+    else:
+        receiver_text = ('з увімкненим радіоприймачем: через RC_OVERRIDE_TIME {} с робот виконує стіки приймача '
+                         '(тримайте їх у центрі)'.format(_fmt(override_time)))
+    if outputs.method == vc.MANUAL_CONTROL:
+        return _audit_rover(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text)
+    return _audit_passthrough(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text, override_time)
+
+
+def _audit_rover(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text):
+    if not thr_enable:
+        text = ('При обриві зв’язку робот триматиме останню команду без обмеження часу (радіоприймача немає або він '
+                'теж втрачений): FS_THR_ENABLE 0. КРИТИЧНО')
+        fix = (ParamChange('FS_THR_ENABLE', 0, 1, 'RC failsafe: газ і кермо в нуль після RC_FS_TIMEOUT'),)
+        return Audit('critical', outputs.method, None, True, mode_change, text, receiver_text, fix,
+                     _fix_note(fix))
+    level = 'critical' if fs_timeout > CRITICAL_RUN_ON_S or mode_change else 'safe'
+    text = 'При обриві зв’язку робот триматиме останню команду ≈ {:.1f} с, потім газ і кермо в нуль{}'.format(
+        fs_timeout, '; ' + mode_change + ' (щоб їхати далі: DISARM → ARM)' if mode_change else ', режим не змінюється')
+    fix = []
+    if fs_timeout > CRITICAL_RUN_ON_S:
+        fix.append(ParamChange('RC_FS_TIMEOUT', fs_timeout, 0.7, 'зупинка за 0.7 с замість {:g}'.format(fs_timeout)))
+    if mode_change:
+        fix.append(ParamChange('FS_ACTION', int(_num(params, 'FS_ACTION', 2)), 0,
+                               'обрив = тільки зупинка, робот лишається в MANUAL (рішення S5)'))
+    if level == 'critical':
+        text += '. КРИТИЧНО'
+    return Audit(level, outputs.method, fs_timeout, False, mode_change, text, receiver_text, tuple(fix),
+                 _fix_note(fix))
+
+
+def _audit_passthrough(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text, override_time):
+    mask = int(_num(params, 'SERVO_RC_FS_MSK', 0))
+    held = [p for p in outputs.passthrough if not (p.scaled and thr_enable and mask & (1 << (p.rc - 1)))]
+    info = ''
+    if mode_change:
+        info = '; {} (на прохідні канали не впливає)'.format(mode_change)
+    if held:
+        names = ', '.join('RC{} (вихід {}, {})'.format(p.rc, p.output, 'масштабований без маски' if p.scaled
+                                                      else 'сирий') for p in held)
+        text = ('При обриві зв’язку робот триматиме останню команду без обмеження часу (радіоприймача немає або він '
+                'теж втрачений): канали {} не мають failsafe{}. КРИТИЧНО'.format(names, info))
+        fix = list(_passthrough_fix(outputs, params, mask, thr_enable))
+        return Audit('critical', outputs.method, None, True, mode_change, text, receiver_text, tuple(fix),
+                     _fix_note(fix, passthrough=True))
+    level = 'critical' if fs_timeout > CRITICAL_RUN_ON_S else 'safe'
+    text = ('При обриві зв’язку робот триматиме останню команду ≈ {:.1f} с, потім прохідні канали в trim (RC '
+            'failsafe, SERVO_RC_FS_MSK){}'.format(fs_timeout, info))
+    fix = ()
+    if level == 'critical':
+        text += '. КРИТИЧНО'
+        fix = (ParamChange('RC_FS_TIMEOUT', fs_timeout, 1.0, 'trim за 1 с'),)
+    return Audit(level, outputs.method, fs_timeout, False, mode_change, text, receiver_text, fix, _fix_note(fix))
+
+
+def _passthrough_fix(outputs, params, mask, thr_enable):
+    """Raw pass-through -> RCINnScaled with the mask bit; SERVOn_REVERSED = RCn_REVERSED so the direction stays
+    (a raw output ignores both reverses, a scaled one applies both)."""
+    from robot import vehicle_config as vc
+    new_mask = mask
+    for p in outputs.passthrough:
+        if not p.scaled:
+            yield ParamChange('SERVO{}_FUNCTION'.format(p.output), p.function, vc.FUNC_RCIN1_SCALED + p.rc - 1,
+                              'RCIN{}Scaled: з failsafe (сирий RCIN{} його не має)'.format(p.rc, p.rc))
+            servo_rev = int(_num(params, 'SERVO{}_REVERSED'.format(p.output), 0))
+            rc_rev = int(_num(params, 'RC{}_REVERSED'.format(p.rc), 0))
+            if servo_rev != rc_rev:
+                yield ParamChange('SERVO{}_REVERSED'.format(p.output), servo_rev, rc_rev,
+                                  'напрям як зараз: масштабований вихід враховує реверс, сирий — ні')
+        new_mask |= 1 << (p.rc - 1)
+    if new_mask != mask:
+        yield ParamChange('SERVO_RC_FS_MSK', mask, new_mask, 'ці канали в trim при RC failsafe')
+    if not thr_enable:
+        yield ParamChange('FS_THR_ENABLE', 0, 1, 'увімкнути RC failsafe')
+
+
+def _fix_note(fix, passthrough=False):
+    if not fix:
+        return ''
+    note = 'Значення запишуться в пам’ять робота (PARAM_SET, зберігаються після перезапуску).'
+    if passthrough:
+        note += (' Після зміни вихід масштабується до SERVOx_MIN..MAX з мертвою зоною RCx_DZ (на SITL 1700 → 1680): '
+                 'швидкість може відрізнятися; пройдіть перевірку на підставці (robot_setup).')
+    return note
+
+
+def fix_text(audit):
+    """Lines for the operator before the confirmation."""
+    lines = ['Зміни параметрів, щоб обрив зв’язку зупиняв робота:']
+    for change in audit.fix:
+        lines.append('  {} {} → {}  ({})'.format(change.name, _fmt(change.old), _fmt(change.new), change.why))
+    if audit.fix_note:
+        lines.append(audit.fix_note)
+    lines.append('Нічого іншого не змінюється. Введіть «{}» і Enter, щоб записати; будь-що інше — скасувати.'.format(
+        CONFIRM_WORD))
+    return lines
+
+
+class ParamWriter:
+    """PARAM_SET with read-back over a MavLink (the reply PARAM_VALUE, else PARAM_REQUEST_READ)."""
+
+    def __init__(self, link, timeout_s=SET_TIMEOUT_S, attempts=SET_ATTEMPTS):
+        self.link = link
+        self.timeout_s, self.attempts = timeout_s, attempts
+        self._cond = threading.Condition()
+        self._values = {}
+
+    def _on_message(self, msg, _t):
+        if msg.get_type() == 'PARAM_VALUE':
+            name = msg.param_id if isinstance(msg.param_id, str) else msg.param_id.decode('ascii', 'replace')
+            with self._cond:
+                self._values[name.rstrip('\x00')] = (time.perf_counter(), float(msg.param_value))
+                self._cond.notify_all()
+
+    def set(self, name, value):
+        """The value read back after the set (None: no answer)."""
+        unsubscribe = self.link.subscribe('message', self._on_message)
+        try:
+            sysid, compid = self.link.target_ids()
+            for attempt in range(self.attempts):
+                t0 = time.perf_counter()
+                if attempt == 0:
+                    self.link.send(mavlink.MAVLink_param_set_message(sysid, compid, name.encode('ascii'), float(value),
+                                                                     mavlink.MAV_PARAM_TYPE_REAL32))
+                else:                         # the set may have worked and its echo got lost: read it back
+                    self.link.send(mavlink.MAVLink_param_set_message(sysid, compid, name.encode('ascii'), float(value),
+                                                                     mavlink.MAV_PARAM_TYPE_REAL32))
+                    self.link.send(mavlink.MAVLink_param_request_read_message(sysid, compid, name.encode('ascii'), -1))
+                deadline = t0 + self.timeout_s
+                with self._cond:
+                    while time.perf_counter() < deadline:
+                        got = self._values.get(name)
+                        if got is not None and got[0] >= t0:
+                            return got[1]
+                        self._cond.wait(0.05)
+            return None
+        finally:
+            unsubscribe()
+
+
+def apply_fix(link, fix, confirm, journal=None, writer=None):
+    """Writes `fix` after confirm() returned CONFIRM_WORD (any other answer: nothing is sent). Journals each
+    change before / after. Returns [(ParamChange, read_back)] or None when not confirmed."""
+    answer = (confirm() or '').strip().lower()
+    if answer != CONFIRM_WORD:
+        if journal is not None:
+            journal.add(INFO, 'vehicle', 'Зміни параметрів скасовано оператором (нічого не записано)')
+        return None
+    writer = writer or ParamWriter(link)
+    results = []
+    for change in fix:
+        back = writer.set(change.name, change.new)
+        results.append((change, back))
+        if journal is not None:
+            ok = back is not None and abs(back - change.new) < 1e-3
+            journal.add(INFO if ok else WARNING, 'vehicle', '{}: {} → {} ({})'.format(
+                change.name, _fmt(change.old), _fmt(change.new) if ok else 'не підтверджено',
+                'записано й прочитано назад' if ok else 'прочитано {}'.format(
+                    'нічого' if back is None else _fmt(back))))
+    return results
+
+
+def journal_level(audit):
+    return {'safe': INFO, 'critical': CRITICAL, 'unknown': WARNING}[audit.level]
+
+
+ACK_FILE = 'link_loss_ack.json'
+ACK_NEEDED = 'підтвердіть ризик обриву: введіть «так» і Enter у консолі'
+ACK_PROMPT = ('КРИТИЧНО: при обриві зв’язку цей робот може їхати далі. Керування можливе, але спершу підтвердіть, що '
+              'розумієте: «при обриві робот може їхати далі». Введіть «так» і Enter (запам’ятовується для цього '
+              'робота; P — показати зміни параметрів, що це виправляють).')
+
+
+class AckStore:
+    """Per-robot «так» to the link-loss risk {key: unix time} in the robot settings folder; cleared when the audit
+    becomes safe. Errors are logged, never raised (an unreadable file = not confirmed)."""
+
+    def __init__(self, directory=None):
+        import os
+        from robot.settings import default_robot_settings_dir
+        from robot.link import _RateLimitedLog
+        self.path = os.path.join(directory or default_robot_settings_dir(), ACK_FILE)
+        self._errors = _RateLimitedLog('link-loss ack: ')
+
+    def _all(self):
+        import json
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            self._errors('load', '%s unreadable: %s', self.path, exc)
+            return {}
+
+    def acked(self, key):
+        return key in self._all()
+
+    def _save(self, data):
+        import json
+        import os
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=1, sort_keys=True)
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            self._errors('save', '%s not saved: %s', self.path, exc)
+
+    def ack(self, key):
+        data = self._all()
+        data[key] = time.time()
+        self._save(data)
+
+    def clear(self, key):
+        data = self._all()
+        if data.pop(key, None) is not None:
+            self._save(data)

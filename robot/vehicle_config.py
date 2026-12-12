@@ -395,6 +395,10 @@ class VehicleConfigWatch:
         with self._lock:
             return self._config
 
+    def refresh(self):
+        """Read everything again (after we changed parameters: S6.7.4)."""
+        self._request('reboot')
+
     # -- triggers ------------------------------------------------------------------------------------
     def _on_state(self, old, new, status):
         if new == LinkState.CONNECTED and old != LinkState.DEGRADED:

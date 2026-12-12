@@ -230,6 +230,7 @@ class ControlPlan:
     why: str = None               # wait / blocked: shown to the operator, ARM refused
     note: str = None              # journal once (e.g. the guess)
     arm: str = 'autopilot'        # autopilot / software (S6.7.3)
+    ack_needed: str = None        # S6.7.4: the operator must accept the link-loss risk first (ARM refused till then)
 
 
 WAIT_CONFIG = ControlPlan('wait', why='читаю конфігурацію робота')

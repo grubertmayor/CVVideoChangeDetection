@@ -1,0 +1,6 @@
+# S6.7: a 2-channel RC pass-through rover on STOCK parameters (rover-skid physics: output 1 left, output 3 right).
+#   set SITL_CONTRACT=0
+#   set SITL_EXTRA_PARM=%CD%\tools\sim\passthrough2.parm
+#   tools\sim\run_ardupilot_rover.bat --wipe
+SERVO1_FUNCTION 51
+SERVO3_FUNCTION 53

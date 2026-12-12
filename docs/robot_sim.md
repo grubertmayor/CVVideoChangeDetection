@@ -655,6 +655,54 @@ STATUSTEXT when that happens. The probe fix: on a slow link a command's motion s
 round trip late, so each probe now waits a round trip and for the stop before it reads the end pose
 (without it, motion spilled into the next probe and the mapping came out wrong).
 
+## RC override on any robot (S6.7, measured 2026-12-12)
+
+Rover 4.7.3 SITL (git 7881f752), rover-skid, stock parameters (`SITL_CONTRACT=0 pixi run sim_rover`: the contract
+parm file is not loaded), `--wipe`. `tools/sim/rc_override_probe.py` sends RC_CHANNELS_OVERRIDE as 255/25 at 25 Hz
+on TCP 5762, observes SERVO_OUTPUT_RAW, VFR_HUD, HEARTBEAT and STATUSTEXT as 255/190 on 5763 and plays the receiver
+on UDP 5501 (`--receiver none|present|lost`). Outputs: `tools/sim/passthrough2.parm` (RCIN1 on output 1, RCIN3 on
+output 3) or `tools/sim/robot1_replica.parm` (robot1's four outputs RCIN1/3/5/6, its RC ranges, `RC7_OPTION 153`
+arm switch, `MODE_CH 8`, its failsafe values, `ARMING_REQUIRE 1`, accelerometer not calibrated). Command 1700 µs
+on our channels; times from the last override. JSON in `.sim/probe/`.
+
+    SITL_CONTRACT=0 pixi run sim_rover -- --wipe          (plus --defaults ...,tools\sim\passthrough2.parm)
+    python -m tools.sim.rc_override_probe --channels 1,3 --outputs 1,3 --receiver none --scenario all
+
+Disarmed and channels left alone:
+
+| What | 2-ch raw, receiver | 2-ch raw, no receiver | robot1 replica, no receiver |
+|---|---|---|---|
+| state | DISARMED MANUAL | DISARMED HOLD (radio failsafe at boot, `FS_ACTION 2`) | DISARMED HOLD |
+| outputs follow the override while DISARMED | yes, 1700 | yes, 1700 | yes, outputs 1–4 at 1700 (`ARMING_REQUIRE 1` changes nothing for pass-through) |
+| other channels (RC2, RC7, RC8) with 65535 / 0 | untouched | untouched | RC7 (arm switch), RC8 (mode) untouched (0) |
+| arm / mode change caused by the override | none | none | none |
+| `chan2_raw = 0` after an override 1700 | RC2 back to the receiver (1500) | RC2 **stays 1700** (no receiver to go back to) | stays 1700 |
+| ARM by the autopilot | – | – | refused: «Arm: 3D Accel calibration needed», «Arm: Radio failsafe on», «PreArm: no motor, sail or scripting outputs define» |
+
+Link loss (our overrides stop; a killed teleop, a cut network and a dead modem are the same for the autopilot:
+nothing arrives):
+
+| # | Outputs | Receiver | Parameters | Outputs leave 1700 | Last moving | During the loss |
+|---|---|---|---|---|---|---|
+| L1 | raw RCIN1/3 | present (1500) | stock | 3.02 s → the receiver's 1500 | 3.69 s | stock `RC_OVERRIDE_TIME 3` |
+| L2 | raw | none from boot | stock | **never** (10 s) | 9.96 s (end) | 1.58 m/s throughout, «PreArm: Radio failsafe on» |
+| L3 | raw | lost at the cut | stock | **never** (8 s) | 7.98 s (end) | HOLD at 2.58 s («Radio Failsafe»), still 1.61 m/s: HOLD does not stop pass-through |
+| L4 | raw | none | `RC_OVERRIDE_TIME 0.7` | never | 7.99 s (end) | 1.58 m/s |
+| L5 | raw | none | `SERVO_RC_FS_MSK 5` | never | 8.02 s (end) | 1.58 m/s: the mask works only for the Scaled functions |
+| L6 | RCIN1Scaled/3Scaled (140/142) | none | `SERVO_RC_FS_MSK 5` | 1.08 s → trim | 1.76 s | output 1680 for 1700 (rescale + dead zone) |
+| L7 | Scaled | lost | mask 5 | 1.06 s → trim | 1.78 s | |
+| L8 | Scaled | present | mask 5 | 3.03 s → the receiver | 3.72 s | |
+| L9 | Scaled | lost | mask 0 | never | 7.96 s (end) | 1680 held, 1.46 m/s |
+| L10 | robot1 replica (raw ×4) | none | robot1 | never | 8.04 s (end) | max 1.60 m/s |
+| G1 | raw | present | stock, 2 s gap then 1700 again | 1700 through the gap | – | min 1.62 m/s; a new value obeyed 0.07 s after the gap |
+
+What this means: raw pass-through has no failsafe at all (ArduPilot copies `radio_in` to the output; reverse,
+range and failsafe do not apply), so without a receiver it drives on until the battery dies. RCINnScaled with the
+channel's `SERVO_RC_FS_MSK` bit (bit rc-1) goes to trim after `RC_FS_TIMEOUT` (1 s stock, `FS_THR_ENABLE` ≠ 0).
+Scaled outputs apply `SERVOn_REVERSED` and the RC reverse (`AP_SRV_Channel::pwm_from_angle`, `RC_Channel::
+norm_input_dz`), raw ones do not: the `P` fix sets `SERVOn_REVERSED = RCn_REVERSED` where they differ so that the
+direction stays as before (robot1: `SERVO2_REVERSED 1 → 0`, because RC3 is not reversed).
+
 ## SITL on another machine over Tailscale (manual, not automated)
 
 1. On the machine with SITL: start `tools\sim\run_ardupilot_rover.bat` and allow `ArduRover.elf` in
