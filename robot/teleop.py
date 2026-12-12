@@ -313,10 +313,6 @@ class Teleop:
                     self._neutral = True               # neutral from this tick on, before the DISARM's ACK
                 self._disarm_at = time.perf_counter()     # not the tick's start: an ARM stamped later in it
                 self._enqueue(('disarm',))
-        try:
-            self._watch_quality(now)
-        except Exception as exc:               # never cost a MANUAL_CONTROL; display only
-            self._errors('quality', 'link quality check failed: %s', exc)
         if self._tick_n % CHECK_EVERY == 0:
             self._watch_mode(profile, now)
             try:
@@ -360,6 +356,10 @@ class Teleop:
         with self._lock:
             self._input = c
             self._sending, self._not_sending, self._output_note = fields is not None, why_not, note
+        try:                                       # after the send: never delays a MANUAL_CONTROL
+            self._watch_quality(now)
+        except Exception as exc:               # display only
+            self._errors('quality', 'link quality check failed: %s', exc)
 
     def _send_fields(self, fields, target=None, stats=True):
         """One MANUAL_CONTROL; stats=False (close()'s neutral burst) keeps it out of `sent` and the rate."""
