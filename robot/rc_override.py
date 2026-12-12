@@ -49,6 +49,7 @@ class ChannelMap:
     pwm_trim: int = DEFAULT_PWM[1]
     pwm_max: int = DEFAULT_PWM[2]
     reverse: bool = False
+    moved_at: float = None        # S6.8.2: the smallest stand-test amplitude (share of the half-range) that moved it
 
     def pwm(self, value):
         """PWM for value -1..1 (NaN / inf / None -> trim), rounded, within min..max."""
@@ -105,7 +106,8 @@ class RcMapping:
     def from_json(cls, data):
         channels = tuple(ChannelMap(int(c['rc']), str(c['role']), int(c.get('pwm_min', DEFAULT_PWM[0])),
                                     int(c.get('pwm_trim', DEFAULT_PWM[1])), int(c.get('pwm_max', DEFAULT_PWM[2])),
-                                    bool(c.get('reverse', False))) for c in data['channels'])
+                                    bool(c.get('reverse', False)), _share(c.get('moved_at')))
+                         for c in data['channels'])
         return cls(str(data['mixing']), channels, bool(data.get('verified', False)),
                    str(data.get('source', 'user'))).validate()
 
@@ -125,8 +127,23 @@ class RcMapping:
 
     def details(self):
         """One line per channel: «RC3 газ: 1100 / 1500 / 1900 мкс, реверс»."""
-        return ['RC{} {}: {} / {} / {} мкс{}'.format(c.rc, ROLE_TEXT[c.role], c.pwm_min, c.pwm_trim, c.pwm_max,
-                                                    ', реверс' if c.reverse else '') for c in self.channels]
+        return ['RC{} {}: {} / {} / {} мкс{}{}'.format(
+            c.rc, ROLE_TEXT[c.role], c.pwm_min, c.pwm_trim, c.pwm_max, ', реверс' if c.reverse else '',
+            ', колеса рушили при {:.0f} %'.format(c.moved_at * 100) if c.moved_at else '') for c in self.channels]
+
+    def hints(self):
+        """«колеса рушили при: RC3 30 %, RC1 45 %» (the dead-band hint from the stand test) or ''."""
+        known = ['RC{} {:.0f} %'.format(c.rc, c.moved_at * 100) for c in self.channels if c.moved_at]
+        return 'колеса рушили при: ' + ', '.join(known) if known else ''
+
+
+def _share(value):
+    """A stored share 0..1, or None for anything else."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and 0 < value <= 1 else None
 
 
 def _clip(v):
@@ -366,8 +383,9 @@ def choose_plan(control, config, stored=None):
                                           '(pixi run robot_setup) або --control'.format(outputs.reason))
     arm = arm_rule(config)[0]
     if stored is not None:
-        return ControlPlan('rc_override', stored, note='мапінг каналів RC ({}): {}{}'.format(
-            stored.origin(), stored.describe(), '' if stored.verified else ' — ' + GUESS_NOTE), arm=arm)
+        return ControlPlan('rc_override', stored, note='мапінг каналів RC ({}): {}{}{}'.format(
+            stored.origin(), stored.describe(), '; ' + stored.hints() if stored.hints() else '',
+            '' if stored.verified else ' — ' + GUESS_NOTE), arm=arm)
     mapping = guess_mapping(outputs, config.params)
     if mapping is None:
         return ControlPlan('blocked', why='немає прохідних каналів RC для керування: пройдіть перевірку на '

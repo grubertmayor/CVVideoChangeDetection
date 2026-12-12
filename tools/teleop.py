@@ -51,6 +51,7 @@ from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
 from robot.rc_override import WAIT_CONFIG, ControlPlan, RcMappingStore, choose_plan  # noqa: E402
+from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from robot.vehicle_config import VehicleConfigWatch  # noqa: E402
@@ -202,6 +203,7 @@ class TeleopTool:
         self._typed = ''
         self._stand = None                   # S6.7.5: the stand test running (StandTest), teleop sends nothing
         self.stand_pulse_s = 1.0
+        self.stand_monitor = True              # S6.8.2: RC input / output diagnostics during the stand test
         self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
         self.vehicle.subscribe(self._on_vehicle_config)
         self.link.subscribe('state', self._on_link_state)
@@ -325,8 +327,10 @@ class TeleopTool:
                     continue
             return ''
 
+        monitor = RcMonitor(self.link) if self.stand_monitor and config.outputs.method != 'manual_control' else None
         test = StandTest(self.link, config, ask, lambda text: self.console.line('{} {}'.format(stamp(), text)),
-                         pulse_s=self.stand_pulse_s)
+                         pulse_s=self.stand_pulse_s, monitor=monitor,
+                         mapping=self.rc_store.load(config.key))       # S6.8.2: a stored mapping is checked
         with self._lock:
             self._stand = test
         self._replan()
@@ -334,6 +338,8 @@ class TeleopTool:
 
     def _run_stand(self, test, config):
         try:
+            if test.monitor is not None:
+                test.monitor.start(wait=False)
             mapping = test.run()
             if mapping is not None:
                 self.rc_store.save(config.key, mapping)
@@ -341,6 +347,11 @@ class TeleopTool:
         except Exception as exc:               # never leave teleop blocked
             self.console.line('{} перевірка на підставці: помилка {}'.format(stamp(), exc))
         finally:
+            if test.monitor is not None:
+                try:
+                    test.monitor.stop(wait=False)
+                except Exception as exc:       # the streams stay on: only bandwidth, never the keys
+                    self.console.line('{} RC_CHANNELS / SERVO_OUTPUT_RAW не вимкнено: {}'.format(stamp(), exc))
             with self._lock:
                 self._stand, self._line = None, None
             self._replan()

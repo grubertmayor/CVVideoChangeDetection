@@ -64,6 +64,7 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
 
 from tools.link_impairment import add_impairment_arguments, impairment_pair, parse_impairment_args
 from robot.mavlink_v2 import disable_udp_connreset, mavlink
+from robot.rc_monitor import scaled_output
 
 MODE_MANUAL = 0
 MODE_HOLD = 1
@@ -87,7 +88,8 @@ def ardupilot_params(outputs):
         params.update({'SERVO{}_FUNCTION'.format(i): 0, 'SERVO{}_MIN'.format(i): 1100,
                        'SERVO{}_TRIM'.format(i): 1500, 'SERVO{}_MAX'.format(i): 1900,
                        'SERVO{}_REVERSED'.format(i): 0, 'RC{}_MIN'.format(i): 1100, 'RC{}_TRIM'.format(i): 1500,
-                       'RC{}_MAX'.format(i): 1900, 'RC{}_REVERSED'.format(i): 0, 'RC{}_OPTION'.format(i): 0})
+                       'RC{}_MAX'.format(i): 1900, 'RC{}_REVERSED'.format(i): 0, 'RC{}_OPTION'.format(i): 0,
+                       'RC{}_DZ'.format(i): 30 if i in (1, 3, 4) else 0})      # Rover: steering / throttle / lateral
     if outputs == 'passthrough':
         params.update(SERVO1_FUNCTION=RAW_RCIN, SERVO3_FUNCTION=RAW_RCIN + 2)
     else:
@@ -113,11 +115,11 @@ DEFAULT_RATES = {
     'LOCAL_POSITION_NED': 5.0,
 }
 # messages sent on request only (rate 0 until asked for, or --rate NAME=HZ)
-ON_REQUEST = ('BATTERY_STATUS', 'VFR_HUD', 'SYSTEM_TIME')
+ON_REQUEST = ('BATTERY_STATUS', 'VFR_HUD', 'SYSTEM_TIME', 'RC_CHANNELS', 'SERVO_OUTPUT_RAW')
 IMU_MESSAGES = {'scaled': 'SCALED_IMU', 'highres': 'HIGHRES_IMU', 'raw': 'RAW_IMU'}
 MSG_IDS = {name: getattr(mavlink, 'MAVLINK_MSG_ID_' + name) for name in (
     'HEARTBEAT', 'SYS_STATUS', 'ATTITUDE', 'SCALED_IMU', 'HIGHRES_IMU', 'RAW_IMU', 'LOCAL_POSITION_NED',
-    'BATTERY_STATUS', 'VFR_HUD', 'SYSTEM_TIME')}
+    'BATTERY_STATUS', 'VFR_HUD', 'SYSTEM_TIME', 'RC_CHANNELS', 'SERVO_OUTPUT_RAW')}
 MSG_NAMES = {v: k for k, v in MSG_IDS.items()}
 # REQUEST_DATA_STREAM stream id -> messages it controls (ArduPilot grouping; only the ones the robot has)
 DATA_STREAMS = {
@@ -126,6 +128,7 @@ DATA_STREAMS = {
     mavlink.MAV_DATA_STREAM_POSITION: ('LOCAL_POSITION_NED',),
     mavlink.MAV_DATA_STREAM_EXTRA1: ('ATTITUDE',),
     mavlink.MAV_DATA_STREAM_EXTRA2: ('VFR_HUD',),
+    mavlink.MAV_DATA_STREAM_RC_CHANNELS: ('RC_CHANNELS', 'SERVO_OUTPUT_RAW'),
 }
 DATA_STREAMS[mavlink.MAV_DATA_STREAM_ALL] = tuple(n for names in DATA_STREAMS.values() for n in names)
 
@@ -522,14 +525,18 @@ class FakeRobot:
                 rc = func - SCALED_RCIN + 1
                 if fs and mask & (1 << (rc - 1)):
                     self.servo_out[out] = int(self.params.get('SERVO{}_TRIM'.format(out), 1500))
-                else:
-                    self.servo_out[out] = self.rc_in[rc]
+                elif self.rc_in[rc]:                   # ArduPilot: RCn range and RCn_DZ onto SERVOn range
+                    scaled = scaled_output(self.params, rc, out, self.rc_in[rc])
+                    self.servo_out[out] = self.rc_in[rc] if scaled is None else scaled   # no RCn_DZ: as raw
             else:
                 self.servo_out[out] = 0
 
     def _side(self, out):
+        """The wheel speed of an ESC on output `out`: none within --esc-deadband of 1500, then a jump."""
         pwm = self.servo_out[out]
-        return 0.0 if not pwm else clamp((pwm - 1500) / 400.0, -1.0, 1.0)
+        if not pwm or abs(pwm - 1500) < self.args.esc_deadband:
+            return 0.0
+        return clamp((pwm - 1500) / 400.0, -1.0, 1.0)
 
     def _mode_from_wire(self, custom_mode):
         if not self.ardupilot:
@@ -798,6 +805,12 @@ class FakeRobot:
                 int(abs(self.throttle_out) * 100), 0.0, 0.0)
         if name == 'SYSTEM_TIME':
             return mavlink.MAVLink_system_time_message(int(time.time() * 1e6), t_ms)
+        if name == 'RC_CHANNELS':
+            rc = list(self.rc_in[1:19])                 # 0: no input on that channel
+            return mavlink.MAVLink_rc_channels_message(t_ms, 16, *rc, 255)
+        if name == 'SERVO_OUTPUT_RAW':
+            return mavlink.MAVLink_servo_output_raw_message(int((now - self.t_boot) * 1e6) & 0xFFFFFFFF, 0,
+                                                            *self.servo_out[1:17])
         if name in ('HIGHRES_IMU', 'RAW_IMU'):
             g = 9.80665
             ax = self.accel_fwd + noise(0, 0.05)
@@ -904,6 +917,8 @@ def parse_args(argv=None):
                              '(ThrottleLeft / Right, MANUAL_CONTROL); stock link-loss behaviour (default: Generic)')
     parser.add_argument('--param', action='append', default=[], type=_param_arg, metavar='NAME=VALUE',
                         help='with --outputs: one parameter value (repeatable)')
+    parser.add_argument('--esc-deadband', type=float, default=0.0, metavar='US',
+                        help='pass-through outputs: the wheels do not turn within US of 1500 (an ESC dead band)')
     parser.add_argument('--prearm-fail', type=_prearm_arg, default=(), metavar='"TEXT;TEXT"',
                         help='ARM refused with STATUSTEXT "PreArm: TEXT" each, unless forced (21196)')
     add_impairment_arguments(parser)               # with --profile (tools/link_impairment.py PROFILES)

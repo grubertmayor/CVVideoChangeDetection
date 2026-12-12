@@ -5,10 +5,16 @@
     pixi run robot_setup udp_client 100.64.0.218 14550 --manual direct --throttle 3 --steering 1 [--reverse 1]
     pixi run robot_setup udp_client 100.64.0.218 14550 --manual tank --left 1,3 --right 5,6 [--reverse 3,6]
     pixi run robot_setup udp_client 100.64.0.218 14550 --show | --forget
+    pixi run robot_setup udp_client 100.64.0.218 14550 --check [--amplitude 30]
 
 --manual (S6.8.1) saves the channel roles the operator gives (source user, not verified), PWM per channel from
 --pwm RC:MIN:TRIM:MAX, else the robot's RCn_MIN/TRIM/MAX, else 1000/1500/2000. A channel with an RCn_OPTION (an
 ARM switch, ...) or the MODE_CH channel is refused unless --allow-special.
+--check (S6.8.2, also right after --manual) drives the stored mapping in four steps (throttle forward / back, steering
+right / left) and marks it verified when the wheels did what they should; otherwise it says which channel to reverse
+or which roles to swap. --amplitude: the pulse as a percent of the channel's half-range (default 30, 5..60); when no
+wheel turns, 45 % and then 60 % are offered. Each pulse shows the autopilot's RC input and output (RC_CHANNELS,
+SERVO_OUTPUT_RAW) and where the signal stops.
 
 Connects, reads the robot's configuration (robot.vehicle_config), then robot.stand_wizard.StandTest asks in the
 console. The mapping that passes the final check is saved for this robot (robot settings folder, rc_mapping.json)
@@ -28,9 +34,10 @@ import time  # noqa: E402
 
 from robot import vehicle_config as vc  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
+from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot.rc_override import ROLES, RcMappingStore, manual_mapping  # noqa: E402
 from robot.settings import TRANSPORTS, parse_connection, settings_for  # noqa: E402
-from robot.stand_wizard import StandTest  # noqa: E402
+from robot.stand_wizard import AMPLITUDE_RANGE, STEP_SHARE, StandTest  # noqa: E402
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_NO_ROBOT, EXIT_SETUP = 0, 1, 2, 6
 CONFIG_TIMEOUT_S = 30.0
@@ -77,6 +84,10 @@ def parse_args(argv=None):
     p.add_argument('--pwm', action='append', default=[], help='RC:MIN:TRIM:MAX for one channel (repeatable; '
                                                               'default the robot\'s RCn_MIN/TRIM/MAX)')
     p.add_argument('--allow-special', action='store_true', help='allow an RCn_OPTION or MODE_CH channel')
+    p.add_argument('--check', action='store_true', help='check the stored (or just --manual) mapping in four steps')
+    p.add_argument('--amplitude', type=float, default=STEP_SHARE * 100,
+                   help='pulse, percent of the half-range, {:.0f}..{:.0f} (default {:.0f})'.format(
+                       AMPLITUDE_RANGE[0] * 100, AMPLITUDE_RANGE[1] * 100, STEP_SHARE * 100))
     p.add_argument('--show', action='store_true', help='print the stored mapping of this robot')
     p.add_argument('--forget', action='store_true', help='delete the stored mapping of this robot (asks first)')
     args = p.parse_args(argv)
@@ -97,8 +108,11 @@ def parse_args(argv=None):
         args.roles = {r: channel_list(getattr(args, r)) for r in ROLE_FLAGS if getattr(args, r)}
         args.reverse_list = channel_list(args.reverse)
         args.pwm_map = dict(pwm_spec(x) for x in args.pwm)
-        if args.show and args.forget:
-            raise ValueError('--show and --forget do not go together')
+        if not AMPLITUDE_RANGE[0] * 100 <= args.amplitude <= AMPLITUDE_RANGE[1] * 100:
+            raise ValueError('--amplitude must be {:.0f}..{:.0f}'.format(AMPLITUDE_RANGE[0] * 100,
+                                                                      AMPLITUDE_RANGE[1] * 100))
+        if sum((args.show, args.forget, args.check)) > 1:
+            raise ValueError('--show, --forget and --check do not go together')
         if args.manual:
             if args.show or args.forget:
                 raise ValueError('--manual does not go with --show / --forget')
@@ -136,14 +150,32 @@ def main(argv=None, ask=input, say=print):
             return _show(store, config.key, say)
         if args.forget:
             return _forget(store, config.key, ask, say)
+        stored = None
         if args.manual:
-            return _manual(args, store, config, say)
-        test = StandTest(link, config, ask, say, pulse_s=args.pulse, channels=args.channel_list)
+            code = _manual(args, store, config, say)
+            if code != EXIT_OK or not args.check:
+                return code
+        if args.check:
+            stored = store.load(config.key)
+            if stored is None:
+                say('Для {} мапінгу немає: спершу --manual direct|tank ... (або перевірка без --check)'.format(
+                    config.key))
+                return EXIT_NOT_DONE
+        monitor = RcMonitor(link) if config.outputs.method != vc.MANUAL_CONTROL else None
         try:
+            results = monitor.start() if monitor is not None else {}
+            if any(r != 0 for r in results.values()):
+                say('Робот не дав RC_CHANNELS / SERVO_OUTPUT_RAW ({}): без діагностики входів і виходів'.format(
+                    ', '.join('{} {}'.format(k, v) for k, v in results.items())))
+            test = StandTest(link, config, ask, say, pulse_s=args.pulse, share=args.amplitude / 100.0,
+                             channels=args.channel_list, monitor=monitor, mapping=stored)
             mapping = test.run()
         except KeyboardInterrupt:
             say('Ctrl+C: зупинено (trim / нейтраль)')
             return EXIT_NOT_DONE
+        finally:
+            if monitor is not None:
+                monitor.stop()
         if config.outputs.method == vc.MANUAL_CONTROL:
             return EXIT_OK if test.manual_ok else EXIT_NOT_DONE
         if mapping is None:
@@ -197,8 +229,9 @@ def _manual(args, store, config, say):
     for line in mapping.details():
         say('  ' + line)
     say('Файл: ' + store.path)
-    say('teleop використовуватиме його. Перевірте на підставці (колеса в повітрі): pixi run robot_setup {} --check'
-        .format(' '.join(args.connection)))
+    if not args.check:
+        say('teleop використовуватиме його. Перевірте на підставці (колеса в повітрі): pixi run robot_setup {} '
+            '--check'.format(' '.join(args.connection)))
     return EXIT_OK
 
 

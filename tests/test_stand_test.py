@@ -116,13 +116,13 @@ class StandTestRunTest(WatchdogTestCase):
                          [(1, 'left', False), (3, 'left', True), (5, 'right', False), (6, 'right', False)])
         self.assertEqual(link.commands, [])                       # software ARM: the autopilot is never armed
         rc = [v for _t, v in link.rc()]
-        self.assertIn({1: 1560, 2: 65535, 3: 1500, 4: 65535, 5: 1500, 6: 1500, 7: 65535, 8: 65535}, rc)   # RC1 pulse
-        self.assertIn({1: 1500, 2: 65535, 3: 1560, 4: 65535, 5: 1500, 6: 1500, 7: 65535, 8: 65535}, rc)
+        self.assertIn({1: 1620, 2: 65535, 3: 1500, 4: 65535, 5: 1500, 6: 1500, 7: 65535, 8: 65535}, rc)   # RC1 pulse
+        self.assertIn({1: 1500, 2: 65535, 3: 1620, 4: 65535, 5: 1500, 6: 1500, 7: 65535, 8: 65535}, rc)
         self.assertTrue(all(v[7] == 65535 and v[8] == 65535 for v in rc))           # RC7 / RC8 never touched
         self.assertEqual(rc[-1], {1: 1500, 2: 65535, 3: 1500, 4: 65535, 5: 1500, 6: 1500, 7: 65535, 8: 65535})
-        # the check: throttle forward 15 % on every channel (RC3 reversed), steering right: left up, right down
-        self.assertIn({1: 1560, 2: 65535, 3: 1440, 4: 65535, 5: 1560, 6: 1560, 7: 65535, 8: 65535}, rc)
-        self.assertIn({1: 1560, 2: 65535, 3: 1440, 4: 65535, 5: 1440, 6: 1440, 7: 65535, 8: 65535}, rc)
+        # the check: throttle forward 30 % on every channel (RC3 reversed), steering right: left up, right down
+        self.assertIn({1: 1620, 2: 65535, 3: 1380, 4: 65535, 5: 1620, 6: 1620, 7: 65535, 8: 65535}, rc)
+        self.assertIn({1: 1620, 2: 65535, 3: 1380, 4: 65535, 5: 1380, 6: 1380, 7: 65535, 8: 65535}, rc)
         self.assertTrue(any('ліві' in q for q in ask.asked))
 
     def test_failed_check_saves_nothing_and_wheels_must_be_lifted(self):
@@ -153,8 +153,8 @@ class StandTestRunTest(WatchdogTestCase):
         self.assertIsNone(result)
         self.assertIn('MANUAL_CONTROL: напрями правильні', said)
         manual = [m for _t, m in link.sent if m.get_type() == 'MANUAL_CONTROL']
-        self.assertIn(150, {m.z for m in manual})                        # throttle 15 % on z (ArduPilot)
-        self.assertIn(150, {m.y for m in manual})
+        self.assertIn(300, {m.z for m in manual})                        # throttle 30 % on z (ArduPilot)
+        self.assertIn(300, {m.y for m in manual})
 
 
 class TeleopStandKeyTest(WatchdogTestCase):
@@ -186,7 +186,7 @@ class TeleopStandKeyTest(WatchdogTestCase):
         self.assertEqual([(c.rc, c.role, c.reverse) for c in stored.channels], [(1, 'left', False), (3, 'right', True)])
         self.assertTrue(wait_for(lambda: tool.teleop._plan_now().method == 'rc_override', 2))   # replanned after
         self.assertEqual(tool.teleop._plan_now().mapping, stored)
-        self.assertTrue(any(m.get_type() == 'RC_CHANNELS_OVERRIDE' and m.chan1_raw == 1560 for m in sent))
+        self.assertTrue(any(m.get_type() == 'RC_CHANNELS_OVERRIDE' and m.chan1_raw == 1620 for m in sent))
 
 
 class RobotSetupToolTest(WatchdogTestCase):
@@ -201,7 +201,7 @@ class RobotSetupToolTest(WatchdogTestCase):
         self.assertEqual(code, robot_setup.EXIT_OK, said)
         self.assertTrue(any(t.startswith('Робот: Generic; параметри не читаються; спосіб керування: MANUAL_CONTROL')
                             for t in said), said)
-        self.assertTrue(any('15 % на 0.3 с' in t for t in said), said)
+        self.assertTrue(any('30 % на 0.3 с' in t for t in said), said)
         self.assertIn('MANUAL_CONTROL: напрями правильні', said)
         self.assertGreater(robot.rx_counts.get('MANUAL_CONTROL', 0), 0)
         answers = ['так', 'ні']                                   # throttle forward did not go forward

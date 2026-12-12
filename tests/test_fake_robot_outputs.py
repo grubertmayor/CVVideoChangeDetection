@@ -57,7 +57,7 @@ class OutputsTest(WatchdogTestCase):
         for _ in range(5):
             self.override(link, {1: 1700, 3: 1700})
             time.sleep(0.04)
-        self.assertTrue(wait_for(lambda: robot.servo_out[1] == 1700, 1))
+        self.assertTrue(wait_for(lambda: robot.servo_out[1] == 1683, 1))   # (1700 - 1530) / 370 * 400: RC1_DZ 30
         t0 = time.perf_counter()
         self.assertTrue(wait_for(lambda: robot.servo_out[1] == 1500, 3))
         self.assertGreater(time.perf_counter() - t0, 0.7)                  # RC_FS_TIMEOUT 1 s
@@ -97,3 +97,11 @@ class OutputsTest(WatchdogTestCase):
             time.sleep(0.04)
         self.assertEqual((robot.armed, robot.mode, robot.failsafe), (True, 0, None))
         self.assertTrue(wait_for(lambda: robot.mode == 1, 3))     # the cut: radio failsafe -> HOLD (FS_ACTION 2)
+
+    def test_scaled_without_dz_parameter_falls_back_to_the_input(self):
+        robot, link, _config = self.connect('--outputs', 'passthrough', '--param', 'SERVO1_FUNCTION=140')
+        del robot.params['RC1_DZ']                          # a parameter set without RCn_DZ
+        for _ in range(5):
+            self.override(link, {1: 1700, 3: 1700})
+            time.sleep(0.04)
+        self.assertTrue(wait_for(lambda: robot.servo_out[1] == 1700, 1))

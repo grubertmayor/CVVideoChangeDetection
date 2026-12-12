@@ -66,7 +66,7 @@ KEY_PARAMS = FUNCTION_PARAMS + SAFETY_PARAMS
 DETAIL_PARAMS = (tuple('SERVO{}_{}'.format(i, s) for i in range(1, N_SERVO + 1)
                        for s in ('REVERSED', 'MIN', 'TRIM', 'MAX'))
                  + tuple('RC{}_{}'.format(i, s) for i in range(1, N_RC + 1)
-                         for s in ('MIN', 'TRIM', 'MAX', 'REVERSED', 'OPTION')))
+                         for s in ('MIN', 'TRIM', 'MAX', 'REVERSED', 'OPTION', 'DZ')))
 PARAM_NAMES = tuple(dict.fromkeys(PROBE_PARAMS + KEY_PARAMS + DETAIL_PARAMS))
 
 WINDOW = 6                         # requests in flight (ArduPilot queues 20, drops the rest)
