@@ -363,6 +363,7 @@ class ControlPlan:
     note: str = None              # journal once (e.g. the guess)
     arm: str = 'autopilot'        # autopilot / software (S6.7.3) / force (S6.8.5: autopilot ARM with 21196)
     ack_needed: str = None        # S6.7.4: the operator must accept the link-loss risk first (ARM refused till then)
+    arm_refused: str = None       # S6.9.1: ARM is refused and the outputs held at trim, with this reason
 
 
 WAIT_CONFIG = ControlPlan('wait', why='читаю конфігурацію робота')
@@ -372,6 +373,16 @@ FORCE_ACK_NEEDED = 'підтвердіть примусовий ARM: введі�
 FORCE_ACK_PROMPT = ('--arm force: примусовий ARM автопілота (21196) обходить його перевірки перед ARM (калібрування, '
                     'батарея, радіо…); робот можна буде озброїти з несправністю. Введіть «так» і Enter '
                     '(запам’ятовується для цього робота).')
+# S6.9.1: a mapping that was not checked on the stand never drives (robot1: the tank guess after a reconnect)
+UNVERIFIED_ARM = ('мапінг каналів RC не перевірено ({}): ARM заборонено; спершу перевірка на підставці (S у teleop або '
+                  'pixi run robot_setup) або robot_setup --manual, потім --check')
+RECONNECT_BLOCK = ('після перепідключення робот не впізнано; керування заблоковано: перевірте `robot_setup --show` '
+                   'або перепідключіться')
+MAPPING_CHANGED_BLOCK = ('мапінг каналів RC цього робота змінився під час сеансу; керування заблоковано: підтвердіть '
+                         'новий мапінг у консолі («так»)')
+IDENTITY_DOUBT_ARM = ('uid плати не прочитано, а {}: можливо, інший робот; ARM заборонено: перепідключіться (щоб прочитати '
+                      'uid) або перевірте `robot_setup --show`')
+MAPPING_ACK_PROMPT = 'Введіть «так» і Enter, щоб прийняти новий мапінг (ARM — новим перемиканням)'
 BRD_SAFETY_OFF_ON_DISARM = 8      # BRD_SAFETYOPTION bit 3: the safety switch goes on (outputs off) at DISARM
 
 
@@ -420,14 +431,64 @@ def choose_plan(control, config, stored=None, rc_arm='auto'):
         return ControlPlan('blocked', why='спосіб керування невідомий ({}): пройдіть перевірку на підставці '
                                           '(pixi run robot_setup) або --control'.format(outputs.reason))
     arm = arm_rule(config)[0] if rc_arm == 'auto' else rc_arm
+    doubt = getattr(config, 'identity_doubt', None)
+    if doubt:                     # S6.9.1: maybe another robot behind the remembered uid: never its mapping
+        plan = choose_plan(control, dataclasses.replace(config, identity_doubt=None), stored, rc_arm)
+        if plan.method == 'rc_override':
+            plan = dataclasses.replace(plan, arm_refused=IDENTITY_DOUBT_ARM.format(doubt))
+        return plan
     if stored is not None:
         extra = '; '.join(t for t in (stored.hints(), stored.deadband_text()) if t)
         return ControlPlan('rc_override', stored, note='мапінг каналів RC ({}): {}{}{}'.format(
             stored.origin(), stored.describe(), '; ' + extra if extra else '',
-            '' if stored.verified else ' — ' + GUESS_NOTE), arm=arm)
+            '' if stored.verified else ' — ' + GUESS_NOTE), arm=arm,
+            arm_refused=None if stored.verified else UNVERIFIED_ARM.format(stored.origin()))
     mapping = guess_mapping(outputs, config.params)
     if mapping is None:
         return ControlPlan('blocked', why='немає прохідних каналів RC для керування: пройдіть перевірку на '
                                           'підставці (pixi run robot_setup)')
     return ControlPlan('rc_override', mapping, note='мапінг каналів RC (припущення): {} — {}'.format(
-        mapping.describe(), GUESS_NOTE), arm=arm)
+        mapping.describe(), GUESS_NOTE), arm=arm, arm_refused=UNVERIFIED_ARM.format(SOURCE_TEXT['guess']))
+
+
+def _plan_text(key, plan):
+    if plan.method == 'rc_override' and plan.mapping is not None:
+        extra = plan.mapping.deadband_text()
+        return '{} ({}{}; {})'.format(plan.mapping.describe(), plan.mapping.origin(), '; ' + extra if extra else '', key)
+    return '{} ({})'.format(plan.method, key)
+
+
+class MappingGuard:
+    """S6.9.1: the RC mapping in use never changes silently. The first verified rc_override plan becomes the one in
+    use (a guess never does: it cannot drive). A later plan with another key, method or mapping (a reconnect that did
+    not recognise the robot, the file edited meanwhile) is replaced by a blocked plan on the mapping in use: trim on
+    its channels, ARM refused, until the identity comes back (the plan in use again) or the operator accept()s.
+    Not thread-safe: the caller holds its lock."""
+
+    def __init__(self):
+        self._active = None               # (key, method, mapping)
+
+    def check(self, key, plan):
+        """(plan to use, None or the change in words for the journal)."""
+        if plan.method not in ('manual_control', 'rc_override'):
+            return plan, None
+        now = (key, plan.method, plan.mapping)
+        if self._active is None:
+            if plan.method == 'rc_override' and plan.mapping is not None and plan.mapping.verified \
+                    and not plan.arm_refused:
+                self._active = now
+            return plan, None
+        if now == self._active:
+            return plan, None
+        active_key, _method, mapping = self._active
+        why = RECONNECT_BLOCK if key != active_key else MAPPING_CHANGED_BLOCK
+        change = 'мапінг каналів RC змінився: у використанні {}, тепер {}'.format(
+            _plan_text(active_key, ControlPlan('rc_override', mapping)), _plan_text(key, plan))
+        return ControlPlan('rc_override', mapping, why=why, arm=plan.arm, arm_refused=why), change
+
+    def accept(self):
+        """The operator accepted the change (or a new stand test result): the next verified plan is the one in use."""
+        self._active = None
+
+    def active(self):
+        return self._active

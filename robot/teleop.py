@@ -146,6 +146,7 @@ class TeleopStatus:
     control_method: str = None         # S6.7.2: manual_control / rc_override / wait / blocked (None = no plan)
     last_rc: dict = None               # S6.7.2: the last RC_CHANNELS_OVERRIDE {rc: pwm} of our channels
     software_arm: bool = False         # S6.7.3: our ARM is a software gate (the autopilot stays as it is)
+    arm_refused: str = None            # S6.9.1: the plan refuses ARM (unverified mapping, robot not recognised)
 
 
 def slew(prev, new, rate_per_s, dt):
@@ -226,8 +227,8 @@ class Teleop:
         with self._lock:
             old, self._plan = self._plan, plan
             self._reconfirm = False
-            if old is not None and (old.method, old.mapping) != (plan.method, plan.mapping):
-                self._neutral = True
+            if (old is not None and (old.method, old.mapping) != (plan.method, plan.mapping)) or plan.arm_refused:
+                self._neutral = True               # S6.9.1: a refused plan also drops a granted ARM
             note_new = plan.note and plan.note not in self._plan_noted
             if note_new:
                 self._plan_noted.add(plan.note)
@@ -374,7 +375,7 @@ class Teleop:
         plan = self._plan_now()
         rc = plan is not None and plan.method == 'rc_override'
         with self._lock:
-            reconfirm = self._reconfirm and rc
+            reconfirm = (self._reconfirm or plan.arm_refused is not None) if rc else False   # S6.9.1: trim only
         if target is None:
             why_not = NOT_SENDING_NO_TARGET
         elif plan is not None and plan.method not in ('manual_control', 'rc_override'):
@@ -544,6 +545,8 @@ class Teleop:
             reconfirm = self._reconfirm
         if plan is not None and plan.method not in ('manual_control', 'rc_override'):
             reason = plan.why                      # S6.7.2: configuration not read yet / method unknown
+        elif plan is not None and plan.arm_refused:
+            reason = plan.arm_refused              # S6.9.1: an unverified mapping / the robot not recognised
         elif reconfirm and plan.method == 'rc_override':
             reason = rc_override.WAIT_CONFIG.why   # a new connection: the robot is confirmed first
         elif plan is not None and plan.ack_needed:
@@ -737,7 +740,8 @@ class Teleop:
                        last_rc=dict(self._last_rc) if self._last_rc else None,
                        control_method=self._plan.method if self._plan is not None else None,
                        software_arm=self._plan is not None and self._plan.method == 'rc_override'
-                       and self._plan.arm == 'software')
+                       and self._plan.arm == 'software',
+                       arm_refused=self._plan.arm_refused if self._plan is not None else None)
             disarm_result = self._disarm_result
         ivals = sorted(b - a for a, b in zip(times, times[1:]))
         if ivals:

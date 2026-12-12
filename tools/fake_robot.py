@@ -54,6 +54,7 @@ import math
 import random
 import select
 import socket
+import struct
 import sys
 import threading
 import time
@@ -229,6 +230,7 @@ class TcpListen:
         self.port = self.server.getsockname()[1]
         self.client = None
         self._new = False
+        self._accepted = 0                         # connections accepted so far (S6.9.2: no duplicates)
 
     def fileno_list(self):
         return [self.server] + ([self.client] if self.client else [])
@@ -246,6 +248,7 @@ class TcpListen:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.client = conn
                 self._new = True
+                self._accepted += 1
         if self.client is None:
             return []
         chunks = []
@@ -280,6 +283,23 @@ class TcpListen:
     def new_connection(self):
         new, self._new = self._new, False
         return new
+
+    def drop(self, reset=True):
+        """S6.9 test hook: close the client's connection; reset=True sends a TCP RST (WinError 10054 on the
+        GCS side, as the robot's bridge did after the user's Wi-Fi outage)."""
+        if self.client is None:
+            return
+        if reset:
+            try:
+                self.client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+            except OSError:
+                pass
+        self.client.close()
+        self.client = None
+
+    @property
+    def clients_accepted(self):
+        return self._accepted
 
     def close(self):
         if self.client is not None:
@@ -370,6 +390,11 @@ class FakeRobot:
         for name, hz in self.default_rates.items():
             self._set_rate(name, hz, now)
         self.rebooted = False
+        # S6.9 test hooks (the user's Wi-Fi outage on robot1): set from the test's thread
+        self.answer_version = True                # False: AUTOPILOT_VERSION requests go unanswered (no ACK)
+        self.mute = False                         # True: keeps the connection and reads, sends nothing (stuck server)
+        self._outage_until = 0.0                  # outage(): nothing read or sent until then
+        self._drop_request = None                 # drop_client(): the run thread closes the TCP client
         # statistics
         self.rx_counts = {}
         self.tx_counts = {}
@@ -382,6 +407,19 @@ class FakeRobot:
     def start(self):
         self._thread = threading.Thread(target=self.run, name='fake_robot', daemon=True)
         self._thread.start()
+
+    def outage(self, seconds):
+        """S6.9 test hook: a network outage of `seconds` (the user's Wi-Fi off). Nothing is sent; UDP datagrams that
+        arrive are lost; on TCP the socket is not read, so what the GCS sends meanwhile waits in the TCP buffers
+        and arrives late, at once, when the outage ends (as TCP retransmits after a real outage)."""
+        self._outage_until = time.perf_counter() + float(seconds)
+
+    def in_outage(self, now=None):
+        return (now if now is not None else time.perf_counter()) < self._outage_until
+
+    def drop_client(self, reset=True):
+        """S6.9 test hook: the robot closes the TCP connection (reset=True: RST, WinError 10054 on Windows)."""
+        self._drop_request = bool(reset)
 
     def stop(self):
         self._stop.set()
@@ -401,13 +439,24 @@ class FakeRobot:
                 if due is not None:
                     wake = min(wake, due)
             timeout = max(0.0, min(wake - now, tick))
-            try:
-                ready, _w, _x = select.select(self.transport.fileno_list(), [], [], timeout)
-            except (OSError, ValueError):
-                if self._stop.is_set():
-                    return
-                raise
-            self._receive(ready)
+            if self._drop_request is not None and hasattr(self.transport, 'drop'):
+                reset, self._drop_request = self._drop_request, None
+                self.transport.drop(reset=reset)
+            outage = self.in_outage(now)
+            if outage and isinstance(self.transport, TcpListen):
+                time.sleep(timeout)                    # not read: the GCS's data waits in the TCP buffers
+                ready = []
+            else:
+                try:
+                    ready, _w, _x = select.select(self.transport.fileno_list(), [], [], timeout)
+                except (OSError, ValueError):
+                    if self._stop.is_set():
+                        return
+                    raise
+            if outage and not isinstance(self.transport, TcpListen):
+                self.transport.receive(ready)          # UDP: lost in the outage
+            elif not outage:
+                self._receive(ready)
             now = time.perf_counter()
             for msg in self.uplink.pop_due(now):
                 self._handle(msg, now)
@@ -418,7 +467,8 @@ class FakeRobot:
                 if next_tick < now - 0.5:            # far behind (debugger, suspend): resync
                     next_tick = now + tick
             for data in self.downlink.pop_due(now):
-                self.transport.send(data)
+                if not (self.mute or self.in_outage(now)):
+                    self.transport.send(data)
             if now >= next_status:
                 self._status(now)
                 next_status += 1.0
@@ -583,6 +633,9 @@ class FakeRobot:
                     hz = 1e6 / interval_us
                 self._set_rate(name, hz, now)
                 result = mavlink.MAV_RESULT_ACCEPTED
+        elif cmd == mavlink.MAV_CMD_REQUEST_MESSAGE and self.ardupilot and not self.answer_version and \
+                int(msg.param1) == mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION:
+            return                                      # S6.9 test hook: no reply, no ACK (the user's reconnect)
         elif cmd == mavlink.MAV_CMD_REQUEST_MESSAGE and self.ardupilot and \
                 int(msg.param1) == mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION:
             self._send(mavlink.MAVLink_autopilot_version_message(

@@ -22,6 +22,11 @@ Classification (ArduPilot 4.7.3 SRV_Channel.h function numbers, checked against 
 The values are cached per robot (sysid + board uid from AUTOPILOT_VERSION, else the connection address) in the
 robot settings folder; a reconnect uses the cache and re-reads only the KEY_PARAMS, a reboot or a changed key
 value re-reads everything.
+
+S6.9.1: the board uid read for (connection address, sysid) is remembered (IdentityStore, robot_identity.json, and in
+memory for the session). When AUTOPILOT_VERSION goes unanswered (robot1 after a Wi-Fi outage: no COMMAND_ACK for
+512), the remembered uid keeps the key, so the robot keeps its stored RC mapping instead of falling back to the
+address and a guess. A different uid read later is another robot: its own key, and it becomes the remembered one.
 """
 import dataclasses
 import json
@@ -76,6 +81,7 @@ PROBE_TIMEOUT_S = 0.4             # not ArduPilot: a short probe (most have no s
 PROBE_ATTEMPTS = 2
 RETRY_S = 5.0                     # ArduPilot that did not answer the probe: ask again after this long
 CACHE_FILE = 'vehicle_config_cache.json'
+IDENTITY_FILE = 'robot_identity.json'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -228,6 +234,8 @@ class VehicleConfig:
     outputs: Outputs
     from_cache: bool = False
     read_s: float = None           # how long the read took
+    identity: str = 'read'         # S6.9.1: the key's board uid: read now / remembered for the address / address
+    identity_doubt: str = None     # S6.9.1: why a remembered uid may be another robot (ARM refused), else None
 
 
 # --- the reader ----------------------------------------------------------------------------------------
@@ -340,14 +348,74 @@ class ConfigCache:
             self._errors('save', 'vehicle config cache %s not saved: %s', self.path, exc)
 
 
+class IdentityStore:
+    """S6.9.1: {'sysid1@tcp 100.64.1.204:15760': {'uid': ..., 'saved': time}} in one JSON file plus an in-memory copy
+    (a file that cannot be written still keeps the identity for this session); errors are logged, never raised."""
+
+    def __init__(self, directory=None):
+        self.path = os.path.join(directory or default_robot_settings_dir(), IDENTITY_FILE)
+        self._memory = {}
+        self._lock = threading.Lock()
+        self._errors = _RateLimitedLog('robot identity: ')
+
+    @staticmethod
+    def slot(address, sysid):
+        return 'sysid{}@{}'.format(sysid, address)
+
+    def _read(self):
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            self._errors('load', 'robot identity file %s unreadable: %s', self.path, exc)
+            return {}
+
+    def known(self, address, sysid):
+        """The board uid last read for this address and sysid, or None."""
+        slot = self.slot(address, sysid)
+        with self._lock:
+            if slot in self._memory:
+                return self._memory[slot]
+            entry = self._read().get(slot)
+        uid = entry.get('uid') if isinstance(entry, dict) else None
+        return uid if isinstance(uid, str) and uid else None
+
+    def remember(self, address, sysid, uid):
+        """Store uid for this address and sysid; returns the uid known before (None if none)."""
+        old = self.known(address, sysid)
+        slot = self.slot(address, sysid)
+        with self._lock:
+            self._memory[slot] = uid
+            if old == uid:
+                return old
+            try:
+                data = self._read()
+                data[slot] = {'uid': uid, 'saved': time.time()}
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                tmp = self.path + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    json.dump(data, f, indent=1, sort_keys=True)
+                os.replace(tmp, self.path)
+            except OSError as exc:
+                self._errors('save', 'robot identity %s not saved: %s', self.path, exc)
+        return old
+
+
 class VehicleConfigWatch:
     """Reads the configuration after CONNECTED (and after a reboot) in its own thread; journals the summary once
     per robot and the pre-arm problems in plain words. subscribe(fn) gets each new VehicleConfig."""
 
-    def __init__(self, link, journal=None, telemetry=None, cache=None, reader_factory=ParamReader):
+    def __init__(self, link, journal=None, telemetry=None, cache=None, reader_factory=ParamReader, identity=None):
         self.link = link
         self.journal = journal
         self.cache = cache if cache is not None else ConfigCache()
+        if identity is None:                 # next to the cache (tests pass a temporary folder for both)
+            path = getattr(self.cache, 'path', None)
+            identity = IdentityStore(os.path.dirname(path) if path else None)
+        self.identity = identity
         self._reader_factory = reader_factory
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -448,9 +516,25 @@ class VehicleConfigWatch:
                 self._errors('read', 'vehicle config read failed: %s', exc)
 
     def _key(self, target):
+        """(key, identity): sysid + the board uid read now ('read'), else the one remembered for this address
+        ('remembered', S6.9.1), else the address ('address')."""
         with self._lock:
             board = self._board
-        return 'sysid{}-{}'.format(target.sysid, board or self.link.status().address)
+        address = self.link.status().address
+        if board:
+            old = self.identity.remember(address, target.sysid, board)
+            if old and old != board and self.journal is not None:
+                self.journal.add(WARNING, 'vehicle', 'За адресою {} (sysid {}) тепер інша плата: uid {}, раніше {}: '
+                                                     'це інший робот, його власні налаштування'.format(
+                                                         address, target.sysid, board, old))
+            return 'sysid{}-{}'.format(target.sysid, board), 'read'
+        known = self.identity.known(address, target.sysid)
+        if known:
+            if self.journal is not None:
+                self.journal.add(INFO, 'vehicle', 'uid плати не прочитано, використовую відомий для цієї адреси '
+                                                  '({}, sysid {}): {}'.format(address, target.sysid, known))
+            return 'sysid{}-{}'.format(target.sysid, known), 'remembered'
+        return 'sysid{}-{}'.format(target.sysid, address), 'address'
 
     def _ask_version(self):
         try:
@@ -476,13 +560,14 @@ class VehicleConfigWatch:
                 self._version = self._board = None
         if ardupilot:
             self._ask_version()          # the board uid for the cache key, the version for the summary
-        key = self._key(target)
+        key, identity = self._key(target)
         if reason == 'connected':        # _board was cleared above: a uid here is this connection's own answer
             self._same_robot(key)
         with self._lock:
             version = self._version
         firmware = firmware_text(target.profile.name, target.mav_type, version)
-        cached = self.cache.load(key) if reason != 'reboot' else None
+        known = self.cache.load(key)
+        cached = known if reason != 'reboot' else None
         reader = self._reader_factory(self.link)
         try:
             if ardupilot:
@@ -516,12 +601,33 @@ class VehicleConfigWatch:
                 if self._stop.is_set():
                     return
                 missing = tuple(n for n in PARAM_NAMES if n not in params)
-                self.cache.save(key, params, firmware)
+                doubt = self._identity_doubt(key, identity, known, params)
+                if doubt is None:        # a doubtful robot never overwrites the remembered robot's parameters
+                    self.cache.save(key, params, firmware)
                 config = VehicleConfig(key, firmware, params, missing, classify(params),
-                                       from_cache=not names, read_s=time.perf_counter() - t0)
+                                       from_cache=not names, read_s=time.perf_counter() - t0, identity=identity,
+                                       identity_doubt=doubt)
         finally:
             reader.close()
         self._publish(config)
+
+    def _identity_doubt(self, key, identity, known, params):
+        """S6.9.1: a remembered uid is trusted only when the key parameters match the ones saved for that robot; else
+        it may be another robot on the same address (its own wiring): None or the reason, journaled."""
+        if identity != 'remembered':
+            return None
+        if known is None:
+            doubt = 'немає збережених параметрів цього робота, щоб перевірити, що це він'
+        else:
+            differ = [n for n in KEY_PARAMS if n in params and n in known['params'] and known['params'][n] != params[n]]
+            if not differ:
+                return None
+            doubt = 'параметри відрізняються від збережених для цього робота ({}{})'.format(
+                ', '.join(differ[:5]), '…' if len(differ) > 5 else '')
+        if self.journal is not None:
+            self.journal.add(WARNING, 'vehicle', 'uid плати не прочитано, а {}: можливо, інший робот на тій самій '
+                                                 'адресі; ARM заборонено, доки uid не прочитано ({})'.format(doubt, key))
+        return doubt
 
     def on_same_robot(self, fn):
         """S6.8.4: fn(key) right after a reconnect that found the same board uid (AUTOPILOT_VERSION) as the

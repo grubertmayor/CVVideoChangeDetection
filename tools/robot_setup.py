@@ -178,7 +178,8 @@ def main(argv=None, ask=input, say=print):
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
     link = MavLink(args.settings)
-    watch = vc.VehicleConfigWatch(link)
+    watch = vc.VehicleConfigWatch(link, cache=vc.ConfigCache(args.mapping_dir or None),       # S6.9.1: as teleop
+                                  identity=vc.IdentityStore(args.mapping_dir or None))
     got = []
     watch.subscribe(got.append)
     link.start()

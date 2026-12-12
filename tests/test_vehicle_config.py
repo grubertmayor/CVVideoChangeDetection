@@ -102,6 +102,7 @@ class ParamLink:
         self.drop = set(drop_first)
         self.silent = silent
         self.answers_version = answers_version
+        self.uid = 0xABCDEF                     # the board uid AUTOPILOT_VERSION reports
         self.state = LinkState.CONNECTED
         self.target = (Identity(1, 1, mavlink.MAV_AUTOPILOT_GENERIC, mavlink.MAV_TYPE_GROUND_ROVER, 2, profiles.GENERIC)
                        if generic else Identity(1, 1, mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA,
@@ -141,7 +142,7 @@ class ParamLink:
                 capabilities=0, flight_sw_version=(4 << 24) | (7 << 16) | (3 << 8), middleware_sw_version=0,
                 os_sw_version=0, board_version=0, flight_custom_version=b'\0' * 8,
                 middleware_custom_version=b'\0' * 8, os_custom_version=b'\0' * 8, vendor_id=0, product_id=0,
-                uid=0xABCDEF)
+                uid=self.uid)
             self.emit('message', msg, time.perf_counter())
             return types.SimpleNamespace(command=cmd, result=0)
         from robot.link import CommandTimeout
@@ -254,7 +255,10 @@ class WatchTest(WatchdogTestCase):
         self.assertFalse(got[2].from_cache)
         self.assertIn('RC6_MAX', link.requests[n_before:])
 
-    def test_another_robot_after_a_reconnect_gets_its_own_key(self):
+    def test_unreadable_uid_after_a_reconnect_keeps_the_remembered_key(self):
+        # S6.9.1 (was: the address key): no AUTOPILOT_VERSION after a reconnect keeps the uid remembered for this
+        # address; other parameters are still read again (their change re-reads everything), and teleop's
+        # MappingGuard blocks a changed method or mapping until the operator confirms
         from robot import vehicle_config as vc
         from robot.link import LinkState
         link = ParamLink(sets.passthrough2())
@@ -262,12 +266,14 @@ class WatchTest(WatchdogTestCase):
         _watch, _journal, got = self._watch(link, tempfile.mkdtemp())
         self._wait(got, 1)
         self.assertEqual((got[0].key, got[0].firmware), ('sysid1-0000000000abcdef', 'ArduRover 4.7.3'))
-        link.answers_version = False                 # another robot on the same address, no AUTOPILOT_VERSION
+        link.answers_version = False                 # maybe another robot on the same address, no AUTOPILOT_VERSION
         link.params = sets.classic_skid()
         link.emit('state', LinkState.LOST, LinkState.CONNECTED, None)
         self._wait(got, 2)
-        self.assertEqual((got[1].key, got[1].firmware), ('sysid1-tcp 127.0.0.1:5762', 'ArduRover'))
+        self.assertEqual((got[1].key, got[1].firmware), ('sysid1-0000000000abcdef', 'ArduRover'))
+        self.assertFalse(got[1].from_cache)
         self.assertEqual(got[1].outputs.method, vc.MANUAL_CONTROL)
+        self.assertIn('SERVO1_FUNCTION', got[1].identity_doubt)      # its parameters differ: maybe another robot
 
     def test_same_board_after_a_reconnect_is_known_before_the_parameters(self):
         """S6.8.4: the board uid (one AUTOPILOT_VERSION) tells the same robot is back; teleop goes on at once

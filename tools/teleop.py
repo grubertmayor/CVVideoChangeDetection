@@ -50,13 +50,13 @@ from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, RC_ARM_MODES,
 from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
-from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, WAIT_CONFIG,  # noqa: E402
-                                ControlPlan, RcMappingStore, choose_plan)
+from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAPPING_ACK_PROMPT,  # noqa: E402
+                                WAIT_CONFIG, ControlPlan, MappingGuard, RcMappingStore, choose_plan)
 from robot.dropout import DropoutWatch, Sample  # noqa: E402
 from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
-from robot.vehicle_config import VehicleConfigWatch  # noqa: E402
+from robot.vehicle_config import ConfigCache, IdentityStore, VehicleConfigWatch  # noqa: E402
 from tools.mav_probe import fmt_field, redact  # noqa: E402
 
 EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
@@ -199,13 +199,18 @@ class TeleopTool:
                                             steering_slew_per_s=args.steering_slew, control_method=args.control,
                                             arm_force=args.arm_force, rc_arm=args.rc_arm))
         # S6.7.1: the robot's own configuration (motor outputs, failsafe), read after CONNECTED, own thread
-        self.vehicle = VehicleConfigWatch(self.link, self.journal, self.telemetry)
+        # S6.9.1: the board uid per address remembered next to the RC mappings (a reconnect keeps the robot's key)
+        self.vehicle = VehicleConfigWatch(self.link, self.journal, self.telemetry,
+                                          cache=ConfigCache(args.mapping_dir or None),
+                                          identity=IdentityStore(args.mapping_dir or None))
         # S6.7.2: the control method from it (--control), the RC mapping from the robot settings folder
         self.rc_store = RcMappingStore(args.mapping_dir or None)
         # S6.7.4: the link-loss audit of this robot, the operator's «так» to its risk, the P fix
         self.ack_store = loss_audit.AckStore(args.mapping_dir or None)
         self._config = self._audit = None
         self._audited = set()
+        self.guard = MappingGuard()          # S6.9.1: the mapping in use never changes silently (under self._lock)
+        self._guard_change = None            # the change waiting for the operator's «так»
         self._line = None                    # (prompt, on_answer): the keys are typed into a line until Enter
         self._typed = ''
         self._stand = None                   # S6.7.5: the stand test running (StandTest), teleop sends nothing
@@ -276,6 +281,23 @@ class TeleopTool:
             self.teleop.set_plan(ControlPlan('blocked', why='перевірка на підставці'))
             return
         plan = choose_plan(self.args.control, config, self.rc_store.load(config.key), rc_arm=self.args.rc_arm)
+        with self._lock:
+            plan, change = self.guard.check(config.key, plan)
+            if change is None and plan.method not in ('manual_control', 'rc_override'):
+                change = self._guard_change     # wait / blocked: nothing recognised yet, the change stays open
+            new_change = change is not None and change != self._guard_change
+            resolved = change is None and self._guard_change is not None
+            self._guard_change = change
+            if resolved and self._line is not None and self._line[0] == MAPPING_ACK_PROMPT:
+                self._line, self._typed = None, ''
+        if new_change:
+            self.journal.add(WARNING, 'teleop', '{}; {}'.format(change, plan.arm_refused))
+            self._ask(MAPPING_ACK_PROMPT, self._on_mapping_ack)
+        if resolved:
+            self.journal.add(INFO, 'teleop', 'Робота впізнано: мапінг каналів RC той самий, що й у використанні')
+        if change is not None and plan.method == 'rc_override':
+            self.teleop.set_plan(plan)
+            return
         need_ack = (audit is not None and audit.level == 'critical' and plan.method in ('manual_control', 'rc_override')
                     and not self.ack_store.acked(config.key))
         if need_ack:
@@ -285,6 +307,22 @@ class TeleopTool:
             plan = dataclasses.replace(plan, ack_needed=FORCE_ACK_NEEDED)
             self._ask(FORCE_ACK_PROMPT, self._on_force_ack)
         self.teleop.set_plan(plan)
+
+    def _on_mapping_ack(self, answer):
+        """S6.9.1: «так» accepts the changed mapping (a guess still refuses ARM on its own)."""
+        with self._lock:
+            change = self._guard_change
+            accepted = answer.strip().lower() == loss_audit.CONFIRM_WORD and change is not None
+            if accepted:
+                self.guard.accept()
+                self._guard_change = None
+        if accepted:
+            self.journal.add(WARNING, 'operator', 'Оператор прийняв новий мапінг: ' + change.split(': ', 1)[-1])
+        else:
+            self.console.line('{} новий мапінг не прийнято: керування заблоковано'.format(stamp()))
+            with self._lock:
+                self._guard_change = None      # the next _replan asks again (never blocked without a prompt)
+        self._replan()
 
     def _force_acked(self, key):
         return self.ack_store.acked(key + FORCE_ACK_SUFFIX)
@@ -387,6 +425,8 @@ class TeleopTool:
             mapping = test.run()
             if mapping is not None:
                 self.rc_store.save(config.key, mapping)
+                with self._lock:
+                    self.guard.accept()            # S6.9.1: the operator's own new mapping is the one in use
                 self.journal.add(INFO, 'vehicle', 'Перевірка на підставці: мапінг збережено — ' + mapping.describe())
         except Exception as exc:               # never leave teleop blocked
             self.console.line('{} перевірка на підставці: помилка {}'.format(stamp(), exc))
@@ -460,6 +500,8 @@ class TeleopTool:
             line1 += ' | !!! {} !!!'.format(tp.battery_warning)  # S5.3: warning only, no action on the robot
         if tp.robot_blocked:
             line1 += ' | УВАГА: ' + tp.robot_blocked
+        if tp.arm_refused:
+            line1 += ' | ARM заборонено: ' + tp.arm_refused          # S6.9.1: why, until it is resolved
         audit = getattr(self, '_audit', None)
         if audit is not None and audit.status_text:
             line1 += ' | ' + audit.status_text                   # S6.7.4: persistent until the audit is safe
