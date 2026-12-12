@@ -33,6 +33,7 @@ import dataclasses  # noqa: E402
 import datetime  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
+import queue  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
@@ -50,6 +51,7 @@ from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
 from robot.rc_override import WAIT_CONFIG, ControlPlan, RcMappingStore, choose_plan  # noqa: E402
+from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from robot.vehicle_config import VehicleConfigWatch  # noqa: E402
 from tools.mav_probe import fmt_field, redact  # noqa: E402
@@ -198,6 +200,8 @@ class TeleopTool:
         self._audited = set()
         self._line = None                    # (prompt, on_answer): the keys are typed into a line until Enter
         self._typed = ''
+        self._stand = None                   # S6.7.5: the stand test running (StandTest), teleop sends nothing
+        self.stand_pulse_s = 1.0
         self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
         self.vehicle.subscribe(self._on_vehicle_config)
         self.link.subscribe('state', self._on_link_state)
@@ -242,8 +246,11 @@ class TeleopTool:
 
     def _replan(self):
         with self._lock:
-            config, audit = self._config, self._audit
+            config, audit, stand = self._config, self._audit, self._stand
         if config is None:
+            return
+        if stand is not None:
+            self.teleop.set_plan(ControlPlan('blocked', why='перевірка на підставці'))
             return
         plan = choose_plan(self.args.control, config, self.rc_store.load(config.key))
         need_ack = (audit is not None and audit.level == 'critical' and plan.method in ('manual_control', 'rc_override')
@@ -296,6 +303,47 @@ class TeleopTool:
             on_answer(answer)
         except Exception as exc:          # an answer must never stop the keys
             self.console.line('{} помилка: {}'.format(stamp(), exc))
+
+    def _stand_key(self):
+        """S: the stand test (S6.7.5) inside teleop; teleop sends nothing meanwhile; Space aborts it."""
+        with self._lock:
+            config, running = self._config, self._stand is not None
+        if config is None or running:
+            self.console.line('{} S: {}'.format(stamp(), 'вже триває' if running else 'конфігурацію ще не прочитано'))
+            return
+        self.mapper.software_stop(source='Клавіатура: S')               # our DISARM first: trim / neutral
+        answers = queue.Queue()
+
+        def ask(question):
+            if test._aborted.is_set():
+                return ''
+            self._ask(question, answers.put)
+            while not test._aborted.is_set():
+                try:
+                    return answers.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+            return ''
+
+        test = StandTest(self.link, config, ask, lambda text: self.console.line('{} {}'.format(stamp(), text)),
+                         pulse_s=self.stand_pulse_s)
+        with self._lock:
+            self._stand = test
+        self._replan()
+        threading.Thread(target=self._run_stand, args=(test, config), name='stand-test', daemon=True).start()
+
+    def _run_stand(self, test, config):
+        try:
+            mapping = test.run()
+            if mapping is not None:
+                self.rc_store.save(config.key, mapping)
+                self.journal.add(INFO, 'vehicle', 'Перевірка на підставці: мапінг збережено — ' + mapping.describe())
+        except Exception as exc:               # never leave teleop blocked
+            self.console.line('{} перевірка на підставці: помилка {}'.format(stamp(), exc))
+        finally:
+            with self._lock:
+                self._stand, self._line = None, None
+            self._replan()
 
     def _fix_key(self):
         """P: the minimal parameter changes that make a link loss safe; written only after «так»."""
@@ -430,21 +478,28 @@ class TeleopTool:
                 return
             if key == ' ':                                       # always STOP, also while a line is typed
                 self.mapper.software_stop(source=KEY_SPACE)
+                with self._lock:
+                    stand = self._stand
+                if stand is not None:
+                    stand.abort()
                 self.console.line('{} Space: СТОП (нейтраль + DISARM; щоб їхати: SF: DISARM → ARM)'.format(stamp()))
             elif key in ('q', 'Q', 'й', 'Й'):                   # never typed into an answer
                 self.console.line('{} q: вихід (нейтраль, без роззброєння)'.format(stamp()))
                 self._quit.set()
-            elif key in ('p', 'P', 'з', 'З'):                   # also while the risk prompt waits
-                self._fix_key()
+            elif key in ('p', 'P', 'з', 'З') and self._stand is None:   # also while the risk prompt waits
+                self._fix_key()                                  # (the stand test takes a Latin p: right)
             elif key is not None and self._type(key):
                 continue
+            elif key in ('s', 'S', 'і', 'І', 'ы', 'Ы'):
+                self._stand_key()
             elif key is None:
                 time.sleep(0.02)
 
     def run(self):
         self.t0 = time.perf_counter()
         a = self.args
-        self.console.line('{} {} {} (our ids {}/{}); пульт: {}; Space = СТОП, P = параметри обриву, q = вихід'.format(
+        self.console.line('{} {} {} (our ids {}/{}); пульт: {}; Space = СТОП, P = параметри обриву, S = підставка, '
+                          'q = вихід'.format(
             stamp(), a.settings.transport, redact(a.settings.address), a.settings.gcs_sysid, a.settings.gcs_compid,
             a.device or 'перший знайдений'))
         if self.keys is None:
