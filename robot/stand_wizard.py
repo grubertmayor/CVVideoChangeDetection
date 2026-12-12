@@ -54,6 +54,9 @@ STEER_QUESTION = 'RC{}: кермо повернуло куди? п — впра�
 WHEELS_QUESTION = ('{}: що робили колеса? Дві літери — ліві, потім праві: в — вперед, н — назад, с — стоять '
                    '(напр. вн); керовані колеса: кп / кл (повернули вправо / вліво): ')
 STEP_UP_QUESTION = '{}: колеса стоять. Спробувати сильніший сигнал {:.0f} %? (так / ні): '
+DEADBAND_MARGIN = 0.05            # S6.8.3: compensation = the smallest amplitude that moved the wheels minus this
+DEADBAND_QUESTION = ('Колеса рушали лише від {}. Увімкнути компенсацію мертвої зони регулятора ({}): перші '
+                     'міліметри стіка одразу дають край зони? (так / ні): ')
 CHECK_STEPS = (('forward', 'газ уперед', 1, 0), ('back', 'газ назад', -1, 0), ('right', 'кермо вправо', 0, 1),
                ('left', 'кермо вліво', 0, -1))
 EXPECTED = {'forward': ('f', 'f'), 'back': ('b', 'b'), 'right': ('f', 'b'), 'left': ('b', 'f')}
@@ -210,7 +213,7 @@ def channel_ranges(config, channels):
 
 class StandTest:
     def __init__(self, link, config, ask, say, arm=None, pulse_s=PULSE_S, share=STEP_SHARE, channels=None,
-                 monitor=None, mapping=None):
+                 monitor=None, mapping=None, offer_deadband=False):
         self.link, self.config = link, config
         self.ask, self.say = ask, say
         self.arm = arm or rc_override.arm_rule(config)[0]
@@ -218,6 +221,7 @@ class StandTest:
         self.channels = channels
         self.monitor = monitor            # robot.rc_monitor.RcMonitor, or None: no diagnostics
         self.mapping = mapping            # given: the check (S6.8.2), else discovery
+        self.offer_deadband = offer_deadband   # S6.8.3: after a pass, offer the measured dead band compensation
         self.params = config.params if config is not None else {}
         self._snap = None                 # what the monitor saw at the end of the last pulse
         self._sending = None
@@ -399,7 +403,7 @@ class StandTest:
             if self.ask(question + '(так / ні): ').strip().lower() not in YES:
                 self.say('Перевірка «{}» не пройдена: мапінг не збережено, повторіть перевірку'.format(name))
                 return None
-        return dataclasses.replace(mapping, verified=True)
+        return self._with_deadband(dataclasses.replace(mapping, verified=True))
 
     def _check_mapping(self, mapping):
         """S6.8.2 --check: four steps with this mapping; the verified mapping (with moved_at) or None."""
@@ -446,8 +450,23 @@ class StandTest:
                      '...) і повторіть --check')
             return None
         self.say('Перевірка пройдена: усі 4 кроки правильні')
-        return dataclasses.replace(mapping, verified=True, channels=tuple(
-            dataclasses.replace(c, moved_at=moved_at.get(c.rc, c.moved_at)) for c in mapping.channels))
+        return self._with_deadband(dataclasses.replace(mapping, verified=True, channels=tuple(
+            dataclasses.replace(c, moved_at=moved_at.get(c.rc, c.moved_at)) for c in mapping.channels)))
+
+    def _with_deadband(self, mapping):
+        """S6.8.3: offer deadband = moved_at - DEADBAND_MARGIN for channels without one (operator agrees)."""
+        bands = {c.rc: round(min(rc_override.MAX_DEADBAND, c.moved_at - DEADBAND_MARGIN), 2) for c in mapping.channels
+                 if self.offer_deadband and c.moved_at and not c.deadband and c.moved_at > DEADBAND_MARGIN}
+        if not bands:
+            return mapping
+        moved = ', '.join('RC{} {:.0f} %'.format(c.rc, c.moved_at * 100) for c in mapping.channels if c.rc in bands)
+        new = ', '.join('RC{} {:.0f} %'.format(rc, v * 100) for rc, v in bands.items())
+        if self.ask(DEADBAND_QUESTION.format(moved, new)).strip().lower() not in YES:
+            self.say('Компенсацію не ввімкнено (можна задати: robot_setup --manual ... --deadband)')
+            return mapping
+        self.say('Компенсація мертвої зони: ' + new)
+        return dataclasses.replace(mapping, channels=tuple(
+            dataclasses.replace(c, deadband=bands.get(c.rc, c.deadband)) for c in mapping.channels))
 
     def _check_manual(self):
         neutral = self._rest = self._manual_msg(0.0, 0.0)

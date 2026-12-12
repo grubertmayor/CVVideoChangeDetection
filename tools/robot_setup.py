@@ -9,7 +9,8 @@
 
 --manual (S6.8.1) saves the channel roles the operator gives (source user, not verified), PWM per channel from
 --pwm RC:MIN:TRIM:MAX, else the robot's RCn_MIN/TRIM/MAX, else 1000/1500/2000. A channel with an RCn_OPTION (an
-ARM switch, ...) or the MODE_CH channel is refused unless --allow-special.
+ARM switch, ...) or the MODE_CH channel is refused unless --allow-special. --deadband 0.25 (every channel) or
+--deadband 3:0.25 (repeatable): ESC dead band compensation (S6.8.3), share of the half-range 0..0.5.
 --check (S6.8.2, also right after --manual) drives the stored mapping in four steps (throttle forward / back, steering
 right / left) and marks it verified when the wheels did what they should; otherwise it says which channel to reverse
 or which roles to swap. --amplitude: the pulse as a percent of the channel's half-range (default 30, 5..60); when no
@@ -35,7 +36,7 @@ import time  # noqa: E402
 from robot import vehicle_config as vc  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
 from robot.rc_monitor import RcMonitor  # noqa: E402
-from robot.rc_override import ROLES, RcMappingStore, manual_mapping  # noqa: E402
+from robot.rc_override import MAX_DEADBAND, ROLES, RcMappingStore, manual_mapping  # noqa: E402
 from robot.settings import TRANSPORTS, parse_connection, settings_for  # noqa: E402
 from robot.stand_wizard import AMPLITUDE_RANGE, STEP_SHARE, StandTest  # noqa: E402
 
@@ -66,6 +67,29 @@ def pwm_spec(text):
     return rc, (lo, mid, hi)
 
 
+def deadband_spec(values):
+    """['0.25'] -> 0.25 (all channels); ['3:0.25', '1:0.1'] -> {3: 0.25, 1: 0.1}; [] -> None."""
+    if not values:
+        return None
+    try:
+        if len(values) == 1 and ':' not in values[0]:
+            share = float(values[0])
+            bad = not 0 <= share <= MAX_DEADBAND
+            spec = share
+        else:
+            spec = {}
+            for value in values:
+                rc, share = value.split(':')
+                spec[int(rc)] = float(share)
+            bad = any(not 0 <= v <= MAX_DEADBAND for v in spec.values())
+    except ValueError:
+        bad = True
+    if bad:
+        raise ValueError('--deadband is a share 0..{0} for all channels (0.25) or RC:SHARE per channel (3:0.25); '
+                         'got {1}'.format(MAX_DEADBAND, ' '.join(values)))
+    return spec
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(prog='pixi run robot_setup', description=__doc__.split('\n\n')[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -83,6 +107,8 @@ def parse_args(argv=None):
     p.add_argument('--reverse', default='', help='channels to reverse, e.g. 3 or 3,6')
     p.add_argument('--pwm', action='append', default=[], help='RC:MIN:TRIM:MAX for one channel (repeatable; '
                                                               'default the robot\'s RCn_MIN/TRIM/MAX)')
+    p.add_argument('--deadband', action='append', default=[], help='ESC dead band: 0.25 for every channel or '
+                                                                   'RC:SHARE (repeatable), 0..0.5 of the half-range')
     p.add_argument('--allow-special', action='store_true', help='allow an RCn_OPTION or MODE_CH channel')
     p.add_argument('--check', action='store_true', help='check the stored (or just --manual) mapping in four steps')
     p.add_argument('--amplitude', type=float, default=STEP_SHARE * 100,
@@ -108,6 +134,7 @@ def parse_args(argv=None):
         args.roles = {r: channel_list(getattr(args, r)) for r in ROLE_FLAGS if getattr(args, r)}
         args.reverse_list = channel_list(args.reverse)
         args.pwm_map = dict(pwm_spec(x) for x in args.pwm)
+        args.deadband_spec = deadband_spec(args.deadband)
         if not AMPLITUDE_RANGE[0] * 100 <= args.amplitude <= AMPLITUDE_RANGE[1] * 100:
             raise ValueError('--amplitude must be {:.0f}..{:.0f}'.format(AMPLITUDE_RANGE[0] * 100,
                                                                       AMPLITUDE_RANGE[1] * 100))
@@ -116,9 +143,11 @@ def parse_args(argv=None):
         if args.manual:
             if args.show or args.forget:
                 raise ValueError('--manual does not go with --show / --forget')
-            manual_mapping(args.manual, args.roles, args.reverse_list, args.pwm_map, allow_special=True)
-        elif args.roles or args.reverse_list or args.pwm_map or args.allow_special:
-            raise ValueError('channel roles, --reverse, --pwm and --allow-special need --manual direct|tank')
+            manual_mapping(args.manual, args.roles, args.reverse_list, args.pwm_map, allow_special=True,
+                           deadband=args.deadband_spec)
+        elif args.roles or args.reverse_list or args.pwm_map or args.allow_special or args.deadband:
+            raise ValueError('channel roles, --reverse, --pwm, --deadband and --allow-special need --manual '
+                             'direct|tank')
     except ValueError as exc:
         p.error(str(exc))
     return args
@@ -168,7 +197,7 @@ def main(argv=None, ask=input, say=print):
                 say('Робот не дав RC_CHANNELS / SERVO_OUTPUT_RAW ({}): без діагностики входів і виходів'.format(
                     ', '.join('{} {}'.format(k, v) for k, v in results.items())))
             test = StandTest(link, config, ask, say, pulse_s=args.pulse, share=args.amplitude / 100.0,
-                             channels=args.channel_list, monitor=monitor, mapping=stored)
+                             channels=args.channel_list, monitor=monitor, mapping=stored, offer_deadband=True)
             mapping = test.run()
         except KeyboardInterrupt:
             say('Ctrl+C: зупинено (trim / нейтраль)')
@@ -218,7 +247,8 @@ def _forget(store, key, ask, say):
 def _manual(args, store, config, say):
     try:
         mapping, warnings = manual_mapping(args.manual, args.roles, args.reverse_list, args.pwm_map,
-                                           params=config.params, allow_special=args.allow_special)
+                                           params=config.params, allow_special=args.allow_special,
+                                           deadband=args.deadband_spec)
     except ValueError as exc:
         say('Мапінг не збережено: {}'.format(exc))
         return EXIT_SETUP

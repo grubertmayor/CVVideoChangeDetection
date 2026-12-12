@@ -14,7 +14,12 @@ either: stopping is trim, and a released channel could fall back to a stale valu
 
 Mixing: tank (each channel left or right; left = throttle + steering, right = throttle - steering, clipped to
 -1..1) or direct (each channel throttle or steering). A value v in -1..1 becomes trim + v * (max - trim) for
-v >= 0 and trim + v * (trim - min) below, after the channel's reverse. ArduPilot copies a raw RCINn
+v >= 0 and trim + v * (trim - min) below, after the channel's reverse.
+
+ESC dead band compensation (S6.8.3), per channel after the mix: deadband d (0..0.5 of the half-range, 0 = off);
+v = 0 stays trim exactly, any other v becomes sign(v) * (d + (1 - d) * |v|). An ESC that only starts ~25 % off
+trim (robot1: ~1600 us of 1500..1900) then turns the wheels from the first millimetres of stick, slowly, and expo
+shapes the range above the band instead of pushing small sticks into it. ArduPilot copies a raw RCINn
 pass-through's PWM unchanged to the output (SRV_Channel::output_ch), so the range we send is the ESC's range.
 """
 import dataclasses
@@ -34,6 +39,7 @@ N_FIELDS = 18
 PWM_LIMITS = (800, 2200)
 DEFAULT_PWM = (1000, 1500, 2000)
 MAPPING_FILE = 'rc_mapping.json'
+MAX_DEADBAND = 0.5
 CONTROL_CHOICES = CONTROL_METHODS
 
 GUESS_NOTE = 'потрібна перевірка на підставці'
@@ -50,6 +56,7 @@ class ChannelMap:
     pwm_max: int = DEFAULT_PWM[2]
     reverse: bool = False
     moved_at: float = None        # S6.8.2: the smallest stand-test amplitude (share of the half-range) that moved it
+    deadband: float = 0.0         # S6.8.3: ESC dead band, share of the half-range 0..0.5, 0 = off
 
     def pwm(self, value):
         """PWM for value -1..1 (NaN / inf / None -> trim), rounded, within min..max."""
@@ -60,6 +67,8 @@ class ChannelMap:
         if not math.isfinite(v):
             v = 0.0
         v = max(-1.0, min(1.0, v)) * (-1 if self.reverse else 1)
+        if v != 0 and self.deadband:
+            v = math.copysign(self.deadband + (1.0 - self.deadband) * abs(v), v)
         raw = self.pwm_trim + v * ((self.pwm_max - self.pwm_trim) if v >= 0 else (self.pwm_trim - self.pwm_min))
         return int(max(self.pwm_min, min(self.pwm_max, math.floor(raw + 0.5))))
 
@@ -90,6 +99,9 @@ class RcMapping:
             if not 1 <= ch.rc <= N_FIELDS or ch.rc in seen:
                 raise ValueError('channel RC{}: must be 1..{} and listed once'.format(ch.rc, N_FIELDS))
             seen.add(ch.rc)
+            if not (isinstance(ch.deadband, (int, float)) and 0 <= ch.deadband <= MAX_DEADBAND):
+                raise ValueError('channel RC{}: deadband must be 0..{}, got {!r}'.format(ch.rc, MAX_DEADBAND,
+                                                                                         ch.deadband))
             if not PWM_LIMITS[0] <= ch.pwm_min < ch.pwm_trim < ch.pwm_max <= PWM_LIMITS[1]:
                 raise ValueError('channel RC{}: need {} <= min < trim < max <= {}, got {} / {} / {}'.format(
                     ch.rc, PWM_LIMITS[0], PWM_LIMITS[1], ch.pwm_min, ch.pwm_trim, ch.pwm_max))
@@ -106,7 +118,8 @@ class RcMapping:
     def from_json(cls, data):
         channels = tuple(ChannelMap(int(c['rc']), str(c['role']), int(c.get('pwm_min', DEFAULT_PWM[0])),
                                     int(c.get('pwm_trim', DEFAULT_PWM[1])), int(c.get('pwm_max', DEFAULT_PWM[2])),
-                                    bool(c.get('reverse', False)), _share(c.get('moved_at')))
+                                    bool(c.get('reverse', False)), _share(c.get('moved_at')),
+                                    float(c.get('deadband', 0.0) or 0.0))
                          for c in data['channels'])
         return cls(str(data['mixing']), channels, bool(data.get('verified', False)),
                    str(data.get('source', 'user'))).validate()
@@ -129,7 +142,13 @@ class RcMapping:
         """One line per channel: «RC3 газ: 1100 / 1500 / 1900 мкс, реверс»."""
         return ['RC{} {}: {} / {} / {} мкс{}{}'.format(
             c.rc, ROLE_TEXT[c.role], c.pwm_min, c.pwm_trim, c.pwm_max, ', реверс' if c.reverse else '',
-            ', колеса рушили при {:.0f} %'.format(c.moved_at * 100) if c.moved_at else '') for c in self.channels]
+            ', колеса рушили при {:.0f} %'.format(c.moved_at * 100) if c.moved_at else '')
+            + (', мертва зона {:.0f} %'.format(c.deadband * 100) if c.deadband else '') for c in self.channels]
+
+    def deadband_text(self):
+        """«мертва зона RC3 25 %, RC1 10 %» (the compensation in use) or ''."""
+        on = ['RC{} {:.0f} %'.format(c.rc, c.deadband * 100) for c in self.channels if c.deadband]
+        return 'мертва зона ' + ', '.join(on) if on else ''
 
     def hints(self):
         """«колеса рушили при: RC3 30 %, RC1 45 %» (the dead-band hint from the stand test) or ''."""
@@ -212,10 +231,11 @@ def special_channels(params):
     return special
 
 
-def manual_mapping(mixing, roles, reverse=(), pwm=None, params=None, allow_special=False):
+def manual_mapping(mixing, roles, reverse=(), pwm=None, params=None, allow_special=False, deadband=None):
     """(RcMapping, warnings) the operator set by hand (S6.8.1, robot_setup --manual): roles {role: [rc, ...]},
     reverse [rc], pwm {rc: (min, trim, max)} (else RCn_MIN/TRIM/MAX, else 1000/1500/2000). source 'user', not
-    verified until robot_setup --check passes. ValueError (Ukrainian, for the operator) when it cannot be driven
+    verified until robot_setup --check passes. deadband: one share for every channel or {rc: share} (S6.8.3).
+    ValueError (Ukrainian, for the operator) when it cannot be driven
     as asked; a special channel (special_channels) only with allow_special, then with a warning."""
     params = params or {}
     pwm = dict(pwm or {})
@@ -236,7 +256,14 @@ def manual_mapping(mixing, roles, reverse=(), pwm=None, params=None, allow_speci
         if rc in seen:
             raise ValueError('канал RC{} вказано двічі'.format(rc))
         seen.add(rc)
-    for name, chans in (('--reverse', list(reverse)), ('--pwm', list(pwm))):
+    if isinstance(deadband, dict):
+        bands = dict(deadband)
+    else:
+        bands = {rc: deadband for rc in seen} if deadband else {}
+    for rc, share in bands.items():
+        if not (isinstance(share, (int, float)) and 0 <= share <= MAX_DEADBAND):
+            raise ValueError('--deadband: RC{} {!r} — має бути 0..{}'.format(rc, share, MAX_DEADBAND))
+    for name, chans in (('--reverse', list(reverse)), ('--pwm', list(pwm)), ('--deadband', list(bands))):
         stray = [rc for rc in chans if rc not in seen]
         if stray:
             raise ValueError('{}: канал {} не є серед каналів керування'.format(
@@ -255,7 +282,8 @@ def manual_mapping(mixing, roles, reverse=(), pwm=None, params=None, allow_speci
         if not PWM_LIMITS[0] <= lo < mid < hi <= PWM_LIMITS[1]:
             raise ValueError('RC{}: потрібно {} <= min < trim < max <= {}, а задано {} / {} / {}'.format(
                 rc, PWM_LIMITS[0], PWM_LIMITS[1], lo, mid, hi))
-        channels.append(ChannelMap(rc, role, int(lo), int(mid), int(hi), reverse=rc in set(reverse)))
+        channels.append(ChannelMap(rc, role, int(lo), int(mid), int(hi), reverse=rc in set(reverse),
+                                   deadband=float(bands.get(rc, 0.0))))
     return RcMapping(mixing, tuple(channels), verified=False, source='user').validate(), warnings
 
 
@@ -383,8 +411,9 @@ def choose_plan(control, config, stored=None):
                                           '(pixi run robot_setup) або --control'.format(outputs.reason))
     arm = arm_rule(config)[0]
     if stored is not None:
+        extra = '; '.join(t for t in (stored.hints(), stored.deadband_text()) if t)
         return ControlPlan('rc_override', stored, note='мапінг каналів RC ({}): {}{}{}'.format(
-            stored.origin(), stored.describe(), '; ' + stored.hints() if stored.hints() else '',
+            stored.origin(), stored.describe(), '; ' + extra if extra else '',
             '' if stored.verified else ' — ' + GUESS_NOTE), arm=arm)
     mapping = guess_mapping(outputs, config.params)
     if mapping is None:

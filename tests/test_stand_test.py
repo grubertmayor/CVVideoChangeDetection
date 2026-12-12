@@ -175,7 +175,7 @@ class TeleopStandKeyTest(WatchdogTestCase):
         tool._on_vehicle_config(config)
         tool._stand_key()
         self.assertTrue(wait_for(lambda: tool.teleop._plan_now().why == 'перевірка на підставці', 1))
-        for answer in ('так', 'л', 'в', 'п', 'н', 'так', 'так'):
+        for answer in ('так', 'л', 'в', 'п', 'н', 'так', 'так', 'ні'):   # S6.8.3: no compensation
             self.assertTrue(wait_for(lambda: tool._line is not None, 3), rig.text())
             for key in answer + '\r':
                 tool._type(key)

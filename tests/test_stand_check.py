@@ -212,7 +212,7 @@ class RobotSetupCheckTest(WatchdogTestCase):
         self.addCleanup(robot.stop)
         folder = tempfile.mkdtemp()
         said = []
-        answers = ['так', 'сс', 'так', 'вв', 'нн', 'вн', 'нв']
+        answers = ['так', 'сс', 'так', 'вв', 'нн', 'вн', 'нв', 'ні']          # S6.8.3: no compensation
         base = ['udp_client', '127.0.0.1', str(robot.port), '--mapping-dir', folder, '--pulse', '0.3']
         code = robot_setup.main(base + ['--manual', 'direct', '--throttle', '3', '--steering', '1', '--check',
                                         '--amplitude', '15'], ask=lambda q: answers.pop(0), say=said.append)
@@ -269,7 +269,7 @@ class TeleopCheckKeyTest(WatchdogTestCase):
         tool.stand_monitor = False                                    # no robot behind this link
         tool._on_vehicle_config(config)
         tool._stand_key()
-        for answer in ('так', 'вв', 'нн', 'вн', 'нв'):
+        for answer in ('так', 'вв', 'нн', 'вн', 'нв', 'ні'):
             self.assertTrue(wait_for(lambda: tool._line is not None, 3), rig.text())
             for key in answer + '\r':
                 tool._type(key)

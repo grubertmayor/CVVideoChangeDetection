@@ -330,7 +330,8 @@ class TeleopTool:
         monitor = RcMonitor(self.link) if self.stand_monitor and config.outputs.method != 'manual_control' else None
         test = StandTest(self.link, config, ask, lambda text: self.console.line('{} {}'.format(stamp(), text)),
                          pulse_s=self.stand_pulse_s, monitor=monitor,
-                         mapping=self.rc_store.load(config.key))       # S6.8.2: a stored mapping is checked
+                         mapping=self.rc_store.load(config.key),       # S6.8.2: a stored mapping is checked
+                         offer_deadband=True)
         with self._lock:
             self._stand = test
         self._replan()
@@ -403,6 +404,9 @@ class TeleopTool:
         line1 += ' | {} {}'.format(armed, mode)
         if tp.control_method == 'rc_override':
             line1 += ' | RC override'                             # S6.7.2: the method in use
+            plan = self.teleop._plan_now()
+            if plan is not None and plan.mapping is not None and plan.mapping.deadband_text():
+                line1 += ', ' + plan.mapping.deadband_text()      # S6.8.3: the compensation in use
         if tp.software_arm:                                      # S6.7.3: our gate, not the autopilot's arm
             line1 += ' | програмний {}'.format('DISARM' if tp.neutral_until_arm else 'ARM')
         if tp.reverse:
