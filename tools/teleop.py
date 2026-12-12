@@ -39,12 +39,13 @@ import time  # noqa: E402
 
 from robot.control_input import ControlMapper, MappingStore, smoothing_level_text  # noqa: E402
 from robot.joystick import JoystickPoller  # noqa: E402
-from robot.journal import Journal  # noqa: E402
+from robot.journal import INFO, WARNING, Journal  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
 from robot.settings import (DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings, JoystickSettings,  # noqa: E402
                             TelemetrySettings, TeleopSettings, parse_connection, parse_expo_levels,
                             settings_for)
 from robot.streams import Streams  # noqa: E402
+from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from tools.mav_probe import fmt_field, redact  # noqa: E402
@@ -152,7 +153,7 @@ def fmt_signed(value):
 
 
 class TeleopTool:
-    def __init__(self, args, write=None, keys=None, joystick_factory=None, in_place=None):
+    def __init__(self, args, write=None, keys=None, joystick_factory=None, in_place=None, tailscale_cli='auto'):
         self.args = args
         write = write or (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
         self.console = Console(write, enable_vt(sys.stdout) if in_place is None else in_place)
@@ -182,6 +183,11 @@ class TeleopTool:
                              TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering,
                                             throttle_slew_per_s=args.throttle_slew,
                                             steering_slew_per_s=args.steering_slew))
+        # S6.6: the Tailscale path to a 100.x robot (direct / DERP relay), every 30 s on its own thread
+        self.tailscale = None
+        if args.tailscale:
+            watch = TailscaleWatch(args.settings.host, on_change=self._on_tailscale, cli=tailscale_cli)
+            self.tailscale = watch if watch.available else None
         self._lock = threading.Lock()
         self.was_connected = self.was_lost = False
         self.link.subscribe('state', self._on_state)
@@ -196,6 +202,11 @@ class TeleopTool:
             self.was_connected = self.was_connected or new in CONNECTED
             self.was_lost = self.was_lost or new == LinkState.LOST
 
+    def _on_tailscale(self, old, new):
+        """S6.6: a path change (direct / relay / region / no reply) goes to the journal."""
+        level = INFO if new.kind in ('direct', 'local') else WARNING
+        self.journal.add(level, 'link', new.journal_text())
+
     # -- status ---------------------------------------------------------------------------------
     def status_lines(self):
         s = self.link.status()
@@ -209,6 +220,10 @@ class TeleopTool:
         line1 = 'LINK {}  RTT {}  loss {}'.format(s.state.value, rtt, loss)
         if tp.link_quality_text:
             line1 += ' | ' + tp.link_quality_text                # S6.4: the grade and its main reasons
+        watch = getattr(self, 'tailscale', None)
+        ts = watch.path() if watch is not None else None
+        if ts is not None and ts.short():
+            line1 += ' | ' + ts.short()                          # S6.6: TS direct 35 ms / TS relay fra 120 ms
         line1 += ' | {} {}'.format(armed, mode)
         if tp.reverse:
             line1 += ' | >>> REVERSE <<<'                     # S4.6.4: impossible to miss
@@ -311,6 +326,8 @@ class TeleopTool:
             for part in (self.poller, self.streams, self.link, self.teleop):
                 part.start()
                 started.append(part)
+            if self.tailscale is not None:
+                self.tailscale.start()
             if a.record:
                 self._recorder = threading.Thread(target=self._record, args=(a.record, stop_record), daemon=True)
                 self._recorder.start()
@@ -323,6 +340,8 @@ class TeleopTool:
             self.console.line('{} Ctrl+C: вихід (нейтраль, без роззброєння)'.format(stamp()))
         finally:
             self._quit.set()
+            if self.tailscale is not None:
+                self.tailscale.close()
             summary = None
             try:
                 self.teleop.close()                    # also when it never started: nothing to stop
@@ -420,6 +439,8 @@ def parse_args(argv=None):
                         help='battery warnings: seconds a level must hold, 0..60 (default 3; S5.3)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
                         help='write the event journal as JSON Lines (default ' + DEFAULT_JOURNAL_FILE + ')')
+    parser.add_argument('--no-tailscale', dest='tailscale', action='store_false',
+                        help='do not check the Tailscale path to a 100.x robot (tailscale ping every 30 s)')
     parser.add_argument('--record', default='', metavar='FILE', help='CSV samples every 50 ms for measurements')
     parser.add_argument('--observe-after-quit', type=float, default=0.0, metavar='S',
                         help='keep the link and the recording S seconds after teleop stopped')

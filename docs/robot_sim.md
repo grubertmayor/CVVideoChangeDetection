@@ -667,6 +667,11 @@ round trip late, so each probe now waits a round trip and for the stop before it
 4. Connect: `python -m tools.sim_smoke tcp:100.x.y.z:5762` (Mission Planner on the SITL machine keeps
    5760). The relay can run on either side, e.g. `--target tcp:100.x.y.z:5763`.
 
+Teleop shows the path itself (S6.6, `robot/tailscale.py`): for a 100.x / fd7a:115c:a1e0:: host and when the
+`tailscale` CLI is found, a background thread runs `tailscale ping --c 1` every 30 s (never on the control
+threads). The status line gets `TS direct 35 ms` or `TS relay waw 120 ms`; a change of path (direct ↔ relay,
+another DERP region, no reply) goes to the journal (relay = WARNING). `--no-tailscale` turns it off.
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing
