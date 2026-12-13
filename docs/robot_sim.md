@@ -495,6 +495,23 @@ Decision (S6.2):
   ArduPilot is not changed: on an in-order link it applies 0.7 % stale commands, each at most ~0.24 s older.
 - (a) for ArduPilot over UDP on a mobile link: nothing more is needed on our side.
 
+### Reconnect behaviour (S6.9.1, S6.9.2)
+
+- Identity: the robot key is `sysid{N}-{board uid}`; `robot_identity.json` (next to the mapping files) remembers
+  (address, sysid) -> uid, so an unanswered AUTOPILOT_VERSION after a reconnect keeps the key, the verified mapping and
+  the dead band (journal: «uid плати не прочитано, використовую відомий для цієї адреси»). With a remembered uid only,
+  key parameters (SERVOx_FUNCTION, failsafe) differing from the saved ones refuse ARM («можливо, інший робот»); a
+  different uid is another robot.
+- The mapping in use never changes silently: a different plan after a reconnect holds the channels in use at trim and
+  refuses ARM until the robot is recognised again or the operator types «так». An unverified mapping (a guess,
+  `--manual` without `--check`) never allows ARM.
+- TCP: after `tcp_hold_silence_s` (0.7 s, at least 2 usual gaps) of silence teleop sends one neutral and holds the
+  sticks; after `tcp_stale_reconnect_s` (5 s) of silence on an open socket (also a new socket never heard) the link
+  closes it with RST and reconnects; the backoff resets only when the robot was heard. UDP needs none of this: a lost
+  datagram is gone, control is sent through LOST as before.
+- Prefer UDP to the robot where the bridge offers it (`udp_client HOST PORT`): one program at a time on the robot
+  (docs/robot_params.md).
+
 ### Reconnects: outage and a stuck robot server (S6.9.4)
 
 `python -m tools.sim.reconnect_drive --target tcp:127.0.0.1:5762|fake --link tcp|udp --case outage|stuck`: TeleopTool
