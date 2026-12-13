@@ -495,6 +495,41 @@ Decision (S6.2):
   ArduPilot is not changed: on an in-order link it applies 0.7 % stale commands, each at most ~0.24 s older.
 - (a) for ArduPilot over UDP on a mobile link: nothing more is needed on our side.
 
+### Reconnects: outage and a stuck robot server (S6.9.4)
+
+`python -m tools.sim.reconnect_drive --target tcp:127.0.0.1:5762|fake --link tcp|udp --case outage|stuck`: TeleopTool
+(fake TX12) through a relay in the script to SITL with `tools/sim/robot1_replica.parm` (RCIN1/3/5/6 on outputs 1-4,
+RCn_DZ 30) or to fake_robot with the same outputs; robot1's verified direct mapping (RC3 / RC1, dead band 40 %) saved
+for the robot's key. ARM, throttle 0.6 for 5 s; then 15 s of `outage` (TCP: the relay neither reads nor accepts, what
+teleop sends waits in the TCP buffers; UDP: every datagram dropped) or `stuck` (the bridge never serves its connection
+again, only new ones after 15 s: robot1's second loss). The stick is released 2 s into it; after it, throttle 0.6 for
+60 s. Stale = RC overrides with RC3 > 1550 reaching the robot after the outage (the stick has been centred for 13 s);
+burst = overrides reaching it in the first 100 ms; follows = time until every override of the last 0.3 s is forward.
+Before = 39b1447 (S6.8.7), after = S6.9.1-S6.9.3. 2026-12-13.
+
+| Robot | Link, case | Code | Stale forward | Burst 100 ms | Reconnects | Follows stick | After 60 s |
+|---|---|---|---|---|---|---|---|
+| SITL | TCP outage 15 s | before | 50 | 377 | 0 | 0.31 s | CONNECTED, 25 Hz |
+| SITL | TCP outage 15 s | after | 0 | 2 | 2 | 0.30 s | CONNECTED, 25 Hz |
+| SITL | TCP stuck 15 s | before | 0 | 0 | 0 | never (SF re-armed at 10 s) | LOST all 60 s |
+| SITL | TCP stuck 15 s | after | 0 | 0 | 3 | 1.01 s | CONNECTED, 25 Hz |
+| SITL | UDP outage 15 s | before | 0 | 2 | - | 0.30 s | CONNECTED, 25 Hz |
+| SITL | UDP outage 15 s | after | 0 | 1 | - | 0.30 s | CONNECTED, 25 Hz |
+| fake | TCP outage 15 s | before | 50 | 378 | 0 | 0.31 s | CONNECTED, 25 Hz |
+| fake | TCP outage 15 s | after | 0 | 2 | 2 | 0.30 s | CONNECTED, 25 Hz |
+| fake | TCP stuck 15 s | before | 0 | 0 | 0 | never (SF re-armed at 10 s) | LOST all 60 s |
+| fake | TCP stuck 15 s | after | 0 | 0 | 3 | 0.60 s | CONNECTED, 25 Hz |
+| fake | UDP outage 15 s | before | 0 | 2 | - | 0.30 s | CONNECTED, 25 Hz |
+| fake | UDP outage 15 s | after | 0 | 2 | - | 0.30 s | CONNECTED, 25 Hz |
+
+In every run: no mapping change, no guess, no ARM refusal, no dropout in the journal (SITL and fake_robot answer
+AUTOPILOT_VERSION after a reconnect; the unanswered case of robot1 is tests/test_robot_identity.py, ReconnectScenarioTest).
+The TCP "before" burst carries the whole outage: 15 s of commands (the first 2 s forward) reach the robot within 50 ms;
+"after": teleop sends one neutral after 0.7 s of silence and holds the sticks, and after 5 s of silence closes the
+socket with RST (the queued commands are dropped) and reconnects. The stuck server "before" is robot1's second loss: the
+socket stays open, nothing arrives, the link stays LOST until Ctrl+C. Reconnect behaviour: prefer UDP to the robot where
+the bridge offers it; on TCP a lost segment holds back everything after it (table below).
+
 ### UDP or TCP for control (S6.3)
 
 Same runs as S6.2 (`python -m tools.sim.command_age --transport udp|tcp`, 120 s, seed 1): our `MavLink` on
