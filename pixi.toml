@@ -27,6 +27,7 @@ joy_probe = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m too
 teleop = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.teleop"
 robot_setup = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.robot_setup"
 robot_profile = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.robot_profile"
+robot_audit = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.robot_audit"
 lossy_relay = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.lossy_relay"
 # ArduPilot Rover SITL (Windows, Cygwin build from Mission Planner); no Python env needed
 sim_rover = "cmd /c tools\\sim\\run_ardupilot_rover.bat"

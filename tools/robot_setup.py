@@ -163,7 +163,7 @@ def _force_ok(args, config, ask, say):
     key = config.key + FORCE_ACK_SUFFIX
     if acks.acked(key):
         return True
-    if ask(FORCE_ACK_PROMPT + ' ').strip().lower() != loss_audit.CONFIRM_WORD:
+    if not loss_audit.confirmed(ask(FORCE_ACK_PROMPT + ' ')):
         say('Примусовий ARM (21196) не підтверджено: перевірку не почато')
         return False
     acks.ack(key)
@@ -187,6 +187,17 @@ def main(argv=None, ask=input, say=print):
         return _main(args, ask, say)
     finally:
         release()
+
+
+def wait_config(got, link, after=0, timeout_s=CONFIG_TIMEOUT_S):
+    """The first complete VehicleConfig published into `got` after index `after` (robot_setup, robot_audit), or
+    None (no robot, link not up, parameters not answered in time)."""
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline and not (len(got) > after and got[-1].outputs.reason.find('повторю') < 0):
+        time.sleep(0.1)
+    if len(got) <= after or link.state not in (LinkState.CONNECTED, LinkState.DEGRADED):
+        return None
+    return got[-1]
 
 
 def masked_log_handler(say):
@@ -213,13 +224,10 @@ def _main(args, ask, say):
     link.start()
     watch.start()
     try:
-        deadline = time.perf_counter() + CONFIG_TIMEOUT_S
-        while time.perf_counter() < deadline and not (got and got[-1].outputs.reason.find('повторю') < 0):
-            time.sleep(0.1)
-        if not got or link.state not in (LinkState.CONNECTED, LinkState.DEGRADED):
+        config = wait_config(got, link)
+        if config is None:
             say('Робота не знайдено або конфігурацію не прочитано за {:.0f} с'.format(CONFIG_TIMEOUT_S))
             return EXIT_NO_ROBOT
-        config = got[-1]
         say(vc.summary_text(config.firmware, config.outputs))
         say('Ключ робота: ' + config.key)
         store = RcMappingStore(args.mapping_dir or None)
@@ -289,7 +297,7 @@ def _forget(store, key, ask, say):
         say('Для {} збереженого мапінгу немає'.format(key))
         return EXIT_NOT_DONE
     say('Мапінг для {}: {} ({})'.format(key, mapping.describe(), mapping.origin()))
-    if ask('Видалити його? Введіть «так»: ').strip().lower() != 'так':
+    if not loss_audit.confirmed(ask('Видалити його? Введіть «так»: ')):
         say('Не видалено')
         return EXIT_NOT_DONE
     store.delete(key)

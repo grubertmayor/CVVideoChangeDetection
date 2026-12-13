@@ -32,6 +32,7 @@ class Snapshot:
     rc_t: float = None
     servo: dict = None            # {output: pwm} from SERVO_OUTPUT_RAW
     servo_t: float = None
+    rc_count: int = None          # RC_CHANNELS.chancount: > 0 = the autopilot has a receiver's channels (S6.10.3)
 
 
 def outputs_of(params, rc):
@@ -128,6 +129,16 @@ def rc_channels_values(msg):
     return {ch: v for ch, v in values.items() if v not in (0, 65535)}
 
 
+def receiver_text(snapshot):
+    """«є (16 каналів)» / «немає (RC_CHANNELS: 0 каналів)» / None when RC_CHANNELS never came (S6.10.3, S6.10.6).
+    ArduPilot reports chancount 0 with no receiver, also while our override drives the channels (S6.8.7)."""
+    if snapshot.rc_t is None or snapshot.rc_count is None:
+        return None
+    if snapshot.rc_count:
+        return 'є ({} каналів у RC_CHANNELS): після обриву робот слухатиме його стіки'.format(snapshot.rc_count)
+    return 'немає (RC_CHANNELS: 0 каналів)'
+
+
 class RcMonitor:
     """The target's RC_CHANNELS / SERVO_OUTPUT_RAW while a stand test or a recording needs them."""
 
@@ -185,7 +196,7 @@ class RcMonitor:
         with self._lock:
             if mtype == 'RC_CHANNELS':
                 values = rc_channels_values(msg)
-                self._snap = dataclasses.replace(self._snap, rc_in=values, rc_t=now)
+                self._snap = dataclasses.replace(self._snap, rc_in=values, rc_t=now, rc_count=msg.chancount)
             elif getattr(msg, 'port', 0) == 0:
                 values = {o: getattr(msg, 'servo{}_raw'.format(o), 0) for o in range(1, 17)}
                 self._snap = dataclasses.replace(self._snap, servo={o: v for o, v in values.items() if v},

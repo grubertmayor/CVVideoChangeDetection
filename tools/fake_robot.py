@@ -881,7 +881,7 @@ class FakeRobot:
             return mavlink.MAVLink_system_time_message(int(time.time() * 1e6), t_ms)
         if name == 'RC_CHANNELS':
             rc = list(self.rc_in[1:19])                 # 0: no input on that channel
-            return mavlink.MAVLink_rc_channels_message(t_ms, 16, *rc, 255)
+            return mavlink.MAVLink_rc_channels_message(t_ms, 16 if self.args.receiver else 0, *rc, 255)
         if name == 'SERVO_OUTPUT_RAW':
             return mavlink.MAVLink_servo_output_raw_message(int((now - self.t_boot) * 1e6) & 0xFFFFFFFF, 0,
                                                             *self.servo_out[1:17])
@@ -985,6 +985,8 @@ def parse_args(argv=None):
     parser.add_argument('--reject-message-interval', dest='message_interval', action='store_false',
                         help='answer SET_MESSAGE_INTERVAL with UNSUPPORTED (REQUEST_DATA_STREAM still works)')
     parser.add_argument('--quiet', action='store_true', help='no status line')
+    parser.add_argument('--no-receiver', dest='receiver', action='store_false',
+                        help='RC_CHANNELS chancount 0, as ArduPilot without an RC receiver (robot1)')
     parser.add_argument('--outputs', choices=('passthrough', 'rover'), default=None,
                         help='S6.7.7: an ArduPilot-like robot with readable parameters: pass-through outputs '
                              '(RCIN1 / RCIN3, RC_CHANNELS_OVERRIDE, works disarmed) or rover functions '

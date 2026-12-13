@@ -77,7 +77,7 @@ class MaskTest(WatchdogTestCase):
 
 
 class ScanTest(WatchdogTestCase):
-    """The scan: teleop, mav_probe and robot_setup against a fake_robot at a known address; the address and port
+    """The scan: teleop, mav_probe, robot_setup and robot_audit against a fake_robot at a known address; the address and port
     appear nowhere (console, stderr, journal, record), also on reconnect, timeout, remote close and BAD_DATA."""
 
     def setUp(self):
@@ -177,6 +177,22 @@ class ScanTest(WatchdogTestCase):
                              ask=lambda q: '', say=said.append)
         self.assertTrue(any(t.startswith('Ключ робота') for t in said), said)
         self.assert_clean('robot_setup', '\n'.join(said) + stderr.getvalue())
+
+    def test_robot_audit(self):
+        # S6.10.3: the audit, the question and the writes: masked; --show-addresses shows them in the console only
+        from tools import robot_audit
+        stderr = io.StringIO()
+        said, asked = [], []
+        with contextlib.redirect_stderr(stderr):
+            code = robot_audit.main(['tcp_client', HOST, str(self.port), '--mapping-dir', self.folder],
+                                    ask=lambda q: asked.append(q) or 'так', say=said.append)
+        self.assertEqual(code, robot_audit.EXIT_OK, said)
+        self.assertTrue(any('записано й прочитано назад' in t for t in said), said)
+        self.assert_clean('robot_audit', '\n'.join(said + asked) + stderr.getvalue())
+        said = []
+        robot_audit.main(['tcp_client', HOST, str(self.port), '--mapping-dir', self.folder, '--check',
+                          '--show-addresses'], say=said.append)
+        self.assertIn('{} {}'.format(HOST, self.port), '\n'.join(said))
 
     def test_profile_name_instead_of_the_address(self):
         from robot.robot_profiles import ProfileStore, RobotProfile

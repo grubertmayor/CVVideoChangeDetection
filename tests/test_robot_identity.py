@@ -260,8 +260,7 @@ class ReconnectScenarioTest(WatchdogTestCase):
         rig.fake.set_axis(GUID, ARM, -1.0)
         time.sleep(0.3)
         rig.fake.set_axis(GUID, ARM, 1.0)
-        self.assertTrue(wait_for(lambda: 'Арм відхилено: мапінг каналів RC цього робота змінився' in rig.text(), 5),
-                        rig.text())
+        time.sleep(0.5)                              # the ARM edge reaches a teleop tick (40 ms) before the answer
         prompts = rig.text().count('щоб прийняти новий мапінг')
         for ch in 'ні\r':                                                 # review: a wrong answer asks again
             keys.script.append((0.0, ch))
@@ -270,6 +269,10 @@ class ReconnectScenarioTest(WatchdogTestCase):
         for ch in 'так\r':
             keys.script.append((0.0, ch))
         self.assertTrue(wait_for(lambda: 'Оператор прийняв новий мапінг' in rig.text(), 5), rig.text())
+        # S6.10.3: while the question was open ARM waited for the answer (journal lines are shown after it here: a
+        # console without cursor moves)
+        self.assertTrue(wait_for(lambda: 'Арм відхилено: спершу дайте відповідь на питання в консолі' in rig.text(), 5),
+                        rig.text())
         self._arm_and_drive(rig)
         self.assertTrue(wait_for(lambda: 'мертва зона RC3 20 %, RC1 20 %' in rig.text(), 5))
 
@@ -287,10 +290,11 @@ class ReplanWhileBlockedTest(WatchdogTestCase):
         plans, asked = [], []
         tool.args = types.SimpleNamespace(control='auto', rc_arm='auto')
         tool._lock, tool._stand, tool._audit, tool._line = threading.Lock(), None, None, None
+        tool._rereading = None
         tool.guard, tool._guard_change, tool.journal = MappingGuard(), None, StubJournal()
         tool.teleop = types.SimpleNamespace(set_plan=plans.append)
         tool.ack_store = types.SimpleNamespace(acked=lambda key: True)
-        tool._ask = lambda prompt, fn: asked.append(prompt)
+        tool._ask = lambda prompt, fn: prompt in asked or asked.append(prompt)      # idempotent, as TeleopTool._ask
         stores = {'sysid1-uid': _direct()}
         tool.rc_store = types.SimpleNamespace(load=stores.get)
         tool._config = _config(sets.passthrough4(), key='sysid1-uid')

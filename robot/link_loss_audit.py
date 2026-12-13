@@ -31,6 +31,15 @@ from robot.mavlink_v2 import mavlink
 
 CRITICAL_RUN_ON_S = 1.5
 CONFIRM_WORD = 'так'
+CONFIRM_WORDS = ('так', 'nfr')    # S6.10.3: «так» typed with the Latin layout on the same keys counts too
+PROMPT_LABEL = 'Введіть «так» і Enter (Esc — скасувати): '
+HOLD_TEXT = ('Поки питання відкрите, робот стоїть: нейтраль, ARM заблоковано; після відповіді — знову ARM '
+             '(SF: DISARM → ARM).')
+
+
+def confirmed(answer):
+    """The operator's «так» (either keyboard layout, any case, spaces around)."""
+    return (answer or '').strip().lower() in CONFIRM_WORDS
 FS_ACTIONS = {0: 'нічого', 1: 'RTL', 2: 'HOLD', 3: 'SmartRTL або RTL', 4: 'SmartRTL або HOLD', 5: 'Terminate',
               6: 'Loiter або HOLD'}
 SET_TIMEOUT_S = 2.0
@@ -204,6 +213,28 @@ def fix_text(audit):
     return lines
 
 
+def report_lines(audit, receiver=None):
+    """S6.10.3, robot_audit and the P key: what happens on link loss now, the risk, the receiver."""
+    risk = {'safe': 'безпечно', 'critical': 'КРИТИЧНО', 'unknown': 'невідомо'}[audit.level]
+    lines = ['Аудит обриву зв’язку: {}'.format(risk), '  ' + audit.text]
+    if receiver:
+        lines.append('  Радіоприймач: ' + receiver)
+    if audit.receiver_text and audit.level != 'unknown':
+        lines.append('  Обрив зв’язку ' + audit.receiver_text)
+    return lines
+
+
+def result_lines(results):
+    """apply_fix results in words: each change written and read back, or not confirmed."""
+    lines = []
+    for change, back in results:
+        ok = back is not None and abs(back - change.new) < 1e-3
+        lines.append('  {} {} → {}: {}'.format(change.name, _fmt(change.old), _fmt(change.new),
+                                               'записано й прочитано назад' if ok else 'НЕ підтверджено (прочитано {})'
+                                               .format('нічого' if back is None else _fmt(back))))
+    return lines
+
+
 class ParamWriter:
     """PARAM_SET with read-back over a MavLink (the reply PARAM_VALUE, else PARAM_REQUEST_READ)."""
 
@@ -249,8 +280,7 @@ class ParamWriter:
 def apply_fix(link, fix, confirm, journal=None, writer=None):
     """Writes `fix` after confirm() returned CONFIRM_WORD (any other answer: nothing is sent). Journals each
     change before / after. Returns [(ParamChange, read_back)] or None when not confirmed."""
-    answer = (confirm() or '').strip().lower()
-    if answer != CONFIRM_WORD:
+    if not confirmed(confirm()):
         if journal is not None:
             journal.add(INFO, 'vehicle', 'Зміни параметрів скасовано оператором (нічого не записано)')
         return None

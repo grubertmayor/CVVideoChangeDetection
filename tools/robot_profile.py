@@ -1,4 +1,4 @@
-"""Robot profiles (S6.10.1): a name instead of an address for teleop, mav_probe and robot_setup.
+"""Robot profiles (S6.10.1): a name instead of an address for teleop, mav_probe, robot_setup and robot_audit.
 
     pixi run robot_profile add robot1 tcp_client 100.64.1.204 15760 [--sysid 1] [--notes "..."] [--force]
     pixi run robot_profile list
@@ -15,14 +15,14 @@ Exit codes: 0 done, 1 not done (unknown name, refused), 6 bad arguments.
 import argparse
 import sys
 
+from robot import link_loss_audit as loss_audit
 from robot import privacy
 from robot import robot_profiles as rp
 from robot.rc_override import RcMappingStore
 from robot.vehicle_config import IdentityStore
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_SETUP = 0, 1, 6
-CONFIRM = ('так', 'nfr')
-_SHOW = [False]                    # --show-addresses of this run          # «так» typed with the Ukrainian layout, or the same keys in the Latin one
+_SHOW = [False]                    # --show-addresses of this run
 
 
 def parse_args(argv=None):
@@ -74,7 +74,7 @@ def _add(args, store, say, _ask):
     store.add(profile, overwrite=args.force)
     say('Профіль «{}» збережено: {}{}'.format(profile.name, profile.connection(),
                                              ', sysid {}'.format(profile.sysid) if profile.sysid else ''))
-    say('Тепер: pixi run teleop {0}  (або mav_probe / robot_setup {0})'.format(profile.name))
+    say('Тепер: pixi run teleop {0}  (або mav_probe / robot_setup / robot_audit {0})'.format(profile.name))
     return EXIT_OK
 
 
@@ -135,7 +135,7 @@ def _rename(args, store, say, _ask):
 def _remove(args, store, say, ask):
     p = store.get(args.name)
     say('Профіль «{}»: {}'.format(p.name, p.connection(show=_SHOW[0])))
-    if ask('Видалити профіль? Мапінг робота лишається. Введіть «так»: ').strip().lower() not in CONFIRM:
+    if not loss_audit.confirmed(ask('Видалити профіль? Мапінг робота лишається. Введіть «так»: ')):
         say('Не видалено')
         return EXIT_NOT_DONE
     store.remove(args.name)

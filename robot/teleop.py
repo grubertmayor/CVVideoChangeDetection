@@ -104,6 +104,7 @@ NOT_SENDING_LOST = 'пульт відключено: тиша, робот зуп
 NOT_SENDING_CLOSED = 'зупинено'
 # S6.9.2: TCP and the robot silent (robot.link.MavLink.control_hold): one neutral, then no stick commands
 TCP_HOLD_NOTE = 'TCP: тиша від робота: нейтраль (остання команда перед паузою)'
+QUESTION_NOTE = 'питання в консолі: нейтраль, доки його не закрито'      # S6.10.3
 TCP_HOLD_WHY = 'TCP: тиша від робота: команди не накопичую, керування відновиться з першими даними від робота'
 
 
@@ -220,6 +221,7 @@ class Teleop:
         self._plan = None
         self._plan_noted = set()
         self._reconfirm = False          # a new connection: trim and no ARM until the configuration is read again
+        self._question = None            # S6.10.3: a question is open in the console: neutral, ARM refused
         self._last_rc = None
         # S6.7.3: the pre-arm problems the autopilot reported (for a forced ARM's warning)
         self._prearm_texts = []
@@ -246,6 +248,14 @@ class Teleop:
             with self._lock:
                 if text not in self._prearm_texts:
                     self._prearm_texts = (self._prearm_texts + [text])[-10:]
+
+    def hold(self, reason):
+        """S6.10.3: while a console question is open (reason, None = closed): neutral / trim out, ARM refused; the
+        start of a hold drops a granted ARM (to drive again after the answer: SF DISARM -> ARM)."""
+        with self._lock:
+            if reason and not self._question:
+                self._neutral = True
+            self._question = reason or None
 
     def reconfirm(self):
         """S6.7.2: a new connection may reach another robot: RC override sends trim and ARM waits until the next
@@ -380,6 +390,7 @@ class Teleop:
         rc = plan is not None and plan.method == 'rc_override'
         with self._lock:
             reconfirm = (self._reconfirm or plan.arm_refused is not None) if rc else False   # S6.9.1: trim only
+            question = self._question
         if target is None:
             why_not = NOT_SENDING_NO_TARGET
         elif plan is not None and plan.method not in ('manual_control', 'rc_override'):
@@ -390,8 +401,8 @@ class Teleop:
             self._ever_connected, self._joystick_lost_at = True, None
             with self._lock:
                 neutral = self._neutral = self._neutral and not c.arm_unusable    # see ControlInput
-            if neutral or reconfirm:
-                fields, note = self._neutral_out(profile, plan), DISARMED_NOTE
+            if neutral or reconfirm or question:
+                fields, note = self._neutral_out(profile, plan), QUESTION_NOTE if question else DISARMED_NOTE
             elif rc:
                 dt = now - self._slew_t if self._slew_t is not None else 0.0
                 sent = (slew(self._slew_prev[0], c.throttle, self.settings.throttle_slew_per_s, dt),
@@ -575,8 +586,10 @@ class Teleop:
         reason = None
         plan = self._plan_now()
         with self._lock:
-            reconfirm = self._reconfirm
-        if plan is not None and plan.method not in ('manual_control', 'rc_override'):
+            reconfirm, question = self._reconfirm, self._question
+        if question:
+            reason = question                      # S6.10.3: answer the console question first
+        elif plan is not None and plan.method not in ('manual_control', 'rc_override'):
             reason = plan.why                      # S6.7.2: configuration not read yet / method unknown
         elif plan is not None and plan.arm_refused:
             reason = plan.arm_refused              # S6.9.1: an unverified mapping / the robot not recognised

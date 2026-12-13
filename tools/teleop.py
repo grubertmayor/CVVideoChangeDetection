@@ -63,6 +63,8 @@ from tools.mav_probe import fmt_field  # noqa: E402
 
 EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
 KEY_SPACE = 'Клавіатура: Пробіл'      # the journal's source of the Space key (S4.6.1)
+REREAD_WAIT_S = 15.0              # S6.10.3: after P, the risk question waits this long for the configuration re-read
+QUESTION_HOLD = 'спершу дайте відповідь на питання в консолі (Enter / Esc)'      # S6.10.3: ARM refused meanwhile
 STATUS_HZ = 5
 RECORD_HZ = 20
 VFR_HUD_HZ = 10.0                 # speed / heading for the measurements (the default 2 Hz is too coarse)
@@ -104,7 +106,11 @@ def enable_vt(stream):
 
 
 class Console:
-    """Journal lines scroll above a status block; the block is redrawn in place when `in_place`."""
+    """Journal lines scroll above a status block; the block is redrawn in place when `in_place`.
+
+    S6.10.3: while a question is open (ask_open .. ask_close) the status block is not drawn; the question is printed
+    once and the last line is the input line `label + typed`, rewritten on every key. Journal lines arriving
+    meanwhile go above it (in place) or wait until the answer (a console without cursor moves)."""
 
     def __init__(self, write, in_place, width=None):
         self.write = write
@@ -114,6 +120,8 @@ class Console:
         self._lock = threading.Lock()
         self._block = []
         self._shown = 0                   # lines of the block on screen (in place mode)
+        self._prompt = None               # [label, typed] while a question is open
+        self._held = []                   # journal lines held while a question is open (no cursor moves)
 
     def _clear(self):
         if self.in_place and self._shown:
@@ -129,18 +137,64 @@ class Console:
 
     def line(self, text):
         with self._lock:
+            if self._prompt is not None:
+                if self.in_place:         # above the input line, which is drawn again below it
+                    self.write('\r\x1b[K' + text + '\n' + self._prompt[0] + self._prompt[1])
+                else:
+                    self._held.append(text)
+                return
             self._clear()
             self.write(text + '\n')
             self._draw()
 
     def block(self, lines):
         with self._lock:
+            if self._prompt is not None:  # the status redraw pauses while a question is open
+                self._block = list(lines)
+                return
             self._clear()
             self._block = list(lines)
             if self.in_place:
                 self._draw()
             else:
                 self.write(''.join('{} {}\n'.format(stamp(), line) for line in lines))
+
+
+    # -- a question with a visible input line (S6.10.3) ------------------------------------------------
+    def ask_open(self, lines, label):
+        with self._lock:
+            if self._prompt is not None:
+                self.write('\n')
+            else:
+                self._clear()
+            self.write(''.join(line + '\n' for line in lines) + label)
+            self._prompt = [label, '']
+
+    def ask_typed(self, typed):
+        with self._lock:
+            if self._prompt is None:
+                return
+            old, self._prompt[1] = self._prompt[1], typed
+            if self.in_place:
+                self.write('\r\x1b[K' + self._prompt[0] + typed)
+                return
+            same = 0
+            while same < min(len(old), len(typed)) and old[same] == typed[same]:
+                same += 1
+            self.write('\b \b' * (len(old) - same) + typed[same:])
+
+    def ask_close(self, result=None):
+        with self._lock:
+            if self._prompt is None:
+                return
+            self._prompt = None
+            held, self._held = self._held, []
+            self.write('\n' + ''.join(t + '\n' for t in held) + (result + '\n' if result else ''))
+            self._draw()
+
+    @property
+    def asking(self):
+        return self._prompt is not None
 
 
 def console_keys():
@@ -233,6 +287,7 @@ class TeleopTool:
         self._guard_change = None            # the change waiting for the operator's «так»
         self._line = None                    # (prompt, on_answer): the keys are typed into a line until Enter
         self._typed = ''
+        self._rereading = None               # S6.10.3: P wrote parameters: until this time the re-read is awaited
         self._stand = None                   # S6.7.5: the stand test running (StandTest), teleop sends nothing
         self.stand_pulse_s = 1.0
         self.stand_monitor = True              # S6.8.2: RC input / output diagnostics during the stand test
@@ -282,6 +337,7 @@ class TeleopTool:
         audit = loss_audit.audit_config(config)
         with self._lock:
             self._config, self._audit = config, audit
+            self._rereading = None
             first = (config.key, audit.text) not in self._audited
             self._audited.add((config.key, audit.text))
         if first:
@@ -309,9 +365,10 @@ class TeleopTool:
             resolved = change is None and self._guard_change is not None
             self._guard_change = change
             if resolved and self._line is not None and self._line[0] == MAPPING_ACK_PROMPT:
-                self._line, self._typed = None, ''
+                self._close_locked('{} питання закрито: робота впізнано'.format(stamp()))
         if new_change:
             self.journal.add(WARNING, 'teleop', '{}; {}'.format(change, plan.arm_refused))
+        if change is not None:          # asked again after another question closed (never blocked without one)
             self._ask(MAPPING_ACK_PROMPT, self._on_mapping_ack)
         if resolved:
             self.journal.add(INFO, 'teleop', 'Робота впізнано: мапінг каналів RC той самий, що й у використанні')
@@ -320,19 +377,28 @@ class TeleopTool:
             return
         need_ack = (audit is not None and audit.level == 'critical' and plan.method in ('manual_control', 'rc_override')
                     and not self.ack_store.acked(config.key))
+        with self._lock:
+            rereading = self._rereading is not None and time.perf_counter() < self._rereading
+        wanted = None
         if need_ack:
             plan = dataclasses.replace(plan, ack_needed=loss_audit.ACK_NEEDED)
-            self._ask(loss_audit.ACK_PROMPT, self._on_ack)
+            wanted = (loss_audit.ACK_PROMPT, self._on_ack)
         elif plan.arm == 'force' and plan.method == 'rc_override' and not self._force_acked(config.key):
             plan = dataclasses.replace(plan, ack_needed=FORCE_ACK_NEEDED)
-            self._ask(FORCE_ACK_PROMPT, self._on_force_ack)
+            wanted = (FORCE_ACK_PROMPT, self._on_force_ack)
+        with self._lock:                 # S6.10.3: a risk question no longer needed (the audit became safe) closes
+            if (self._line is not None and self._line[0] in (loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
+                    and (wanted is None or wanted[0] != self._line[0])):
+                self._close_locked('{} питання закрито: підтвердження більше не потрібне'.format(stamp()))
+        if wanted is not None and not rereading:     # not while the parameters P wrote are read again
+            self._ask(*wanted)
         self.teleop.set_plan(plan)
 
     def _on_mapping_ack(self, answer):
         """S6.9.1: «так» accepts the changed mapping (a guess still refuses ARM on its own)."""
         with self._lock:
             change = self._guard_change
-            accepted = answer.strip().lower() == loss_audit.CONFIRM_WORD and change is not None
+            accepted = loss_audit.confirmed(answer) and change is not None
             if accepted:
                 self.guard.accept()
                 self._guard_change = None
@@ -351,7 +417,7 @@ class TeleopTool:
         """S6.8.5: --arm force, «так» once per robot."""
         with self._lock:
             config = self._config
-        if answer.strip().lower() == loss_audit.CONFIRM_WORD and config is not None:
+        if loss_audit.confirmed(answer) and config is not None:
             self.ack_store.ack(config.key + FORCE_ACK_SUFFIX)
             self.journal.add(WARNING, 'operator', 'Оператор підтвердив примусовий ARM (21196) для {}'.format(config.key))
         else:
@@ -361,7 +427,7 @@ class TeleopTool:
     def _on_ack(self, answer):
         with self._lock:
             config = self._config
-        if answer.strip().lower() == loss_audit.CONFIRM_WORD and config is not None:
+        if loss_audit.confirmed(answer) and config is not None:
             self.ack_store.ack(config.key)
             self.journal.add(WARNING, 'operator', 'Оператор підтвердив: «при обриві робот може їхати далі» ({})'.format(
                 config.key))
@@ -369,13 +435,28 @@ class TeleopTool:
             self.console.line('{} не підтверджено: ARM заблоковано'.format(stamp()))
         self._replan()
 
-    # -- typed lines (S6.7.4) -------------------------------------------------------------------
-    def _ask(self, prompt, on_answer):
-        with self._lock:
-            if self._line is not None and self._line[0] == prompt:
+    # -- typed lines (S6.7.4; S6.10.3: a visible input line, the status redraw paused, control held) ----------
+    def _ask(self, prompt, on_answer, lines=(), replace=False, label=loss_audit.PROMPT_LABEL, hold=True):
+        """Open a question: `lines` and the prompt printed once, then the input line `label + typed`. Another open
+        question is kept unless replace (the P key, the stand test): the one not asked now is asked again by the
+        next _replan, which every answer runs. While it is open teleop sends neutral and refuses ARM (hold)."""
+        text = [stamp() + ' ' + prompt] + ([loss_audit.HOLD_TEXT] if hold else [])
+        with self._lock:                 # the line, the console prompt and the hold change together (no race)
+            if self._line is not None and (self._line[0] == prompt or not replace):
                 return
             self._line, self._typed = (prompt, on_answer), ''
-        self.console.line('{} {}'.format(stamp(), prompt))
+            self.teleop.hold(QUESTION_HOLD if hold else None)
+            self.console.ask_open(list(lines) + text, label)
+
+    def _close_locked(self, result=None):
+        """Close the open question: the line, the input line on the console, the hold. Caller holds self._lock."""
+        self._line, self._typed = None, ''
+        self.console.ask_close(result)
+        self.teleop.hold(None)
+
+    def _typing(self):
+        with self._lock:
+            return self._line is not None and bool(self._typed)
 
     def _type(self, key):
         """A key while a line is asked: True when it was taken (Space stays STOP, never typed)."""
@@ -384,14 +465,18 @@ class TeleopTool:
             if line is None:
                 return False
             if key in ('\r', '\n'):
-                answer, self._line, self._typed = self._typed, None, ''
+                answer = self._typed
+                self._close_locked()
             elif key == '\x1b':
-                answer, self._line, self._typed = '', None, ''
-            elif key == '\x08':
-                self._typed = self._typed[:-1]
-                return True
+                answer = ''
+                self._close_locked('{} скасовано (Esc)'.format(stamp()))
             else:
-                self._typed += key
+                if key in ('\x08', '\x7f'):
+                    self._typed = self._typed[:-1]
+                elif key >= ' ':
+                    self._typed += key
+                typed = self._typed
+                self.console.ask_typed(typed)
                 return True
         threading.Thread(target=self._answer, args=(line[1], answer), name='teleop-answer', daemon=True).start()
         return True
@@ -420,7 +505,7 @@ class TeleopTool:
         def ask(question):
             if test._aborted.is_set():
                 return ''
-            self._ask(question, answers.put)
+            self._ask(question, answers.put, replace=True, label='Відповідь і Enter (Esc — скасувати): ', hold=False)
             while not test._aborted.is_set():
                 try:
                     return answers.get(timeout=0.2)
@@ -457,7 +542,9 @@ class TeleopTool:
                 except Exception as exc:       # the streams stay on: only bandwidth, never the keys
                     self.console.line('{} RC_CHANNELS / SERVO_OUTPUT_RAW не вимкнено: {}'.format(stamp(), exc))
             with self._lock:
-                self._stand, self._line = None, None
+                self._stand = None
+                if self._line is not None:
+                    self._close_locked()
             self._replan()
 
     def _fix_key(self):
@@ -471,13 +558,19 @@ class TeleopTool:
             self.console.line('{} P: {}'.format(stamp(), 'змінювати нічого не треба' if audit.level == 'safe' else
                                                 'програма не знає безпечних змін для цього робота'))
             return
-        for line in loss_audit.fix_text(audit)[:-1]:
-            self.console.line(line)
-        self._ask(loss_audit.fix_text(audit)[-1], lambda answer: self._apply_fix(audit, answer))
+        text = loss_audit.fix_text(audit)                    # the same text as robot_audit (S6.10.3)
+        self._ask(text[-1], lambda answer: self._apply_fix(audit, answer), lines=text[:-1], replace=True)
 
     def _apply_fix(self, audit, answer):
         results = loss_audit.apply_fix(self.link, audit.fix, lambda: answer, self.journal)
         if results is not None:
+            with self._lock:             # the risk question waits for the re-read, REREAD_WAIT_S at most
+                self._rereading = time.perf_counter() + REREAD_WAIT_S
+            timer = threading.Timer(REREAD_WAIT_S + 0.1, self._replan)
+            timer.daemon = True                  # never keeps the process alive at exit
+            timer.start()
+            for line in loss_audit.result_lines(results):
+                self.console.line(line)
             self.journal.add(INFO, 'vehicle', 'Параметри обриву записано; перечитую конфігурацію робота')
             self.vehicle.refresh()
         self._replan()
@@ -682,8 +775,8 @@ class TeleopTool:
             elif key in ('q', 'Q', 'й', 'Й'):                   # never typed into an answer
                 self.console.line('{} q: вихід (нейтраль, без роззброєння)'.format(stamp()))
                 self._quit.set()
-            elif key in ('p', 'P', 'з', 'З') and self._stand is None:   # also while the risk prompt waits
-                self._fix_key()                                  # (the stand test takes a Latin p: right)
+            elif key in ('p', 'P', 'з', 'З') and self._stand is None and not self._typing():
+                self._fix_key()            # also while the risk prompt waits, until a letter is typed into it
             elif key is not None and self._type(key):
                 continue
             elif key in ('s', 'S', 'і', 'І', 'ы', 'Ы'):
@@ -768,6 +861,7 @@ class TeleopTool:
         return EXIT_LOST if self.was_lost else EXIT_OK
 
     def summary(self, tp):
+        self.console.ask_close('{} питання не відповіли: вихід'.format(stamp()) if self.console.asking else None)
         self.console.in_place = False
         lines = ['== Teleop summary ({:.1f} s)'.format(time.perf_counter() - self.t0)]
         if tp is not None:
