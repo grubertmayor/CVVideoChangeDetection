@@ -43,7 +43,8 @@ MAX_DEADBAND = 0.5
 CONTROL_CHOICES = CONTROL_METHODS
 
 GUESS_NOTE = 'потрібна перевірка на підставці'
-SOURCE_TEXT = {'guess': 'припущення', 'stand_test': 'перевірка на підставці', 'user': 'задано вручну'}
+SOURCE_TEXT = {'guess': 'припущення', 'stand_test': 'перевірка на підставці', 'user': 'задано вручну',
+               'copied': 'скопійовано'}
 ROLE_TEXT = {'left': 'ліві', 'right': 'праві', 'throttle': 'газ', 'steering': 'кермо'}
 
 
@@ -78,7 +79,8 @@ class RcMapping:
     mixing: str                   # tank / direct
     channels: tuple               # ChannelMap
     verified: bool = False        # True after the stand test (S6.7.5)
-    source: str = 'guess'         # guess / stand_test / user
+    source: str = 'guess'         # guess / stand_test / user / copied (S6.10.4)
+    copied_from: str = ''         # S6.10.4: «robot1» / a file name, for source 'copied'
 
     @property
     def yaw_flips_backing(self):
@@ -111,8 +113,11 @@ class RcMapping:
         return self
 
     def to_json(self):
-        return {'mixing': self.mixing, 'verified': self.verified, 'source': self.source,
+        data = {'mixing': self.mixing, 'verified': self.verified, 'source': self.source,
                 'channels': [dataclasses.asdict(c) for c in self.channels]}
+        if self.copied_from:
+            data['copied_from'] = self.copied_from
+        return data
 
     @classmethod
     def from_json(cls, data):
@@ -122,7 +127,7 @@ class RcMapping:
                                     float(c.get('deadband', 0.0) or 0.0))
                          for c in data['channels'])
         return cls(str(data['mixing']), channels, bool(data.get('verified', False)),
-                   str(data.get('source', 'user'))).validate()
+                   str(data.get('source', 'user')), str(data.get('copied_from') or '')).validate()
 
     def describe(self):
         """«tank: ліві RC1, RC3; праві RC5, RC6» for the journal."""
@@ -135,8 +140,10 @@ class RcMapping:
 
     def origin(self):
         """«задано вручну, не перевірено» for the journal / robot_setup --show."""
-        return '{}, {}'.format(SOURCE_TEXT.get(self.source, self.source),
-                               'перевірено на підставці' if self.verified else 'не перевірено')
+        source = SOURCE_TEXT.get(self.source, self.source)
+        if self.copied_from:
+            source += ' з ' + self.copied_from
+        return '{}, {}'.format(source, 'перевірено на підставці' if self.verified else 'не перевірено')
 
     def details(self):
         """One line per channel: «RC3 газ: 1100 / 1500 / 1900 мкс, реверс»."""

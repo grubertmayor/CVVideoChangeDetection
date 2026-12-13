@@ -19,7 +19,7 @@ from robot import link_loss_audit as loss_audit
 from robot import privacy
 from robot import robot_profiles as rp
 from robot.rc_override import RcMappingStore
-from robot.vehicle_config import IdentityStore
+from robot.mapping_transfer import known_keys
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_SETUP = 0, 1, 6
 _SHOW = [False]                    # --show-addresses of this run
@@ -93,19 +93,8 @@ def _list(_args, store, say, _ask):
 
 
 def robots_of(profile, directory=None):
-    """The robot keys known for this profile's address: sysidN-uid from the identity memory (S6.9.1), and
-    sysidN-address for a robot whose board uid was never read (its mapping is saved under that key)."""
-    identity = IdentityStore(directory)
-    slots = identity._read()
-    address = profile.settings().address
-    keys = [k for k in sorted(RcMappingStore(directory)._all())
-            if k.endswith('-' + address) and (not profile.sysid or k == 'sysid{}-{}'.format(profile.sysid, address))]
-    for slot, entry in sorted(slots.items()):
-        sysid_part, _, slot_address = slot.partition('@')
-        uid = entry.get('uid') if isinstance(entry, dict) else None
-        if slot_address == address and uid and (not profile.sysid or sysid_part == 'sysid{}'.format(profile.sysid)):
-            keys.append('{}-{}'.format(sysid_part, uid))
-    return keys
+    """The robot keys known for this profile's address (robot.mapping_transfer.known_keys)."""
+    return known_keys(profile.settings(), directory)
 
 
 def _show(args, store, say, _ask):

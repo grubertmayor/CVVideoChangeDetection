@@ -5,6 +5,7 @@
     pixi run robot_setup udp_client 100.64.0.218 14550 --manual direct --throttle 3 --steering 1 [--reverse 1]
     pixi run robot_setup udp_client 100.64.0.218 14550 --manual tank --left 1,3 --right 5,6 [--reverse 3,6]
     pixi run robot_setup udp_client 100.64.0.218 14550 --show | --forget
+    pixi run robot_setup robot2 --copy-from robot1                              # S6.10.4, then --check
     pixi run robot_setup udp_client 100.64.0.218 14550 --check [--amplitude 30]
     pixi run robot_setup udp_client 100.64.0.218 14550 --check --arm force     # ARM with 21196, asks «так» once
 
@@ -12,7 +13,11 @@
 --pwm RC:MIN:TRIM:MAX, else the robot's RCn_MIN/TRIM/MAX, else 1000/1500/2000. A channel with an RCn_OPTION (an
 ARM switch, ...) or the MODE_CH channel is refused unless --allow-special. --deadband 0.25 (every channel) or
 --deadband 3:0.25 (repeatable): ESC dead band compensation (S6.8.3), share of the half-range 0..0.5.
---check (S6.8.2, also right after --manual) drives the stored mapping in four steps (throttle forward / back, steering
+--copy-from SOURCE (S6.10.4): the RC mapping of another robot (a profile name, a connection, or a file from
+--export) saved for this robot as copied, not verified: ARM is refused until --check passes. Differences between the
+robots (control method, pass-through channels, raw / scaled) are printed as warnings; a verified mapping of this
+robot is replaced only after «так». The joystick mapping is not touched.
+--check (S6.8.2, also right after --manual / --copy-from) drives the stored mapping in four steps (throttle forward / back, steering
 right / left) and marks it verified when the wheels did what they should; otherwise it says which channel to reverse
 or which roles to swap. --amplitude: the pulse as a percent of the channel's half-range (default 30, 5..60); when no
 wheel turns, 45 % and then 60 % are offered. Each pulse shows the autopilot's RC input and output (RC_CHANNELS,
@@ -38,6 +43,7 @@ import time  # noqa: E402
 from robot import privacy  # noqa: E402
 from robot import vehicle_config as vc  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
+from robot.mapping_transfer import compare, copied, find_source  # noqa: E402
 from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot.rc_override import (FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAX_DEADBAND, ROLES, RcMappingStore,  # noqa: E402
@@ -124,6 +130,8 @@ def parse_args(argv=None):
                    help='ARM during the test, as teleop --arm: auto, software, autopilot, force (21196, asks «так» '
                         'once per robot; S6.8.5)')
     p.add_argument('--show-addresses', action='store_true', help='show the real robot address and port in the console for this run (the journal stays masked)')
+    p.add_argument('--copy-from', default='', metavar='SOURCE',
+                   help='copy the RC mapping of another robot: a profile name, a connection or a file (S6.10.4)')
     p.add_argument('--show', action='store_true', help='print the stored mapping of this robot')
     p.add_argument('--forget', action='store_true', help='delete the stored mapping of this robot (asks first)')
     args = p.parse_args(argv)
@@ -144,6 +152,11 @@ def parse_args(argv=None):
                                                                       AMPLITUDE_RANGE[1] * 100))
         if sum((args.show, args.forget, args.check)) > 1:
             raise ValueError('--show, --forget and --check do not go together')
+        args.copy_source = None
+        if args.copy_from:
+            if args.manual or args.show or args.forget:
+                raise ValueError('--copy-from does not go with --manual / --show / --forget')
+            args.copy_source = find_source(args.copy_from, args.mapping_dir or None)      # S6.10.4
         if args.manual:
             if args.show or args.forget:
                 raise ValueError('--manual does not go with --show / --forget')
@@ -236,6 +249,10 @@ def _main(args, ask, say):
         if args.forget:
             return _forget(store, config.key, ask, say)
         stored = None
+        if args.copy_source is not None:
+            code = _copy(args, store, config, ask, say)
+            if code != EXIT_OK or not args.check:
+                return code
         if args.manual:
             code = _manual(args, store, config, say)
             if code != EXIT_OK or not args.check:
@@ -302,6 +319,36 @@ def _forget(store, key, ask, say):
         return EXIT_NOT_DONE
     store.delete(key)
     say('Видалено. teleop знову визначатиме канали сам (або повторіть --manual / перевірку на підставці)')
+    return EXIT_OK
+
+
+def _copy(args, store, config, ask, say):
+    """S6.10.4: save the source's mapping for this robot as copied (unverified); warnings never block."""
+    src = args.copy_source
+    if config.key in src.keys:                  # any key of the source connection: its uid or its address key
+        say('{} — це той самий робот ({}): копіювати нічого'.format(src.label, config.key))
+        return EXIT_NOT_DONE
+    say('Мапінг {}: {} ({})'.format(src.label, src.mapping.describe(), src.mapping.origin()))
+    for line in src.mapping.details():
+        say('  ' + line)
+    name = args.profile or 'цей робот'
+    if src.params is None:
+        say('Параметри {} невідомі (ще не підключались цією програмою): порівнюю лише з мапінгом'.format(src.label))
+    for warning in compare(src.mapping, src.label, src.params, config.outputs, name):
+        say('Увага: ' + warning)
+    existing = store.load(config.key)
+    if existing is not None:
+        say('Зараз для {}: {} ({})'.format(name, existing.describe(), existing.origin()))
+        if existing.verified and not loss_audit.confirmed(
+                ask('Замінити перевірений мапінг скопійованим (не перевіреним)? Введіть «так»: ')):
+            say('Не змінено: лишається перевірений мапінг')
+            return EXIT_NOT_DONE
+    mapping = copied(src.mapping, src.label)
+    store.save(config.key, mapping)
+    say('Збережено для {}: {} ({})'.format(config.key, mapping.describe(), mapping.origin()))
+    say('Файл: ' + store.path)
+    say('ARM заборонено, доки перевірка на підставці не пройде (колеса в повітрі): pixi run robot_setup {} '
+        '--check'.format(' '.join(args.connection)))
     return EXIT_OK
 
 
