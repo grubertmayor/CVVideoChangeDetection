@@ -38,8 +38,8 @@ import time  # noqa: E402
 
 from robot.journal import Journal  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
-from robot.settings import (DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings, TelemetrySettings,  # noqa: E402
-                            parse_connection, settings_for)
+from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
+from robot.settings import DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings, TelemetrySettings  # noqa: E402
 from robot.streams import Streams  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
 
@@ -119,8 +119,9 @@ def bad_data_line(s):
 
 class Probe:
     def __init__(self, settings, seconds, out=print, clock=time.perf_counter, telemetry=False,
-                 journal_file=None):
+                 journal_file=None, profile=None, profile_hint=None):
         self.settings = settings
+        self.profile, self.profile_hint = profile, profile_hint          # S6.10.1
         self.seconds = seconds
         self.out = out
         self.clock = clock
@@ -220,10 +221,13 @@ class Probe:
 
     def run(self):
         self.t0 = self.clock()
-        self.out('{} {} {} (our ids {}/{}){}'.format(
-            self.stamp(), self.settings.transport, redact(self.settings.address), self.settings.gcs_sysid,
-            self.settings.gcs_compid, ', target sysid {}'.format(self.settings.target_sysid)
-            if self.settings.target_sysid else ''))
+        where = ('{} ({})'.format(self.profile, self.settings.transport) if self.profile
+                 else '{} {}'.format(self.settings.transport, redact(self.settings.address)))
+        self.out('{} {} (our ids {}/{}){}'.format(
+            self.stamp(), where, self.settings.gcs_sysid, self.settings.gcs_compid,
+            ', target sysid {}'.format(self.settings.target_sysid) if self.settings.target_sysid else ''))
+        if self.profile_hint:
+            self.out('{} {}'.format(self.stamp(), self.profile_hint))
         if self.journal.file_path is None and self.journal.settings.journal_file:
             self.out('{} journal file {}'.format(self.stamp(), self.journal.settings.journal_file))
         if self.streams is not None:
@@ -366,8 +370,9 @@ def parse_args(argv=None):
                                      epilog='Exit codes: 0 connected the whole run, 2 never connected, '
                                             '3 LOST at some point, 6 bad arguments.')
     parser.add_argument('connection', nargs='+',
-                        help='TRANSPORT HOST PORT ({}) or a pymavlink string tcp:HOST:PORT, '
-                             'udpout:HOST:PORT, udpin:[HOST:]PORT'.format(' | '.join(TRANSPORTS)))
+                        help='a robot profile name (pixi run robot_profile add ...), or TRANSPORT HOST PORT ({}), '
+                             'or a pymavlink string tcp:HOST:PORT, udpout:HOST:PORT, udpin:[HOST:]PORT'.format(
+                                 ' | '.join(TRANSPORTS)))
     parser.add_argument('--seconds', type=float, default=30.0, help='run time, s (default 30; 0 = until Ctrl+C)')
     parser.add_argument('--sysid', type=int, default=0,
                         help='target vehicle sysid when several answer (default 0 = the first)')
@@ -390,15 +395,8 @@ def parse_args(argv=None):
     if args.gcs_compid is not None:
         overrides['gcs_compid'] = args.gcs_compid
     try:
-        if len(args.connection) == 3:
-            if args.connection[0] not in TRANSPORTS:
-                raise ValueError('transport must be one of {}, got {!r}'.format(', '.join(TRANSPORTS),
-                                                                                 args.connection[0]))
-            args.settings = settings_for(*args.connection, **overrides)
-        elif len(args.connection) == 1:
-            args.settings = parse_connection(args.connection[0], **overrides)
-        else:
-            raise ValueError('expected TRANSPORT HOST PORT or one pymavlink string')
+        resolved = resolve(args.connection, ProfileStore(), **overrides)          # S6.10.1: a profile name too
+        args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
     except ValueError as exc:
         parser.error(redact(exc))
     return args
@@ -426,7 +424,8 @@ def _main(argv, out):
         args = parse_args(argv)
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
-    return Probe(args.settings, args.seconds, out=out, telemetry=args.telemetry, journal_file=args.journal).run()
+    return Probe(args.settings, args.seconds, out=out, telemetry=args.telemetry, journal_file=args.journal,
+                 profile=args.profile, profile_hint=args.profile_hint).run()
 
 
 if __name__ == '__main__':

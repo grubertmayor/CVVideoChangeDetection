@@ -45,8 +45,8 @@ from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot.journal import INFO, WARNING, Journal  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
 from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, RC_ARM_MODES, TRANSPORTS, JournalSettings,  # noqa: E402
-                            JoystickSettings, LinkSettings, TelemetrySettings, TeleopSettings, parse_connection,
-                            parse_expo_levels, settings_for)
+                            JoystickSettings, LinkSettings, TelemetrySettings, TeleopSettings, parse_expo_levels)
+from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
 from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
@@ -674,10 +674,13 @@ class TeleopTool:
     def run(self):
         self.t0 = time.perf_counter()
         a = self.args
-        self.console.line('{} {} {} (our ids {}/{}); пульт: {}; Space = СТОП, P = параметри обриву, S = підставка, '
-                          'q = вихід'.format(
-            stamp(), a.settings.transport, redact(a.settings.address), a.settings.gcs_sysid, a.settings.gcs_compid,
-            a.device or 'перший знайдений'))
+        where = ('{} ({})'.format(a.profile, a.settings.transport) if getattr(a, 'profile', None)
+                 else '{} {}'.format(a.settings.transport, redact(a.settings.address)))
+        self.console.line('{} {} (our ids {}/{}); пульт: {}; Space = СТОП, P = параметри обриву, S = підставка, '
+                          'q = вихід'.format(stamp(), where, a.settings.gcs_sysid, a.settings.gcs_compid,
+                                             a.device or 'перший знайдений'))
+        if getattr(a, 'profile_hint', None):
+            self.console.line('{} {}'.format(stamp(), a.profile_hint))          # S6.10.1, once per run
         if self.keys is None:
             self.console.line('{} клавіатура консолі недоступна: Space / q не працюють (Ctrl+C = вихід)'.format(
                 stamp()))
@@ -782,8 +785,9 @@ def parse_args(argv=None):
                                      epilog='Exit codes: 0 connected the whole run, 2 never connected, '
                                             '3 LOST at some point, 6 bad arguments / missing packages.')
     parser.add_argument('connection', nargs='+',
-                        help='TRANSPORT HOST PORT ({}) or a pymavlink string tcp:HOST:PORT, '
-                             'udpout:HOST:PORT, udpin:[HOST:]PORT'.format(' | '.join(TRANSPORTS)))
+                        help='a robot profile name (pixi run robot_profile add ...), or TRANSPORT HOST PORT ({}), '
+                             'or a pymavlink string tcp:HOST:PORT, udpout:HOST:PORT, udpin:[HOST:]PORT'.format(
+                                 ' | '.join(TRANSPORTS)))
     parser.add_argument('--device', default='', help="joystick: a name part or a GUID ('' = the first device)")
     parser.add_argument('--mapping-dir', default='', help='joystick mappings folder (default: robot settings)')
     parser.add_argument('--seconds', type=float, default=0.0, help='run time, s (default 0 = until q / Ctrl+C)')
@@ -841,15 +845,8 @@ def parse_args(argv=None):
             raise ValueError('--seconds and --observe-after-quit must be >= 0')
         overrides = {'target_sysid': args.sysid, 'tcp_stale_reconnect_s': args.tcp_stale_reconnect,
                      'tcp_hold_silence_s': args.tcp_hold_silence}
-        if len(args.connection) == 3:
-            if args.connection[0] not in TRANSPORTS:
-                raise ValueError('transport must be one of {}, got {!r}'.format(', '.join(TRANSPORTS),
-                                                                                 args.connection[0]))
-            args.settings = settings_for(*args.connection, **overrides)
-        elif len(args.connection) == 1:
-            args.settings = parse_connection(args.connection[0], **overrides)
-        else:
-            raise ValueError('expected TRANSPORT HOST PORT or one pymavlink string')
+        resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), **overrides)   # S6.10.1
+        args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
     except ValueError as exc:
         parser.error(redact(exc))
     return args

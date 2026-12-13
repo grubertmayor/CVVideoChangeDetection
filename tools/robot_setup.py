@@ -40,7 +40,8 @@ from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot.rc_override import (FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAX_DEADBAND, ROLES, RcMappingStore,  # noqa: E402
                                manual_mapping)
-from robot.settings import RC_ARM_MODES, TRANSPORTS, parse_connection, settings_for  # noqa: E402
+from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
+from robot.settings import RC_ARM_MODES, TRANSPORTS  # noqa: E402
 from robot.stand_wizard import AMPLITUDE_RANGE, STEP_SHARE, StandTest  # noqa: E402
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_NO_ROBOT, EXIT_SETUP = 0, 1, 2, 6
@@ -96,8 +97,8 @@ def deadband_spec(values):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(prog='pixi run robot_setup', description=__doc__.split('\n\n')[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('connection', nargs='+', help='TRANSPORT HOST PORT ({}) or tcp:HOST:PORT / udpout:HOST:PORT'.format(
-        ' | '.join(TRANSPORTS)))
+    p.add_argument('connection', nargs='+', help='a robot profile name, or TRANSPORT HOST PORT ({}), or tcp:HOST:PORT / '
+                                                 'udpout:HOST:PORT'.format(' | '.join(TRANSPORTS)))
     p.add_argument('--sysid', type=int, default=0, help='target vehicle sysid (default 0 = the first)')
     p.add_argument('--channels', default='', help='RC channels to try, e.g. 1,3,5,6 (default: the pass-through '
                                                   'channels; unknown robot: 1..8 except mode / option channels)')
@@ -124,14 +125,8 @@ def parse_args(argv=None):
     p.add_argument('--forget', action='store_true', help='delete the stored mapping of this robot (asks first)')
     args = p.parse_args(argv)
     try:
-        if len(args.connection) == 3:
-            if args.connection[0] not in TRANSPORTS:
-                raise ValueError('transport must be one of ' + ', '.join(TRANSPORTS))
-            args.settings = settings_for(*args.connection, target_sysid=args.sysid)
-        elif len(args.connection) == 1:
-            args.settings = parse_connection(args.connection[0], target_sysid=args.sysid)
-        else:
-            raise ValueError('expected TRANSPORT HOST PORT or one pymavlink string')
+        resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), target_sysid=args.sysid)
+        args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint   # S6.10.1
         args.channel_list = [int(x) for x in args.channels.split(',') if x.strip()] or None
         if args.channel_list and not all(1 <= c <= 18 for c in args.channel_list):
             raise ValueError('channels must be 1..18')
@@ -177,6 +172,8 @@ def main(argv=None, ask=input, say=print):
         args = parse_args(argv)
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
+    if args.profile_hint:
+        say(args.profile_hint)                                          # S6.10.1
     link = MavLink(args.settings)
     watch = vc.VehicleConfigWatch(link, cache=vc.ConfigCache(args.mapping_dir or None),       # S6.9.1: as teleop
                                   identity=vc.IdentityStore(args.mapping_dir or None))
