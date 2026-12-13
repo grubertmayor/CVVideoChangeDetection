@@ -38,6 +38,7 @@ import os
 import threading
 import time
 
+from robot import privacy
 from robot.link import LinkState, _RateLimitedLog
 from robot.settings import JournalSettings
 
@@ -410,7 +411,7 @@ class Journal:
         self._texts.append((t, entry))
         for t_cmd, command in self._commands:          # a failed command just before: pair them
             if 0 <= t - t_cmd <= PAIR_AFTER_S:
-                command.related.append(text)
+                command.related.append(entry.text)       # the masked text (S6.10.2)
                 entry.related.append(command.text)
 
     # -- vehicle state -----------------------------------------------------------------------------
@@ -443,6 +444,7 @@ class Journal:
     def _add(self, level, source, text, t, severity=None, back_s=0.0):
         """A new entry; listeners get it from _drain(), after the caller released the lock. A debounced
         link state is journaled late: back_s moves its wall time back to when it happened."""
+        text = privacy.mask(text)          # S6.10.2: no address or port in the journal, in any form
         with self._lock:
             wall = self.clock() - datetime.timedelta(seconds=back_s)
             if self._closed:

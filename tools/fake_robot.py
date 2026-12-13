@@ -64,6 +64,7 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     require_pymavlink()
 
 from tools.link_impairment import add_impairment_arguments, impairment_pair, parse_impairment_args
+from robot import privacy
 from robot.mavlink_v2 import disable_udp_connreset, mavlink
 from robot.rc_monitor import scaled_output
 
@@ -502,7 +503,7 @@ class FakeRobot:
             try:
                 msgs = self._parser.parse_buffer(data) or []
             except mavlink.MAVError as exc:
-                print('fake_robot: bad MAVLink data: {}'.format(exc), file=sys.stderr)
+                print(privacy.mask('fake_robot: bad MAVLink data: {}'.format(exc)), file=sys.stderr)
                 continue
             for msg in msgs:
                 if msg.get_type() != 'BAD_DATA':

@@ -34,6 +34,7 @@ import datetime  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
 import queue  # noqa: E402
+import re  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
@@ -57,7 +58,8 @@ from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from robot.vehicle_config import ConfigCache, IdentityStore, VehicleConfigWatch  # noqa: E402
-from tools.mav_probe import fmt_field, redact  # noqa: E402
+from robot import privacy  # noqa: E402
+from tools.mav_probe import fmt_field  # noqa: E402
 
 EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
 KEY_SPACE = 'Клавіатура: Пробіл'      # the journal's source of the Space key (S4.6.1)
@@ -108,6 +110,7 @@ class Console:
         self.write = write
         self.in_place = in_place
         self.width = width                # in place: lines are cut to this (a wrapped line breaks the redraw)
+        self.show = False                 # --show-addresses (S6.10.2)
         self._lock = threading.Lock()
         self._block = []
         self._shown = 0                   # lines of the block on screen (in place mode)
@@ -120,7 +123,8 @@ class Console:
     def _draw(self):
         if self.in_place and self._block:
             width = self.width or shutil.get_terminal_size((120, 24)).columns
-            self.write(''.join(line[:max(10, width - 1)] + '\n' for line in self._block))
+            # masked before the cut: a cut address would no longer match the masking rules (S6.10.2)
+            self.write(''.join(privacy.mask(line, show=self.show)[:max(10, width - 1)] + '\n' for line in self._block))
             self._shown = len(self._block)
 
     def line(self, text):
@@ -162,6 +166,17 @@ def console_keys():
     return read
 
 
+class MaskedCsv:
+    """A csv writer whose text cells are masked (privacy.mask); numbers are written as they are."""
+    NUMBER = re.compile(r'^-?[\d.]*$')
+
+    def __init__(self, writer):
+        self.writer = writer
+
+    def writerow(self, row):
+        self.writer.writerow([privacy.mask(c) if isinstance(c, str) and not self.NUMBER.match(c) else c for c in row])
+
+
 def fmt_signed(value):
     return '{:+.2f}'.format(value or 0.0)
 
@@ -169,8 +184,13 @@ def fmt_signed(value):
 class TeleopTool:
     def __init__(self, args, write=None, keys=None, joystick_factory=None, in_place=None, tailscale_cli='auto'):
         self.args = args
-        write = write or (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
+        raw = write or (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
+        show = bool(getattr(args, 'show_addresses', False))
+
+        def write(text):                     # S6.10.2: no address or port on the console (unless --show-addresses)
+            raw(privacy.mask(text, show=show))
         self.console = Console(write, enable_vt(sys.stdout) if in_place is None else in_place)
+        self.console.show = show
         self.keys = keys
         js = JoystickSettings(joystick_device=args.device or '', joystick_mapping_dir=args.mapping_dir or '',
                               expo_max=args.expo_max, expo_levels=args.expo_levels)
@@ -617,7 +637,7 @@ class TeleopTool:
             self.console.line('{} --record {}: {}'.format(stamp(), path, exc))
             return
         with f:
-            out = csv.writer(f)
+            out = MaskedCsv(csv.writer(f))         # S6.10.2: the text columns masked
             out.writerow(RECORD_FIELDS)
             period = 1.0 / RECORD_HZ
             next_t = time.perf_counter()
@@ -674,8 +694,7 @@ class TeleopTool:
     def run(self):
         self.t0 = time.perf_counter()
         a = self.args
-        where = ('{} ({})'.format(a.profile, a.settings.transport) if getattr(a, 'profile', None)
-                 else '{} {}'.format(a.settings.transport, redact(a.settings.address)))
+        where = privacy.describe(a.settings, getattr(a, 'profile', None), show=getattr(a, 'show_addresses', False))
         self.console.line('{} {} (our ids {}/{}); пульт: {}; Space = СТОП, P = параметри обриву, S = підставка, '
                           'q = вихід'.format(stamp(), where, a.settings.gcs_sysid, a.settings.gcs_compid,
                                              a.device or 'перший знайдений'))
@@ -831,6 +850,7 @@ def parse_args(argv=None):
     parser.add_argument('--tcp-hold-silence', type=float, default=LinkSettings.tcp_hold_silence_s, metavar='S',
                         help='TCP: nothing from the robot this long -> one neutral, then no stick commands until it '
                              'answers again (no backlog in the socket); 0 = off (default %(default)s s)')
+    parser.add_argument('--show-addresses', action='store_true', help='show the real robot address and port in the console for this run (the journal and the record stay masked)')
     parser.add_argument('--record', default='', metavar='FILE', help='CSV samples every 50 ms for measurements')
     parser.add_argument('--observe-after-quit', type=float, default=0.0, metavar='S',
                         help='keep the link and the recording S seconds after teleop stopped')
@@ -848,27 +868,22 @@ def parse_args(argv=None):
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), **overrides)   # S6.10.1
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
     except ValueError as exc:
-        parser.error(redact(exc))
+        parser.error(privacy.mask(exc))
     return args
 
 
-class _ConsoleHandler(logging.Handler):
-    """robot.* log records through the Console (a direct stderr write would break the in-place block)."""
+class _ConsoleHandler(privacy.MaskedHandler):
+    """robot.* log records through the Console (a direct stderr write would break the in-place block), masked."""
 
     def __init__(self):
-        super().__init__()
+        super().__init__(write=self._line)
         self.console = None
-        self.setFormatter(logging.Formatter('%(levelname)s %(name)s: %(message)s'))
 
-    def emit(self, record):
-        try:
-            text = redact(self.format(record))
-            if self.console is not None:
-                self.console.line(text)
-            else:
-                sys.stderr.write(text + '\n')
-        except Exception:                         # logging must never raise into the caller
-            self.handleError(record)
+    def _line(self, text):
+        if self.console is not None:
+            self.console.line(text)
+        else:
+            sys.stderr.write(text + '\n')
 
 
 def main(argv=None, write=None, keys='console', joystick_factory=None, in_place=None):
@@ -895,4 +910,5 @@ if __name__ == '__main__':
         sys.stdout.reconfigure(errors='replace')
     except (AttributeError, ValueError):
         pass
+    privacy.install_masked_errors()
     sys.exit(main())

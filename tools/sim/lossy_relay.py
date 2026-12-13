@@ -26,6 +26,7 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     require_pymavlink()
 
 from tools.link_impairment import PROFILES, add_impairment_arguments, impairment_pair, parse_impairment_args  # noqa: F401
+from robot import privacy
 from robot.mavlink_v2 import disable_udp_connreset
 
 MAGIC_V1 = 0xFE
@@ -188,7 +189,7 @@ class LossyRelay:
 
     def _drop_tcp_client(self, why):
         if not self.args.quiet:
-            print('relay: TCP client {} ({})'.format(self.client_addr, why), file=sys.stderr)
+            print(privacy.mask('relay: TCP client {} ({})'.format(self.client_addr, why)), file=sys.stderr)
         self.client_sock.close()
         self.client_sock = self.client_addr = None
 

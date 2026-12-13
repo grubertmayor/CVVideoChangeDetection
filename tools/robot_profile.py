@@ -15,18 +15,21 @@ Exit codes: 0 done, 1 not done (unknown name, refused), 6 bad arguments.
 import argparse
 import sys
 
+from robot import privacy
 from robot import robot_profiles as rp
 from robot.rc_override import RcMappingStore
 from robot.vehicle_config import IdentityStore
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_SETUP = 0, 1, 6
-CONFIRM = ('так', 'nfr')          # «так» typed with the Ukrainian layout, or the same keys in the Latin one
+CONFIRM = ('так', 'nfr')
+_SHOW = [False]                    # --show-addresses of this run          # «так» typed with the Ukrainian layout, or the same keys in the Latin one
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(prog='pixi run robot_profile', description=__doc__.split('\n\n')[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--mapping-dir', default='', help=argparse.SUPPRESS)       # robot settings folder (tests)
+    p.add_argument('--show-addresses', action='store_true', help='показати справжні адреси й порти (лише на екрані)')
     sub = p.add_subparsers(dest='command', required=True)
     add = sub.add_parser('add', help='додати профіль: НАЗВА ТРАНСПОРТ АДРЕСА ПОРТ (або НАЗВА tcp:АДРЕСА:ПОРТ)')
     add.add_argument('name')
@@ -50,6 +53,11 @@ def main(argv=None, say=print, ask=input):
         args = parse_args(argv)
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
+    raw_say = say
+
+    def say(text):                   # S6.10.2: addresses masked unless --show-addresses
+        raw_say(privacy.mask(text, show=args.show_addresses))
+    _SHOW[0] = args.show_addresses
     store = rp.ProfileStore(args.mapping_dir or None)
     try:
         return COMMANDS[args.command](args, store, say, ask)
@@ -78,7 +86,7 @@ def _list(_args, store, say, _ask):
     width = max(len(n) for n in profiles)
     for name in sorted(profiles):
         p = profiles[name]
-        say('{}  {}{}{}'.format(name.ljust(width), p.connection(), '  sysid {}'.format(p.sysid) if p.sysid else '',
+        say('{}  {}{}{}'.format(name.ljust(width), p.connection(show=_SHOW[0]), '  sysid {}'.format(p.sysid) if p.sysid else '',
                                 '  — ' + p.notes if p.notes else ''))
     say('Файл: ' + store.path)
     return EXIT_OK
@@ -102,7 +110,7 @@ def robots_of(profile, directory=None):
 
 def _show(args, store, say, _ask):
     p = store.get(args.name)
-    say('Профіль «{}»: {}'.format(p.name, p.connection()))
+    say('Профіль «{}»: {}'.format(p.name, p.connection(show=_SHOW[0])))
     say('  sysid: {}'.format(p.sysid or 'перший, що відповість'))
     if p.notes:
         say('  примітка: ' + p.notes)
@@ -126,7 +134,7 @@ def _rename(args, store, say, _ask):
 
 def _remove(args, store, say, ask):
     p = store.get(args.name)
-    say('Профіль «{}»: {}'.format(p.name, p.connection()))
+    say('Профіль «{}»: {}'.format(p.name, p.connection(show=_SHOW[0])))
     if ask('Видалити профіль? Мапінг робота лишається. Введіть «так»: ').strip().lower() not in CONFIRM:
         say('Не видалено')
         return EXIT_NOT_DONE
@@ -143,4 +151,5 @@ if __name__ == '__main__':
         sys.stdout.reconfigure(errors='replace')
     except (AttributeError, ValueError):
         pass
+    privacy.install_masked_errors()
     sys.exit(main())

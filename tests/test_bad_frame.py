@@ -72,7 +72,7 @@ class ForeignHeartbeatTest(WatchdogTestCase):
             time.sleep(0.02)
         texts = [e.text for e in journal.entries()]
         self.assertEqual(len([t for t in texts if want in t]), 1, texts)
-        self.assertTrue(any(want in t and source in t for t in texts))
+        self.assertTrue(any(want in t and 'Від 127.0.*.*:****' in t for t in texts), texts)     # S6.10.2: masked
         bad = [t for t in texts if 'BAD_DATA' in t]
         self.assertEqual(len(bad), 1)
         self.assertIn('sysid 255 compid 190', bad[0])                 # the header beside the reason

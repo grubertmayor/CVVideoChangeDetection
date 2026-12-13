@@ -31,9 +31,11 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     require_pymavlink()
 
 import argparse  # noqa: E402
+import logging  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
 
+from robot import privacy  # noqa: E402
 from robot import vehicle_config as vc  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
 from robot.rc_monitor import RcMonitor  # noqa: E402
@@ -121,6 +123,7 @@ def parse_args(argv=None):
     p.add_argument('--arm', dest='rc_arm', choices=RC_ARM_MODES, default='auto',
                    help='ARM during the test, as teleop --arm: auto, software, autopilot, force (21196, asks «так» '
                         'once per robot; S6.8.5)')
+    p.add_argument('--show-addresses', action='store_true', help='show the real robot address and port in the console for this run (the journal stays masked)')
     p.add_argument('--show', action='store_true', help='print the stored mapping of this robot')
     p.add_argument('--forget', action='store_true', help='delete the stored mapping of this robot (asks first)')
     args = p.parse_args(argv)
@@ -150,7 +153,7 @@ def parse_args(argv=None):
             raise ValueError('channel roles, --reverse, --pwm, --deadband and --allow-special need --manual '
                              'direct|tank')
     except ValueError as exc:
-        p.error(str(exc))
+        p.error(privacy.mask(exc))
     return args
 
 
@@ -172,6 +175,34 @@ def main(argv=None, ask=input, say=print):
         args = parse_args(argv)
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
+    raw_say, raw_ask = say, ask
+
+    def say(text):                   # S6.10.2: masked (--show-addresses: the console of this run only)
+        raw_say(privacy.mask(text, show=args.show_addresses))
+
+    def ask(question):
+        return raw_ask(privacy.mask(question, show=args.show_addresses))
+    release = masked_log_handler(say)
+    try:
+        return _main(args, ask, say)
+    finally:
+        release()
+
+
+def masked_log_handler(say):
+    """robot.* log records through `say` (masked) for the run; returns the function that removes it."""
+    handler = privacy.MaskedHandler(write=say)
+    logger = logging.getLogger('robot')
+    logger.addHandler(handler)
+    propagate, logger.propagate = logger.propagate, False
+
+    def release():
+        logger.removeHandler(handler)
+        logger.propagate = propagate
+    return release
+
+
+def _main(args, ask, say):
     if args.profile_hint:
         say(args.profile_hint)                                          # S6.10.1
     link = MavLink(args.settings)
@@ -288,4 +319,5 @@ def _manual(args, store, config, say):
 
 
 if __name__ == '__main__':
+    privacy.install_masked_errors()
     sys.exit(main())

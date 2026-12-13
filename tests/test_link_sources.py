@@ -167,6 +167,6 @@ class BadDataReasonTest(WatchdogTestCase):
             time.sleep(0.02)
         texts = [e.text for e in journal.entries() if 'BAD_DATA' in e.text]
         self.assertEqual(len(texts), 1)
-        self.assertIn('від {}'.format(source), texts[0])
+        self.assertIn('від 127.0.*.*:****', texts[0])          # S6.10.2: the source masked in the journal
         self.assertIn('invalid MAVLink CRC in msgID 30', texts[0])
         self.assertIn('docs/robot_sim.md', texts[0])

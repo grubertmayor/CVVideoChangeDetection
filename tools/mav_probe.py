@@ -31,11 +31,11 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
 import argparse  # noqa: E402
 import datetime  # noqa: E402
 import logging  # noqa: E402
-import re  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
+from robot import privacy  # noqa: E402
 from robot.journal import Journal  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
@@ -47,11 +47,7 @@ EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
 _CONNECTED_STATES = (LinkState.CONNECTED, LinkState.DEGRADED, LinkState.LOST)
 
 
-def redact(text):
-    """Text without credentials: user:password@ in addresses, Tailscale keys, token= values."""
-    text = re.sub(r'(?<![\w.-])[^\s@/:]+(?::[^\s@/]*)?@', '***@', str(text))
-    text = re.sub(r'tskey-[\w-]+', 'tskey-***', text)
-    return re.sub(r'(?i)((?:token|key|password|secret)=)[^\s&]+', r'\1***', text)
+redact = privacy.redact           # credentials only; addresses: privacy.mask (S6.10.2)
 
 
 def fmt_s(value, unit='s', scale=1.0, digits=2):
@@ -119,8 +115,11 @@ def bad_data_line(s):
 
 class Probe:
     def __init__(self, settings, seconds, out=print, clock=time.perf_counter, telemetry=False,
-                 journal_file=None, profile=None, profile_hint=None):
+                 journal_file=None, profile=None, profile_hint=None, show_addresses=False):
         self.settings = settings
+        self.show_addresses = show_addresses
+        raw_out = out
+        out = lambda line: raw_out(privacy.mask(line, show=show_addresses))     # noqa: E731  S6.10.2
         self.profile, self.profile_hint = profile, profile_hint          # S6.10.1
         self.seconds = seconds
         self.out = out
@@ -221,8 +220,7 @@ class Probe:
 
     def run(self):
         self.t0 = self.clock()
-        where = ('{} ({})'.format(self.profile, self.settings.transport) if self.profile
-                 else '{} {}'.format(self.settings.transport, redact(self.settings.address)))
+        where = privacy.describe(self.settings, self.profile, show=self.show_addresses)
         self.out('{} {} (our ids {}/{}){}'.format(
             self.stamp(), where, self.settings.gcs_sysid, self.settings.gcs_compid,
             ', target sysid {}'.format(self.settings.target_sysid) if self.settings.target_sysid else ''))
@@ -322,7 +320,7 @@ class Probe:
                                       s.target.type_name) if s.target else 'none'
         changes = ', '.join('{:.1f}s {}'.format(t, new.value) for t, _old, new in self.state_log) or 'none'
         rows = [
-            ('transport', '{} {}'.format(s.transport, redact(s.address))),
+            ('transport', privacy.describe(self.settings, self.profile, show=self.show_addresses)),
             ('vehicle', target),
             ('state at end', '{} for {:.1f} s'.format(s.state.value, s.state_age_s)),
             ('state changes', changes),
@@ -380,6 +378,7 @@ def parse_args(argv=None):
     parser.add_argument('--gcs-compid', type=int, default=None, help='our component id (default 25)')
     parser.add_argument('--telemetry', action='store_true',
                         help='request the telemetry streams and print a telemetry line per second (read-only)')
+    parser.add_argument('--show-addresses', action='store_true', help='show the real robot address and port in the console for this run (the journal and the record stay masked)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
                         help='write the event journal as JSON Lines; {date} and {robot} are filled in '
                              '(default ' + DEFAULT_JOURNAL_FILE + ')')
@@ -398,18 +397,12 @@ def parse_args(argv=None):
         resolved = resolve(args.connection, ProfileStore(), **overrides)          # S6.10.1: a profile name too
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
     except ValueError as exc:
-        parser.error(redact(exc))
+        parser.error(privacy.mask(exc))
     return args
 
 
-class _RedactingFormatter(logging.Formatter):
-    def format(self, record):
-        return redact(super().format(record))
-
-
 def main(argv=None, out=print):
-    handler = logging.StreamHandler()
-    handler.setFormatter(_RedactingFormatter('%(levelname)s %(name)s: %(message)s'))
+    handler = privacy.MaskedHandler()           # S6.10.2: masked records, masked errors of its own
     logging.getLogger('robot').addHandler(handler)
     logging.getLogger('robot').propagate = False
     try:
@@ -425,8 +418,9 @@ def _main(argv, out):
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
     return Probe(args.settings, args.seconds, out=out, telemetry=args.telemetry, journal_file=args.journal,
-                 profile=args.profile, profile_hint=args.profile_hint).run()
+                 profile=args.profile, profile_hint=args.profile_hint, show_addresses=args.show_addresses).run()
 
 
 if __name__ == '__main__':
+    privacy.install_masked_errors()
     sys.exit(main(out=lambda line: print(line, flush=True)))

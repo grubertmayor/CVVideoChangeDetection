@@ -50,7 +50,7 @@ import sys
 import threading
 import time
 
-from robot import profiles
+from robot import privacy, profiles
 from robot.mavlink_v2 import disable_udp_connreset, mavlink
 from robot.settings import LinkSettings
 
@@ -472,6 +472,7 @@ class _TcpClient:
 class MavLink:
     def __init__(self, settings=None):
         self.settings = (settings or LinkSettings()).validate()
+        privacy.register(self.settings.host, self.settings.port)     # S6.10.2: never shown in full
         self.heartbeat_enabled = True         # tests turn our HEARTBEAT off (a GCS-lost check on the robot)
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()

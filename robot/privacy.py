@@ -1,13 +1,76 @@
-"""Robot addresses are never shown in full (S6.10): IPv4 -> 100.64.*.*, IPv6 -> fd7a:*, host names -> robot1.*,
-ports -> ****. The settings files keep the real address: only what is printed or written to a log is masked.
+"""Robot addresses are never shown in full (S6.10, the user's security requirement): IPv4 -> 100.64.*.*, IPv6 ->
+fd7a:*, host names -> robot1.*, ports -> ****, credentials -> ***@. The settings files keep the real address (the
+program needs it); only what is printed or written to a log / journal / record is masked.
 
-    mask_host('100.64.1.204')            # '100.64.*.*'
-    mask_port(15760)                      # '****'
+    register('100.64.1.204', 15760, name='robot1')    # a connection in use (robot_profiles.resolve, MavLink)
+    mask('TCP 100.64.1.204:15760: refused')            # 'TCP robot1: refused'
+    mask('from 192.168.1.243:41641')                   # 'from 192.168.*.*:****'
+    mask(text, show=True)                              # --show-addresses: the console of one run (credentials hidden)
     connection_text('tcp_client', '100.64.1.204', 15760)     # 'tcp_client 100.64.*.* ****'
+
+One function for every sink: the teleop console, mav_probe / robot_setup / robot_profile / robot_audit output, the
+journal (always masked, also its `related` texts), the --record CSV text columns, log records and the tracebacks the
+tools print (install_masked_errors, MaskedHandler). Rules, in order: credentials; a registered host with a profile name -> the name (with
+its port); registered host names; [IPv6]:port, IPv4[:port], bare IPv6 (checked with ipaddress, so 12:34:56 times
+stay); host names with a common top-level domain; registered ports >= 1024 as whole numbers; `port N` / `порт N`.
 """
 import ipaddress
+import logging
+import re
+import sys
+import threading
+import traceback
 
 PORT_MASK = '****'
+MIN_BARE_PORT = 1024              # registered ports below this are masked only next to an address or the word port
+
+_lock = threading.Lock()
+_named = {}                       # (host lower, port text or '') -> profile name
+_hosts = set()                    # host names (not IP addresses) of the connections, lower case
+_ports = set()                    # ports of the connections, as text
+
+TLDS = ('com', 'net', 'org', 'io', 'dev', 'app', 'cloud', 'local', 'lan', 'home', 'internal', 'arpa', 'ua', 'eu',
+        'de', 'uk', 'us', 'pl', 'info', 'biz', 'me', 'co')
+_OCTET = r'(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
+_PORT = r'(?::(\d{1,5})(?!\d))?'
+IPV4 = re.compile(r'(?<![\w.])({0})\.({0})\.{0}\.{0}(?!\w|\.\d){1}'.format(_OCTET, _PORT))
+IPV6_BRACKET = re.compile(r'\[([0-9A-Fa-f:.]+(?:%\w+)?)\]' + _PORT)
+IPV6 = re.compile(r'(?<![\w:.])([0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%\w+)?)(?![\w:])')
+HOSTNAME = re.compile(r'(?<![\w.@/\\*-])([A-Za-z0-9][A-Za-z0-9-]*)(?:\.[A-Za-z0-9-]+)*\.(?:' + '|'.join(TLDS) +
+                      r')(?![\w.-])' + _PORT, re.IGNORECASE)
+CREDENTIALS = re.compile(r'(?<![\w.-])[^\s@/:\'"(]+(?::[^\s@/]*)?@(?=[\w\[])')
+SECRETS = (re.compile(r'tskey-[\w-]+'), re.compile(r'(?i)((?:token|key|password|secret)=)[^\s&]+'))
+TUPLE_PORT = re.compile(r"(\(['\"][^'\"\s]*\*[^'\"\s]*['\"],\s*)(\d{1,5})(?=\s*[,)])")
+PORT_WORD = re.compile(r'(?i)(\b(?:port|порт|порту|порті)\s+)(\d{1,5})(?!\d)')
+
+
+def _is_ip(host):
+    try:
+        ipaddress.ip_address(host.strip('[]'))
+        return True
+    except ValueError:
+        return False
+
+
+def register(host, port=None, name=None):
+    """A connection in use: its host name and port are masked wherever they appear; with a name (a profile), the
+    address is shown as that name."""
+    host = str(host or '').strip().lower()
+    with _lock:
+        if host and host not in ('0.0.0.0', '::') and not _is_ip(host):
+            _hosts.add(host)
+        if host and name:
+            _named[(host, str(int(port)) if port else '')] = str(name)
+        if port:
+            _ports.add(str(int(port)))
+
+
+def reset():
+    """Forget the registered connections (tests)."""
+    with _lock:
+        _named.clear()
+        _hosts.clear()
+        _ports.clear()
 
 
 def mask_host(host):
@@ -19,7 +82,7 @@ def mask_host(host):
         return '***@' + mask_host(host.rpartition('@')[2])
     bare = host[1:-1] if host.startswith('[') and host.endswith(']') else host
     try:
-        ip = ipaddress.ip_address(bare)
+        ip = ipaddress.ip_address(bare.split('%')[0])
     except ValueError:
         ip = None
     if ip is not None and ip.version == 4:
@@ -39,3 +102,130 @@ def connection_text(transport, host, port, show=False):
     if show:
         return '{} {} {}'.format(transport, host, port)
     return '{} {} {}'.format(transport, mask_host(host), mask_port(port))
+
+
+def describe(settings, name=None, show=False):
+    """How a tool names its connection: 'robot1 (tcp_client)' for a profile, else the masked connection."""
+    if name:
+        return '{} ({})'.format(name, settings.transport)
+    return connection_text(settings.transport, settings.host, settings.port, show=show)
+
+
+def redact(text):
+    """Credentials only: user:password@ in addresses, Tailscale keys, token= values."""
+    text = CREDENTIALS.sub('***@', str(text))
+    text = SECRETS[0].sub('tskey-***', text)
+    return SECRETS[1].sub(r'\1***', text)
+
+
+def _port_suffix(port):
+    return ':' + PORT_MASK if port else ''
+
+
+def _ipv4(m):
+    return '{}.{}.*.*{}'.format(m.group(1), m.group(2), _port_suffix(m.group(3)))
+
+
+def _ipv6(m, bracket):
+    candidate = m.group(1)
+    try:
+        ipaddress.ip_address(candidate.split('%')[0])
+    except ValueError:
+        return m.group(0)
+    if sum(c.isalnum() for c in candidate) < 2:
+        return m.group(0)
+    masked = '{}:*'.format(candidate.split(':', 1)[0])
+    return '[{}]{}'.format(masked, _port_suffix(m.group(2))) if bracket else masked
+
+
+def mask(text, show=False):
+    """Text with every address masked (show=True: only the credentials, for --show-addresses on the console)."""
+    text = redact(text)
+    if show:
+        return text
+    with _lock:
+        named, hosts, ports = dict(_named), set(_hosts), set(_ports)
+    port_alt = '|'.join(sorted((re.escape(p) for p in ports), key=len, reverse=True))
+    by_host = {}
+    for (host, port), name in named.items():
+        by_host.setdefault(host, {})[port] = name
+    for host in sorted(by_host, key=len, reverse=True):
+        names = by_host[host]
+        only = next(iter(set(names.values()))) if len(set(names.values())) == 1 else None
+
+        def swap(m, names=names, only=only, host=host):
+            port = m.group(1) or m.group(2)
+            if port and port in names:
+                return names[port]
+            if not port and only:          # one profile on this host: the bare host is that robot
+                return only
+            return mask_host(host) + (_port_suffix(port) if m.group(1) else (' ' + PORT_MASK if port else ''))
+        text = re.sub(r'(?<![\w.])\[?' + re.escape(host) + r'\]?(?::(\d{1,5})(?!\d)|\s+(' + (port_alt or '(?!)') +
+                      r')(?![\d.]))?(?![\w-]|\.\w)', swap, text, flags=re.IGNORECASE)
+    for host in sorted(hosts - set(by_host), key=len, reverse=True):
+        text = re.sub(r'(?<![\w.])' + re.escape(host) + _PORT + r'(?![\w-]|\.\w)',
+                      lambda m: mask_host(host) + _port_suffix(m.group(1)), text, flags=re.IGNORECASE)
+    text = IPV6_BRACKET.sub(lambda m: _ipv6(m, True), text)
+    text = IPV4.sub(_ipv4, text)
+    text = IPV6.sub(lambda m: _ipv6(m, False), text)
+    text = HOSTNAME.sub(lambda m: m.group(1) + '.*' + _port_suffix(m.group(2)), text)
+    if port_alt:                          # 'tcp_client 100.64.*.* 15760': a port right after a masked address
+        text = re.sub(r'(\*\]?)(\s+)(?:' + port_alt + r')(?![\w]|\.\d)', r'\1\2' + PORT_MASK, text)
+    bare = [p for p in ports if int(p) >= MIN_BARE_PORT]
+    if bare:
+        text = re.sub(r'(?<![\w.:])(?:' + '|'.join(re.escape(p) for p in bare) + r')(?![\w]|\.\d)', PORT_MASK, text)
+    text = PORT_WORD.sub(lambda m: m.group(1) + PORT_MASK, text)
+    return TUPLE_PORT.sub(lambda m: m.group(1) + PORT_MASK, text)     # ('100.64.*.*', 443): any port
+
+
+class MaskedHandler(logging.Handler):
+    """Log records (with their tracebacks) masked, written by write(text); its own errors are reported masked,
+    once per kind of error, never with the record's raw arguments (logging's default handleError prints them)."""
+
+    def __init__(self, write=None, show=False, fmt='%(levelname)s %(name)s: %(message)s'):
+        super().__init__()
+        self.write = write
+        self.show = show
+        self.failed = set()
+        self.setFormatter(logging.Formatter(fmt))
+
+    def emit(self, record):
+        try:
+            text = mask(self.format(record), show=self.show)
+            if self.write is not None:
+                self.write(text)
+            else:
+                sys.stderr.write(text + '\n')
+        except Exception:                     # logging must never raise into the caller (a link thread)
+            self.handleError(record)
+
+    def handleError(self, record):
+        kind = sys.exc_info()[0]
+        if kind in self.failed:
+            return
+        self.failed.add(kind)
+        try:
+            sys.stderr.write(mask('log record from {} not shown: {}\n'.format(
+                record.name, ''.join(traceback.format_exception_only(*sys.exc_info()[:2])).strip())))
+        except Exception:                     # stderr itself is gone: nothing more to do
+            pass
+
+
+def install_masked_errors(write=None):
+    """For a tool's whole process (its __main__): uncaught exceptions of any thread are printed masked (never a raw
+    address in a traceback); SystemExit in a thread is ignored as by the default hook."""
+    def show(exc_type, exc, tb, thread=None):
+        if issubclass(exc_type, SystemExit):
+            return
+        text = ''.join(traceback.format_exception(exc_type, exc, tb))
+        if thread is not None:
+            text = 'Exception in thread {}:\n{}'.format(thread, text)
+        try:
+            (write or sys.stderr.write)(mask(text))
+        except Exception:                     # stderr closed at shutdown
+            pass
+
+    sys.excepthook = lambda t, e, tb: show(t, e, tb)
+    threading.excepthook = lambda args: show(args.exc_type, args.exc_value, args.exc_traceback,
+                                             getattr(args.thread, 'name', None))
+    return show

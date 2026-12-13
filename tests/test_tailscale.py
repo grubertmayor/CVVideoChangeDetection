@@ -136,7 +136,7 @@ class TeleopToolTailscaleTest(WatchdogTestCase):
         texts = [e.text for e in tool.journal.entries() if e.source == 'link']
         self.assertEqual(len(texts), 2)
         self.assertIn('DERP fra', texts[0])
-        self.assertIn('напряму 35 мс (203.0.113.5:41641)', texts[1])
+        self.assertIn('напряму 35 мс (203.0.*.*:****)', texts[1])          # S6.10.2: the endpoint masked
 
     def test_watch_made_for_a_tailnet_host(self):
         from tests.test_teleop_tool import ToolRig

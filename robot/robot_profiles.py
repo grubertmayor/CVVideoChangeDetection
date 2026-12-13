@@ -23,6 +23,7 @@ import re
 import threading
 import time
 
+from robot import privacy
 from robot.privacy import connection_text
 from robot.settings import PYMAVLINK_PREFIXES, TRANSPORTS, default_robot_settings_dir, parse_connection, settings_for
 
@@ -219,13 +220,25 @@ class Resolved:
     hint: str = None                  # raw connection that no profile has: how to save one
 
 
+def _register_words(words):
+    parts = words[0].split() if len(words) == 1 and len(words[0].split()) == 3 else words
+    if len(parts) == 3:
+        privacy.register(parts[1])
+    elif len(parts) == 1 and ':' in parts[0]:
+        host = parts[0].partition(':')[2].rpartition(':')[0]
+        if host:
+            privacy.register(host)
+
+
 def resolve(words, store=None, **overrides):
     """The connection from a command line: a profile name, TRANSPORT HOST PORT, or a pymavlink string. Raises
     ValueError (a profile name the store does not know: the known names listed)."""
     words = list(words)
+    _register_words(words)                # before parsing: an error message never shows the host (S6.10.2)
     if len(words) == 1 and len(words[0].split()) == 1 and ':' not in words[0] and words[0] not in TRANSPORTS:
         store = store if store is not None else ProfileStore()
         profile = store.get(words[0])
+        privacy.register(profile.host, profile.port, profile.name)        # S6.10.2: shown as «robot1»
         return Resolved(profile.settings(**overrides), profile.name)
     if len(words) == 3:
         if words[0] not in TRANSPORTS:
@@ -237,6 +250,7 @@ def resolve(words, store=None, **overrides):
         raise ValueError('expected a profile name, TRANSPORT HOST PORT or one pymavlink string')
     store = store if store is not None else ProfileStore()
     names = store.find(settings.transport, settings.host, settings.port)
+    privacy.register(settings.host, settings.port, names[0] if names else None)
     if names:                         # the same connection as a saved profile: shown under its name
         return Resolved(settings, names[0])
     hint = 'збережіть профіль: {} <назва> {}  (потім: pixi run teleop <назва>)'.format(

@@ -42,7 +42,7 @@ class ProbeTest(WatchdogTestCase):
         self.addCleanup(robot.stop)
         code, text = self.run_probe('tcp:127.0.0.1:{}'.format(robot.port), '--seconds', '1.5')
         self.assertEqual(code, 0, text)
-        self.assertRegex(text, r'transport +tcp_client 127.0.0.1:')
+        self.assertRegex(text, r'transport +tcp_client 127\.0\.\*\.\* \*\*\*\*')      # S6.10.2: masked
 
     def test_udp_listen(self):
         port = free_port()
