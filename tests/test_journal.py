@@ -297,23 +297,24 @@ class StorageTest(JournalCase):
             link.feed(statustext('t{}'.format(i)))
         self.assertEqual(self.texts(journal), ['t{}'.format(i) for i in range(3, 13)])
 
-    def test_file_rotates_by_date(self):
+    def test_one_file_per_run_also_past_midnight(self):
+        # S6.10.9 (was: a new file each day): the run's file is named after its start, raw connection -> sysidN
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)
         day = [datetime.datetime(2026, 12, 7, 23, 59, 59)]
         link, journal = self.journal(clock=lambda: day[0],
-                                     journal_file=os.path.join(folder, 'robot', '{date}_{robot}.jsonl'))
+                                     journal_file=os.path.join(folder, 'robot', '{date}_{time}_{robot}.jsonl'))
         link.feed(statustext('before midnight'))
         day[0] = datetime.datetime(2026, 12, 8, 0, 0, 1)
         link.feed(statustext('after midnight — північ'))
         journal.close()
         files = sorted(os.listdir(os.path.join(folder, 'robot')))
-        self.assertEqual(files, ['2026-12-07_ArduPilot-1.jsonl', '2026-12-08_ArduPilot-1.jsonl'])
-        with open(os.path.join(folder, 'robot', files[1]), encoding='utf-8') as f:
+        self.assertEqual(files, ['2026-12-07_23-59-59_sysid1.jsonl'])
+        with open(os.path.join(folder, 'robot', files[0]), encoding='utf-8') as f:
             rows = [json.loads(line) for line in f]
         self.assertEqual([(r['text'], r['level'], r['source']) for r in rows],
-                         [('after midnight — північ', 'ІНФО', 'autopilot')])
-        self.assertEqual(rows[0]['time'], '2026-12-08T00:00:01.000')
+                         [('before midnight', 'ІНФО', 'autopilot'), ('after midnight — північ', 'ІНФО', 'autopilot')])
+        self.assertEqual(rows[1]['time'], '2026-12-08T00:00:01.000')
 
     def test_entries_before_the_vehicle_is_known_go_to_its_file(self):
         from robot.journal import Journal
@@ -330,8 +331,8 @@ class StorageTest(JournalCase):
         link.target = target
         self.emit(link, 'target', target)
         link.feed(statustext('hello'))
-        self.assertEqual(os.listdir(folder), ['ArduPilot-1.jsonl'])
-        with open(os.path.join(folder, 'ArduPilot-1.jsonl'), encoding='utf-8') as f:
+        self.assertEqual(os.listdir(folder), ['sysid1.jsonl'])                # S6.10.9: sysidN (was ArduPilot-1)
+        with open(os.path.join(folder, 'sysid1.jsonl'), encoding='utf-8') as f:
             texts = [json.loads(line)['text'] for line in f]
         self.assertEqual(texts[0], "Зв'язок: DISCONNECTED → CONNECTING")
         self.assertEqual(texts[-1], 'hello')
@@ -386,27 +387,27 @@ class StorageTest(JournalCase):
     def test_file_close_error_does_not_break_later_writes(self):
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)
-        day = [datetime.datetime(2026, 12, 7, 12, 0, 0)]
-        link, journal = self.journal(clock=lambda: day[0], journal_file=os.path.join(folder, '{date}.jsonl'))
+        link, journal = self.journal(journal_file=os.path.join(folder, '{robot}.jsonl'))
+        journal.robot_name = 'first'
         link.feed(statustext('day 1'))
 
         class Broken:
             def close(self):
                 raise OSError('disk gone')
         journal._file = Broken()
-        day[0] = datetime.datetime(2026, 12, 8, 12, 0, 0)
+        journal.robot_name = 'second'                 # a new file (S6.10.9: no date switch within a run)
         with self.assertLogs('robot.link', 'WARNING'):
             link.feed(statustext('day 2'))
         link.feed(statustext('day 2 again'))
         self.assertEqual(self.texts(journal), ['day 1', 'day 2', 'day 2 again'])
-        with open(os.path.join(folder, '2026-12-08.jsonl'), encoding='utf-8') as f:
+        with open(os.path.join(folder, 'second.jsonl'), encoding='utf-8') as f:
             self.assertEqual([json.loads(line)['text'] for line in f], ['day 2', 'day 2 again'])
 
     def test_settings_and_gitignore(self):
         from robot.settings import DEFAULT_JOURNAL_FILE, JournalSettings
         s = JournalSettings().validate()
         self.assertEqual((s.journal_size, s.journal_file), (1000, ''))
-        self.assertEqual(DEFAULT_JOURNAL_FILE, 'logs/robot/{date}_{robot}.jsonl')
+        self.assertEqual(DEFAULT_JOURNAL_FILE, 'logs/robot/{date}_{time}_{robot}.jsonl')     # S6.10.9
         with self.assertRaises(ValueError):
             JournalSettings(journal_size=0).validate()
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

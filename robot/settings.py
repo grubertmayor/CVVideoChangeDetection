@@ -124,23 +124,24 @@ class TelemetrySettings:
         return self
 
 
-# a tool that keeps a journal file writes here ({date} = YYYY-MM-DD, a new file each day; {robot} = profile-sysid)
-DEFAULT_JOURNAL_FILE = 'logs/robot/{date}_{robot}.jsonl'
+# a tool that keeps a journal file writes here (S6.10.9: {date} YYYY-MM-DD and {time} HH-MM-SS of the run's start,
+# {robot} = the profile name or sysidN; a file per run, never appended to: robot.run_files)
+DEFAULT_JOURNAL_FILE = 'logs/robot/{date}_{time}_{robot}.jsonl'
 
 
 @dataclasses.dataclass
 class JournalSettings:
     """robot.journal: the operator's event journal."""
     journal_size: int = 1000            # entries kept in memory (ring buffer)
-    journal_file: str = ''              # JSON Lines path with {date} / {robot}; '' = no file
+    journal_file: str = ''              # JSON Lines path with {date} / {time} / {robot}; '' = no file
 
     def validate(self):
         if not 10 <= self.journal_size <= 100000:
             raise ValueError('journal_size must be 10..100000, got {}'.format(self.journal_size))
         try:
-            self.journal_file.format(date='d', robot='r')
+            self.journal_file.format(date='d', time='t', robot='r')
         except (KeyError, IndexError, ValueError) as exc:
-            raise ValueError('journal_file: only {{date}} and {{robot}} placeholders, got {!r} ({})'.format(
+            raise ValueError('journal_file: only {{date}}, {{time}} and {{robot}} placeholders, got {!r} ({})'.format(
                 self.journal_file, exc)) from None
         return self
 

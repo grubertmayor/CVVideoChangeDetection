@@ -18,8 +18,8 @@ and prints a second line per second:
 
 A stale value is marked `11.8?(5 s)` (last value, its age), a missing one `--`; the summary then lists
 per field its source message, requested and measured rate and how many seconds it was stale.
---journal FILE writes the journal as JSON Lines ({date} and {robot} are filled in; without FILE:
-logs/robot/{date}_{robot}.jsonl).
+--journal FILE writes the journal as JSON Lines ({date}, {time} and {robot} are filled in; without FILE:
+logs/robot/{date}_{time}_{robot}.jsonl; a file per run, never appended to, S6.10.9).
 
 Exit codes: 0 connected for the whole run (DEGRADED allowed), 2 never connected, 3 connected but
 LOST at some point (also while TCP reconnects), 6 bad arguments / pymavlink missing.
@@ -129,7 +129,7 @@ class Probe:
         if telemetry:
             self.telemetry = Telemetry(self.link, TelemetrySettings())
             self.streams = Streams(self.link, self.telemetry)
-        self.journal = Journal(self.link, streams=self.streams,
+        self.journal = Journal(self.link, streams=self.streams, robot_name=profile,
                                settings=JournalSettings(journal_file=journal_file or ''))
         self.journal.subscribe('entry', self._on_entry)
         self.field_stats = {}                   # field -> [seconds seen, seconds stale, last source]
@@ -373,7 +373,8 @@ def parse_args(argv=None):
     parser.add_argument('--telemetry', action='store_true',
                         help='попросити потоки телеметрії і друкувати рядок телеметрії щосекунди (лише читання)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
-                        help='журнал подій JSON Lines; {date} і {robot} підставляються (типово '
+                        help='журнал подій JSON Lines, новий файл на кожен запуск; {date}, {time} і {robot} '
+                             'підставляються (типово '
                              + DEFAULT_JOURNAL_FILE + ')')
     parser.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
     parser.add_advanced('--gcs-sysid', type=int, default=None, help='наш system id (типово 255)')

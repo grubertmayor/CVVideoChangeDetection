@@ -123,8 +123,9 @@ One list the operator reads later ("why did it not arm?"): time, level (АВАР
   pairs with the target's STATUSTEXT from 1 s before to 1 s after it (fake_robot and ArduPilot send
   "PreArm: …" just before the COMMAND_ACK).
 - `operator(text)` (S4.6.1): the operator's actions with their control, source `operator`, level ІНФО.
-- Ring buffer `journal_size` (1000); JSON Lines file `journal_file` (e.g. `logs/robot/{date}_{robot}.jsonl`,
-  a new file when the date changes; `logs/` is git-ignored).
+- Ring buffer `journal_size` (1000); JSON Lines file `journal_file` (e.g. `logs/robot/{date}_{time}_{robot}.jsonl`;
+  S6.10.9: a file per run named after its start and the profile, or sysidN for a raw connection; never appended
+  to, `_2` when the name exists; `logs/` is git-ignored).
 
 ### mav_probe `--telemetry` / `--journal` (S2.5)
 
@@ -139,7 +140,7 @@ One list the operator reads later ("why did it not arm?"): time, level (АВАР
 - The summary adds: battery source and cell count (and where it came from), IMU source, |a| at rest
   (mean over the seconds with ground speed < 0.05 m/s), stream method, problems, trimming, mean rx B/s,
   reboots, and per field: source message, requested Hz, measured Hz over the last 3 s, seconds stale.
-- `--journal [FILE]` writes JSON Lines (default `logs/robot/{date}_{robot}.jsonl`); entries made before
+- `--journal [FILE]` writes JSON Lines (default `logs/robot/{date}_{time}_{robot}.jsonl`); entries made before
   the vehicle is identified wait for its name.
 
 ### S2 telemetry on SITL, measured 2026-12-07 (Rover 4.7.3; MP stand-in, not the MP GUI)

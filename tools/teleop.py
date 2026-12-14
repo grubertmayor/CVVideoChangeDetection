@@ -2,7 +2,7 @@
 
     pixi run teleop tcp_client 127.0.0.1 5762                   # ArduPilot SITL, SERIAL1
     pixi run teleop udp_client 10.0.0.5 14550 --device TX12 --seconds 600 --journal
-    pixi run teleop tcp:127.0.0.1:5762 --record logs/robot/run.csv --observe-after-quit 5
+    pixi run teleop tcp:127.0.0.1:5762 --record --observe-after-quit 5     # logs/robot/{date}_{time}_{robot}.csv
 
 Joystick (robot.joystick + robot.control_input, mapping from `pixi run joy_probe --learn`), link,
 telemetry, streams, journal and teleop together. A status block 5 times a second (overwritten in place
@@ -59,7 +59,7 @@ from robot import readiness  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from robot.vehicle_config import ConfigCache, IdentityStore, VehicleConfigWatch  # noqa: E402
-from robot import privacy  # noqa: E402
+from robot import privacy, run_files  # noqa: E402
 from tools.cli_help import CONNECTION_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP, Parser  # noqa: E402
 from tools.mav_probe import fmt_field  # noqa: E402
 
@@ -69,6 +69,7 @@ REREAD_WAIT_S = 15.0              # S6.10.3: after P, the risk question waits th
 QUESTION_HOLD = 'спершу дайте відповідь на питання в консолі (Enter / Esc)'      # S6.10.3: ARM refused meanwhile
 STATUS_HZ = 5
 READINESS_DELAY_S = 2.0            # S6.10.6: after the configuration is read, wait this long (battery, RC_CHANNELS)
+RECORD_NAME_WAIT_S = 3.0           # S6.10.9: --record without a name waits this long for the robot's sysid
 READINESS_MAX_WAIT_S = 5.0         # and at most this long for RC_CHANNELS (then: receiver «невідомо»)
 RECORD_HZ = 20
 VFR_HUD_HZ = 10.0                 # speed / heading for the measurements (the default 2 Hz is too coarse)
@@ -268,7 +269,7 @@ class TeleopTool:
             rate_vfr_hud_hz=VFR_HUD_HZ, battery_hysteresis_v=args.battery_hysteresis,
             battery_hold_s=args.battery_hold))
         self.streams = Streams(self.link, self.telemetry)
-        self.journal = Journal(self.link, streams=self.streams,
+        self.journal = Journal(self.link, streams=self.streams, robot_name=getattr(args, 'profile', None),
                                settings=JournalSettings(journal_file=args.journal or ''))
         # S6.10.6: the readiness entry is already on the console as its block: not twice
         self.journal.subscribe('entry', lambda entry: None if entry.text.startswith(readiness.TITLE)
@@ -319,6 +320,7 @@ class TeleopTool:
         self._quit = threading.Event()
         self._teleop_closed = False
         self._recorder = None
+        self.record_path = None              # S6.10.9: the record file of this run
         self._journal_path = None
         self.t0 = None
 
@@ -811,42 +813,86 @@ class TeleopTool:
                 '{:.0f}'.format(sample.servo_age_s * 1000) if sample.servo_age_s is not None else '',
                 rtt, silence, tx, rx, ' '.join('RC{}:{}'.format(rc, c) for rc, c in sorted(causes.items()))]
 
-    def _record(self, path, stop):
+    def _record_robot(self, waited):
+        """S6.10.9: the robot part of the record's name: the profile, sysidN, or None while still waiting for the
+        robot (RECORD_NAME_WAIT_S at most, then «robot»)."""
+        a = self.args
+        target = self.link.status().target
+        if getattr(a, 'profile', None) or a.settings.target_sysid or target is not None:
+            return run_files.robot_label(getattr(a, 'profile', None),
+                                         a.settings.target_sysid or (target.sysid if target is not None else None))
+        return 'robot' if waited >= RECORD_NAME_WAIT_S else None
+
+    def _record(self, arg, stop):
+        """CSV rows at RECORD_HZ from the start; S6.10.9: a generated name waits for the robot's name (the rows of
+        that wait are kept and written first), an explicit file is opened at once."""
+        started = datetime.datetime.now()
+        t_start = time.perf_counter()
+        held, f, out = [], None, None
+        period = 1.0 / RECORD_HZ
+        next_t = time.perf_counter()
         try:
-            directory = os.path.dirname(path)
-            if directory:
-                os.makedirs(directory, exist_ok=True)
-            f = open(path, 'w', newline='', encoding='utf-8')
-        except OSError as exc:
-            self.console.line('{} --record {}: {}'.format(stamp(), path, exc))
-            return
-        with f:
-            out = MaskedCsv(csv.writer(f))         # S6.10.2: the text columns masked
-            out.writerow(RECORD_FIELDS)
-            period = 1.0 / RECORD_HZ
-            next_t = time.perf_counter()
-            while not stop.is_set():
-                now = time.perf_counter()
-                c = self.mapper.snapshot(now)
-                tp = self.teleop.status()
-                t = self.telemetry.snapshot()
-                fields = tp.last_fields if tp.sending and tp.last_fields else {}
-                out.writerow([
-                    '{:.3f}'.format(now - self.t0), self.link.state.value, int(c.connected),
-                    '{:.3f}'.format(c.throttle), '{:.3f}'.format(c.steering), c.throttle_blocked or c.steering_blocked or '',
-                    int(tp.neutral_until_arm), int(tp.reverse),
-                    int(tp.sending and not self._teleop_closed),
-                    *[fields.get(k, '') for k in ('x', 'y', 'z', 'r')],
-                    '{:.3f}'.format(tp.last_sent_age_s) if tp.last_sent_age_s is not None else '',
-                    '' if tp.armed is None else int(tp.armed), tp.mode or '',
-                    '{:.3f}'.format(t.ground_speed.value) if t.ground_speed.known else '',
-                    '{:.3f}'.format(t.ground_speed.age_s) if t.ground_speed.known else '',
-                    '{:.1f}'.format(t.heading.value) if t.heading.known else '',
-                    '{:.2f}'.format(tp.rate_hz) if tp.rate_hz else '',
-                    '{:.1f}'.format(tp.interval_p95_s * 1000) if tp.interval_p95_s else '',
-                    *self._rc_columns()])
+            while True:
+                if f is None:
+                    robot = 'robot' if run_files.is_explicit(arg) else self._record_robot(time.perf_counter() - t_start)
+                    if robot is not None or stop.is_set():
+                        f = self._record_open(arg, robot or 'robot', started)
+                        if f is None:
+                            return
+                        out = MaskedCsv(csv.writer(f))         # S6.10.2: the text columns masked
+                        out.writerow(RECORD_FIELDS)
+                        for row in held:
+                            out.writerow(row)
+                        held = []
+                if stop.is_set():
+                    return
+                row = self._record_row(time.perf_counter())
+                if out is None:
+                    held.append(row)
+                else:
+                    out.writerow(row)
                 next_t += period
                 stop.wait(max(0.0, next_t - time.perf_counter()))
+        finally:
+            if f is not None:
+                f.close()
+
+    def _record_open(self, arg, robot, started):
+        path = run_files.record_path(arg, robot, started)
+        try:
+            if run_files.is_explicit(arg):
+                directory = os.path.dirname(path)
+                if directory:
+                    os.makedirs(directory, exist_ok=True)
+                f = open(path, 'w', newline='', encoding='utf-8')
+            else:
+                f, path = run_files.open_new(path, newline='', encoding='utf-8')
+        except OSError as exc:
+            self.console.line('{} --record {}: {}'.format(stamp(), path, exc))
+            return None
+        self.record_path = path
+        self.console.line('{} запис: {}'.format(stamp(), path))
+        return f
+
+    def _record_row(self, now):
+        c = self.mapper.snapshot(now)
+        tp = self.teleop.status()
+        t = self.telemetry.snapshot()
+        fields = tp.last_fields if tp.sending and tp.last_fields else {}
+        return [
+            '{:.3f}'.format(now - self.t0), self.link.state.value, int(c.connected),
+            '{:.3f}'.format(c.throttle), '{:.3f}'.format(c.steering), c.throttle_blocked or c.steering_blocked or '',
+            int(tp.neutral_until_arm), int(tp.reverse),
+            int(tp.sending and not self._teleop_closed),
+            *[fields.get(k, '') for k in ('x', 'y', 'z', 'r')],
+            '{:.3f}'.format(tp.last_sent_age_s) if tp.last_sent_age_s is not None else '',
+            '' if tp.armed is None else int(tp.armed), tp.mode or '',
+            '{:.3f}'.format(t.ground_speed.value) if t.ground_speed.known else '',
+            '{:.3f}'.format(t.ground_speed.age_s) if t.ground_speed.known else '',
+            '{:.1f}'.format(t.heading.value) if t.heading.known else '',
+            '{:.2f}'.format(tp.rate_hz) if tp.rate_hz else '',
+            '{:.1f}'.format(tp.interval_p95_s * 1000) if tp.interval_p95_s else '',
+            *self._rc_columns()]
 
     # -- run ------------------------------------------------------------------------------------
     def _keys(self):
@@ -902,7 +948,7 @@ class TeleopTool:
             self.vehicle.start()
             if self.tailscale is not None:
                 self.tailscale.start()
-            if a.record:
+            if a.record is not None:
                 self._recorder = threading.Thread(target=self._record, args=(a.record, stop_record), daemon=True)
                 self._recorder.start()
             self._watch_thread = threading.Thread(target=self._watch_outputs, args=(stop_watch,),
@@ -975,8 +1021,8 @@ class TeleopTool:
                 lines.append('last command {}: {}'.format(tp.last_command, tp.last_result))
         if self._journal_path:
             lines.append('journal file {}'.format(self._journal_path))
-        if self.args.record:
-            lines.append('record file {}'.format(self.args.record))
+        if getattr(self, 'record_path', None):
+            lines.append('record file {}'.format(self.record_path))
         lines.append('Result: {}'.format({EXIT_OK: 'connected for the whole run',
                                           EXIT_NEVER_CONNECTED: 'never connected',
                                           EXIT_LOST: 'connected, but the link was lost at some point'}[
@@ -1006,8 +1052,11 @@ def parse_args(argv=None):
                         help='кермо при REVERSE: camera — задня камера повертає за стіком (типово), mirror — знак '
                              'керма навпаки (S4.6.4)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
-                        help='журнал подій JSON Lines (типово ' + DEFAULT_JOURNAL_FILE + ')')
-    parser.add_argument('--record', default='', metavar='FILE', help='CSV-запис кожні 50 мс для вимірів')
+                        help='журнал подій JSON Lines, новий файл на кожен запуск (типово ' + DEFAULT_JOURNAL_FILE
+                             + ')')
+    parser.add_argument('--record', nargs='?', const='', default=None, metavar='FILE|DIR',
+                        help='CSV-запис кожні 50 мс для вимірів; без назви або з текою — новий файл '
+                             '{дата}_{час}_{робот}.csv (типово в logs/robot), файл із назвою — як є, перезаписується (S6.10.9)')
     parser.add_advanced('--arm', dest='rc_arm', choices=RC_ARM_MODES, default=TeleopSettings.rc_arm,
                         help='ARM для роботів з RC override: auto (програмний ARM, якщо виходи без ARM не '
                              'блокуються), software, autopilot (з перевірками автопілота), force (21196, питає «так» '

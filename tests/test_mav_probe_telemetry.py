@@ -73,13 +73,13 @@ class ProbeTelemetryTest(WatchdogTestCase):
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)
         robot = self.robot()
-        path = os.path.join(folder, '{date}_{robot}.jsonl')
+        path = os.path.join(folder, '{date}_{time}_{robot}.jsonl')
         code, lines = self.run_probe('udp_client', '127.0.0.1', str(robot.port), '--seconds', '2.2',
                                      '--journal', path)
         self.assertEqual(code, 0, '\n'.join(lines))
         files = os.listdir(folder)
         self.assertEqual(len(files), 1)
-        self.assertTrue(files[0].endswith('_Generic-1.jsonl'), files)
+        self.assertTrue(files[0].endswith('_sysid1.jsonl'), files)                  # S6.10.9 (was _Generic-1)
         with open(os.path.join(folder, files[0]), encoding='utf-8') as f:
             rows = [json.loads(line) for line in f]
         self.assertIn('Стан: не озброєно, режим MANUAL', [r['text'] for r in rows])

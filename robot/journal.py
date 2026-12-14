@@ -1,6 +1,6 @@
 """Journal: one place for what the operator must be able to read later ("why did it not arm?").
 
-    journal = Journal(link, streams=streams, settings=JournalSettings(journal_file='logs/robot/{date}_{robot}.jsonl'))
+    journal = Journal(link, streams=streams, settings=JournalSettings(journal_file='logs/robot/{date}_{time}_{robot}.jsonl'))
     journal.subscribe('entry', lambda entry: print(entry.line()))
     journal.entries()                           # the ring buffer (journal_size), oldest first
     journal.command('ARM', 'DENIED')            # stage 4; paired with STATUSTEXT around it
@@ -26,8 +26,9 @@ link, vehicle, streams, command), text; STATUSTEXT entries keep their MAV_SEVERI
   (ArduPilot sends "PreArm: ..." just before its COMMAND_ACK; one already in is quoted in the text).
 - operator(text): what the operator did, with the control it came from («Пульт: SB → РЕВЕРС увімкнено»,
   «Клавіатура: Пробіл → СТОП»); source 'operator', level ІНФО. Sticks are never journaled.
-Optional JSON Lines file: `journal_file` with {date} / {robot} placeholders, a new file when the date
-changes. File errors are logged rate-limited and never stop the journal.
+Optional JSON Lines file: `journal_file` with {date} / {time} (the run's start) and {robot} (the profile name, else
+sysidN) placeholders. S6.10.9: a file per run, never appended to: an existing name gets _2, _3, ...
+(robot.run_files). File errors are logged rate-limited and never stop the journal.
 """
 import collections
 import dataclasses
@@ -38,7 +39,7 @@ import os
 import threading
 import time
 
-from robot import privacy
+from robot import privacy, run_files
 from robot.link import LinkState, _RateLimitedLog
 from robot.settings import JournalSettings
 
@@ -142,6 +143,8 @@ class Journal:
         self._reconnects = (0, 0.0)       # (attempts journaled one by one, last entry t)
         self._file = None
         self._file_path = None
+        self._started = clock()           # S6.10.9: {date} / {time} of this run
+        self._paths = {}                  # the formatted name -> the file of this run (unique, never appended)
         self._outbox = []                 # entries to hand to listeners once the lock is released
         self._unwritten = collections.deque(maxlen=self.settings.journal_size)    # before {robot} is known
         self._closed = False
@@ -469,10 +472,10 @@ class Journal:
         if self.robot_name:
             name = self.robot_name
         elif self._target is not None:
-            name = '{}-{}'.format(self._target.profile.name, self._target.sysid)
+            name = run_files.robot_label(sysid=self._target.sysid)      # S6.10.9: a raw connection -> sysidN
         else:
             name = 'robot'
-        return ''.join(ch if ch.isalnum() or ch in '-_' else '_' for ch in name)
+        return run_files.safe_name(name)
 
     def _robot_unknown(self):
         return '{robot}' in self.settings.journal_file and not self.robot_name and self._target is None
@@ -491,14 +494,17 @@ class Journal:
             self._write_file(self._unwritten.popleft())
 
     def _write_file(self, entry):
-        path = self.settings.journal_file.format(date=entry.time.strftime('%Y-%m-%d'), robot=self._robot())
+        name = self.settings.journal_file.format(robot=self._robot(), **run_files.stamp_fields(self._started))
+        path = name
         try:
-            if path != self._file_path:
+            path = self._paths.get(name)
+            if path is None or path != self._file_path:
                 self._close_file()
-                directory = os.path.dirname(path)
-                if directory:
-                    os.makedirs(directory, exist_ok=True)
-                self._file = open(path, 'a', encoding='utf-8')
+                if path is None:                # this run's own new file, created exclusively (S6.10.9)
+                    self._file, path = run_files.open_new(name, encoding='utf-8')
+                    self._paths[name] = path
+                else:                           # back to a file of this run: its own lines only
+                    self._file = open(path, 'a', encoding='utf-8')
                 self._file_path = path
             self._file.write(entry.to_json() + '\n')
             self._file.flush()
