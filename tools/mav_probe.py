@@ -28,7 +28,6 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     from tools.robot_deps import require_pymavlink
     require_pymavlink()
 
-import argparse  # noqa: E402
 import datetime  # noqa: E402
 import logging  # noqa: E402
 import sys  # noqa: E402
@@ -42,6 +41,7 @@ from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
 from robot.settings import DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings, TelemetrySettings  # noqa: E402
 from robot.streams import Streams  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
+from tools.cli_help import CONNECTION_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP, Parser  # noqa: E402
 
 EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
 _CONNECTED_STATES = (LinkState.CONNECTED, LinkState.DEGRADED, LinkState.LOST)
@@ -363,25 +363,22 @@ class Probe:
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(prog='pixi run mav_probe', description=__doc__.split('\n\n')[0],
-                                     formatter_class=argparse.RawDescriptionHelpFormatter,
-                                     epilog='Exit codes: 0 connected the whole run, 2 never connected, '
-                                            '3 LOST at some point, 6 bad arguments.')
-    parser.add_argument('connection', nargs='+',
-                        help='a robot profile name (pixi run robot_profile add ...), or TRANSPORT HOST PORT ({}), '
-                             'or a pymavlink string tcp:HOST:PORT, udpout:HOST:PORT, udpin:[HOST:]PORT'.format(
-                                 ' | '.join(TRANSPORTS)))
-    parser.add_argument('--seconds', type=float, default=30.0, help='run time, s (default 30; 0 = until Ctrl+C)')
-    parser.add_argument('--sysid', type=int, default=0,
-                        help='target vehicle sysid when several answer (default 0 = the first)')
-    parser.add_argument('--gcs-sysid', type=int, default=None, help='our system id (default 255)')
-    parser.add_argument('--gcs-compid', type=int, default=None, help='our component id (default 25)')
+    parser = Parser(prog='pixi run mav_probe',
+                    description='Перевірка зв’язку з роботом без керування: стан, RTT, втрати, (за бажанням) '
+                                'телеметрія.',
+                    epilog='Коди виходу: 0 — зв’язок був увесь час, 2 — не підключився, 3 — був LOST, '
+                           '6 — неправильні параметри. Розширені параметри: --help-advanced.')
+    parser.add_argument('connection', nargs='+', help=CONNECTION_HELP.format(' | '.join(TRANSPORTS)))
+    parser.add_argument('--seconds', type=float, default=30.0, help='час роботи, с (типово 30; 0 — до Ctrl+C)')
     parser.add_argument('--telemetry', action='store_true',
-                        help='request the telemetry streams and print a telemetry line per second (read-only)')
-    parser.add_argument('--show-addresses', action='store_true', help='show the real robot address and port in the console for this run (the journal and the record stay masked)')
+                        help='попросити потоки телеметрії і друкувати рядок телеметрії щосекунди (лише читання)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
-                        help='write the event journal as JSON Lines; {date} and {robot} are filled in '
-                             '(default ' + DEFAULT_JOURNAL_FILE + ')')
+                        help='журнал подій JSON Lines; {date} і {robot} підставляються (типово '
+                             + DEFAULT_JOURNAL_FILE + ')')
+    parser.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
+    parser.add_advanced('--gcs-sysid', type=int, default=None, help='наш system id (типово 255)')
+    parser.add_advanced('--gcs-compid', type=int, default=None, help='наш component id (типово 25)')
+    parser.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
     args = parser.parse_args(argv)
     if args.journal is not None:
         try:

@@ -19,7 +19,6 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     from tools.robot_deps import require_pymavlink
     require_pymavlink()
 
-import argparse  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
 
@@ -29,6 +28,8 @@ from robot import vehicle_config as vc  # noqa: E402
 from robot.link import MavLink  # noqa: E402
 from robot.rc_monitor import RcMonitor, receiver_text  # noqa: E402
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
+from robot.settings import TRANSPORTS  # noqa: E402
+from tools.cli_help import CONNECTION_HELP, MAPPING_DIR_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP, Parser  # noqa: E402
 from tools.robot_setup import CONFIG_TIMEOUT_S, masked_log_handler, wait_config  # noqa: E402
 
 EXIT_OK, EXIT_RISK, EXIT_NO_ROBOT, EXIT_SETUP = 0, 1, 2, 6
@@ -36,13 +37,16 @@ RECEIVER_WAIT_S = 2.0
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(prog='pixi run robot_audit', description=__doc__.split('\n\n')[0],
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('connection', nargs='+', help='назва профілю робота або ТРАНСПОРТ АДРЕСА ПОРТ')
+    p = Parser(prog='pixi run robot_audit',
+               description='Що робить робот при обриві зв’язку, і зміни параметрів, щоб він зупинявся (те саме, що P '
+                           'у teleop). Записує лише після «так».',
+               epilog='Коди виходу: 0 — безпечно (одразу або після зміни), 1 — ризик лишився, 2 — робота не '
+                      'знайдено, 6 — неправильні параметри. Розширені параметри: --help-advanced.')
+    p.add_argument('connection', nargs='+', help=CONNECTION_HELP.format(' | '.join(TRANSPORTS)))
     p.add_argument('--check', action='store_true', help='лише показати аудит і зміни, нічого не записувати')
-    p.add_argument('--sysid', type=int, default=0, help=argparse.SUPPRESS)
-    p.add_argument('--mapping-dir', default='', help=argparse.SUPPRESS)
-    p.add_argument('--show-addresses', action='store_true', help=argparse.SUPPRESS)
+    p.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
+    p.add_advanced('--mapping-dir', default='', help=MAPPING_DIR_HELP)
+    p.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
     args = p.parse_args(argv)
     try:
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), target_sysid=args.sysid)

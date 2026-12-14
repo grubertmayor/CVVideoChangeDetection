@@ -248,6 +248,21 @@ IP-адреси та порти програма не показує і не з�
 `--show-addresses` (розширений ключ) показує справжні адреси лише в консолі й лише на цей запуск. У журналі та в записі
 вони приховані завжди.
 
+## Коротка і розширена довідка (S6.10.7)
+
+`--help` показує лише параметри для звичайної роботи. `--help-advanced` (або `--help --all`) показує ще й розширені,
+окремим розділом «розширені параметри». Розширені параметри працюють однаково, показані вони в довідці чи ні.
+Типові значення не змінилися.
+
+| Програма | Розширені параметри (лише в `--help-advanced`) |
+|---|---|
+| teleop | `--arm`, `--force-arm`, `--control`, `--expo-max`, `--expo-levels`, `--throttle-slew`, `--steering-slew`, `--battery-hysteresis`, `--battery-hold`, `--tcp-stale-reconnect`, `--tcp-hold-silence`, `--observe-after-quit`, `--rate`, `--sysid`, `--no-tailscale`, `--show-addresses`, `--mapping-dir` |
+| robot_setup | `--sysid`, `--channels`, `--mapping-dir`, `--pulse`, `--pwm`, `--deadband`, `--allow-special`, `--amplitude`, `--arm`, `--with-identity`, `--show-addresses` |
+| mav_probe | `--sysid`, `--gcs-sysid`, `--gcs-compid`, `--show-addresses` |
+| joy_probe | `--with-deadman`, `--mapping-dir`, `--learn-seconds`, `--rest-seconds`, `--expo-levels` |
+| robot_audit | `--sysid`, `--mapping-dir`, `--show-addresses` |
+| robot_profile | `--mapping-dir`, `--show-addresses` |
+
 ## Готовність до поїздки (S6.10.6)
 
 teleop показує блок «Готовність до поїздки» у трьох випадках: через 2 с після підключення (коли параметри робота вже

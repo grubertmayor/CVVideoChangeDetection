@@ -18,7 +18,6 @@ address; the others are listed with the command that adds them.
 
 Exit codes: 0 done, 1 not done (unknown name, refused), 6 bad arguments.
 """
-import argparse
 import json
 import os
 import sys
@@ -28,20 +27,25 @@ from robot import privacy
 from robot import robot_profiles as rp
 from robot.rc_override import RcMappingStore
 from robot.mapping_transfer import known_keys, write_file
+from tools.cli_help import MAPPING_DIR_HELP, Parser
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_SETUP = 0, 1, 6
 _SHOW = [False]                    # --show-addresses of this run
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(prog='pixi run robot_profile', description=__doc__.split('\n\n')[0],
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--mapping-dir', default='', help=argparse.SUPPRESS)       # robot settings folder (tests)
-    p.add_argument('--show-addresses', action='store_true', help='показати справжні адреси й порти (лише на екрані)')
-    sub = p.add_subparsers(dest='command', required=True)
+    p = Parser(prog='pixi run robot_profile',
+               description='Профілі роботів: назва замість адреси для teleop, mav_probe, robot_setup і robot_audit. '
+                           'Адреси показано приховано.',
+               epilog='Приклад: pixi run robot_profile add robot1 tcp_client <адреса> <порт>, потім pixi run teleop '
+                      'robot1. Коди виходу: 0 — виконано, 1 — не виконано, 6 — неправильні параметри.')
+    p.add_advanced('--mapping-dir', default='', help=MAPPING_DIR_HELP)
+    p.add_advanced('--show-addresses', action='store_true', help='показати справжні адреси й порти (лише на екрані)')
+    sub = p.add_subparsers(dest='command', required=True, title='команди', metavar='КОМАНДА',
+                           parser_class=lambda **kw: Parser(advanced_flag=False, **kw))
     add = sub.add_parser('add', help='додати профіль: НАЗВА ТРАНСПОРТ АДРЕСА ПОРТ (або НАЗВА tcp:АДРЕСА:ПОРТ)')
-    add.add_argument('name')
-    add.add_argument('connection', nargs='+')
+    add.add_argument('name', help='назва профілю, наприклад robot1 (літери, цифри, _ . -)')
+    add.add_argument('connection', nargs='+', help='ТРАНСПОРТ АДРЕСА ПОРТ або tcp:АДРЕСА:ПОРТ')
     add.add_argument('--sysid', type=int, default=0, help='sysid робота (типово 0 — перший, що відповість)')
     add.add_argument('--notes', default='', help='примітка')
     add.add_argument('--force', action='store_true', help='замінити профіль з такою назвою')

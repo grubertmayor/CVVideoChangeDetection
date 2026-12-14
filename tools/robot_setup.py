@@ -37,7 +37,6 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     from tools.robot_deps import require_pymavlink
     require_pymavlink()
 
-import argparse  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
 import sys  # noqa: E402
@@ -49,11 +48,12 @@ from robot.link import LinkState, MavLink  # noqa: E402
 from robot.mapping_transfer import compare, copied, export_data, find_source, write_file  # noqa: E402
 from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot import link_loss_audit as loss_audit  # noqa: E402
-from robot.rc_override import (FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAX_DEADBAND, ROLES, RcMappingStore,  # noqa: E402
+from robot.rc_override import (FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAX_DEADBAND, ROLE_TEXT, ROLES, RcMappingStore,  # noqa: E402
                                manual_mapping)
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
 from robot.settings import RC_ARM_MODES, TRANSPORTS  # noqa: E402
 from robot.stand_wizard import AMPLITUDE_RANGE, STEP_SHARE, StandTest  # noqa: E402
+from tools.cli_help import CONNECTION_HELP, MAPPING_DIR_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP, Parser  # noqa: E402
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_NO_ROBOT, EXIT_SETUP = 0, 1, 2, 6
 CONFIG_TIMEOUT_S = 30.0
@@ -106,42 +106,53 @@ def deadband_spec(values):
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(prog='pixi run robot_setup', description=__doc__.split('\n\n')[0],
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('connection', nargs='+', help='a robot profile name, or TRANSPORT HOST PORT ({}), or tcp:HOST:PORT / '
-                                                 'udpout:HOST:PORT'.format(' | '.join(TRANSPORTS)))
-    p.add_argument('--sysid', type=int, default=0, help='target vehicle sysid (default 0 = the first)')
-    p.add_argument('--channels', default='', help='RC channels to try, e.g. 1,3,5,6 (default: the pass-through '
-                                                  'channels; unknown robot: 1..8 except mode / option channels)')
-    p.add_argument('--mapping-dir', default='', help='robot settings folder (default: the per-user one)')
-    p.add_argument('--pulse', type=float, default=1.0, help='seconds of each pulse, 0.3..3 (default 1)')
-    p.add_argument('--manual', choices=sorted(ROLES), help='set the channel roles by hand (S6.8.1): direct with '
-                                                           '--throttle / --steering, tank with --left / --right')
+    p = Parser(prog='pixi run robot_setup',
+               description='Перевірка на підставці (колеса в повітрі): який канал RC що крутить; мапінг каналів '
+                           'зберігається для цього робота. Також: ролі вручну, копія з іншого робота, файл.',
+               epilog='Приклади:\n'
+                      '  pixi run robot_setup robot1                       пошук ролей каналів\n'
+                      '  pixi run robot_setup robot1 --manual direct --throttle 3 --steering 1\n'
+                      '  pixi run robot_setup robot1 --check               перевірити збережений мапінг\n'
+                      '  pixi run robot_setup robot2 --copy-from robot1    потім --check\n'
+                      'Коди виходу: 0 — збережено / напрямки правильні, 1 — не завершено, 2 — немає робота, '
+                      '6 — неправильні параметри. Розширені параметри: --help-advanced.')
+    p.add_argument('connection', nargs='+', help=CONNECTION_HELP.format(' | '.join(TRANSPORTS)))
+    p.add_argument('--manual', choices=sorted(ROLES), help='ролі каналів вручну (S6.8.1): direct з --throttle / '
+                                                           '--steering, tank з --left / --right')
     for role in ROLE_FLAGS:
-        p.add_argument('--' + role, default='', help='RC channel(s) for {}, e.g. 1 or 1,3'.format(role))
-    p.add_argument('--reverse', default='', help='channels to reverse, e.g. 3 or 3,6')
-    p.add_argument('--pwm', action='append', default=[], help='RC:MIN:TRIM:MAX for one channel (repeatable; '
-                                                              'default the robot\'s RCn_MIN/TRIM/MAX)')
-    p.add_argument('--deadband', action='append', default=[], help='ESC dead band: 0.25 for every channel or '
-                                                                   'RC:SHARE (repeatable), 0..0.5 of the half-range')
-    p.add_argument('--allow-special', action='store_true', help='allow an RCn_OPTION or MODE_CH channel')
-    p.add_argument('--check', action='store_true', help='check the stored (or just --manual) mapping in four steps')
-    p.add_argument('--amplitude', type=float, default=STEP_SHARE * 100,
-                   help='pulse, percent of the half-range, {:.0f}..{:.0f} (default {:.0f})'.format(
-                       AMPLITUDE_RANGE[0] * 100, AMPLITUDE_RANGE[1] * 100, STEP_SHARE * 100))
-    p.add_argument('--arm', dest='rc_arm', choices=RC_ARM_MODES, default='auto',
-                   help='ARM during the test, as teleop --arm: auto, software, autopilot, force (21196, asks «так» '
-                        'once per robot; S6.8.5)')
-    p.add_argument('--show-addresses', action='store_true', help='show the real robot address and port in the console for this run (the journal stays masked)')
+        p.add_argument('--' + role, default='', help='канал(и) RC для «{}», наприклад 1 або 1,3'.format(
+            ROLE_TEXT.get(role, role)))
+    p.add_argument('--reverse', default='', help='канали з реверсом, наприклад 3 або 3,6')
+    p.add_argument('--check', action='store_true',
+                   help='перевірити збережений (або щойно заданий) мапінг у чотири кроки')
+    p.add_argument('--show', action='store_true', help='показати збережений мапінг цього робота')
+    p.add_argument('--forget', action='store_true', help='видалити збережений мапінг цього робота (питає «так»)')
     p.add_argument('--copy-from', default='', metavar='SOURCE',
-                   help='copy the RC mapping of another robot: a profile name, a connection or a file (S6.10.4)')
+                   help='скопіювати мапінг іншого робота: назва профілю, підключення або файл (S6.10.4)')
     p.add_argument('--export', default='', metavar='FILE',
-                   help='write this robot\'s RC mapping to a file (no addresses; S6.10.5); no robot needed')
-    p.add_argument('--with-identity', action='store_true', help='--export: also the board uid (never the address)')
+                   help='записати мапінг цього робота у файл, без адрес (S6.10.5); робот не потрібен')
     p.add_argument('--import', dest='import_file', default='', metavar='FILE',
-                   help='as --copy-from FILE: the mapping from a --export file, saved unverified (S6.10.5)')
-    p.add_argument('--show', action='store_true', help='print the stored mapping of this robot')
-    p.add_argument('--forget', action='store_true', help='delete the stored mapping of this robot (asks first)')
+                   help='як --copy-from FILE: мапінг з файлу --export, не перевірений (S6.10.5)')
+    p.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
+    p.add_advanced('--channels', default='', help='канали RC для пошуку, наприклад 1,3,5,6 (типово — прохідні канали; '
+                                                  'невідомий робот: 1..8, крім каналів режиму й опцій)')
+    p.add_advanced('--mapping-dir', default='', help=MAPPING_DIR_HELP)
+    p.add_advanced('--pulse', type=float, default=1.0, help='тривалість кожного імпульсу, 0.3..3 с (типово 1)')
+    p.add_advanced('--pwm', action='append', default=[], help='RC:MIN:TRIM:MAX для одного каналу (можна кілька '
+                                                              'разів; типово RCn_MIN/TRIM/MAX робота)')
+    p.add_advanced('--deadband', action='append', default=[],
+                   help='мертва зона ESC: 0.25 для всіх каналів або RC:ЧАСТКА (можна кілька разів), 0..0.5 '
+                        'пів-ходу (S6.8.3)')
+    p.add_advanced('--allow-special', action='store_true',
+                   help='дозволити канал з RCn_OPTION або MODE_CH (перемикачі ARM, режиму)')
+    p.add_advanced('--amplitude', type=float, default=STEP_SHARE * 100,
+                   help='імпульс, відсоток пів-ходу, {:.0f}..{:.0f} (типово {:.0f})'.format(
+                       AMPLITUDE_RANGE[0] * 100, AMPLITUDE_RANGE[1] * 100, STEP_SHARE * 100))
+    p.add_advanced('--arm', dest='rc_arm', choices=RC_ARM_MODES, default='auto',
+                   help='ARM на час перевірки, як teleop --arm: auto, software, autopilot, force (21196, питає «так» '
+                        'один раз на робота; S6.8.5)')
+    p.add_advanced('--with-identity', action='store_true', help='--export: також uid плати (ніколи не адресу)')
+    p.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
     args = p.parse_args(argv)
     try:
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), target_sysid=args.sysid)

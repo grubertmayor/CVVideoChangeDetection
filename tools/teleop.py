@@ -60,6 +60,7 @@ from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from robot.vehicle_config import ConfigCache, IdentityStore, VehicleConfigWatch  # noqa: E402
 from robot import privacy  # noqa: E402
+from tools.cli_help import CONNECTION_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP, Parser  # noqa: E402
 from tools.mav_probe import fmt_field  # noqa: E402
 
 EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
@@ -993,61 +994,60 @@ def expo_levels_arg(text):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(prog='pixi run teleop', description=__doc__.split('\n\n')[0],
-                                     formatter_class=argparse.RawDescriptionHelpFormatter,
-                                     epilog='Exit codes: 0 connected the whole run, 2 never connected, '
-                                            '3 LOST at some point, 6 bad arguments / missing packages.')
-    parser.add_argument('connection', nargs='+',
-                        help='a robot profile name (pixi run robot_profile add ...), or TRANSPORT HOST PORT ({}), '
-                             'or a pymavlink string tcp:HOST:PORT, udpout:HOST:PORT, udpin:[HOST:]PORT'.format(
-                                 ' | '.join(TRANSPORTS)))
-    parser.add_argument('--device', default='', help="joystick: a name part or a GUID ('' = the first device)")
-    parser.add_argument('--mapping-dir', default='', help='joystick mappings folder (default: robot settings)')
-    parser.add_argument('--seconds', type=float, default=0.0, help='run time, s (default 0 = until q / Ctrl+C)')
-    parser.add_argument('--sysid', type=int, default=0, help='target vehicle sysid (default 0 = the first)')
-    parser.add_argument('--rate', type=float, default=TeleopSettings.control_rate_hz,
-                        help='MANUAL_CONTROL per second (10..50, default 25)')
+    parser = Parser(prog='pixi run teleop',
+                    description='Керування роботом з пульта TX12 у консолі: рядок стану, журнал, Space — СТОП, P — '
+                                'параметри обриву, S — підставка, R — готовність, q — вихід.',
+                    epilog='Коди виходу: 0 — зв’язок був увесь час, 2 — не підключився, 3 — був LOST, '
+                           '6 — неправильні параметри або немає пакетів. Розширені параметри: --help-advanced.')
+    parser.add_argument('connection', nargs='+', help=CONNECTION_HELP.format(' | '.join(TRANSPORTS)))
+    parser.add_argument('--device', default='', help="пульт: частина назви або GUID ('' — перший знайдений)")
+    parser.add_argument('--seconds', type=float, default=0.0, help='час роботи, с (типово 0 — до q / Ctrl+C)')
     parser.add_argument('--reverse-steering', choices=('camera', 'mirror'), default=TeleopSettings.reverse_steering,
-                        help='steering with REVERSE on: camera = the rear view turns with the stick (default), '
-                             'mirror = the steering sign inverted (S4.6.4)')
-    parser.add_argument('--expo-max', type=float, default=JoystickSettings.expo_max,
-                        help='expo with the S1 slider at the top, 0..1 (default 0.8; S4.6.5)')
-    parser.add_argument('--expo-levels', type=expo_levels_arg, default=JoystickSettings.expo_levels,
-                        metavar='OFF,MID,STRONG',
-                        help='expo of the SB positions off / medium / strong, each 0..1 (default 0,0.4,0.8; S4.6.7)')
-    parser.add_argument('--throttle-slew', type=float, default=TeleopSettings.throttle_slew_per_s, metavar='PER_S',
-                        help='max throttle rise per second, 0..20 (default 0 = off; S4.6.5)')
-    parser.add_argument('--steering-slew', type=float, default=TeleopSettings.steering_slew_per_s, metavar='PER_S',
-                        help='max steering rise per second, 0..20 (default 0 = off; S4.6.5)')
-    parser.add_argument('--battery-hysteresis', type=float, default=TelemetrySettings.battery_hysteresis_v,
-                        metavar='V', help='battery warnings: volts per cell above the threshold to go back up, '
-                                          '0..0.5 (default 0.05; S5.3)')
-    parser.add_argument('--battery-hold', type=float, default=TelemetrySettings.battery_hold_s, metavar='S',
-                        help='battery warnings: seconds a level must hold, 0..60 (default 3; S5.3)')
-    parser.add_argument('--control', choices=CONTROL_METHODS, default=TeleopSettings.control_method,
-                        help='auto = from the robot\'s parameters (rover functions -> MANUAL_CONTROL, RC pass-through '
-                             '-> RC_CHANNELS_OVERRIDE), manual_control, rc_override (default auto; S6.7.2)')
-    parser.add_argument('--arm', dest='rc_arm', choices=RC_ARM_MODES, default=TeleopSettings.rc_arm,
-                        help='ARM for RC override robots: auto (software gate unless the outputs may be blocked while '
-                             'disarmed), software, autopilot (its pre-arm checks), force (21196, asks «так» once per '
-                             'robot; S6.8.5). DISARM always disarms an armed autopilot.')
-    parser.add_argument('--force-arm', dest='arm_force', action='store_true',
-                        help='ARM with the force value 21196, bypassing the autopilot pre-arm checks (manual_control '
-                             'only; the bypassed problems are journaled; S6.7.3)')
+                        help='кермо при REVERSE: camera — задня камера повертає за стіком (типово), mirror — знак '
+                             'керма навпаки (S4.6.4)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
-                        help='write the event journal as JSON Lines (default ' + DEFAULT_JOURNAL_FILE + ')')
-    parser.add_argument('--no-tailscale', dest='tailscale', action='store_false',
-                        help='do not check the Tailscale path to a 100.x robot (tailscale ping every 30 s)')
-    parser.add_argument('--tcp-stale-reconnect', type=float, default=LinkSettings.tcp_stale_reconnect_s, metavar='S',
-                        help='TCP: nothing from the robot this long on the open socket -> close it (old commands '
-                             'dropped) and reconnect; 0 = off (default %(default)s s)')
-    parser.add_argument('--tcp-hold-silence', type=float, default=LinkSettings.tcp_hold_silence_s, metavar='S',
-                        help='TCP: nothing from the robot this long -> one neutral, then no stick commands until it '
-                             'answers again (no backlog in the socket); 0 = off (default %(default)s s)')
-    parser.add_argument('--show-addresses', action='store_true', help='show the real robot address and port in the console for this run (the journal and the record stay masked)')
-    parser.add_argument('--record', default='', metavar='FILE', help='CSV samples every 50 ms for measurements')
-    parser.add_argument('--observe-after-quit', type=float, default=0.0, metavar='S',
-                        help='keep the link and the recording S seconds after teleop stopped')
+                        help='журнал подій JSON Lines (типово ' + DEFAULT_JOURNAL_FILE + ')')
+    parser.add_argument('--record', default='', metavar='FILE', help='CSV-запис кожні 50 мс для вимірів')
+    parser.add_advanced('--arm', dest='rc_arm', choices=RC_ARM_MODES, default=TeleopSettings.rc_arm,
+                        help='ARM для роботів з RC override: auto (програмний ARM, якщо виходи без ARM не '
+                             'блокуються), software, autopilot (з перевірками автопілота), force (21196, питає «так» '
+                             'один раз на робота; S6.8.5). DISARM завжди роззброює озброєний автопілот. Типово auto')
+    parser.add_advanced('--force-arm', dest='arm_force', action='store_true',
+                        help='ARM зі значенням 21196 в обхід перевірок автопілота (лише MANUAL_CONTROL; обійдені '
+                             'проблеми — у журнал; S6.7.3)')
+    parser.add_advanced('--control', choices=CONTROL_METHODS, default=TeleopSettings.control_method,
+                        help='auto — з параметрів робота (функції ровера → MANUAL_CONTROL, прохідні канали → '
+                             'RC_CHANNELS_OVERRIDE), manual_control, rc_override (типово auto; S6.7.2)')
+    parser.add_advanced('--expo-max', type=float, default=JoystickSettings.expo_max,
+                        help='expo з повзунком S1 угорі, 0..1 (типово 0.8; S4.6.5)')
+    parser.add_advanced('--expo-levels', type=expo_levels_arg, default=JoystickSettings.expo_levels,
+                        metavar='OFF,MID,STRONG',
+                        help='expo положень SB вимк. / середній / сильний, кожне 0..1 (типово 0,0.4,0.8; S4.6.7)')
+    parser.add_advanced('--throttle-slew', type=float, default=TeleopSettings.throttle_slew_per_s, metavar='PER_S',
+                        help='найбільший приріст газу за секунду, 0..20 (типово 0 — вимкнено; S4.6.5)')
+    parser.add_advanced('--steering-slew', type=float, default=TeleopSettings.steering_slew_per_s, metavar='PER_S',
+                        help='найбільший приріст керма за секунду, 0..20 (типово 0 — вимкнено; S4.6.5)')
+    parser.add_advanced('--battery-hysteresis', type=float, default=TelemetrySettings.battery_hysteresis_v,
+                        metavar='V', help='попередження батареї: на скільки вольт на банку вище порогу, щоб рівень '
+                                          'повернувся вгору, 0..0.5 (типово 0.05; S5.3)')
+    parser.add_advanced('--battery-hold', type=float, default=TelemetrySettings.battery_hold_s, metavar='S',
+                        help='попередження батареї: скільки секунд рівень має триматися, 0..60 (типово 3; S5.3)')
+    parser.add_advanced('--tcp-stale-reconnect', type=float, default=LinkSettings.tcp_stale_reconnect_s, metavar='S',
+                        help='TCP: стільки секунд нічого від робота на відкритому сокеті → закрити його (старі '
+                             'команди відкинуто) і перепідключитися; 0 — вимкнено (типово %(default)s с)')
+    parser.add_advanced('--tcp-hold-silence', type=float, default=LinkSettings.tcp_hold_silence_s, metavar='S',
+                        help='TCP: стільки секунд нічого від робота → одна нейтраль, далі без команд стіків, доки '
+                             'робот не відповість (без черги в сокеті); 0 — вимкнено (типово %(default)s с)')
+    parser.add_advanced('--observe-after-quit', type=float, default=0.0, metavar='S',
+                        help='тримати зв’язок і запис ще S секунд після зупинки teleop (типово 0)')
+    parser.add_advanced('--rate', type=float, default=TeleopSettings.control_rate_hz,
+                        help='команд керування за секунду, 10..50 (типово 25)')
+    parser.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
+    parser.add_advanced('--no-tailscale', dest='tailscale', action='store_false',
+                        help='не перевіряти шлях Tailscale до робота 100.x (tailscale ping кожні 30 с)')
+    parser.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
+    parser.add_advanced('--mapping-dir', default='', help='тека мапінгів пульта й налаштувань робота (типово — тека '
+                                                          'налаштувань робота)')
     args = parser.parse_args(argv)
     try:
         TeleopSettings(control_rate_hz=args.rate, throttle_slew_per_s=args.throttle_slew,

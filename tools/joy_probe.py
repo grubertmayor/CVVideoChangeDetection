@@ -19,7 +19,6 @@ if __name__ == '__main__':      # before sdl2 is imported: one clear line if it 
     from tools.robot_deps import require_sdl2
     require_sdl2()
 
-import argparse  # noqa: E402
 import datetime  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
@@ -27,6 +26,7 @@ import time  # noqa: E402
 from robot.control_input import (CAMERA_SWAP, IGNORED_NOTE, MAIN_FUNCTIONS, REMOVED_FUNCTIONS,  # noqa: E402
                                  REVERSE, ControlMapper, DeviceMapping, MappingStore, smoothing_level_text)
 from robot.joystick import JoystickPoller  # noqa: E402
+from tools.cli_help import Parser  # noqa: E402
 from robot.joystick_learn import (DEADMAN, FUNCTIONS, LEFT_IN_POSITION, RADIO_NAMES, calibrate,  # noqa: E402
                                   learn_analog, learn_levels, learn_slider, learn_switch, pick_control)
 from robot.settings import JoystickSettings, parse_expo_levels  # noqa: E402
@@ -339,21 +339,27 @@ class Probe:
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(prog='pixi run joy_probe', description=__doc__.split('\n\n')[0],
-                                     formatter_class=argparse.RawDescriptionHelpFormatter,
-                                     epilog='Exit codes: 0 done, 2 no joystick found, 6 pysdl2 missing / bad arguments.')
-    parser.add_argument('--list', action='store_true', help='list the devices and exit')
-    parser.add_argument('--device', default='', help="a name part or a GUID ('' = the first device)")
-    parser.add_argument('--learn', action='store_true', help='assign the functions to controls, then save')
-    parser.add_argument('--with-deadman', action='store_true', help='--learn also asks for a dead-man control')
-    parser.add_argument('--calibrate', action='store_true', help='centre and range per axis, then save')
-    parser.add_argument('--seconds', type=float, default=30.0, help='live view time, s (default 30; 0 = until Ctrl+C)')
-    parser.add_argument('--mapping-dir', default='', help='where joystick_<GUID>.json live (default: the robot '
-                                                          'settings folder)')
-    parser.add_argument('--learn-seconds', type=float, default=4.0, help='--learn / --calibrate: time to move, s')
-    parser.add_argument('--rest-seconds', type=float, default=1.5, help='--learn / --calibrate: hands-off time, s')
-    parser.add_argument('--expo-levels', default='0,0.4,0.8', metavar='OFF,MID,STRONG',
-                        help='the SB levels shown in the live view, as in teleop --expo-levels (S4.6.7)')
+    parser = Parser(prog='pixi run joy_probe',
+                    description='Пульт (TX12): список пристроїв, живий перегляд осей і кнопок, призначення функцій '
+                                '(--learn), калібрування (--calibrate).',
+                    epilog='Коди виходу: 0 — готово, 2 — пульт не знайдено, 6 — немає pysdl2 або неправильні '
+                           'параметри. Розширені параметри: --help-advanced.')
+    parser.add_argument('--list', action='store_true', help='показати пристрої і вийти')
+    parser.add_argument('--device', default='', help="частина назви або GUID ('' — перший знайдений)")
+    parser.add_argument('--learn', action='store_true', help='призначити функції органам керування і зберегти')
+    parser.add_argument('--calibrate', action='store_true', help='центр і хід кожної осі, потім зберегти')
+    parser.add_argument('--seconds', type=float, default=30.0,
+                        help='час живого перегляду, с (типово 30; 0 — до Ctrl+C)')
+    parser.add_advanced('--with-deadman', action='store_true',
+                        help='--learn питає ще й орган «мертвої руки» (dead-man)')
+    parser.add_advanced('--mapping-dir', default='', help='де лежать joystick_<GUID>.json (типово — тека '
+                                                          'налаштувань робота)')
+    parser.add_advanced('--learn-seconds', type=float, default=4.0, help='--learn / --calibrate: час на рух, с '
+                                                                         '(типово 4)')
+    parser.add_advanced('--rest-seconds', type=float, default=1.5,
+                        help='--learn / --calibrate: час «руки геть», с (типово 1.5)')
+    parser.add_advanced('--expo-levels', default='0,0.4,0.8', metavar='OFF,MID,STRONG',
+                        help='рівні SB у живому перегляді, як teleop --expo-levels (типово 0,0.4,0.8; S4.6.7)')
     args = parser.parse_args(argv)
     try:
         args.expo_levels = JoystickSettings(expo_levels=parse_expo_levels(args.expo_levels)).validate().expo_levels
