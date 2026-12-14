@@ -146,6 +146,10 @@ class BadDataReasonTest(WatchdogTestCase):
         self.addCleanup(journal.close)
         link.start()
         self.addCleanup(link.close)
+        from robot.link import LinkState
+        deadline = time.perf_counter() + 5                       # the socket is bound: nothing sent before is lost
+        while link.state != LinkState.WAITING_HEARTBEAT and time.perf_counter() < deadline:
+            time.sleep(0.01)
         inject = Injector(port)
         self.addCleanup(inject.close)
         att = mavlink.MAVLink_attitude_message(0, 0, 0, 0, 0, 0, 0)

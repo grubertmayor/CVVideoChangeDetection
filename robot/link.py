@@ -503,6 +503,7 @@ class MavLink:
         self._bad_data_header = None           # S6.8.6: FrameHeader.text()
         self._foreign_hb = set()               # (sysid, compid) of bad HEARTBEATs journaled once
         self._foreign_control = set()          # S6.9.3: (sysid, compid, kind) of another program's commands, once
+        self._foreign_seen = {}                # S6.10.6: (sysid, compid, kind) -> perf_counter it was last seen
         self._bad_data_event = None            # perf_counter of the last 'bad_data' event
         self._last_target_rx = None           # S6.4: time of the last target message
         self._rx_gaps = collections.deque()   # (time, gap) between target messages
@@ -661,6 +662,13 @@ class MavLink:
     def state(self):
         with self._lock:
             return self._state
+
+    def foreign_controllers(self, within_s=None):
+        """S6.9.3 / S6.10.6: ((sysid, compid, kind), ...) of other programs seen sending control commands; within_s:
+        only those seen in the last within_s seconds (a program closed since then no longer counts)."""
+        now = time.perf_counter()
+        with self._lock:
+            return tuple(sorted(k for k, t in self._foreign_seen.items() if within_s is None or now - t <= within_s))
 
     def status(self):
         """A LinkStatus snapshot."""
@@ -954,6 +962,8 @@ class MavLink:
         """S6.9.3 (lock held): another program (not us: our own messages never come back) sends control commands
         to the robot; 'foreign_control' (sysid, compid, kind, source) once per source and kind."""
         ours = (self.settings.gcs_sysid, self.settings.gcs_compid)
+        if tuple(pair) != ours:
+            self._foreign_seen[(pair[0], pair[1], kind)] = time.perf_counter()
         if (pair[0], pair[1], kind) in self._foreign_control or tuple(pair) == ours:   # cannot be told from ours
             return
         self._foreign_control.add((pair[0], pair[1], kind))

@@ -13,7 +13,7 @@ when the console supports it, else appended):
     BAT 12.3 V 80% | SPD 1.20 m/s | HDG 123
 
 Journal lines are printed as they arrive. Keys (Windows console): Space = STOP (neutral + DISARM, works
-with the TX12 unplugged; not latched: to drive again SF up -> down), q = quit: neutral 3 times and stop sending; the robot is NOT disarmed (its own timeout stops it).
+with the TX12 unplugged; not latched: to drive again SF up -> down), R = readiness block (S6.10.6), q = quit: neutral 3 times and stop sending; the robot is NOT disarmed (its own timeout stops it).
 
 --record FILE writes a CSV sample every 50 ms (input, sent fields, armed, mode, speed, heading, ...) for
 measurements; --observe-after-quit S keeps the link and the recording S seconds after teleop stopped (the
@@ -54,7 +54,8 @@ from robot.telemetry import Telemetry  # noqa: E402
 from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAPPING_ACK_PROMPT,  # noqa: E402
                                 WAIT_CONFIG, ControlPlan, MappingGuard, RcMappingStore, choose_plan)
 from robot.dropout import DropoutWatch, Sample  # noqa: E402
-from robot.rc_monitor import RcMonitor  # noqa: E402
+from robot.rc_monitor import RcMonitor, receiver_text  # noqa: E402
+from robot import readiness  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from robot.vehicle_config import ConfigCache, IdentityStore, VehicleConfigWatch  # noqa: E402
@@ -66,6 +67,8 @@ KEY_SPACE = 'Клавіатура: Пробіл'      # the journal's source of 
 REREAD_WAIT_S = 15.0              # S6.10.3: after P, the risk question waits this long for the configuration re-read
 QUESTION_HOLD = 'спершу дайте відповідь на питання в консолі (Enter / Esc)'      # S6.10.3: ARM refused meanwhile
 STATUS_HZ = 5
+READINESS_DELAY_S = 2.0            # S6.10.6: after the configuration is read, wait this long (battery, RC_CHANNELS)
+READINESS_MAX_WAIT_S = 5.0         # and at most this long for RC_CHANNELS (then: receiver «невідомо»)
 RECORD_HZ = 20
 VFR_HUD_HZ = 10.0                 # speed / heading for the measurements (the default 2 Hz is too coarse)
 CONNECTED = (LinkState.CONNECTED, LinkState.DEGRADED, LinkState.LOST)
@@ -266,7 +269,9 @@ class TeleopTool:
         self.streams = Streams(self.link, self.telemetry)
         self.journal = Journal(self.link, streams=self.streams,
                                settings=JournalSettings(journal_file=args.journal or ''))
-        self.journal.subscribe('entry', lambda entry: self.console.line(entry.line()))
+        # S6.10.6: the readiness entry is already on the console as its block: not twice
+        self.journal.subscribe('entry', lambda entry: None if entry.text.startswith(readiness.TITLE)
+                               else self.console.line(entry.line()))
         self.teleop = Teleop(self.link, self.telemetry, self.journal, self.mapper,
                              TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering,
                                             throttle_slew_per_s=args.throttle_slew,
@@ -293,6 +298,11 @@ class TeleopTool:
         self.stand_monitor = True              # S6.8.2: RC input / output diagnostics during the stand test
         self._watch_state = (None, None, None)  # S6.8.4: (Sample, {rc: dropout cause}, outputs {rc: [out]})
         self._watch_thread = None
+        self._rc_monitor = None              # S6.10.6: the output watch's RcMonitor while it runs (receiver)
+        self._config_t = None                # S6.10.6: when the first configuration came
+        self._ready_shown = False            # shown on connect (and journaled once)
+        self._ready_arm = None               # the arm request count at start; the first new one shows it again
+        self._ready_monitor = None           # RcMonitor of the on-connect block when the output watch has none
         self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
         self.vehicle.subscribe(self._on_vehicle_config)
         self.vehicle.on_same_robot(self._on_same_robot)
@@ -338,6 +348,8 @@ class TeleopTool:
         with self._lock:
             self._config, self._audit = config, audit
             self._rereading = None
+            if self._config_t is None:
+                self._config_t = time.perf_counter()
             first = (config.key, audit.text) not in self._audited
             self._audited.add((config.key, audit.text))
         if first:
@@ -644,6 +656,82 @@ class TeleopTool:
             line3 += ' | {} {}'.format(tp.last_command, tp.last_result)
         return [line1, line2, line3]
 
+    # -- readiness before a ride (S6.10.6) ---------------------------------------------------------
+    def readiness_facts(self):
+        """robot.readiness.Facts from what teleop knows now (reusable: the R key, a later UI)."""
+        s = self.link.status()
+        t = self.telemetry.snapshot()
+        tp = self.teleop.status()
+        plan = self.teleop._plan_now()
+        js = self.mapper.snapshot()
+        with self._lock:
+            config, audit = self._config, self._audit
+        monitor = self._rc_monitor or self._ready_monitor
+        snap = monitor.snapshot() if monitor is not None else None
+        battery = tp.battery_warning
+        if battery is None and t.battery_voltage.known:
+            battery = '{} V, {} %'.format(fmt_field(t.battery_voltage), fmt_field(t.battery_remaining, '{:.0f}'))
+        watch = getattr(self, 'tailscale', None)
+        return readiness.Facts(
+            link_state=s.state.value, rtt_p95_s=s.rtt_p95_s, loss=s.loss_window,
+            method=plan.method if plan is not None else None, plan_why=plan.why if plan is not None else None,
+            arm_refused=plan.arm_refused if plan is not None else None,
+            ack_needed=plan.ack_needed if plan is not None else None,
+            mapping=plan.mapping if plan is not None else None, audit=audit,
+            acked=config is not None and self.ack_store.acked(config.key),
+            battery_level=tp.battery_level, battery_text=battery,
+            receiver=receiver_text(snap) if snap is not None else None,
+            receiver_count=snap.rc_count if snap is not None and snap.rc_t is not None else None,
+            foreign=self.link.foreign_controllers(readiness.FOREIGN_RECENT_S),
+            joystick=js.connected, joystick_name=js.device, arm_switch=js.arm_switch,
+            arm_needs_reset=js.arm_switch_needs_reset, sticks_centred=js.throttle == 0 and js.steering == 0,
+            tailscale=watch.path() if watch is not None else None)
+
+    def _stop_ready_monitor(self):
+        monitor, self._ready_monitor = self._ready_monitor, None
+        if monitor is not None:
+            monitor.stop(wait=False)
+
+    def _readiness_errors(self, exc):
+        now = time.perf_counter()
+        if now - getattr(self, '_readiness_error_t', -1e9) >= 60.0:
+            self._readiness_error_t = now
+            self.console.line('{} готовність не показано: {}'.format(stamp(), exc))
+
+    def show_readiness(self, journal=False):
+        lines = readiness.readiness(self.readiness_facts())
+        text = readiness.text_lines(lines)
+        for line in text:
+            self.console.line('{} {}'.format(stamp(), line) if line is text[0] else line)
+        if journal:
+            self.journal.add(INFO, 'teleop', '{} {}'.format(text[0], '; '.join(str(x).strip() for x in lines)))
+        return lines
+
+    def _readiness_tick(self):
+        """On connect (READINESS_DELAY_S after the first configuration; journaled once) and at the first ARM request."""
+        now = time.perf_counter()
+        with self._lock:
+            config_t = self._config_t
+        if not self._ready_shown:
+            if config_t is not None and self.link.state in CONNECTED[:2]:
+                if self._rc_monitor is None and self._ready_monitor is None:
+                    self._ready_monitor = RcMonitor(self.link)     # RC_CHANNELS for the receiver line, any robot
+                    self._ready_monitor.start(wait=False)
+                monitor = self._rc_monitor or self._ready_monitor
+                heard = monitor.snapshot().rc_t is not None
+                if (heard and now - config_t >= READINESS_DELAY_S) or now - config_t >= READINESS_MAX_WAIT_S:
+                    self._ready_shown = True
+                    self.show_readiness(journal=True)
+                    self._stop_ready_monitor()
+        arms = self.mapper.snapshot().arm_requests
+        if self._ready_arm is None:
+            self._ready_arm = arms
+        elif arms != self._ready_arm and self._ready_arm >= 0:
+            self._ready_arm = -1                     # once: the first ARM of the run
+            self.console.line('{} перше ARM у цьому сеансі:'.format(stamp()))
+            self.show_readiness(journal=not self._ready_shown)
+            self._ready_shown = True
+
     # -- output dropouts (S6.8.4) -------------------------------------------------------------------
     def _sample(self, monitor, now):
         tp = self.teleop.status()
@@ -672,12 +760,14 @@ class TeleopTool:
                     if monitor is not None:
                         monitor.stop(wait=False)
                         monitor = watch = None
+                        self._rc_monitor = None
                         self._watch_state = (None, None, None)
                     continue
                 if monitor is None:
                     monitor = RcMonitor(self.link)
                     monitor.start(wait=False)
                     asked = now
+                    self._rc_monitor = monitor
                 rc_t = monitor.snapshot().rc_t
                 if (rc_t is None or now - rc_t > MONITOR_RETRY_S) and now - asked > MONITOR_RETRY_S:
                     monitor.start(wait=False)
@@ -781,6 +871,11 @@ class TeleopTool:
                 continue
             elif key in ('s', 'S', 'і', 'І', 'ы', 'Ы'):
                 self._stand_key()
+            elif key in ('r', 'R', 'к', 'К'):
+                try:
+                    self.show_readiness()                   # S6.10.6, not while a question is open
+                except Exception as exc:                    # information only: the keys (Space!) keep working
+                    self._readiness_errors(exc)
             elif key is None:
                 time.sleep(0.02)
 
@@ -789,7 +884,7 @@ class TeleopTool:
         a = self.args
         where = privacy.describe(a.settings, getattr(a, 'profile', None), show=getattr(a, 'show_addresses', False))
         self.console.line('{} {} (our ids {}/{}); пульт: {}; Space = СТОП, P = параметри обриву, S = підставка, '
-                          'q = вихід'.format(stamp(), where, a.settings.gcs_sysid, a.settings.gcs_compid,
+                          'R = готовність, q = вихід'.format(stamp(), where, a.settings.gcs_sysid, a.settings.gcs_compid,
                                              a.device or 'перший знайдений'))
         if getattr(a, 'profile_hint', None):
             self.console.line('{} {}'.format(stamp(), a.profile_hint))          # S6.10.1, once per run
@@ -815,12 +910,17 @@ class TeleopTool:
             threading.Thread(target=self._keys, name='teleop-keys', daemon=True).start()
             end = self.t0 + a.seconds if a.seconds else None
             while not self._quit.is_set() and (end is None or time.perf_counter() < end):
+                try:
+                    self._readiness_tick()
+                except Exception as exc:                     # information only: never stops control
+                    self._readiness_errors(exc)
                 self.console.block(self.status_lines())
                 self._quit.wait(1.0 / STATUS_HZ)
         except KeyboardInterrupt:
             self.console.line('{} Ctrl+C: вихід (нейтраль, без роззброєння)'.format(stamp()))
         finally:
             self._quit.set()
+            self._stop_ready_monitor()
             self.vehicle.close()
             if self.tailscale is not None:
                 self.tailscale.close()
