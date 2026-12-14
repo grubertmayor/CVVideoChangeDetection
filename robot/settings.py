@@ -38,7 +38,7 @@ class LinkSettings:
     # S6.9.2, TCP only (robot1 2026-12-12: an outage left a socket open and silent for 38 s; commands sent meanwhile
     # wait in the TCP buffers and arrive as a burst when it ends). NEW
     tcp_stale_reconnect_s: float = 5.0  # nothing from the vehicle on the open socket this long: close it, reconnect
-    tcp_hold_silence_s: float = 0.7     # nothing from the vehicle this long: one neutral, then no stick commands
+    tcp_hold_silence_s: float = 1.0     # nothing from the vehicle this long: one neutral, then no stick commands
     timesync_interval_s: float = 2.0    # RTT probe (TIMESYNC request)
     stats_window_s: float = 10.0        # "last N s" figures in LinkStatus
     command_timeout_s: float = 1.5      # per COMMAND_LONG attempt
@@ -331,8 +331,9 @@ LINK_TOOLTIPS = {
                           'одну нейтраль (trim) і припиняє надсилати команди стіків, доки робот знову не озветься; '
                           'так команди не накопичуються в TCP і не приходять пачкою після обриву. Менше — менше '
                           'старих команд після короткого обриву, але коротка тиша посеред їзди зупинить робота; '
-                          'більше — навпаки. Діапазон 0..10 с, типово 0.7 с (найдовша тиша в нормальній їзді '
-                          'robot1 2026-12-12 — 0.58 с; робот сам іде в trim через RC_FS_TIMEOUT 1 с); 0 — вимкнено. '
+                          'більше — навпаки. Діапазон 0..10 с, типово 1.0 с (S6.10.8, було 0.7: найдовша тиша в '
+                          'нормальній їзді robot1 2026-12-12 — 0.58 с, 1.0 дає більший запас над нею; робот сам іде в '
+                          'trim через RC_FS_TIMEOUT 1 с); 0 — вимкнено. '
                           'Не менше двох звичайних інтервалів між повідомленнями робота (робот лише з HEARTBEAT '
                           '1 Гц: 2 с).',
 }

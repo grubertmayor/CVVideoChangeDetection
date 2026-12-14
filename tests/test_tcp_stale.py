@@ -68,7 +68,7 @@ class StaleTcpTest(LinkCase):
     def test_stale_reconnect_setting(self):
         from robot.settings import LINK_TOOLTIPS, LinkSettings
         self.assertEqual(LinkSettings().tcp_stale_reconnect_s, 5.0)
-        self.assertEqual(LinkSettings().tcp_hold_silence_s, 0.7)
+        self.assertEqual(LinkSettings().tcp_hold_silence_s, 1.0)          # S6.10.8 (was 0.7)
         for bad in (dict(tcp_stale_reconnect_s=-1), dict(tcp_stale_reconnect_s=601), dict(tcp_hold_silence_s=-0.1),
                     dict(tcp_hold_silence_s=11)):
             with self.subTest(bad):

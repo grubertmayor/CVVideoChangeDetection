@@ -60,6 +60,7 @@ import statistics
 import threading
 import time
 
+from robot import win_timer
 from robot import profiles, rc_override
 from robot.battery import BatteryWatch
 from robot.link_quality import BAD, GOOD, LinkQuality
@@ -273,6 +274,7 @@ class Teleop:
             raise RuntimeError('Teleop already started')
         self._cmd_thread = threading.Thread(target=self._run_commands, name='teleop-cmd', daemon=True)
         self._send_thread = threading.Thread(target=self._run_send, name='teleop-send', daemon=True)
+        self._timer = win_timer.acquire()           # S6.10.8: 1 ms timer on Windows while teleop runs
         self._cmd_thread.start()
         self._send_thread.start()
         return self
@@ -283,6 +285,14 @@ class Teleop:
             return
         t0 = time.perf_counter()
         self._stop.set()
+        try:
+            self._close(t0)
+        finally:
+            if getattr(self, '_timer', False):
+                self._timer = False
+                win_timer.release()
+
+    def _close(self, t0):
         if self._send_thread is not None and self._send_thread is not threading.current_thread():
             self._send_thread.join(max(0.0, CLOSE_BUDGET_S * 0.6 - (time.perf_counter() - t0)))
         with self._cmd_cond:

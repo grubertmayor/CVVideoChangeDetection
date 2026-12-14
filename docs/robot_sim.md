@@ -505,7 +505,7 @@ Decision (S6.2):
 - The mapping in use never changes silently: a different plan after a reconnect holds the channels in use at trim and
   refuses ARM until the robot is recognised again or the operator types «так». An unverified mapping (a guess,
   `--manual` without `--check`) never allows ARM.
-- TCP: after `tcp_hold_silence_s` (0.7 s, at least 2 usual gaps) of silence teleop sends one neutral and holds the
+- TCP: after `tcp_hold_silence_s` (1.0 s since S6.10.8, was 0.7; at least 2 usual gaps) of silence teleop sends one neutral and holds the
   sticks; after `tcp_stale_reconnect_s` (5 s) of silence on an open socket (also a new socket never heard) the link
   closes it with RST and reconnects; the backoff resets only when the robot was heard. UDP needs none of this: a lost
   datagram is gone, control is sent through LOST as before.
@@ -542,7 +542,7 @@ Before = 39b1447 (S6.8.7), after = S6.9.1-S6.9.3. 2026-12-13.
 In every run: no mapping change, no guess, no ARM refusal, no dropout in the journal (SITL and fake_robot answer
 AUTOPILOT_VERSION after a reconnect; the unanswered case of robot1 is tests/test_robot_identity.py, ReconnectScenarioTest).
 The TCP "before" burst carries the whole outage: 15 s of commands (the first 2 s forward) reach the robot within 50 ms;
-"after": teleop sends one neutral after 0.7 s of silence and holds the sticks, and after 5 s of silence closes the
+"after": teleop sends one neutral after 0.7 s of silence (the default then; 1.0 s since S6.10.8) and holds the sticks, and after 5 s of silence closes the
 socket with RST (the queued commands are dropped) and reconnects. The stuck server "before" is robot1's second loss: the
 socket stays open, nothing arrives, the link stays LOST until Ctrl+C. Reconnect behaviour: prefer UDP to the robot where
 the bridge offers it; on TCP a lost segment holds back everything after it (table below).
