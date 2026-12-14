@@ -6,6 +6,8 @@
     pixi run robot_setup udp_client 100.64.0.218 14550 --manual tank --left 1,3 --right 5,6 [--reverse 3,6]
     pixi run robot_setup udp_client 100.64.0.218 14550 --show | --forget
     pixi run robot_setup robot2 --copy-from robot1                              # S6.10.4, then --check
+    pixi run robot_setup robot1 --export robot1_mapping.json                    # S6.10.5, no robot needed
+    pixi run robot_setup robot2 --import robot1_mapping.json                    # as --copy-from, then --check
     pixi run robot_setup udp_client 100.64.0.218 14550 --check [--amplitude 30]
     pixi run robot_setup udp_client 100.64.0.218 14550 --check --arm force     # ARM with 21196, asks «так» once
 
@@ -37,13 +39,14 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
 
 import argparse  # noqa: E402
 import logging  # noqa: E402
+import os  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
 
 from robot import privacy  # noqa: E402
 from robot import vehicle_config as vc  # noqa: E402
 from robot.link import LinkState, MavLink  # noqa: E402
-from robot.mapping_transfer import compare, copied, find_source  # noqa: E402
+from robot.mapping_transfer import compare, copied, export_data, find_source, write_file  # noqa: E402
 from robot.rc_monitor import RcMonitor  # noqa: E402
 from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot.rc_override import (FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAX_DEADBAND, ROLES, RcMappingStore,  # noqa: E402
@@ -132,6 +135,11 @@ def parse_args(argv=None):
     p.add_argument('--show-addresses', action='store_true', help='show the real robot address and port in the console for this run (the journal stays masked)')
     p.add_argument('--copy-from', default='', metavar='SOURCE',
                    help='copy the RC mapping of another robot: a profile name, a connection or a file (S6.10.4)')
+    p.add_argument('--export', default='', metavar='FILE',
+                   help='write this robot\'s RC mapping to a file (no addresses; S6.10.5); no robot needed')
+    p.add_argument('--with-identity', action='store_true', help='--export: also the board uid (never the address)')
+    p.add_argument('--import', dest='import_file', default='', metavar='FILE',
+                   help='as --copy-from FILE: the mapping from a --export file, saved unverified (S6.10.5)')
     p.add_argument('--show', action='store_true', help='print the stored mapping of this robot')
     p.add_argument('--forget', action='store_true', help='delete the stored mapping of this robot (asks first)')
     args = p.parse_args(argv)
@@ -153,6 +161,16 @@ def parse_args(argv=None):
         if sum((args.show, args.forget, args.check)) > 1:
             raise ValueError('--show, --forget and --check do not go together')
         args.copy_source = None
+        if args.import_file:
+            if args.copy_from:
+                raise ValueError('--import and --copy-from do not go together')
+            if not os.path.isfile(args.import_file):
+                raise ValueError('файл {} не знайдено'.format(args.import_file))
+            args.copy_from = os.path.abspath(args.import_file)        # a path: read as a file, never a profile
+        if args.export and (args.copy_from or args.manual or args.show or args.forget or args.check):
+            raise ValueError('--export goes alone (it only writes the file)')
+        if args.with_identity and not args.export:
+            raise ValueError('--with-identity needs --export')
         if args.copy_from:
             if args.manual or args.show or args.forget:
                 raise ValueError('--copy-from does not go with --manual / --show / --forget')
@@ -229,6 +247,8 @@ def masked_log_handler(say):
 def _main(args, ask, say):
     if args.profile_hint:
         say(args.profile_hint)                                          # S6.10.1
+    if args.export:
+        return _export(args, ask, say)
     link = MavLink(args.settings)
     watch = vc.VehicleConfigWatch(link, cache=vc.ConfigCache(args.mapping_dir or None),       # S6.9.1: as teleop
                                   identity=vc.IdentityStore(args.mapping_dir or None))
@@ -319,6 +339,37 @@ def _forget(store, key, ask, say):
         return EXIT_NOT_DONE
     store.delete(key)
     say('Видалено. teleop знову визначатиме канали сам (або повторіть --manual / перевірку на підставці)')
+    return EXIT_OK
+
+
+def _export(args, ask, say):
+    """S6.10.5: the stored mapping of this robot to a file; nothing is connected."""
+    try:
+        source = find_source(' '.join(args.connection), args.mapping_dir or None, target_sysid=args.sysid)
+    except ValueError as exc:
+        say('Не експортовано: {}'.format(exc))
+        return EXIT_NOT_DONE
+    notes = ''
+    if args.profile:
+        notes = ProfileStore(args.mapping_dir or None).get(args.profile).notes
+    if os.path.exists(args.export) and not loss_audit.confirmed(
+            ask('Файл {} уже є. Перезаписати? Введіть «так»: '.format(args.export))):
+        say('Не експортовано: файл лишився як був')
+        return EXIT_NOT_DONE
+    data = export_data(source, notes, with_identity=args.with_identity)
+    try:
+        write_file(args.export, data)
+    except OSError as exc:
+        say('Не експортовано: {} ({})'.format(args.export, exc.strerror or exc))
+        return EXIT_NOT_DONE
+    say('Експортовано мапінг {}: {} ({}) → {}'.format(source.label, source.mapping.describe(),
+                                                      source.mapping.origin(), args.export))
+    if args.with_identity:
+        say('У файлі є uid плати ({}): з ним видно, з якого робота мапінг. Адрес і портів немає.'.format(
+            ', '.join(data['identity']['keys']) or 'не прочитано'))
+    else:
+        say('Адрес, портів і uid плати у файлі немає. На іншому роботі: pixi run robot_setup <робот> --import {}'
+            .format(args.export))
     return EXIT_OK
 
 

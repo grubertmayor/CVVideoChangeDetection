@@ -5,21 +5,29 @@
     pixi run robot_profile show robot1
     pixi run robot_profile rename robot1 rover-a
     pixi run robot_profile remove robot1
+    pixi run robot_profile export profiles.json [robot1 ...] [--with-addresses]     # S6.10.5
+    pixi run robot_profile import profiles.json [--force]
 
 Then `pixi run teleop robot1`. Profiles live in robot_profiles.json in the robot settings folder (never in the
 repository). Addresses and ports are printed masked (100.64.*.* ****). A profile is only a name: the RC mapping and
 the link-loss confirmation belong to the robot itself (its board uid), so two profiles of one robot share them.
 
+export writes names, transport, sysid, notes and camera names; addresses, ports and camera URLs only with
+--with-addresses (a warning: the file then tells where the robots are). import adds the profiles that have an
+address; the others are listed with the command that adds them.
+
 Exit codes: 0 done, 1 not done (unknown name, refused), 6 bad arguments.
 """
 import argparse
+import json
+import os
 import sys
 
 from robot import link_loss_audit as loss_audit
 from robot import privacy
 from robot import robot_profiles as rp
 from robot.rc_override import RcMappingStore
-from robot.mapping_transfer import known_keys
+from robot.mapping_transfer import known_keys, write_file
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_SETUP = 0, 1, 6
 _SHOW = [False]                    # --show-addresses of this run
@@ -45,6 +53,14 @@ def parse_args(argv=None):
     rename.add_argument('new')
     remove = sub.add_parser('remove', help='видалити (мапінг робота лишається)')
     remove.add_argument('name')
+    export = sub.add_parser('export', help='записати профілі у файл (без адрес, якщо не --with-addresses)')
+    export.add_argument('file')
+    export.add_argument('names', nargs='*', help='лише ці профілі (типово всі)')
+    export.add_argument('--with-addresses', action='store_true',
+                        help='записати й адреси, порти, URL камер (файл покаже, де роботи)')
+    imp = sub.add_parser('import', help='додати профілі з файлу export')
+    imp.add_argument('file')
+    imp.add_argument('--force', action='store_true', help='замінити профілі з такими назвами')
     return p.parse_args(argv)
 
 
@@ -132,7 +148,80 @@ def _remove(args, store, say, ask):
     return EXIT_OK
 
 
-COMMANDS = {'add': _add, 'list': _list, 'show': _show, 'rename': _rename, 'remove': _remove}
+PROFILES_FORMAT, PROFILES_VERSION = 'frameguard-robot-profiles', 1
+
+
+def _export(args, store, say, ask):
+    profiles = store.all()
+    names = args.names or sorted(profiles)
+    for name in names:
+        store.get(name)                               # ValueError listing the known names
+    if not names:
+        say('Профілів немає: експортувати нічого')
+        return EXIT_NOT_DONE
+    entries = {}
+    for name in names:
+        data = profiles[name].to_json()
+        if not args.with_addresses:
+            data.pop('host')
+            data.pop('port')
+            data['cameras'] = [{'name': c['name'], 'role': c['role'], 'url': ''} for c in data['cameras']]
+        entries[name] = data
+    if os.path.exists(args.file) and not loss_audit.confirmed(
+            ask('Файл {} уже є. Перезаписати? Введіть «так»: '.format(args.file))):
+        say('Не експортовано: файл лишився як був')
+        return EXIT_NOT_DONE
+    try:
+        write_file(args.file, {'format': PROFILES_FORMAT, 'version': PROFILES_VERSION,
+                               'with_addresses': bool(args.with_addresses), 'profiles': entries})
+    except OSError as exc:
+        say('Не експортовано: {} ({})'.format(args.file, exc.strerror or exc))
+        return EXIT_NOT_DONE
+    say('Експортовано профілі: {} → {}'.format(', '.join(names), args.file))
+    if args.with_addresses:
+        say('УВАГА: у файлі справжні адреси й порти роботів (і URL камер). Не публікуйте його й не надсилайте '
+            'стороннім.')
+    else:
+        say('Адрес, портів і URL камер у файлі немає: після import додайте їх (robot_profile add НАЗВА ... --force).')
+    return EXIT_OK
+
+
+def _import(args, store, say, _ask):
+    try:
+        with open(args.file, encoding='utf-8') as f:
+            data = json.load(f)
+    except OSError as exc:
+        raise ValueError('файл {} не прочитано: {}'.format(args.file, exc.strerror or exc)) from None
+    except ValueError as exc:
+        raise ValueError('файл {} — не JSON: {}'.format(args.file, exc)) from None
+    if not isinstance(data, dict) or data.get('format') != PROFILES_FORMAT:
+        raise ValueError('файл {} — не профілі роботів (немає "format": "{}")'.format(args.file, PROFILES_FORMAT))
+    if data.get('version') != PROFILES_VERSION:
+        raise ValueError('файл {}: версія формату {!r}, ця програма читає лише {}'.format(
+            args.file, data.get('version'), PROFILES_VERSION))
+    entries = data.get('profiles') if isinstance(data.get('profiles'), dict) else {}
+    added, code = [], EXIT_OK
+    for name, entry in sorted(entries.items()):
+        if not isinstance(entry, dict) or 'host' not in entry or 'port' not in entry:
+            say('«{}»: у файлі немає адреси — додайте: pixi run robot_profile add {} {} <адреса> <порт>{}'.format(
+                name, name, entry.get('transport', 'tcp_client') if isinstance(entry, dict) else 'tcp_client',
+                ' --sysid {}'.format(entry['sysid']) if isinstance(entry, dict) and entry.get('sysid') else ''))
+            code = EXIT_NOT_DONE
+            continue
+        try:
+            privacy.register(str(entry['host']), entry['port'], name)       # masked in any error below (S6.10.2)
+            rp.check_name(name)
+            store.add(rp.RobotProfile.from_json(name, entry), overwrite=args.force)
+            added.append(name)
+        except (KeyError, TypeError, ValueError) as exc:
+            say('«{}» не додано: {}'.format(name, exc))
+            code = EXIT_NOT_DONE
+    say('Додано профілі: {}'.format(', '.join(added) or 'жодного'))
+    return code
+
+
+COMMANDS = {'add': _add, 'list': _list, 'show': _show, 'rename': _rename, 'remove': _remove, 'export': _export,
+            'import': _import}
 
 
 if __name__ == '__main__':

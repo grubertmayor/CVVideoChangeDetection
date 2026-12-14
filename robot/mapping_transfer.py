@@ -26,6 +26,8 @@ class Source:
     label: str                     # «robot1», a masked connection or the file name: shown and stored
     params: dict = None            # the source robot's SERVOn_FUNCTION... (cache / file), for compare(); None unknown
     keys: tuple = ()               # every key known for the source connection (a profile / connection); () for a file
+    uids: tuple = ()               # the board uids among them (identity memory): --with-identity exports only these
+    key: str = None                # the key whose mapping was chosen
 
 
 def known_keys(settings, directory=None):
@@ -66,9 +68,40 @@ def read_file(path):
     params = data.get('params') if isinstance(data.get('params'), dict) else None
     if params is not None:              # numbers only: a hand-edited file never breaks the comparison
         params = {str(k): v for k, v in params.items()
-                  if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
+                  if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)} or None
     identity = data.get('identity') if isinstance(data.get('identity'), dict) else None
     return mapping, str(data.get('notes') or ''), params, identity
+
+
+def export_data(source, notes='', with_identity=False):
+    """The mapping file (S6.10.5): format, version, mapping, notes, the source's SERVOn_FUNCTION (for the
+    comparison on import). Never an address or a port; the board uids only with_identity (address keys never)."""
+    params = None                       # unknown (never connected): null, so the import says it was not compared
+    if source.params:
+        params = {k: v for k, v in source.params.items() if k in vc.FUNCTION_PARAMS} or None
+    data = {'format': FILE_FORMAT, 'version': FILE_VERSION, 'robot': source.label, 'notes': notes,
+            'mapping': source.mapping.to_json(), 'params': params}
+    if with_identity:                   # the chosen robot's uid only, never an address key
+        chosen = source.key if source.key and source.key.split('-', 1)[-1] in source.uids else None
+        data['identity'] = {'keys': [chosen] if chosen else []}
+    return data
+
+
+def write_file(path, data):
+    """Write atomically (a .tmp next to it, then replace)."""
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        try:                            # never leave a half-written copy (it may hold addresses) behind
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def looks_like_file(text):
@@ -77,16 +110,18 @@ def looks_like_file(text):
     return text.lower().endswith('.json') or '/' in text or '\\' in text
 
 
-def find_source(text, directory=None):
+def find_source(text, directory=None, target_sysid=0):
     """Source for --copy-from TEXT: an existing file, else a profile name or a connection (no connecting)."""
     text = text.strip()
     if looks_like_file(text):
         mapping, _notes, params, _identity = read_file(text)
         return Source(mapping, os.path.basename(text), params)
-    resolved = resolve(text.split(), ProfileStore(directory))
+    resolved = resolve(text.split(), ProfileStore(directory), target_sysid=target_sysid)
     label = resolved.name or 'робот {}'.format(resolved.settings.transport)
     store, cache = RcMappingStore(directory), vc.ConfigCache(directory)
     keys = known_keys(resolved.settings, directory)
+    uids = tuple(entry.get('uid') for entry in vc.IdentityStore(directory)._read().values()
+                 if isinstance(entry, dict) and isinstance(entry.get('uid'), str))
     found = {}
     for key in keys:
         mapping = store.load(key)
@@ -102,7 +137,7 @@ def find_source(text, directory=None):
                          'файл (--export)'.format(label, ', '.join(sorted(found))))
     key = sorted(found, key=lambda k: (not found[k].verified, keys.index(k)))[0]      # verified, uid key first
     entry = cache.load(key)
-    return Source(found[key], label, entry['params'] if entry else None, tuple(keys))
+    return Source(found[key], label, entry['params'] if entry else None, tuple(keys), uids, key)
 
 
 def _wiring(mapping):
