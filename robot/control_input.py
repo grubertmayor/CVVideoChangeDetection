@@ -51,6 +51,15 @@ Safety semantics:
 - Smoothing (S4.6.7): the 3-position SB (smoothing_switch, LevelMap: order = positions of off / medium / strong)
   gives expo_levels[level] at once, journaled on each change; a slider (smoothing, S4.6.5) may be mapped
   instead (the switch wins when both are). Without a readable control the last value stays.
+
+User functions (S8.1, «лампа», «сирена», ...): the control side of a function the user named; the robot side
+(which channel / relay) is robot.aux_outputs. Kinds (AUX_KINDS): toggle and hold (DeviceMapping.aux, SwitchMap with
+button_mode, as camera_swap), levels (aux_levels, AuxLevelMap: a 2- or 3-position switch -> level 0..n-1) and analog
+(aux_analog, AnalogMap: a slider -> 0..1, calibration applies, dead zone / expo / scale do not). ControlInput.aux_values
+gives every aux function as a share 0..1 (off / on, level / (n - 1), the slider); aux_kinds its kind. Each change of a
+function the user named is an AUX request with the control as its source («лампа ON», «режим: рівень 2 з 3»; a slider
+once per settle). A toggle never flips on (re)connect; levels and a slider follow the control, and keep the last value
+while it cannot be read.
 """
 import dataclasses
 import json
@@ -107,6 +116,9 @@ IGNORED_NOTE = ('Файл пульта: функцію {} більше не ви
 SETTLE_S = 0.5                    # a slider is journaled once it stayed put this long ...
 SETTLE_CHANGE = 0.05              # ... and moved at least this much (of its travel) since the last record
 SETTLE_NOISE = 0.01               # moves within this are noise, not a new position (TX12 step: 0.001)
+AUX_KINDS = ('toggle', 'hold', 'levels', 'analog')   # S8.1: the kinds of a user function's control
+AUX = 'aux'                       # S8.1: the request kind of a user function's change (journaled as the operator's)
+BUILTIN_AUX = (CAMERA_SWAP, REVERSE)               # aux functions of the program itself (not user functions)
 
 
 class Request(tuple):
@@ -246,6 +258,33 @@ class LevelMap:
         return None if position is None else list(self.order).index(position)
 
 
+@dataclasses.dataclass
+class AuxLevelMap:
+    """S8.1: a 2- or 3-position switch as the levels of a user function: order[i] = the switch position of level i
+    (None = position i is level i)."""
+    source: Source
+    order: list = None
+    label: str = None
+
+    def count(self):
+        return self.source.positions
+
+    def validate(self):
+        if self.source.kind != 'axis_switch' or self.source.positions not in (2, 3):
+            raise ValueError('рівні потребують перемикача на 2 або 3 положення, а не {}'.format(
+                self.source.describe()))
+        if self.order is not None and sorted(self.order) != list(range(self.source.positions)):
+            raise ValueError('порядок рівнів має бути перестановкою 0..{}, а не {}'.format(
+                self.source.positions - 1, self.order))
+        return self
+
+    def level(self, state):
+        position = self.source.position(state)
+        if position is None:
+            return None
+        return list(self.order).index(position) if self.order is not None else position
+
+
 def smoothing_level_text(level, expo):
     """'вимкнено' / 'середнє (40 %)' / 'сильне (80 %)'; a non-zero off level shows its percent too."""
     name = LEVEL_NAMES[level]
@@ -263,6 +302,8 @@ class DeviceMapping:
     smoothing: AnalogMap = None       # S4.6.5: a slider (S1): bottom = expo 0 .. top = expo_max
     smoothing_switch: LevelMap = None  # S4.6.7: the 3-position SB, expo_levels (wins over the slider)
     aux: dict = dataclasses.field(default_factory=dict)          # name -> SwitchMap (e.g. camera_swap)
+    aux_levels: dict = dataclasses.field(default_factory=dict)   # S8.1: name -> AuxLevelMap (a user function)
+    aux_analog: dict = dataclasses.field(default_factory=dict)   # S8.1: name -> AnalogMap (a slider, 0..1)
     calibration: dict = dataclasses.field(default_factory=dict)  # str(axis) -> [min, center, max]
     version: int = MAPPING_VERSION
     ignored: list = dataclasses.field(default_factory=list)      # removed functions found in the file (not saved)
@@ -294,6 +335,16 @@ class DeviceMapping:
             return LevelMap(source(d.get('source')), [int(p) for p in d.get('order', [0, 1, 2])],
                             _label(d.get('label'))).validate()
 
+        def aux_levels(d):
+            order = d.get('order')
+            return AuxLevelMap(source(d.get('source')), [int(p) for p in order] if order is not None else None,
+                               _label(d.get('label'))).validate()
+
+        kinds = [set((data.get(k) or {})) for k in ('aux', 'aux_levels', 'aux_analog')]
+        twice = sorted((kinds[0] & kinds[1]) | (kinds[0] & kinds[2]) | (kinds[1] & kinds[2]))
+        if twice:                         # review S8.1: one function, one control
+            raise ValueError('function(s) {} mapped more than once (aux / aux_levels / aux_analog)'.format(
+                ', '.join(map(str, twice))))
         calibration = {}
         for axis, values in (data.get('calibration') or {}).items():
             lo, center, hi = (float(v) for v in values)
@@ -306,6 +357,8 @@ class DeviceMapping:
                    smoothing=analog(data.get('smoothing')),
                    smoothing_switch=levels(data.get(SMOOTHING_SWITCH)),
                    aux={str(k): switch(v) for k, v in (data.get('aux') or {}).items() if v},
+                   aux_levels={str(k): aux_levels(v) for k, v in (data.get('aux_levels') or {}).items() if v},
+                   aux_analog={str(k): analog(v) for k, v in (data.get('aux_analog') or {}).items() if v},
                    calibration=calibration, version=int(data.get('version', MAPPING_VERSION)),
                    ignored=[k for k in REMOVED_FUNCTIONS if data.get(k)])
 
@@ -313,12 +366,26 @@ class DeviceMapping:
         """The mapping entry of any function (None when not mapped)."""
         if key in MAIN_FUNCTIONS:
             return getattr(self, key)
-        return self.aux.get(key)
+        return self.aux.get(key) or self.aux_levels.get(key) or self.aux_analog.get(key)
+
+    def aux_names(self):
+        """S8.1: every aux function (camera_swap, reverse and the user's), in file order."""
+        return list(dict.fromkeys((*self.aux, *self.aux_levels, *self.aux_analog)))
+
+    def aux_kind(self, key):
+        """S8.1: toggle / hold / levels / analog, None when not mapped."""
+        if key in self.aux:
+            return self.button_mode(key)
+        if key in self.aux_levels:
+            return 'levels'
+        if key in self.aux_analog:
+            return 'analog'
+        return None
 
     def labels(self):
         """Function -> the control's name for the journal: its label, else its short name (A5, B1)."""
         out = {}
-        for key in (*MAIN_FUNCTIONS, *self.aux):
+        for key in (*MAIN_FUNCTIONS, *self.aux_names()):
             entry = self.entry(key)
             if entry is not None:
                 out[key] = entry.label or entry.source.short()
@@ -433,6 +500,8 @@ class ControlInput:
     disarm_requests: int = 0
     deadman: bool = None              # None = not mapped
     aux: dict = dataclasses.field(default_factory=dict)       # name -> state (a toggle: its flipped state)
+    aux_values: dict = dataclasses.field(default_factory=dict)  # S8.1: every aux function -> share 0..1
+    aux_kinds: dict = dataclasses.field(default_factory=dict)   # S8.1: ... -> toggle / hold / levels / analog
     camera_swapped: bool = False
     camera_swap_requests: int = 0
     labels: dict = dataclasses.field(default_factory=dict)    # function -> control name for the journal
@@ -472,6 +541,9 @@ class ControlMapper:
         self._level = None                # S4.6.7: the last smoothing level read (None: the slider is in charge)
         self._level_noted = None          # ... the last one journaled (a reconnect does not journal it again)
         self._noted = set()               # device GUIDs whose ignored entries were noted
+        self._aux_values = {}             # S8.1: levels / analog functions -> last share (kept while unreadable)
+        self._aux_settle = {}             # S8.1: analog function -> Settle (journal once per settle)
+        self._aux_primed = set()          # S8.1: analog functions whose first settled value was taken (not journaled)
 
     def attach(self, poller):
         poller.subscribe('connected', self.on_connected)
@@ -518,9 +590,16 @@ class ControlMapper:
     def on_disconnected(self, info, reason):
         with self._lock:
             self._connected = False
+            aux, values = dict(self._last.aux or {}), dict(self._last.aux_values or {})
+            m = self._mapping
+            for name in list(aux):        # review S8.1: nobody holds a hold function on a lost joystick
+                if m is not None and name in m.aux and m.button_mode(name) == 'hold':
+                    aux[name] = self._toggles[name] = False
+                    if name in values:
+                        values[name] = 0.0
             self._last = dataclasses.replace(self._last, throttle=0.0, steering=0.0, deadman=False,
                                              connected=False, throttle_blocked=BLOCK_DISCONNECTED,
-                                             steering_blocked=BLOCK_DISCONNECTED)
+                                             steering_blocked=BLOCK_DISCONNECTED, aux=aux, aux_values=values)
 
     def on_state(self, state):
         with self._lock:
@@ -539,6 +618,9 @@ class ControlMapper:
         state_before = self._toggles.get(key, False)
         on = None if sw is None else self._switch_on(sw, state)
         if on is None:                                     # not mapped, or the device has no such control
+            if sw is not None and m.button_mode(key) == 'hold':
+                self._toggles[key] = False                 # review S8.1: an unreadable hold control is released
+                return False
             return state_before
         prev = self._pressed_prev.get(key)
         self._pressed_prev[key] = on
@@ -590,6 +672,10 @@ class ControlMapper:
                 self._camera_swap_requests += 1
                 self._requests.append(Request(CAMERA_SWAP_REQUEST, state.t,
                                               _source(m, CAMERA_SWAP, self._labels_of(m))))
+            elif name not in BUILTIN_AUX and aux[name] != before:      # S8.1: a user function changed
+                self._requests.append(Request(AUX, state.t, _source(m, name, self._labels_of(m)),
+                                              '{} {}'.format(name, 'ON' if aux[name] else 'off')))
+        aux_values = self._user_aux(m, state, aux)
         # analog
         def analog(am, scale, force_expo=None):
             if am is None:
@@ -644,9 +730,42 @@ class ControlMapper:
                             reverse_pending=self._reverse_pending, smoothing=smoothing,
                             smoothing_level=level, expo=expo,
                             arm_requests=self._arm_requests, disarm_requests=self._disarm_requests,
-                            deadman=deadman, aux=aux, camera_swapped=self._toggles.get(CAMERA_SWAP, False),
+                            deadman=deadman, aux=aux, aux_values=aux_values,
+                            aux_kinds={n: m.aux_kind(n) for n in aux_values},
+                            camera_swapped=self._toggles.get(CAMERA_SWAP, False),
                             camera_swap_requests=self._camera_swap_requests, labels=self._labels_of(m),
                             connected=self._connected, device=device)
+
+    def _user_aux(self, m, state, aux):
+        """S8.1: {name: share 0..1} of every aux function: switches from `aux`, levels and sliders read here
+        (journaled on change; a slider once per settle). Lock held."""
+        values = {name: 1.0 if on else 0.0 for name, on in aux.items()}
+        for name, lm in m.aux_levels.items():
+            level, before = lm.level(state), self._aux_values.get(name)
+            if level is None:
+                values[name] = before if before is not None else 0.0
+                continue
+            value = level / (lm.count() - 1)
+            if before is not None and value != before:
+                self._requests.append(Request(AUX, state.t, _source(m, name, self._labels_of(m)),
+                                              '{}: рівень {} з {}'.format(name, level + 1, lm.count())))
+            values[name] = self._aux_values[name] = value
+        for name, am in m.aux_analog.items():
+            raw = am.source.value(state)
+            if raw is None:
+                values[name] = self._aux_values.get(name, 0.0)
+                continue
+            cal = m.calibration.get(str(am.source.index)) if am.source.kind == 'axis' else None
+            plain = dataclasses.replace(am, dead_zone=0.0, expo=0.0, scale=1.0)
+            value = max(0.0, min(1.0, (shape(raw, plain, cal, 0.0, 0.0, 1.0) + 1.0) / 2.0))
+            settled = self._aux_settle.setdefault(name, Settle()).update(value, state.t)
+            if settled is not None and name not in self._aux_primed:
+                self._aux_primed.add(name)                 # the first settled value is the slider's start, not a move
+            elif settled is not None:
+                self._requests.append(Request(AUX, state.t, _source(m, name, self._labels_of(m)),
+                                              '{} {:.0f} %'.format(name, settled * 100)))
+            values[name] = self._aux_values[name] = value
+        return values
 
     def _read_level(self, m, state):
         """S4.6.7: the SB level, applied at once and journaled when it differs from the last journaled one;
