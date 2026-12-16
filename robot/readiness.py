@@ -37,6 +37,7 @@ class Facts:
     arm_needs_reset: bool = False  # SF must go to DISARM first (a device just appeared)
     sticks_centred: bool = True
     tailscale: object = None      # tailscale.TailscalePath, None = not checked (no Tailscale / not a 100.x robot)
+    aux: tuple = None             # S8.4: (configured, unverified) user functions of this robot; None = not read
 
 
 @dataclasses.dataclass(frozen=True)
@@ -153,12 +154,24 @@ def _tailscale(f):
     return Line(WARN, 'Tailscale', 'шлях ще невідомий')
 
 
-CHECKS = (_link, _method, _mapping, _audit, _battery, _receiver, _foreign, _joystick, _tailscale)
+def _aux(f):
+    if f.aux is None:
+        return Line(OK, 'додаткові функції', 'ще не прочитано')
+    configured, unverified = f.aux
+    if not configured:
+        return Line(OK, 'додаткові функції', 'не налаштовано (pixi run robot_aux <робот> discover)')
+    text = '{} налаштовано, {} не перевірено'.format(configured, unverified)
+    if unverified:
+        return Line(WARN, 'додаткові функції', text + ': pixi run robot_aux <робот> check НАЗВА')
+    return Line(OK, 'додаткові функції', text)
+
+
+CHECKS = (_link, _method, _mapping, _audit, _battery, _receiver, _foreign, _joystick, _tailscale, _aux)
 
 
 def readiness(facts):
     """[Line] in a fixed order: link, control method, mapping, link-loss audit, battery, receiver, another program,
-    joystick, Tailscale."""
+    joystick, Tailscale, user functions (S8.4)."""
     return [check(facts) for check in CHECKS]
 
 

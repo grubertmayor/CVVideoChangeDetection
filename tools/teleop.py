@@ -55,6 +55,7 @@ from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUF
                                 MAPPING_ACK_PROMPT, ROBOT_PLACEHOLDER, WAIT_CONFIG, ControlPlan, MappingGuard,
                                 RcMappingStore, accept_guess, choose_plan, is_guess)
 from robot.dropout import DropoutWatch, Sample  # noqa: E402
+from robot.aux_outputs import AuxOutputStore  # noqa: E402
 from robot.rc_monitor import RcMonitor, receiver_text  # noqa: E402
 from robot import readiness  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
@@ -288,6 +289,8 @@ class TeleopTool:
                                           identity=IdentityStore(args.mapping_dir or None))
         # S6.7.2: the control method from it (--control), the RC mapping from the robot settings folder
         self.rc_store = RcMappingStore(args.mapping_dir or None)
+        self.aux_store = AuxOutputStore(args.mapping_dir or None)     # S8.4: this robot's user functions
+        self._aux_noted = set()
         # S6.7.4: the link-loss audit of this robot, the operator's «так» to its risk, the P fix
         self.ack_store = loss_audit.AckStore(args.mapping_dir or None)
         self._config = self._audit = None
@@ -347,6 +350,7 @@ class TeleopTool:
             return
         self.journal.add(INFO, 'vehicle', 'Після перепідключення той самий робот ({}): керування продовжується, '
                                           'параметри перечитую у фоні'.format(key))
+        self._set_aux(config)                  # S8.4: the same robot: its functions' states are sent again
         self._replan()
 
     def _on_vehicle_config(self, config):
@@ -365,7 +369,30 @@ class TeleopTool:
                 self.journal.add(INFO, 'vehicle', 'Обрив зв’язку ' + audit.receiver_text)
         if audit.level == 'safe':
             self.ack_store.clear(config.key)
+        self._set_aux(config)
         self._replan()
+
+    def _set_aux(self, config):
+        """S8.4: the user functions of this robot to the sender; journaled once per robot."""
+        outputs = self.aux_store.load(config.key)
+        self.teleop.aux.robot = self._robot_name()
+        if getattr(config, 'identity_doubt', None):
+            # review S8.4: maybe another robot behind the remembered uid: never its functions (as its mapping)
+            self.teleop.aux.set_robot('?' + config.key, {})
+            if outputs and ('?', config.key) not in self._aux_noted:
+                self._aux_noted.add(('?', config.key))
+                self.journal.add(WARNING, 'teleop', 'Додаткові функції не надсилаються: робота не впізнано напевно '
+                                                    '({})'.format(config.identity_doubt))
+            return
+        self.teleop.aux.set_robot(config.key, outputs, config.params)
+        if outputs and config.key not in self._aux_noted:
+            self._aux_noted.add(config.key)
+            unverified = sorted(n for n, o in outputs.items() if not o.verified)
+            self.journal.add(WARNING if unverified else INFO, 'teleop', 'Додаткові функції: {}{}'.format(
+                '; '.join('{} → {}'.format(n, o.describe()) for n, o in sorted(outputs.items())),
+                '; не перевірено: {} (pixi run robot_aux {} check НАЗВА)'.format(', '.join(unverified),
+                                                                                 self._robot_name())
+                if unverified else ''))
 
     def _replan(self):
         with self._lock:
@@ -375,8 +402,9 @@ class TeleopTool:
         if stand is not None:
             self.teleop.set_plan(ControlPlan('blocked', why='перевірка на підставці'))
             return
+        aux_rc = {o.number for o in self.aux_store.load(config.key).values() if o.type == 'rc'}
         plan = choose_plan(self.args.control, config, self.rc_store.load(config.key), rc_arm=self.args.rc_arm,
-                           robot=self._robot_name())
+                           robot=self._robot_name(), aux_rc=aux_rc)
         with self._lock:
             plan, change = self.guard.check(config.key, plan)
             if change is None and plan.method not in ('manual_control', 'rc_override'):
@@ -703,6 +731,8 @@ class TeleopTool:
             fmt_field(t.heading, '{:.0f}'), ' | ' + '; '.join(notes) if notes else '')
         if tp.last_command:
             line3 += ' | {} {}'.format(tp.last_command, tp.last_result)
+        if tp.aux:
+            line3 += ' | ' + tp.aux                                # S8.4: «лампа ON · сирена off (не перевірено)»
         return [line1, line2, line3]
 
     # -- readiness before a ride (S6.10.6) ---------------------------------------------------------
@@ -734,7 +764,8 @@ class TeleopTool:
             foreign=self.link.foreign_controllers(readiness.FOREIGN_RECENT_S),
             joystick=js.connected, joystick_name=js.device, arm_switch=js.arm_switch,
             arm_needs_reset=js.arm_switch_needs_reset, sticks_centred=js.throttle == 0 and js.steering == 0,
-            tailscale=watch.path() if watch is not None else None)
+            tailscale=watch.path() if watch is not None else None,
+            aux=self.teleop.aux.summary() if config is not None else None)
 
     def _stop_ready_monitor(self):
         monitor, self._ready_monitor = self._ready_monitor, None

@@ -299,6 +299,7 @@ class ReplanWhileBlockedTest(WatchdogTestCase):
         tool._ask = lambda prompt, fn: prompt in asked or asked.append(prompt)      # idempotent, as TeleopTool._ask
         stores = {'sysid1-uid': _direct()}
         tool.rc_store = types.SimpleNamespace(load=stores.get)
+        tool.aux_store = types.SimpleNamespace(load=lambda key: {})       # S8.4: no user functions
         tool._config = _config(sets.passthrough4(), key='sysid1-uid')
         tool._replan()
         self.assertEqual(plans[-1].mapping, _direct())

@@ -30,12 +30,21 @@ class ReadinessTest(WatchdogTestCase):
         from robot.readiness import readiness
         return {line.name: (line.mark, line.text) for line in readiness(facts)}
 
+    def test_user_functions_line(self):
+        """S8.4: «додаткові функції: N налаштовано, M не перевірено» (unverified: a warning, not a block)."""
+        from robot.readiness import OK, WARN
+        self.assertEqual(self.marks(good_facts(aux=(2, 1)))['додаткові функції'],
+                         (WARN, '2 налаштовано, 1 не перевірено: pixi run robot_aux <робот> check НАЗВА'))
+        self.assertEqual(self.marks(good_facts(aux=(2, 0)))['додаткові функції'],
+                         (OK, '2 налаштовано, 0 не перевірено'))
+        self.assertEqual(self.marks(good_facts(aux=(0, 0)))['додаткові функції'][0], OK)
+
     def test_all_good(self):
         from robot.readiness import OK, readiness, text_lines
         lines = readiness(good_facts())
         self.assertEqual([x.name for x in lines], ['зв’язок', 'спосіб керування', 'мапінг RC', 'обрив зв’язку',
                                                    'батарея', 'радіоприймач', 'інша програма керування', 'пульт',
-                                                   'Tailscale'])
+                                                   'Tailscale', 'додаткові функції'])        # S8.4
         self.assertEqual({x.mark for x in lines}, {OK}, [str(x) for x in lines])
         text = text_lines(lines)
         self.assertEqual(text[0], 'Готовність до поїздки (усе гаразд):')

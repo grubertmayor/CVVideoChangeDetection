@@ -295,11 +295,12 @@ def manual_mapping(mixing, roles, reverse=(), pwm=None, params=None, allow_speci
     return RcMapping(mixing, tuple(channels), verified=False, source='user').validate(), warnings
 
 
-def guess_mapping(outputs, params):
+def guess_mapping(outputs, params, exclude=()):
     """A first guess for an rc_override robot (S6.7.1 Outputs): its pass-through RC channels in ascending order,
     the first half left, the rest right (tank), PWM from RCn_MIN/TRIM/MAX (else 1000/1500/2000), no reverse.
-    Only a guess: which wheel each channel drives is checked on the stand (S6.7.5). None if no channel."""
-    rcs = outputs.rc_channels
+    Only a guess: which wheel each channel drives is checked on the stand (S6.7.5). None if no channel.
+    exclude: channels of the user functions (S8.4: a lamp on RCIN9 is not a wheel)."""
+    rcs = [rc for rc in outputs.rc_channels if rc not in set(exclude)]
     if not rcs:
         return None
     if len(rcs) == 1:
@@ -435,10 +436,11 @@ def arm_rule(config):
     return 'software', 'прохідні канали працюють і без ARM автопілота (виміряно на SITL 4.7.3)'
 
 
-def choose_plan(control, config, stored=None, rc_arm='auto', robot=None):
+def choose_plan(control, config, stored=None, rc_arm='auto', robot=None, aux_rc=()):
     """ControlPlan from --control (auto / manual_control / rc_override), the robot's VehicleConfig (S6.7.1, None
     while not read), its stored mapping (S6.7.5 / edited; None = none) and --arm for rc_override (S6.8.5: auto =
-    arm_rule; software / autopilot / force as given). robot: its name for the warnings' command (S8.0). Pure.
+    arm_rule; software / autopilot / force as given). robot: its name for the warnings' command (S8.0); aux_rc: RC
+    channels of the user functions, left out of the guess (S8.4). Pure.
 
     S8.0: a stored mapping drives without the stand check (plan.unverified = the warning); the program's guess
     (no stored mapping) refuses ARM (GUESS_ARM, plan.guess) until it is checked or the operator accepts it."""
@@ -464,7 +466,7 @@ def choose_plan(control, config, stored=None, rc_arm='auto', robot=None):
     arm = arm_rule(config)[0] if rc_arm == 'auto' else rc_arm
     doubt = getattr(config, 'identity_doubt', None)
     if doubt:                     # S6.9.1: maybe another robot behind the remembered uid: never its mapping
-        plan = choose_plan(control, dataclasses.replace(config, identity_doubt=None), stored, rc_arm, robot)
+        plan = choose_plan(control, dataclasses.replace(config, identity_doubt=None), stored, rc_arm, robot, aux_rc)
         if plan.method == 'rc_override':
             plan = dataclasses.replace(plan, arm_refused=IDENTITY_DOUBT_ARM.format(doubt))
         return plan
@@ -474,7 +476,7 @@ def choose_plan(control, config, stored=None, rc_arm='auto', robot=None):
         return ControlPlan('rc_override', stored, note='мапінг каналів RC ({}): {}{}{}'.format(
             stored.origin(), stored.describe(), '; ' + extra if extra else '',
             ' — ' + warning if warning else ''), arm=arm, unverified=warning)
-    mapping = stored if stored is not None else guess_mapping(outputs, config.params)
+    mapping = stored if stored is not None else guess_mapping(outputs, config.params, aux_rc)
     if mapping is None:
         return ControlPlan('blocked', why='немає прохідних каналів RC для керування: пройдіть перевірку на '
                                           'підставці (pixi run robot_setup)')

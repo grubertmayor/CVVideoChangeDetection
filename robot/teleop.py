@@ -62,6 +62,7 @@ import time
 
 from robot import win_timer
 from robot import profiles, rc_override
+from robot.aux_functions import AuxSender
 from robot.battery import BatteryWatch
 from robot.link_quality import BAD, GOOD, LinkQuality
 from robot.control_input import (CAMERA_SWAP_REQUEST, HOLD_ARM, HOLD_CONNECT, HOLD_DEADMAN, HOLD_STEER_ARM,
@@ -153,6 +154,7 @@ class TeleopStatus:
     software_arm: bool = False         # S6.7.3: our ARM is a software gate (the autopilot stays as it is)
     arm_refused: str = None            # S6.9.1: the plan refuses ARM (the program's guess, robot not recognised)
     unverified: str = None             # S8.0: the operator's mapping is not stand-checked (ARM allowed): the warning
+    aux: str = None                    # S8.4: the user functions «лампа ON · сирена off (не перевірено)»; '' = none
 
 
 def slew(prev, new, rate_per_s, dt):
@@ -228,6 +230,9 @@ class Teleop:
         # S6.7.3: the pre-arm problems the autopilot reported (for a forced ARM's warning)
         self._prearm_texts = []
         self._unsubscribe.append(link.subscribe('statustext', self._on_statustext))
+        # S8.4: user functions (robot.aux_functions): rc ones ride in our RC_CHANNELS_OVERRIDE, the rest on their thread
+        self.aux = AuxSender(link, journal)
+        self._aux_dropped = set()
 
     def set_plan(self, plan):
         """S6.7.2: a robot.rc_override.ControlPlan (manual_control / rc_override / wait / blocked); thread-safe.
@@ -264,6 +269,7 @@ class Teleop:
         set_plan() (the configuration read again); the same method and mapping then go on without a new ARM."""
         with self._lock:
             self._reconfirm = True
+        self.aux.suspend()                     # S8.4 review: no functions until this robot is named
 
     def _plan_now(self):
         with self._lock:
@@ -278,6 +284,7 @@ class Teleop:
         self._timer = win_timer.acquire()           # S6.10.8: 1 ms timer on Windows while teleop runs
         self._cmd_thread.start()
         self._send_thread.start()
+        self.aux.start()
         return self
 
     def close(self):
@@ -320,6 +327,7 @@ class Teleop:
                 self._send_fields(profiles.neutral_fields(profile), stats=False, force=True)
         if self._cmd_thread is not None and self._cmd_thread is not threading.current_thread():
             self._cmd_thread.join(max(0.0, CLOSE_BUDGET_S - 0.05 - (time.perf_counter() - t0)))
+        self.aux.close(max(0.0, CLOSE_BUDGET_S - (time.perf_counter() - t0)))
         for unsubscribe in self._unsubscribe:
             unsubscribe()
         self._unsubscribe = []
@@ -388,6 +396,7 @@ class Teleop:
                     self._neutral = True               # neutral from this tick on, before the DISARM's ACK
                 self._disarm_at = time.perf_counter()     # not the tick's start: an ARM stamped later in it
                 self._enqueue(('disarm',))
+                self.aux.stop()                        # S8.4: only stop_off functions go off
         if self._tick_n % CHECK_EVERY == 0:
             self._watch_mode(profile, now)
             try:
@@ -453,10 +462,13 @@ class Teleop:
             self._tcp_held = False
             self.journal.add(INFO, 'teleop', 'TCP: робот знову на зв’язку: керування відновлено')
         self._slew_prev, self._slew_t = sent, now       # neutral / silence: the next rise starts from 0
+        aux = self._aux_pwms(c, plan, rc, fields) if fields is not None else {}
         if fields is not None and rc:
-            self._send_rc(fields, target, force=force)
+            self._send_rc({**fields, **aux}, target, force=force, counted=fields)
         elif fields is not None:
             self._send_fields(fields, target, force=force)
+            if aux:                                # S8.4: only the function channels, every other one «ignore»
+                self._link_send(rc_override.override_message(target.sysid, target.compid, aux), force)
             self._check_unverified(sent[0], profile, target, now)
         with self._lock:
             self._input = c
@@ -465,6 +477,25 @@ class Teleop:
             self._watch_quality(now)
         except Exception as exc:               # display only
             self._errors('quality', 'link quality check failed: %s', exc)
+
+    def _aux_pwms(self, c, plan, rc, fields):
+        """S8.4: {rc: pwm} of the user functions for this tick; a channel the drive uses is never overwritten."""
+        try:
+            with self._lock:
+                granted = not self._neutral
+            armed = granted and (rc and plan.arm == 'software' or bool(self.link.status().armed))
+            pwms = self.aux.update(c, armed)
+        except Exception as exc:                   # never cost a stick command
+            self._errors('aux', 'user functions failed: %s', exc)
+            return {}
+        taken = set(fields) if rc else set()
+        for channel in sorted(set(pwms) & taken):
+            pwms.pop(channel)
+            if channel not in self._aux_dropped:
+                self._aux_dropped.add(channel)
+                self.journal.add(WARNING, 'teleop', 'Функція на RC{}: канал зайнятий керуванням колесами; не '
+                                                    'надсилаю (pixi run robot_aux ... list)'.format(channel))
+        return pwms
 
     @staticmethod
     def _neutral_out(profile, plan):
@@ -483,11 +514,12 @@ class Teleop:
             return self.link.send(msg)
         return self.link.send(msg, force=True) if force else self.link.send(msg, hold=True)
 
-    def _send_rc(self, pwms, target=None, stats=True, force=False):
-        """S6.7.2: one RC_CHANNELS_OVERRIDE: our channels from pwms, every other channel untouched."""
+    def _send_rc(self, pwms, target=None, stats=True, force=False, counted=None):
+        """S6.7.2: one RC_CHANNELS_OVERRIDE: our channels from pwms, every other channel untouched. counted: the drive
+        channels recorded as last_rc (S8.4 review: a lamp left on is not «driving» for the dropout watch)."""
         target = target or self._target
         ok = self._link_send(rc_override.override_message(target.sysid, target.compid, pwms), force)
-        return self._count_send(ok, rc=dict(pwms), stats=stats)
+        return self._count_send(ok, rc=dict(pwms if counted is None else counted), stats=stats)
 
     def _send_fields(self, fields, target=None, stats=True, force=False):
         """One MANUAL_CONTROL; stats=False (close()'s neutral burst) keeps it out of `sent` and the rate."""
@@ -809,6 +841,7 @@ class Teleop:
                        arm_refused=self._plan.arm_refused if self._plan is not None else None,
                        unverified=self._plan.unverified if self._plan is not None else None)
             disarm_result = self._disarm_result
+        out['aux'] = self.aux.status_text()
         ivals = sorted(b - a for a, b in zip(times, times[1:]))
         if ivals:
             out.update(rate_hz=len(ivals) / (times[-1] - times[0]) if times[-1] > times[0] else None,
