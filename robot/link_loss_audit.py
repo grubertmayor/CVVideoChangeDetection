@@ -89,13 +89,17 @@ def _fmt(value):
     return '{:g}'.format(value)
 
 
-def audit_config(config):
-    """Audit from a VehicleConfig (S6.7.1; None = not read). Pure."""
+def audit_config(config, aux_rc=()):
+    """Audit from a VehicleConfig (S6.7.1; None = not read). aux_rc: RC channels of the user functions (S8.5): not
+    wheels, so neither in the verdict nor in the fix (a lamp's output is never rewritten as a motor's). Pure."""
     from robot import vehicle_config as vc
     if config is None:
         return Audit('unknown', vc.UNKNOWN,
                      text='Обрив зв’язку: поведінку ще не перевірено (конфігурацію не прочитано)')
     outputs, params = config.outputs, config.params
+    kept = tuple(p for p in outputs.passthrough if p.rc not in set(aux_rc or ()))
+    if aux_rc and kept:            # all channels «functions»: something drives the wheels, audit them all
+        outputs = dataclasses.replace(outputs, passthrough=kept)
     if not outputs.readable:
         return Audit('unknown', outputs.method, text='Обрив зв’язку: поведінка невідома — параметри робота не '
                                                      'читаються; перевірте на підставці, що робот зупиняється сам '

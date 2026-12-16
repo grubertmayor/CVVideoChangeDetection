@@ -91,6 +91,7 @@ class AuxOutput:
     stop_off: bool = False
     source: str = 'user'          # user / copied
     copied_from: str = ''
+    special: bool = False         # S8.5 review: saved with --allow-special (teleop sends it despite check_output)
 
     def states(self):
         """Discrete states (2 or 3), or None for analog."""
@@ -189,6 +190,8 @@ class AuxOutput:
             data['startup'] = self.startup
         if self.copied_from:
             data['copied_from'] = self.copied_from
+        if self.special:
+            data['special'] = True
         return data
 
     @classmethod
@@ -200,7 +203,7 @@ class AuxOutput:
                    bool(data.get('verified', False)), bool(data.get('when_disarmed', True)),
                    str(data.get('on_link_loss', '') or ''), None if startup is None else float(startup),
                    bool(data.get('stop_off', False)), str(data.get('source', 'user')),
-                   str(data.get('copied_from') or '')).validate()
+                   str(data.get('copied_from') or ''), bool(data.get('special', False))).validate()
 
 
 def _share(value):
@@ -292,8 +295,9 @@ def check_output(output, drive=None, params=None, allow_special=False, method=No
     """[warnings] when `output` may be used on this robot, ValueError (Ukrainian) otherwise. Refused: an rc channel
     of the drive mapping (RcMapping), an ARM / motor stop channel (RCn_OPTION ARM_OPTIONS), any other RCn_OPTION not in
     RC_OPTION_TEXT (mode, drive), MODE_CH, on a MANUAL_CONTROL
-    robot its stick channels (RCMAP_ROLL / RCMAP_THROTTLE); a servo output driving a motor (SERVOn_FUNCTION 26 / 70 /
-    73 / 74) or copying a drive channel. allow_special (--allow-special): allowed, with a warning."""
+    robot its stick channels (RCMAP_ROLL / RCMAP_THROTTLE); a servo output with any SERVOn_FUNCTION but 0 (a motor
+    26 / 70 / 73 / 74, a copy of a drive channel, anything else: MAV_CMD_DO_SET_SERVO takes any output over until a
+    reboot, measured on SITL 4.7.3). allow_special (--allow-special): allowed, with a warning."""
     params = params or {}
     drive_rc = {c.rc for c in drive.channels} if drive is not None else set()
     why = None
@@ -318,11 +322,97 @@ def check_output(output, drive=None, params=None, allow_special=False, method=No
                                                                     vc.ROVER_FUNCTIONS[function])
         elif rc is not None and rc in drive_rc:
             why = 'вихід {}: копіює RC{}, канал зайнятий керуванням'.format(output.number, rc)
+        elif function:
+            why = 'вихід {}: зайнятий (SERVO{}_FUNCTION {})'.format(output.number, output.number, function)
+        if why:                    # measured on ArduPilot 4.7.3 SITL (S8.6): no refusal, no release but a reboot
+            why += ('; DO_SET_SERVO перехоплює будь-який вихід до перезавантаження робота (для servo — лише вільний '
+                    'вихід, SERVO{}_FUNCTION 0)'.format(output.number))
     if why is None:
         return []
     if not allow_special:
         raise ValueError('{}. Не використовую; якщо ви певні — --allow-special'.format(why))
     return ['Увага, {}: {} (дозволено --allow-special)'.format(output.name, why)]
+
+
+DEFAULT_OVERRIDE_TIME_S = 3.0    # ArduPilot RC_OVERRIDE_TIME default
+RELAY_OPTIONS = {28: 0, 34: 1, 35: 2, 36: 3, 66: 4, 67: 5}     # RCn_OPTION Relay1..6 -> relay instance
+
+
+def relay_switch(instance, params):
+    """(rc, option) of an RC channel whose RCn_OPTION switches relay `instance` (0-based), or None."""
+    for rc in range(1, 17):
+        option = int((params or {}).get('RC{}_OPTION'.format(rc), 0) or 0)
+        if RELAY_OPTIONS.get(option) == instance:
+            return rc, option
+    return None
+
+
+def audit_channels(outputs, drive):
+    """S8.5 review: the rc channels of the user functions the link-loss audit may leave out: never a channel of the
+    drive mapping, and none at all while the drive mapping is unknown (a wheel would then look safe)."""
+    if drive is None:
+        return set()
+    drive_rc = {c.rc for c in drive.channels}
+    return {o.number for o in (outputs or {}).values() if o.type == 'rc' and o.number not in drive_rc}
+
+
+def usable(outputs, drive, params, method):
+    """S8.5 review: ({name: AuxOutput} teleop may send, [(name, why)] refused now). check_output again against the
+    robot as it is now (a hand edit, a robot changed since `add`); one saved with --allow-special passes."""
+    ok, refused = {}, []
+    for name, output in (outputs or {}).items():
+        try:
+            check_output(output, drive, params, allow_special=output.special, method=method)
+        except ValueError as exc:
+            refused.append((name, str(exc)))
+            continue
+        ok[name] = output
+    return ok, refused
+
+
+def link_loss(output, params=None, receiver=None):
+    """(code, text): what the robot does with this function when our link goes silent (S8.5), from the output type
+    and the parameters; receiver True / False / None = an RC receiver gives pulses / none / not known. Never claims
+    that the program turns anything off: after a cut nothing of ours reaches the robot. Codes: hold, receiver,
+    unknown. Measured on SITL (docs/robot_params.md «Додаткові функції»)."""
+    params = params or {}
+    note = ''
+    if output.on_link_loss:
+        note = '; ваша оцінка: ' + LINK_LOSS_TEXT[output.on_link_loss]
+    override = params.get('RC_OVERRIDE_TIME', DEFAULT_OVERRIDE_TIME_S)
+    override = DEFAULT_OVERRIDE_TIME_S if override is None else float(override)
+    if output.type == 'relay':
+        switch = relay_switch(output.number, params)
+        if switch is not None:     # review S8.5: measured on SITL, the RC switch takes the relay back
+            return 'receiver', ('з приймачем — як перемикач RC{} (RC{}_OPTION {}) через RC_OVERRIDE_TIME, без '
+                                'приймача — останній стан{}'.format(switch[0], switch[0], switch[1], note))
+    if output.type == 'rc':
+        if override == 0:          # review S8.5: overrides disabled: the program never drove it
+            return 'unknown', ('RC_OVERRIDE_TIME 0: автопілот ігнорує RC override програми — функцію програма не '
+                               'вмикала й не вимикає{}'.format(note))
+        if override < 0:
+            return 'hold', 'тримає останній стан (RC_OVERRIDE_TIME {:g}: перевизначення не спливає){}'.format(
+                override, note)
+        after = 'через {:g} с (RC_OVERRIDE_TIME) '.format(override)
+        if receiver is True:
+            return 'receiver', after + 'канал повертається до приймача: стан його перемикача{}'.format(note)
+        if receiver is False:
+            return 'hold', after + 'без приймача тримає останній стан{}'.format(note)
+        return 'hold', (after + 'з приймачем — стан його перемикача, без приймача — останній стан{}'.format(note))
+    if output.type in ('servo', 'relay'):
+        return 'hold', 'тримає останній стан, доки робот не отримає іншу команду або не перезавантажиться{}'.format(
+            note)
+    return 'unknown', 'невідомо: залежить від команди {}{}'.format(output.number, note)
+
+
+def link_loss_lines(outputs, params=None, receiver=None):
+    """S8.5: the audit's block for the user functions ({name: AuxOutput}); [] without functions."""
+    if not outputs:
+        return []
+    lines = ['Додаткові функції при обриві зв’язку (після обриву програма нічого не надсилає, вимкнути їх не може):']
+    for name, output in sorted(outputs.items()):
+        lines.append('  {} ({}): {}'.format(name, output.describe(), link_loss(output, params, receiver)[1]))
+    return lines
 
 
 class AuxOutputStore:

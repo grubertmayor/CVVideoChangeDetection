@@ -289,6 +289,7 @@ def _add(robot, output, ask, say):
             'вихід, програма не знає')
     for line in warnings:
         say(line)
+    output = dataclasses.replace(output, special=bool(warnings))
     existing = robot.outputs().get(output.name)
     if existing is not None:
         say('Зараз {}: {} ({})'.format(output.name, existing.describe(), existing.origin()))
@@ -335,7 +336,8 @@ def _list(robot, say):
         controls_text = '; '.join('пульт: {} ({})'.format(label, kind) for _d, label, kind in bound.get(name, ())) \
             or 'на пульті не призначено (pixi run joy_probe --learn-aux {})'.format(name)
         say('  {}: {}; {}; {}{}'.format(name, output.describe(), output.origin(), controls_text,
-                                       ''.join('; ' + f for f in _flags(output))))
+                                       ''.join('; ' + f for f in _flags(output) if not f.startswith('при обриві'))))
+        say('    при обриві зв’язку: ' + ao.link_loss(output, robot.config.params)[1])      # S8.5
         if not output.verified:
             say('    перевірте на підставці: pixi run robot_aux {} check {}'.format(robot.name, name))
     for name in sorted(set(bound) - set(outputs)):
@@ -356,8 +358,7 @@ def _show(robot, name, say):
     say('  СТОП / DISARM: {}'.format('вимикає' if output.stop_off else 'не змінює'))
     say('  при підключенні: {}'.format('не надсилається' if output.startup is None else
                                        '{:.0f} %'.format(output.startup * 100)))
-    if output.on_link_loss:
-        say('  при обриві (ваша оцінка): ' + ao.LINK_LOSS_TEXT[output.on_link_loss])
+    say('  при обриві зв’язку: ' + ao.link_loss(output, robot.config.params)[1])    # S8.5 (with yours, if set)
     return EXIT_OK
 
 
@@ -663,7 +664,7 @@ def _copy(robot, source, ask, say):
                     robot.name, name, old.describe()))):
             say('{}: лишається як була'.format(name))
             continue
-        robot.store.save(robot.key, copy)
+        robot.store.save(robot.key, dataclasses.replace(copy, special=bool(warnings)))
         saved.append(name)
         say('Збережено для {}: {} → {} ({})'.format(robot.name, name, copy.describe(), copy.origin()))
     if not saved:

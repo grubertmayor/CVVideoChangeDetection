@@ -15,6 +15,8 @@ rem   SITL_CONTRACT  0 = stock ArduPilot parameters, without ardupilot_rover_con
 rem                  "as it is"); default 1
 rem   SITL_EXTRA_PARM  one more .parm file, loaded last; e.g. tools\sim\ardupilot_rover_no_receiver.parm
 rem                  (no RC receiver). Saved parameters win: add --wipe when it changes.
+rem   SITL_EXTRA_PARM2 a second one, loaded after SITL_EXTRA_PARM (S8.6: tools\sim\robot1_aux.parm on top of
+rem                  the robot1 replica)
 setlocal
 if not defined SITL_DIR set "SITL_DIR=%USERPROFILE%\Documents\Mission Planner\sitl"
 if not defined SITL_HOME set "SITL_HOME=-35.363261,149.165230,584,353"
@@ -45,6 +47,14 @@ exit /b 1
 :extra_found
 set "DEFAULTS=%DEFAULTS%,%SITL_EXTRA_PARM%"
 :defaults_done
+if not defined SITL_EXTRA_PARM2 goto defaults2_done
+for %%F in ("%SITL_EXTRA_PARM2%") do set "SITL_EXTRA_PARM2=%%~fF"
+if exist "%SITL_EXTRA_PARM2%" goto extra2_found
+echo ERROR: SITL_EXTRA_PARM2 "%SITL_EXTRA_PARM2%" not found.
+exit /b 1
+:extra2_found
+set "DEFAULTS=%DEFAULTS%,%SITL_EXTRA_PARM2%"
+:defaults2_done
 
 rem eeprom.bin (saved parameters) and logs stay in .sim\ (git-ignored), one folder per instance
 set "RUN_DIR=%~dp0..\..\.sim\ardupilot-rover-%SITL_INSTANCE%"

@@ -179,6 +179,31 @@ class TransferTest(RobotAuxCase):
         self.assertIn('скопійовано з robot1, не перевірено', self.aux('robot2', 'list')[1])
 
 
+class LinkLossShownTest(RobotAuxCase):
+    """S8.5: robot_aux list / show and robot_audit say what each function does on a cut."""
+
+    def test_list_show_and_audit(self):
+        from tests.test_audit_prompt import RobotAuditTest
+        self.drive()                       # the audit leaves a function out only beside a known drive mapping
+        self.aux('robot1', 'add', 'лампа', 'rc', '9', '1100', '1900')
+        self.aux('robot1', 'add', 'сирена', 'relay', '0', '--on-link-loss', 'off')
+        code, text = self.aux('robot1', 'list')
+        self.assertIn('при обриві зв’язку: через 3 с (RC_OVERRIDE_TIME) з приймачем — стан його перемикача, без '
+                      'приймача — останній стан', text)
+        self.assertIn('при обриві зв’язку: з приймачем — як перемикач RC10 (RC10_OPTION 28) через RC_OVERRIDE_TIME, '
+                      'без приймача — останній стан; ваша оцінка: вимикається', text)    # RC10 switches relay 0
+        code, text = self.aux('robot1', 'show', 'лампа')
+        self.assertIn('при обриві зв’язку: через 3 с', text)
+        code, text, _asked = RobotAuditTest.run_audit(self, self.robot, self.folder, '--check')
+        self.assertIn('Додаткові функції при обриві зв’язку (після обриву програма нічого не надсилає, вимкнути їх не '
+                      'може):', text)
+        self.assertIn('  лампа (rc 9: 1100 / 1900 мкс): через 3 с (RC_OVERRIDE_TIME) канал повертається до приймача: '
+                      'стан його перемикача', text)                        # the fake robot has a receiver
+        self.assertIn('SERVO1_FUNCTION 51 → 140', text)
+        self.assertNotIn('SERVO9_FUNCTION', text)                           # a lamp is not a wheel: not in the fix
+        self.assertNotIn('RC9 (вихід 9,', text)
+
+
 class ReviewFixTest(RobotAuxCase):
     def test_ctrl_c_leaves_the_function_off(self):
         from tools import robot_aux

@@ -1,0 +1,23 @@
+# S8.6: user functions on the robot1 SITL replica, loaded AFTER robot1_replica.parm (SITL_EXTRA_PARM2):
+#   set SITL_CONTRACT=0
+#   set SITL_EXTRA_PARM=%CD%\tools\sim\robot1_replica.parm
+#   set SITL_EXTRA_PARM2=%CD%\tools\sim\robot1_aux.parm
+#   tools\sim\run_ardupilot_rover.bat --wipe
+# a lamp on RC9: output 9 copies RCIN9 (pass-through, as robot1's own outputs)
+SERVO9_FUNCTION 59
+SERVO9_MIN 1000
+SERVO9_TRIM 1500
+SERVO9_MAX 2000
+RC9_MIN 1100
+RC9_TRIM 1500
+RC9_MAX 1900
+# a free output for MAV_CMD_DO_SET_SERVO (a pan servo)
+SERVO10_FUNCTION 0
+# one relay for MAV_CMD_DO_SET_RELAY (relay 0 = RELAY1; SITL pin 13)
+RELAY1_FUNCTION 1
+RELAY1_PIN 13
+# one aux switch: RC10 drives relay 1 (RCn_OPTION 28 Relay1 on / off), as a receiver switch would
+RC10_OPTION 28
+RC10_MIN 1100
+RC10_TRIM 1500
+RC10_MAX 1900

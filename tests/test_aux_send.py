@@ -253,6 +253,27 @@ class ToolAuxTest(WatchdogTestCase):
                             'сирена' in t for t in journal), journal)
 
 
+class LinkLossTextTest(WatchdogTestCase):
+    """S8.5: per output type, from the parameters; never a claim that the program turns it off."""
+
+    def test_each_type(self):
+        from robot.aux_outputs import link_loss
+        o = outputs()
+        self.assertEqual(link_loss(o['лампа'], {'RC_OVERRIDE_TIME': 3.0}, receiver=False),
+                         ('hold', 'через 3 с (RC_OVERRIDE_TIME) без приймача тримає останній стан'))
+        self.assertEqual(link_loss(o['лампа'], {}, receiver=True)[0], 'receiver')
+        self.assertIn('з приймачем — стан його перемикача, без приймача — останній стан', link_loss(o['лампа'])[1])
+        self.assertEqual(link_loss(o['лампа'], {'RC_OVERRIDE_TIME': -1})[0], 'hold')
+        self.assertEqual(link_loss(o['сирена'])[0], 'hold')
+        self.assertEqual(link_loss(o['прожектор'])[0], 'hold')
+        from robot.aux_outputs import parse_output
+        self.assertEqual(link_loss(parse_output('x', ['command', '31010', '0', '1']))[0], 'unknown')
+        self.assertIn('ваша оцінка: вимикається',
+                      link_loss(parse_output('x', ['relay', '1'], on_link_loss='off'))[1])
+        for output in o.values():
+            self.assertNotIn('програма вимкне', link_loss(output)[1])
+
+
 class SenderReviewFixTest(SenderBase):
     def test_stop_off_is_sent_while_disarmed(self):
         from robot.aux_outputs import parse_output

@@ -55,7 +55,7 @@ from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUF
                                 MAPPING_ACK_PROMPT, ROBOT_PLACEHOLDER, WAIT_CONFIG, ControlPlan, MappingGuard,
                                 RcMappingStore, accept_guess, choose_plan, is_guess)
 from robot.dropout import DropoutWatch, Sample  # noqa: E402
-from robot.aux_outputs import AuxOutputStore  # noqa: E402
+from robot.aux_outputs import AuxOutputStore, audit_channels, usable  # noqa: E402
 from robot.rc_monitor import RcMonitor, receiver_text  # noqa: E402
 from robot import readiness  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
@@ -355,7 +355,9 @@ class TeleopTool:
 
     def _on_vehicle_config(self, config):
         """S6.7.2: the method for this robot; S6.7.4: its link-loss audit (reader thread)."""
-        audit = loss_audit.audit_config(config)
+        aux_rc = set() if config.identity_doubt else audit_channels(     # S8.5: a lamp is not a wheel
+            self.aux_store.load(config.key), self.rc_store.load(config.key))
+        audit = loss_audit.audit_config(config, aux_rc)
         with self._lock:
             self._config, self._audit = config, audit
             self._rereading = None
@@ -384,6 +386,11 @@ class TeleopTool:
                 self.journal.add(WARNING, 'teleop', 'Додаткові функції не надсилаються: робота не впізнано напевно '
                                                     '({})'.format(config.identity_doubt))
             return
+        outputs, refused = usable(outputs, self.rc_store.load(config.key), config.params, config.outputs.method)
+        for name, why in refused:              # S8.5 review: never a busy output, whatever the file says
+            if (config.key, name, why) not in self._aux_noted:
+                self._aux_noted.add((config.key, name, why))
+                self.journal.add(WARNING, 'teleop', 'Функцію {} не надсилаю: {}'.format(name, why))
         self.teleop.aux.set_robot(config.key, outputs, config.params)
         if outputs and config.key not in self._aux_noted:
             self._aux_noted.add(config.key)

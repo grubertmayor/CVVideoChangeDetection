@@ -22,11 +22,13 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
 import sys  # noqa: E402
 import time  # noqa: E402
 
+from robot import aux_outputs  # noqa: E402
 from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot import privacy  # noqa: E402
 from robot import vehicle_config as vc  # noqa: E402
 from robot.link import MavLink  # noqa: E402
 from robot.rc_monitor import RcMonitor, receiver_text  # noqa: E402
+from robot.rc_override import RcMappingStore  # noqa: E402
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
 from robot.settings import TRANSPORTS  # noqa: E402
 from tools.cli_help import CONNECTION_HELP, MAPPING_DIR_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP, Parser  # noqa: E402
@@ -103,8 +105,15 @@ def _main(args, ask, say):
         say('Ключ робота: ' + config.key)
         monitor = RcMonitor(link)
         monitor.start(wait=False)
-        audit = loss_audit.audit_config(config)
+        functions = {} if config.identity_doubt else aux_outputs.AuxOutputStore(args.mapping_dir or None).load(
+            config.key)                        # S8.5 review: not sure which robot: not its functions
+        aux_rc = aux_outputs.audit_channels(functions, RcMappingStore(args.mapping_dir or None).load(config.key))
+        audit = loss_audit.audit_config(config, aux_rc)
         for line in loss_audit.report_lines(audit, _receiver(monitor)):
+            say(line)
+        snap = monitor.snapshot()                  # S8.5: what the user functions do on a cut
+        receiver = None if snap.rc_t is None else bool(snap.rc_count)
+        for line in aux_outputs.link_loss_lines(functions, config.params, receiver):
             say(line)
         acks = loss_audit.AckStore(args.mapping_dir or None)
         if audit.level == 'safe':
@@ -137,7 +146,7 @@ def _main(args, ask, say):
         if after is None:
             say('Конфігурацію після зміни не прочитано: перевірте ще раз (pixi run robot_audit ... --check).')
             return EXIT_RISK
-        new = loss_audit.audit_config(after)
+        new = loss_audit.audit_config(after, aux_rc)
         say('Після зміни:')
         for line in loss_audit.report_lines(new):
             say(line)
