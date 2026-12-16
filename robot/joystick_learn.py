@@ -7,12 +7,14 @@ Pure functions over recorded JoystickState lists, so a console tool and a Qt tab
 - switch_positions(values): the distinct positions of an axis used as a 2/3-position switch (clusters
   of values; thresholds halfway between them);
 - learn_switch / learn_analog / learn_slider / learn_levels: a Source / mapping entry for one function;
+- learn_aux (S8.2): a user function's control (toggle / hold / levels / analog; the kind from the control when not
+  asked: a button -> toggle, a slider -> analog, a 3-position switch -> levels, a 2-position one -> hold);
 - calibrate(rest, moved): per-axis [min, center, max].
 """
 import dataclasses
 import statistics
 
-from robot.control_input import AnalogMap, LevelMap, Source, SwitchMap
+from robot.control_input import AnalogMap, AuxLevelMap, LevelMap, Source, SwitchMap
 
 MIN_AXIS_CHANGE = 0.2             # an axis must move at least this much to count as "moved"
 NOISE_MARGIN = 4.0                # ... and at least this many times its noise at rest
@@ -196,6 +198,65 @@ def learn_levels(pick, rest_state):
         raise ValueError('{}: положення {} — потрібно вимкнено (крайнє) → середнє → сильне (інше крайнє), '
                          'закінчити в «сильне»'.format(src.describe(), ' → '.join(str(p) for p in held)))
     return LevelMap(switch, [held[-3], 1, held[-1]]).validate()
+
+
+def _held_positions(source, values):
+    """The positions of `source` (an axis_switch) held for a few reads, in time order, each change once."""
+    held, run, last = [], 0, None
+    for v in values:
+        position = sum(1 for cut in source.cuts() if v > cut)
+        run = run + 1 if position == last else 1
+        last = position
+        if run == MIN_CLUSTER_SAMPLES and (not held or held[-1] != position):
+            held.append(position)
+    return held
+
+
+def learn_aux(pick, kind, rest_state, final_state):
+    """S8.2: (kind, entry) for a user function. kind None = from the control: a button / hat -> toggle, an axis with
+    many values -> analog (slider), 3 held positions -> levels, 2 -> hold (ON = the position it was left in).
+    toggle / hold -> SwitchMap with button_mode; levels -> AuxLevelMap (level 0 = the position it started in, then
+    in the order they were held); analog -> AnalogMap (a slider swept from minimum to maximum). ValueError."""
+    src = pick.source
+    axis = src.kind == 'axis'
+    if kind is None:
+        if not axis:
+            kind = 'toggle'
+        elif len({round(v / SLIDER_STEP) for v in pick.values}) >= MAX_LEVEL_STEPS:
+            kind = 'analog'
+        else:
+            rest_values = [rest_state.axes[src.index]] * MIN_CLUSTER_SAMPLES
+            kind = 'levels' if len(switch_positions(pick.values + rest_values)) == 3 else 'hold'
+    if kind == 'analog':
+        if not axis:
+            raise ValueError('{} — не повзунок: для analog потрібен повзунок (S1, S2) або стік'.format(src.describe()))
+        return kind, learn_slider(pick, final_state)
+    if kind == 'levels':
+        if not axis:
+            raise ValueError('{} — не перемикач: для рівнів потрібен перемикач на 2 або 3 положення'.format(
+                src.describe()))
+        rest_value = rest_state.axes[src.index]
+        values = [rest_value] * MIN_CLUSTER_SAMPLES + list(pick.values)
+        centers = switch_positions(values)
+        if len(centers) not in (2, 3):
+            raise ValueError('{}: {} утриманих положень, потрібно 2 або 3; потримайте секунду в кожному'.format(
+                src.describe(), len(centers)))
+        if len(centers) == 2 and centers[1] - centers[0] >= END_TO_END:
+            # review S8.2: both ends of a 3-position switch, the middle passed: its middle would read as level 0
+            raise ValueError('{}: середнє положення не втримано (лише обидва краї); потримайте секунду в кожному з '
+                             'трьох'.format(src.describe()))
+        switch = Source('axis_switch', src.index, positions=len(centers), thresholds=thresholds(centers)).validate()
+        held = _held_positions(switch, values)
+        order = list(dict.fromkeys(held))
+        if len(order) != len(centers):
+            raise ValueError('{}: не всі положення втримано ({}); пройдіть кожне по черзі'.format(
+                src.describe(), ' → '.join(str(p) for p in held)))
+        return kind, AuxLevelMap(switch, order).validate()
+    if kind not in ('toggle', 'hold'):
+        raise ValueError('вид функції має бути toggle, hold, levels або analog, а не {!r}'.format(kind))
+    entry = learn_switch(pick, final_state=final_state, rest_state=rest_state, left_in_position=axis)
+    entry.button_mode = kind
+    return kind, entry
 
 
 def calibrate(rest, moved):
