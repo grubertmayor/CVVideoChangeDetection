@@ -120,7 +120,8 @@ def _direct(verified=True, deadband=0.4, source='stand_test'):
 
 
 class UnverifiedArmTest(WatchdogTestCase):
-    def test_plan_refuses_arm_for_any_unverified_mapping(self):
+    def test_plan_refuses_arm_for_the_guess_only(self):
+        """S8.0 (was: any unverified mapping): only the program's guess refuses ARM; the user's drives, warned."""
         from robot.rc_override import choose_plan
         config = _config(sets.passthrough4())
         guess = choose_plan('auto', config)
@@ -128,7 +129,8 @@ class UnverifiedArmTest(WatchdogTestCase):
         self.assertIn('не перевірено', guess.arm_refused)
         self.assertIn('robot_setup', guess.arm_refused)
         user = choose_plan('auto', config, _direct(verified=False, source='user'))
-        self.assertIn('не перевірено', user.arm_refused)
+        self.assertIsNone(user.arm_refused)
+        self.assertIn('схема не перевірена на підставці', user.unverified)
         for rc_arm in ('software', 'autopilot', 'force'):
             with self.subTest(rc_arm):
                 self.assertTrue(choose_plan('auto', config, rc_arm=rc_arm).arm_refused)
@@ -148,7 +150,7 @@ class UnverifiedArmTest(WatchdogTestCase):
         teleop.start()
         self.addCleanup(teleop.close)
         control.request('arm')
-        self.assertTrue(wait_for(lambda: any('Арм відхилено: мапінг каналів RC не перевірено' in t
+        self.assertTrue(wait_for(lambda: any('Арм відхилено: схему каналів RC вгадано програмою' in t
                                              for t in journal.texts()), 1), journal.texts())
         control.set(throttle=0.8, steering=0.3)
         time.sleep(0.3)

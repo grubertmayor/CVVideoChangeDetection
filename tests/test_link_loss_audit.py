@@ -196,7 +196,9 @@ class TeleopToolAuditTest(WatchdogTestCase):
         tool2, _rig2 = self._tool(folder)
         tool2._on_vehicle_config(config)
         self.assertIsNone(tool2.teleop._plan_now().ack_needed)
-        self.assertIsNone(tool2._line)
+        # S8.0: the risk is not asked again; the open question is the program's guess of the RC mapping
+        self.assertTrue(wait_for(lambda: tool2._line is not None, 2))
+        self.assertTrue(tool2._line[0].startswith('Схему каналів RC вгадано програмою'), tool2._line[0])
         # a safe audit clears it
         tool2._on_vehicle_config(config_for(sets.scaled2(mask=5)))
         from robot.link_loss_audit import AckStore

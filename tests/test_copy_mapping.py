@@ -1,4 +1,5 @@
-"""S6.10.4: robot_setup robot2 --copy-from robot1: the RC mapping copied as unverified, ARM refused until --check."""
+"""S6.10.4: robot_setup robot2 --copy-from robot1: the RC mapping copied as unverified; S8.0: it drives at once with
+warnings, --check is recommended and marks it verified."""
 import json
 import os
 import tempfile
@@ -40,7 +41,7 @@ class CopyFlowTest(WatchdogTestCase):
         (key,) = [k for k in self.mappings() if k.endswith('{:x}'.format(0xFA4E0000 + self.robot2.port))]
         return key, self.mappings()[key]
 
-    def test_copy_unverified_arm_refused_then_check_verifies(self):
+    def test_copy_unverified_arm_allowed_then_check_verifies(self):
         from robot import vehicle_config as vc
         from robot.control_input import MappingStore
         from robot.rc_override import RcMapping, choose_plan
@@ -53,7 +54,7 @@ class CopyFlowTest(WatchdogTestCase):
         code, text = self.setup('robot2', '--copy-from', 'robot1')
         self.assertEqual(code, robot_setup.EXIT_OK, text)
         self.assertIn('Мапінг robot1: direct: газ RC3; кермо RC1', text)
-        self.assertIn('ARM заборонено, доки перевірка на підставці не пройде', text)
+        self.assertIn('Дуже рекомендовано перевірити на підставці', text)                 # S8.0: not a block
         self.assertIn('pixi run robot_setup robot2 --check', text)
         key, entry = self.robot2_entry()
         self.assertEqual((entry['source'], entry['copied_from'], entry['verified']), ('copied', 'robot1', False))
@@ -61,7 +62,9 @@ class CopyFlowTest(WatchdogTestCase):
         mapping = RcMapping.from_json(entry)
         config = vc.VehicleConfig(key, 'ArduRover', sets.passthrough2(), (), vc.classify(sets.passthrough2()))
         plan = choose_plan('auto', config, mapping)
-        self.assertIn('скопійовано з robot1, не перевірено', plan.arm_refused)    # teleop: ARM refused
+        self.assertIsNone(plan.arm_refused)                                   # S8.0: teleop: ARM allowed ...
+        self.assertIn('скопійовано з robot1, не перевірено', plan.note)
+        self.assertIn('robot_setup <робот> --check', plan.unverified)          # ... with the warning
         with open(joystick, encoding='utf-8') as f:
             self.assertEqual(f.read(), '{"marker": 1}')                       # the joystick mapping untouched
         code, text = self.setup('robot2', '--check', ask=answers_of('так', 'вв', 'нн', 'вн', 'нв'))
@@ -70,6 +73,7 @@ class CopyFlowTest(WatchdogTestCase):
         _key, entry = self.robot2_entry()
         self.assertTrue(entry['verified'])
         self.assertIsNone(choose_plan('auto', config, RcMapping.from_json(entry)).arm_refused)
+        self.assertIsNone(choose_plan('auto', config, RcMapping.from_json(entry)).unverified)
         self.assertIn('скопійовано з robot1, перевірено на підставці', RcMapping.from_json(entry).origin())
 
     def test_overwriting_a_verified_mapping_asks(self):

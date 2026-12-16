@@ -129,7 +129,7 @@ class PlanTest(WatchdogTestCase):
         self.assertIn('robot_setup', choose_plan('auto', nothing).why)
         verified = RcMapping('tank', (ChannelMap(2, 'left'), ChannelMap(4, 'right')), verified=True)
         self.assertEqual(choose_plan('auto', nothing, verified).mapping, verified)        # after the stand test
-        unverified = RcMapping('tank', (ChannelMap(2, 'left'), ChannelMap(4, 'right')))
+        unverified = RcMapping('tank', (ChannelMap(2, 'left'), ChannelMap(4, 'right')))     # source 'guess'
         self.assertEqual(choose_plan('auto', nothing, unverified).method, 'blocked')
         self.assertEqual(choose_plan('rc_override', nothing, unverified).mapping, unverified)
         self.assertEqual(choose_plan('rc_override', nothing).method, 'blocked')          # nothing to drive

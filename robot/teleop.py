@@ -151,7 +151,8 @@ class TeleopStatus:
     control_method: str = None         # S6.7.2: manual_control / rc_override / wait / blocked (None = no plan)
     last_rc: dict = None               # S6.7.2: the last RC_CHANNELS_OVERRIDE {rc: pwm} of our channels
     software_arm: bool = False         # S6.7.3: our ARM is a software gate (the autopilot stays as it is)
-    arm_refused: str = None            # S6.9.1: the plan refuses ARM (unverified mapping, robot not recognised)
+    arm_refused: str = None            # S6.9.1: the plan refuses ARM (the program's guess, robot not recognised)
+    unverified: str = None             # S8.0: the operator's mapping is not stand-checked (ARM allowed): the warning
 
 
 def slew(prev, new, rate_per_s, dt):
@@ -697,9 +698,11 @@ class Teleop:
                     self._neutral, self._disarm_result = False, None
                     self._last_command, self._last_result = 'ARM (програмний)', 'ACCEPTED'
                 self.journal.add(INFO, 'teleop', 'керування дозволено (програмний ARM)')
+                self._warn_unverified()
             elif self._ensure_manual(item[1]) and self._arm(True) == 'ACCEPTED':
                 with self._lock:
                     self._neutral, self._disarm_result = False, None
+                self._warn_unverified()
         elif kind == 'disarm':
             if self._software_arm():
                 # trim is already sent since the request's tick; an autopilot armed by someone else is stopped too
@@ -712,6 +715,12 @@ class Teleop:
             result = self._arm(False)
             with self._lock:
                 self._disarm_result = result
+
+    def _warn_unverified(self):
+        """S8.0: every ARM with a mapping not checked on the stand: one ПОПЕРЕДЖЕННЯ (no block)."""
+        plan = self._plan_now()
+        if plan is not None and plan.unverified:
+            self.journal.add(WARNING, 'teleop', 'ARM: ' + plan.unverified)
 
     def _ensure_manual(self, requested_at):
         """MANUAL before an ARM (S4.6.2): skipped when the robot is known to be in it; True = go on and arm."""
@@ -797,7 +806,8 @@ class Teleop:
                        control_method=self._plan.method if self._plan is not None else None,
                        software_arm=self._plan is not None and self._plan.method == 'rc_override'
                        and self._plan.arm == 'software',
-                       arm_refused=self._plan.arm_refused if self._plan is not None else None)
+                       arm_refused=self._plan.arm_refused if self._plan is not None else None,
+                       unverified=self._plan.unverified if self._plan is not None else None)
             disarm_result = self._disarm_result
         ivals = sorted(b - a for a, b in zip(times, times[1:]))
         if ivals:

@@ -88,7 +88,9 @@ def _mapping(f):
     text = '{} ({})'.format(m.describe(), m.origin())
     if m.verified:
         return Line(OK, 'мапінг RC', text)
-    return Line(BAD, 'мапінг RC', text + ' — ARM заборонено до robot_setup --check')
+    if m.source == 'guess':           # S8.0 (verified returned above): the program's guess: the stand check or the operator's «так»
+        return Line(BAD, 'мапінг RC', text + ' — ARM заборонено: перевірка на підставці або «так» у консолі')
+    return Line(WARN, 'мапінг RC', text + ' — дуже рекомендовано robot_setup <робот> --check')    # S8.0: ARM allowed
 
 
 def _audit(f):

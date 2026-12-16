@@ -3,7 +3,8 @@
 The source is a robot profile name, a connection ("tcp_client HOST PORT", "tcp:HOST:PORT") or a mapping file
 (written by robot_setup --export, S6.10.5). A profile or connection is looked up WITHOUT connecting: the robot keys
 known for its address (the identity memory, S6.9.1, else the address key) and their stored mapping. The copy is
-saved for the target robot as source 'copied' (unverified): teleop refuses ARM until robot_setup --check passes.
+saved for the target robot as source 'copied' (unverified): teleop drives it at once with
+warnings (S8.0); robot_setup --check marks it verified.
 The joystick mapping (robot.control_input) is never touched.
 """
 import dataclasses

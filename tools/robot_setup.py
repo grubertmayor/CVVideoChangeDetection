@@ -16,7 +16,7 @@
 ARM switch, ...) or the MODE_CH channel is refused unless --allow-special. --deadband 0.25 (every channel) or
 --deadband 3:0.25 (repeatable): ESC dead band compensation (S6.8.3), share of the half-range 0..0.5.
 --copy-from SOURCE (S6.10.4): the RC mapping of another robot (a profile name, a connection, or a file from
---export) saved for this robot as copied, not verified: ARM is refused until --check passes. Differences between the
+--export) saved for this robot as copied, not verified: it drives at once with warnings, --check is recommended (S8.0). Differences between the
 robots (control method, pass-through channels, raw / scaled) are printed as warnings; a verified mapping of this
 robot is replaced only after «так». The joystick mapping is not touched.
 --check (S6.8.2, also right after --manual / --copy-from) drives the stored mapping in four steps (throttle forward / back, steering
@@ -409,8 +409,8 @@ def _copy(args, store, config, ask, say):
     store.save(config.key, mapping)
     say('Збережено для {}: {} ({})'.format(config.key, mapping.describe(), mapping.origin()))
     say('Файл: ' + store.path)
-    say('ARM заборонено, доки перевірка на підставці не пройде (колеса в повітрі): pixi run robot_setup {} '
-        '--check'.format(' '.join(args.connection)))
+    if not args.check:
+        say(check_suggestion(args))
     return EXIT_OK
 
 
@@ -430,9 +430,14 @@ def _manual(args, store, config, say):
         say('  ' + line)
     say('Файл: ' + store.path)
     if not args.check:
-        say('teleop використовуватиме його. Перевірте на підставці (колеса в повітрі): pixi run robot_setup {} '
-            '--check'.format(' '.join(args.connection)))
+        say(check_suggestion(args))
     return EXIT_OK
+
+
+def check_suggestion(args):
+    """S8.0: the last line after --manual / --copy-from / --import: it drives now, the check is recommended."""
+    return ('teleop використовуватиме його одразу (у стані «не перевірено»). Дуже рекомендовано перевірити на '
+            'підставці (колеса в повітрі): pixi run robot_setup {} --check'.format(' '.join(args.connection)))
 
 
 if __name__ == '__main__':

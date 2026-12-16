@@ -51,8 +51,9 @@ from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
 from robot.streams import Streams  # noqa: E402
 from robot.tailscale import TailscaleWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
-from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAPPING_ACK_PROMPT,  # noqa: E402
-                                WAIT_CONFIG, ControlPlan, MappingGuard, RcMappingStore, choose_plan)
+from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, GUESS_ACK_PROMPT,  # noqa: E402
+                                MAPPING_ACK_PROMPT, ROBOT_PLACEHOLDER, WAIT_CONFIG, ControlPlan, MappingGuard,
+                                RcMappingStore, accept_guess, choose_plan, is_guess)
 from robot.dropout import DropoutWatch, Sample  # noqa: E402
 from robot.rc_monitor import RcMonitor, receiver_text  # noqa: E402
 from robot import readiness  # noqa: E402
@@ -65,6 +66,7 @@ from tools.mav_probe import fmt_field  # noqa: E402
 
 EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
 KEY_SPACE = 'Клавіатура: Пробіл'      # the journal's source of the Space key (S4.6.1)
+STAND_KEYS = ('s', 'S', 'і', 'І', 'ы', 'Ы')
 REREAD_WAIT_S = 15.0              # S6.10.3: after P, the risk question waits this long for the configuration re-read
 QUESTION_HOLD = 'спершу дайте відповідь на питання в консолі (Enter / Esc)'      # S6.10.3: ARM refused meanwhile
 STATUS_HZ = 5
@@ -305,6 +307,8 @@ class TeleopTool:
         self._ready_shown = False            # shown on connect (and journaled once)
         self._ready_arm = None               # the arm request count at start; the first new one shows it again
         self._ready_monitor = None           # RcMonitor of the on-connect block when the output watch has none
+        self._unverified_told = set()        # S8.0: robots whose unchecked mapping was told on the console
+        self._arms_seen = None               # S8.0: the arm request count at the last readiness tick
         self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
         self.vehicle.subscribe(self._on_vehicle_config)
         self.vehicle.on_same_robot(self._on_same_robot)
@@ -371,7 +375,8 @@ class TeleopTool:
         if stand is not None:
             self.teleop.set_plan(ControlPlan('blocked', why='перевірка на підставці'))
             return
-        plan = choose_plan(self.args.control, config, self.rc_store.load(config.key), rc_arm=self.args.rc_arm)
+        plan = choose_plan(self.args.control, config, self.rc_store.load(config.key), rc_arm=self.args.rc_arm,
+                           robot=self._robot_name())
         with self._lock:
             plan, change = self.guard.check(config.key, plan)
             if change is None and plan.method not in ('manual_control', 'rc_override'):
@@ -401,8 +406,13 @@ class TeleopTool:
         elif plan.arm == 'force' and plan.method == 'rc_override' and not self._force_acked(config.key):
             plan = dataclasses.replace(plan, ack_needed=FORCE_ACK_NEEDED)
             wanted = (FORCE_ACK_PROMPT, self._on_force_ack)
+        elif plan.guess and plan.method == 'rc_override':
+            # S8.0: the program's guess drives only after the stand check (S) or the operator's «так»
+            wanted = (GUESS_ACK_PROMPT.format(plan.mapping.describe()),
+                      lambda answer, guess=plan.mapping, key=config.key: self._on_guess_ack(answer, key, guess))
         with self._lock:                 # S6.10.3: a risk question no longer needed (the audit became safe) closes
-            if (self._line is not None and self._line[0] in (loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
+            if (self._line is not None and (self._line[0] in (loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
+                                            or self._line[0].startswith(GUESS_ACK_PROMPT[:30]))
                     and (wanted is None or wanted[0] != self._line[0])):
                 self._close_locked('{} питання закрито: підтвердження більше не потрібне'.format(stamp()))
         if wanted is not None and not rereading:     # not while the parameters P wrote are read again
@@ -424,6 +434,40 @@ class TeleopTool:
             with self._lock:
                 self._guard_change = None      # the next _replan asks again (never blocked without a prompt)
         self._replan()
+
+    def _robot_name(self):
+        """The robot's profile name for the commands we suggest (S8.0); never an address."""
+        return getattr(self.args, 'profile', None) or ROBOT_PLACEHOLDER
+
+    def _guess_asked(self):
+        """S8.0: the open question is the program's guess (S starts the stand check instead of being typed)."""
+        with self._lock:
+            return self._line is not None and self._line[0].startswith(GUESS_ACK_PROMPT[:30])
+
+    def _on_guess_ack(self, answer, key, guess):
+        """S8.0: «так» saves the program's guess as the operator's mapping (unverified); it then drives with the
+        unchecked-mapping warnings. Anything else: ARM stays refused, the question comes back with the next replan."""
+        if loss_audit.confirmed(answer):
+            stored = self.rc_store.load(key)
+            if stored is None or is_guess(stored):       # a stand check saved meanwhile wins
+                self.rc_store.save(key, accept_guess(guess))
+                self.journal.add(WARNING, 'operator', 'Оператор прийняв схему-припущення як свою (не перевірено): '
+                                 + guess.describe())
+        else:
+            self.console.line('{} схему-припущення не прийнято: ARM заборонено (перевірка на підставці: S)'.format(
+                stamp()))
+        self._replan()
+
+    def _unverified_arm_note(self):
+        """S8.0: once per robot per session, before its first ARM: the unchecked mapping in words (no block)."""
+        plan = self.teleop._plan_now()
+        with self._lock:
+            config = self._config
+            if plan is None or not plan.unverified or config is None or config.key in self._unverified_told:
+                return
+            self._unverified_told.add(config.key)
+        self.console.line('{} Увага: {}. Можна їхати, але перевірка на підставці дуже рекомендована.'.format(
+            stamp(), plan.unverified))
 
     def _force_acked(self, key):
         return self.ack_store.acked(key + FORCE_ACK_SUFFIX)
@@ -615,6 +659,8 @@ class TeleopTool:
         line1 += ' | {} {}'.format(armed, mode)
         if tp.control_method == 'rc_override':
             line1 += ' | RC override'                             # S6.7.2: the method in use
+            if tp.unverified:
+                line1 += ' (не перевірено)'                       # S8.0: driving with an unchecked mapping
             plan = self.teleop._plan_now()
             if plan is not None and plan.mapping is not None and plan.mapping.deadband_text():
                 line1 += ', ' + plan.mapping.deadband_text()      # S6.8.3: the compensation in use
@@ -727,6 +773,9 @@ class TeleopTool:
                     self.show_readiness(journal=True)
                     self._stop_ready_monitor()
         arms = self.mapper.snapshot().arm_requests
+        if self._arms_seen is not None and arms != self._arms_seen:
+            self._unverified_arm_note()              # S8.0: before the first ARM of each robot
+        self._arms_seen = arms
         if self._ready_arm is None:
             self._ready_arm = arms
         elif arms != self._ready_arm and self._ready_arm >= 0:
@@ -914,9 +963,11 @@ class TeleopTool:
                 self._quit.set()
             elif key in ('p', 'P', 'з', 'З') and self._stand is None and not self._typing():
                 self._fix_key()            # also while the risk prompt waits, until a letter is typed into it
+            elif key in STAND_KEYS and self._stand is None and not self._typing() and self._guess_asked():
+                self._stand_key()          # S8.0: the guess question recommends S: it replaces the question
             elif key is not None and self._type(key):
                 continue
-            elif key in ('s', 'S', 'і', 'І', 'ы', 'Ы'):
+            elif key in STAND_KEYS:
                 self._stand_key()
             elif key in ('r', 'R', 'к', 'К'):
                 try:

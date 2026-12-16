@@ -59,8 +59,8 @@ class ReadinessTest(WatchdogTestCase):
             (dict(method='wait', plan_why='читаю конфігурацію робота'), 'спосіб керування', WARN, 'читаю'),
             (dict(method='blocked', plan_why='перевірка на підставці'), 'спосіб керування', BAD, 'підставці'),
             (dict(mapping=None), 'мапінг RC', BAD, 'немає'),
-            (dict(mapping=copied(direct_mapping(), 'robot1')), 'мапінг RC', BAD,
-             'скопійовано з robot1, не перевірено) — ARM заборонено до robot_setup --check'),
+            (dict(mapping=copied(direct_mapping(), 'robot1')), 'мапінг RC', WARN,          # S8.0: ARM allowed
+             'скопійовано з robot1, не перевірено) — дуже рекомендовано robot_setup <робот> --check'),
             (dict(audit=critical), 'обрив зв’язку', BAD, 'P у teleop або pixi run robot_audit'),
             (dict(audit=None), 'обрив зв’язку', WARN, 'ще не готовий'),
             (dict(battery_level='low', battery_text='БАТАРЕЯ НИЗЬКА: 10.35 В'), 'батарея', WARN, 'НИЗЬКА'),
@@ -117,8 +117,12 @@ class ReadinessTest(WatchdogTestCase):
 
 
 def accept_risk(rig, keys):
-    """The critical-audit question comes first; a console without cursor moves holds other lines until it closes."""
+    """The critical-audit question comes first; a console without cursor moves holds other lines until it closes.
+    S8.0: then the program's channel guess asks for «так» (no stored mapping on fake_robot)."""
     assert wait_for(lambda: 'Введіть «так» і Enter (Esc — скасувати)' in rig.text(), 20), rig.text()
+    for ch in 'так\r':
+        keys.script.append((0.0, ch))
+    assert wait_for(lambda: 'вгадано програмою' in rig.text(), 20), rig.text()
     for ch in 'так\r':
         keys.script.append((0.0, ch))
 
