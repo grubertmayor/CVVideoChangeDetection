@@ -48,6 +48,13 @@ PARAM_ERROR). `--param NAME=VALUE` changes one. No RC receiver. Stock ArduPilot 
   after RC_FS_TIMEOUT: FS_ACTION 0 -> neutral (the S5 contract), else HOLD ("Radio Failsafe"), stock FS_ACTION 2.
 `--prearm-fail "text;text"`: ARM is refused (MAV_RESULT_FAILED) with one STATUSTEXT "PreArm: text" each, unless
 forced (param2 21196), like ArduPilot.
+
+User functions (S8.6, with --outputs): RC override on any channel 1..18 (an output SERVOn_FUNCTION RCINn follows it);
+MAV_CMD_DO_SET_SERVO on any output 1..16 is ACCEPTED and takes the output over until the next one, whatever its
+SERVOn_FUNCTION (as measured on ArduPilot 4.7.3 SITL, docs/robot_aux.md: also a pass-through wheel output; PWM 0 = no
+pulses, not a release); MAV_CMD_DO_SET_RELAY on relay N (0-based) works when RELAY{N+1}_FUNCTION is 1 and
+RELAY{N+1}_PIN >= 0 (stock: 0 / -1, set them with --param), else FAILED (SITL: an unconfigured relay is FAILED);
+`relays` holds the states. `--aux-ack-fail N`: the first N of these commands get no ACK (retries).
 """
 import argparse
 import math
@@ -92,6 +99,8 @@ def ardupilot_params(outputs):
                        'SERVO{}_REVERSED'.format(i): 0, 'RC{}_MIN'.format(i): 1100, 'RC{}_TRIM'.format(i): 1500,
                        'RC{}_MAX'.format(i): 1900, 'RC{}_REVERSED'.format(i): 0, 'RC{}_OPTION'.format(i): 0,
                        'RC{}_DZ'.format(i): 30 if i in (1, 3, 4) else 0})      # Rover: steering / throttle / lateral
+    for i in range(1, 7):                          # S8.6: relays, stock off (no pin)
+        params.update({'RELAY{}_FUNCTION'.format(i): 0, 'RELAY{}_PIN'.format(i): -1})
     if outputs == 'passthrough':
         params.update(SERVO1_FUNCTION=RAW_RCIN, SERVO3_FUNCTION=RAW_RCIN + 2)
     else:
@@ -380,6 +389,9 @@ class FakeRobot:
         self.last_override = None
         self._prearm_failed = False
         self.servo_out = [0] * 17                 # 1..16
+        self.servo_set = {}                       # S8.6: output -> PWM from DO_SET_SERVO (SERVOn_FUNCTION 0)
+        self.relays = [0] * 16                    # S8.6: DO_SET_RELAY states
+        self.aux_ack_fail = args.aux_ack_fail     # S8.6: this many DO_SET_SERVO / DO_SET_RELAY get no ACK
         # model state (NED, m, rad)
         self.north = 0.0
         self.east = 0.0
@@ -601,6 +613,8 @@ class FakeRobot:
                     self.servo_out[out] = self.rc_in[rc] if scaled is None else scaled   # no RCn_DZ: as raw
             else:
                 self.servo_out[out] = 0
+            if out in self.servo_set:                     # S8.6: DO_SET_SERVO takes the output over (SITL 4.7.3)
+                self.servo_out[out] = self.servo_set[out]
 
     def _side(self, out):
         """The wheel speed of an ESC on output `out`: none within --esc-deadband of 1500, then a jump."""
@@ -639,6 +653,11 @@ class FakeRobot:
                 result = mavlink.MAV_RESULT_FAILED              # ArduPilot: pre-arm checks failed
         elif cmd == mavlink.MAV_CMD_DO_SET_MODE:
             result = self._set_mode(self._mode_from_wire(int(msg.param2)), now)
+        elif cmd in (mavlink.MAV_CMD_DO_SET_SERVO, mavlink.MAV_CMD_DO_SET_RELAY) and self.ardupilot:
+            if self.aux_ack_fail > 0:
+                self.aux_ack_fail -= 1
+                return                                  # S8.6 --aux-ack-fail: no ACK (the sender retries)
+            result = self._aux_command(cmd, msg)
         elif cmd == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL and not self.args.message_interval:
             result = mavlink.MAV_RESULT_UNSUPPORTED     # --reject-message-interval: REQUEST_DATA_STREAM only
         elif cmd == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL:
@@ -671,6 +690,22 @@ class FakeRobot:
                 result = mavlink.MAV_RESULT_ACCEPTED
         self._send(mavlink.MAVLink_command_ack_message(
             cmd, result, 0, 0, msg.get_srcSystem(), msg.get_srcComponent()))
+
+    def _aux_command(self, cmd, msg):
+        """S8.6: DO_SET_SERVO / DO_SET_RELAY like ArduPilot's AP_ServoRelayEvents (see the module docstring)."""
+        if cmd == mavlink.MAV_CMD_DO_SET_SERVO:
+            out, pwm = int(msg.param1), int(msg.param2)
+            if not 1 <= out <= 16:
+                return mavlink.MAV_RESULT_FAILED
+            self.servo_set[out] = pwm
+            self.servo_out[out] = pwm
+            return mavlink.MAV_RESULT_ACCEPTED
+        n = int(msg.param1)
+        if not 0 <= n < 6 or int(self.params.get('RELAY{}_FUNCTION'.format(n + 1), 0)) != 1 \
+                or int(self.params.get('RELAY{}_PIN'.format(n + 1), -1)) < 0:
+            return mavlink.MAV_RESULT_FAILED
+        self.relays[n] = 1 if msg.param2 >= 0.5 else 0
+        return mavlink.MAV_RESULT_ACCEPTED
 
     def _fresh_throttle(self, now):
         fresh = self.last_manual is not None and now - self.last_manual <= self.args.control_timeout
@@ -993,6 +1028,8 @@ def parse_args(argv=None):
                              '(ThrottleLeft / Right, MANUAL_CONTROL); stock link-loss behaviour (default: Generic)')
     parser.add_argument('--param', action='append', default=[], type=_param_arg, metavar='NAME=VALUE',
                         help='with --outputs: one parameter value (repeatable)')
+    parser.add_argument('--aux-ack-fail', type=int, default=0, metavar='N',
+                        help='S8.6: the first N DO_SET_SERVO / DO_SET_RELAY commands get no COMMAND_ACK (retries)')
     parser.add_argument('--esc-deadband', type=float, default=0.0, metavar='US',
                         help='pass-through outputs: the wheels do not turn within US of 1500 (an ESC dead band)')
     parser.add_argument('--prearm-fail', type=_prearm_arg, default=(), metavar='"TEXT;TEXT"',
