@@ -430,6 +430,7 @@ class VehicleConfigWatch:
         self._version = None
         self._same_listeners = []        # S6.8.4: fn(key) when a reconnect finds the same board
         self._retry_at = None
+        self._kept_once = False           # S7 C3: «лишаю попередні» journaled once per outage
         self._outage = False              # S7 C1: LOST seen since the last CONNECTED
         self._errors = _RateLimitedLog('vehicle config: ')
         self._unsubscribe = [link.subscribe('state', self._on_state), link.subscribe('statustext', self._on_text),
@@ -581,6 +582,8 @@ class VehicleConfigWatch:
                                        attempts=PROBE_ATTEMPTS)
             if self._stop.is_set():
                 return
+            if not probe and ardupilot and self._keep_same_board(key, reason):
+                return                   # S7 C3: the same board keeps its configuration; asked again later
             if not probe and ardupilot:
                 # a weak link, not a robot without parameters: no guess, try again
                 outputs = Outputs(UNKNOWN, complete=False, reason='немає відповіді на запит параметрів; повторю')
@@ -613,7 +616,25 @@ class VehicleConfigWatch:
                                        identity_doubt=doubt)
         finally:
             reader.close()
+        self._kept_once = False
         self._publish(config)
+
+    def _keep_same_board(self, key, reason):
+        """S7 C3: after a reconnect (or its retry) the board uid read on this connection matches the published
+        configuration's, but the parameters did not come back (a weak link): keep that configuration and the
+        link-loss audit made from it, instead of «мотори: не знайдено» (which stopped teleop on 2026-12-15)."""
+        if reason not in ('connected', 'retry'):
+            return False
+        with self._lock:
+            last, board = self._config, self._board
+        if last is None or board is None or last.key != key or last.outputs.method == UNKNOWN:
+            return False
+        self._retry_at = time.perf_counter() + RETRY_S
+        if self.journal is not None and not self._kept_once:
+            self.journal.add(INFO, 'vehicle', 'Параметри після перепідключення ще не прочитано (слабкий зв’язок): '
+                                              'той самий робот (uid плати), лишаю попередні налаштування; повторю')
+        self._kept_once = True
+        return True
 
     def _identity_doubt(self, key, identity, known, params):
         """S6.9.1: a remembered uid is trusted only when the key parameters match the ones saved for that robot; else

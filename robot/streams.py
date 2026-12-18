@@ -39,6 +39,9 @@ TRIM_AFTER_S = 1.5                # trimming waits to see which streams arrive (
 REBOOT_COVERED_S = 1.0            # a reboot seen this soon after a request started is covered by it
 SETTLE_S = 0.3                    # rates are measured from this long after the last request
 RATE_TOLERANCE = 0.2
+# S7 C3 review: streams another of our parts may run faster (RcMonitor: SERVO_OUTPUT_RAW at 10 Hz for the output
+# watch); for these the requested rate is a minimum, faster is not off
+AT_LEAST = ('SERVO_OUTPUT_RAW',)
 EVENTS = ('report',)
 
 # messages that are not periodic streams: never turned off by trimming
@@ -71,6 +74,13 @@ class StreamReport:
     started_at: float = None
     requested_at: float = None        # the last request sent
     checked: bool = False
+
+
+def rate_off(name, hz, measured):
+    """A measured rate that is not the requested one (± RATE_TOLERANCE); for AT_LEAST streams only too slow."""
+    if name in AT_LEAST:
+        return measured < hz * (1 - RATE_TOLERANCE)
+    return abs(measured - hz) > RATE_TOLERANCE * hz
 
 
 class Streams:
@@ -187,7 +197,58 @@ class Streams:
     def _interval_us(hz):
         return 1e6 / hz if hz > 0 else -1
 
+    def _measured(self, name, since):
+        times = self.telemetry.times(name, since)
+        return (len(times) - 1) / (times[-1] - times[0]) if len(times) >= 2 and times[-1] > times[0] else 0.0
+
+    def _refresh(self, reason, last):
+        """S7 C3: after LOST -> CONNECTED the autopilot still has our intervals (a reboot is its own trigger): measure
+        first, then ask again only for the streams whose rate is off (a weak link: every request is a command with
+        retries). The report lists only what was asked."""
+        report = StreamReport(reason=reason, started_at=time.perf_counter(), method=last.method,
+                              fallback_reason=last.fallback_reason, imu_message=last.imu_message)
+        report.requested = dict(last.requested)
+        report.requested_at = report.started_at
+        if report.method == 'REQUEST_DATA_STREAM':     # _check maps 'IMU' back (also when none was found last time)
+            report.requested['IMU'] = report.requested.pop(last.imu_message, None) or self._rates()['IMU']
+        if self._stop.wait(CHECK_AFTER_S):
+            return
+        def measured_name(name):
+            return report.imu_message if name == 'IMU' and report.imu_message else name
+        off = [name for name, hz in report.requested.items() if hz > 0 and rate_off(
+            name, hz, self._measured(measured_name(name), report.started_at + SETTLE_S))]
+        if off:
+            if report.method == 'SET_MESSAGE_INTERVAL':
+                for name in off:
+                    if hasattr(mavlink, 'MAVLINK_MSG_ID_' + name):
+                        report.results[name] = self._command(getattr(mavlink, 'MAVLINK_MSG_ID_' + name),
+                                                             self._interval_us(report.requested[name]))
+            else:
+                target = self.link.target_ids()
+                for group, hz in self._groups(self._rates()).items():
+                    self.link.send(mavlink.MAVLink_request_data_stream_message(
+                        target[0], target[1], group, int(round(hz)), 1 if hz > 0 else 0))
+            report.requested_at = time.perf_counter()
+            self._publish(report)
+            if self._stop.wait(CHECK_AFTER_S):
+                return
+        if self.settings.trim_streams:
+            self._trim(report)               # a stream someone turned on meanwhile
+        self._check(report)
+        self._publish(report)
+
+    def _groups(self, rates):
+        groups = {}
+        for name, group in GROUP_OF.items():
+            groups[group] = max(groups.get(group, 0), rates[name])
+        return groups
+
     def _request(self, reason):
+        with self._lock:
+            last = self._report
+        if reason == 'reconnected' and last is not None and last.checked and last.method is not None:
+            self._refresh(reason, last)
+            return
         report = StreamReport(reason=reason, started_at=time.perf_counter())
         rates = self._rates()
         first = self._command(mavlink.MAVLINK_MSG_ID_SYS_STATUS, self._interval_us(rates['SYS_STATUS']))
@@ -256,8 +317,8 @@ class Streams:
     def _check(self, report):
         if report.method == 'REQUEST_DATA_STREAM':
             imu = self.telemetry.snapshot().imu_source
-            hz = report.requested.pop('IMU')
-            if imu:
+            hz = report.requested.pop('IMU', None)
+            if imu and hz is not None:
                 report.requested[imu] = hz
                 report.imu_message = imu
             else:
@@ -271,7 +332,7 @@ class Streams:
             if measured == 0:
                 report.problems.append('{}: requested {:g} Hz, none or one arrived in {:.0f} s ({})'.format(
                     name, hz, CHECK_AFTER_S - SETTLE_S, report.results.get(name, report.method)))
-            elif abs(measured - hz) > RATE_TOLERANCE * hz:
+            elif rate_off(name, hz, measured):
                 report.problems.append('{}: requested {:g} Hz, measured {:.1f} Hz'.format(name, hz, measured))
         report.checked = True
         for text in report.problems:

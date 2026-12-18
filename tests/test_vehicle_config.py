@@ -301,6 +301,33 @@ class WatchTest(WatchdogTestCase):
         self._wait(got, n + 1)
         self.assertEqual(same, [got[0].key])
 
+    def test_same_board_with_silent_parameters_keeps_its_configuration(self):
+        """S7 C3 (2026-12-15, bucefal2): after a reconnect the same uid came back but PARAM_VALUE did not; the
+        configuration became «мотори: не знайдено», teleop stopped sending and the robot disarmed 2 s later.
+        The same board keeps its configuration (and the link-loss audit) until the parameters are read."""
+        from robot import vehicle_config as vc
+        from robot.link import LinkState
+        link = ParamLink(sets.passthrough2())
+        self.addCleanup(link.close)
+        old, vc.RETRY_S = vc.RETRY_S, 0.3
+        self.addCleanup(setattr, vc, 'RETRY_S', old)
+        watch, journal, got = self._watch(link, tempfile.mkdtemp())
+        self._wait(got, 1)
+        first = got[0]
+        self.assertNotEqual(first.outputs.method, vc.UNKNOWN)
+        link.silent = True
+        link.emit('state', LinkState.LOST, LinkState.CONNECTED, None)
+        time.sleep(1.5)                                       # the probe times out, retries too
+        self.assertEqual([c.outputs.method for c in got[1:]], [])
+        self.assertIs(watch.config(), first)
+        texts = ' '.join(journal.texts())
+        self.assertNotIn('не знайдено', texts)
+        self.assertNotIn('поведінка невідома', texts)
+        self.assertIn('лишаю попередні', texts)
+        link.silent = False                                   # the refresh still comes once the link answers
+        self._wait(got, 2)
+        self.assertEqual(got[-1].outputs.method, first.outputs.method)
+
     def test_changed_key_parameter_reads_everything(self):
         from robot import vehicle_config as vc
         from robot.link import LinkState

@@ -126,6 +126,33 @@ class ReRequestTest(StreamsCase):
         self.assertEqual(report.problems, [])
 
 
+class LightReconnectTest(StreamsCase):
+    def test_rates_that_held_are_not_asked_again(self):
+        # S7 C3: the autopilot keeps its message intervals over a link outage (only a reboot forgets them); on a
+        # weak link every SET_MESSAGE_INTERVAL is a command with retries. After LOST -> CONNECTED only streams whose
+        # measured rate dropped are asked again (2026-12-15: two full requests within 5 s of each reconnect).
+        from robot.link import LinkState
+        from robot.mavlink_v2 import mavlink
+        _robot, link, _tel, streams = self.setup_streams()
+        self.checked('connected')
+        calls = []
+        original = link.command
+
+        def spy(cmd, *params, **kw):
+            if cmd == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL:
+                calls.append(int(params[0]))
+            return original(cmd, *params, **kw)
+        link.command = spy
+        streams._on_state(LinkState.LOST, LinkState.CONNECTED, None)
+        report = self.checked('reconnected', timeout=10)
+        asked = {mavlink.MAVLINK_MSG_ID_SYS_STATUS, mavlink.MAVLINK_MSG_ID_BATTERY_STATUS,
+                 mavlink.MAVLINK_MSG_ID_ATTITUDE, mavlink.MAVLINK_MSG_ID_VFR_HUD}
+        self.assertEqual([c for c in calls if c in asked], [])
+        self.assertEqual(report.problems, [])
+        self.assertRate(report, 'VFR_HUD', 2.0)
+        self.assertEqual(report.method, 'SET_MESSAGE_INTERVAL')
+
+
 class TrimTest(StreamsCase):
     def test_trim_turns_off_unused_streams_only(self):
         _robot, _link, tel, _streams = self.setup_streams(trim_streams=True)
@@ -164,3 +191,25 @@ class TrimTest(StreamsCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReviewC3Test(unittest.TestCase):
+    """Review of S7 C3 / C4 (no robot: the decisions alone)."""
+    def test_a_refresh_without_imu_does_not_fail(self):
+        from robot.streams import StreamReport, Streams
+        streams = Streams.__new__(Streams)
+        streams.telemetry = type('T', (), {'snapshot': lambda self: type('S', (), {'imu_source': None})(),
+                                           'times': lambda self, name, since: []})()
+        report = StreamReport(reason='reconnected', started_at=0.0, method='REQUEST_DATA_STREAM')
+        report.requested = {'SYS_STATUS': 1.0}          # the last check found no IMU: no 'IMU' key
+        report.requested_at = 0.0
+        streams._check(report)
+        self.assertIn('IMU: no IMU message arrives', report.problems)
+
+    def test_servo_output_faster_than_asked_is_not_off(self):
+        # RcMonitor runs SERVO_OUTPUT_RAW at 10 Hz for the output watch; 5 Hz asked by streams is the minimum
+        from robot.streams import rate_off
+        self.assertFalse(rate_off('SERVO_OUTPUT_RAW', 5.0, 10.0))
+        self.assertTrue(rate_off('SERVO_OUTPUT_RAW', 5.0, 2.0))
+        self.assertTrue(rate_off('VFR_HUD', 2.0, 4.0))
+        self.assertFalse(rate_off('VFR_HUD', 2.0, 2.2))
