@@ -123,9 +123,10 @@ class JournalReplayTest(WatchdogTestCase):
         starts = [e for e in entries if e.text.startswith("Зв'язок нестабільний: короткі")]
         sums = [e for e in entries if e.text.startswith("Зв'язок нестабільний (підсумок)")]
         self.assertTrue(starts)
-        self.assertEqual(len(starts), len(sums))                      # every episode: its start and its summary
+        self.assertTrue(sums)
+        self.assertLessEqual(len(sums), len(starts))                  # a summary only after more flaps
         kinds = ['s' if e in starts else 'e' for e in entries if e in starts or e in sums]
-        self.assertEqual(''.join(kinds), 'se' * len(starts))          # never two starts in a row
+        self.assertRegex(''.join(kinds), r'^(se?)+$')                 # a summary right after its own start
         self.assertLessEqual(len(starts), 12)                         # the old journal: 27 lines on this ride
 
 

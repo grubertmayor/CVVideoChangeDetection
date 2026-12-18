@@ -238,7 +238,7 @@ class FlapTest(JournalCase):
         self.assertEqual(self.links(), [
             (0.0, "Зв'язок: WAITING_HEARTBEAT → CONNECTED"),
             (1.0, "Зв'язок нестабільний: короткі перемикання CONNECTED ↔ DEGRADED, вік HB до 1.6 с; "
-                  "підсумок буде, коли 30 с без перемикань")])
+                  "якщо триватимуть — підсумок після 30 с без них")])
         self.tick(55.5)
         self.assertEqual(self.links()[2:],
                          [(1.0, "Зв'язок нестабільний (підсумок): 6 перемикань за 24.4 с, макс. вік HB 2.0 с")])
@@ -266,10 +266,9 @@ class FlapTest(JournalCase):
         self.state(5.0, 'CONNECTED', 'DEGRADED')
         self.state(6.5, 'DEGRADED', 'LOST')
         self.state(9.0, 'LOST', 'CONNECTED')
-        self.assertEqual(self.links()[1:], [
+        self.assertEqual(self.links()[1:], [                                # one flap: its line, no summary
             (1.0, "Зв'язок нестабільний: короткі перемикання CONNECTED ↔ DEGRADED, вік HB до 1.6 с; "
-                  "підсумок буде, коли 30 с без перемикань"),
-            (1.0, "Зв'язок нестабільний (підсумок): 2 перемикання за 0.3 с, макс. вік HB 1.6 с"),
+                  "якщо триватимуть — підсумок після 30 с без них"),
             (5.0, "Зв'язок: CONNECTED → DEGRADED"),
             (6.5, "Зв'язок: DEGRADED → LOST"), (9.0, "Зв'язок: LOST → CONNECTED")])
 
@@ -277,9 +276,19 @@ class FlapTest(JournalCase):
         self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
         self.state(1.0, 'CONNECTED', 'DEGRADED')
         self.state(1.2, 'DEGRADED', 'CONNECTED')
+        self.state(1.5, 'CONNECTED', 'DEGRADED')
+        self.state(1.7, 'DEGRADED', 'CONNECTED')
         self.journal_.close()
         self.assertEqual(self.links()[-1],
-                         (1.0, "Зв'язок нестабільний (підсумок): 2 перемикання за 0.2 с, макс. вік HB 1.0 с"))
+                         (1.0, "Зв'язок нестабільний (підсумок): 4 перемикання за 0.7 с, макс. вік HB 1.0 с"))
+
+    def test_a_single_flap_has_no_summary(self):
+        # its start line says it all: a summary of «2 перемикання» would double the lines of a sparse lossy link
+        self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
+        self.state(1.0, 'CONNECTED', 'DEGRADED')
+        self.state(1.2, 'DEGRADED', 'CONNECTED')
+        self.journal_.close()
+        self.assertFalse([t for _t, t in self.links() if '(підсумок)' in t], self.links())
 
 
 class LossyRobotFlapTest(LinkCase):

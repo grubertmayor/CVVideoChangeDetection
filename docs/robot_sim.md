@@ -121,7 +121,7 @@ One list the operator reads later ("why did it not arm?"): time, level (АВАР
   DEGRADED is debounced in the journal only (the link state is unchanged): a DEGRADED or a recovery is
   journaled once it lasted 1 s (with the time it started); for shorter flaps the journal writes
   one line when short flaps start and one summary "Зв'язок нестабільний (підсумок): N перемикань за T с, макс. вік HB X с"
-  after 30 s without a flap (S7 C1). LOST (no message at all for lost_after_s) and leaving LOST at once.
+  after 30 s without a flap, only if more flaps came after the first (S7 C1). LOST (no message at all for lost_after_s) and leaving LOST at once.
 - Vehicle: armed / disarmed, mode changes; one announced with `expect_mode()` / `expect_armed()` (stage 4)
   is "нашою командою", any other "змінено не нами" (the autopilot, e.g. a failsafe, or another GCS such as
   Mission Planner "Fly To Here").

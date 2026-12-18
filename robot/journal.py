@@ -284,7 +284,7 @@ class Journal:
             hb = status.hb_interval_max_window_s or status.heartbeat_age_s or 0.0
             if self._flaps is None:                  # S7 C1: the episode starts: one line, then the summary
                 self._add(WARNING, 'link', "Зв'язок нестабільний: короткі перемикання {} ↔ {}, вік HB до {:.1f} с; "
-                          'підсумок буде, коли {:g} с без перемикань'.format(
+                          'якщо триватимуть — підсумок після {:g} с без них'.format(
                               self._shown.value, state.value, hb, FLAP_WINDOW_S), since, back_s=max(0.0, now - since))
                 self._flaps = (since, 0, 0.0, now)
             start, count, hb_max, _last = self._flaps
@@ -306,6 +306,8 @@ class Journal:
         now = self._monotonic()
         start, count, hb_max, last = self._flaps
         self._flaps = None
+        if count <= 2:                     # one flap: its start line already said it all
+            return
         self._add(WARNING, 'link', "Зв'язок нестабільний (підсумок): {} {} за {:.1f} с, макс. вік HB {:.1f} с".format(
             count, plural(count, 'перемикання', 'перемикання', 'перемикань'), max(0.0, last - start), hb_max),
             start, back_s=0.0)
