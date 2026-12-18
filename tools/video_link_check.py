@@ -232,7 +232,7 @@ class _LogCount(logging.Handler):
         self.lines.append(message)
 
 
-def run_app(url, transport, backend, seconds, say=print, settings=None):
+def run_app(url, transport, backend, seconds, say=print, settings=None, name=None):
     import app
     from PySide6.QtCore import QCoreApplication
     from tools.rtsp_check import saved_settings
@@ -241,6 +241,7 @@ def run_app(url, transport, backend, seconds, say=print, settings=None):
     log_count = _LogCount()
     logging.getLogger('app').addHandler(log_count)
     worker = app.CaptureWorker('rtsp', url, None, settings, rtsp_transport=transport)
+    worker.camera_name = name                # S7 V3: errors name the camera instead of showing its URL
     statuses = []
     worker.statusChanged.connect(lambda text: statuses.append(text))
     errors = []
@@ -350,7 +351,8 @@ def main(argv=None):
         if args.settings == 'defaults':
             import app
             settings = dict(app.DEFAULT_SETTINGS)
-        app_result = run_app(args.url, args.transport, args.backend, args.seconds, say=say, settings=settings)
+        app_result = run_app(args.url, args.transport, args.backend, args.seconds, say=say, settings=settings,
+                             name=args.name)
         result.update({k: v for k, v in app_result.items() if k not in ('stream', 'packets')})
     say('— підсумок —')
     for line in describe(result):

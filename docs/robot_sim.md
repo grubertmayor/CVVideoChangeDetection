@@ -1093,6 +1093,27 @@ Findings (V2):
   checked further).
 
 
+### V3: when to reopen, what a failure says
+
+- The latency guard («RTSP stream N ms behind; reopening») works on TCP only. On UDP there is no queue to drain
+  (FFmpeg drops a late packet): relay-tcp-like showed 2–3 such reopens per 45 s on UDP in both tables above,
+  with the longest freeze of those cells 3.6–5.2 s.
+  After V3, the same cells (PyAV UDP, 45 s):
+
+  | Camera | p50 ms | p95 ms | max ms | frozen s | longest s | smeared | shown | reopens |
+  |---|---|---|---|---|---|---|---|---|
+  | weak | 179 | 1288 | 1706 | 4.3 | 1.6 | 0 | 478 | 0 (V2: 15.3 s frozen, 348 shown, 3 reopens) |
+  | typical480 | 133 | 1294 | 1636 | 4.1 | 1.5 | 0 | 981 | 0 (V2: 17.2 s frozen, 682 shown, 3 reopens) |
+
+  The p95 delay (~1.3 s) is the link's own spikes (300–1500 ms in this profile); nothing on our side can remove
+  it on UDP.
+- A reopen keeps the detector (its background model is not rebuilt); only the alerts restart.
+- A failed open names the cause, never the address: connect timeout or refusal (-138, 10060, 10061, «timed
+  out») → «камера не відповідає на RTSP (TCP) — перевірте зв'язок / тунель / адресу»; 401 → login / password /
+  token; 404 → the path; only a 461 says «використайте UDP/TCP». The camera is shown by its profile name
+  («передня»), else as `rtsp://203.0.*.*:****/…`; host, port, path, credentials and query tokens are removed
+  from the error text and the log lines.
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing

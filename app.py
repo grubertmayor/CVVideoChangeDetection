@@ -13,7 +13,7 @@ import time
 from collections import deque, namedtuple
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import cv2
 import logging
@@ -315,12 +315,62 @@ def rtsp_status(transport, state):
     )
 
 
-def rtsp_connection_error(transport, error_text='', source=''):
-    """User-facing reason for a failed RTSP open (Ukrainian), with the original text masked.
+_NOT_RESPONDING = re.compile(r'timed out|timeout|\b(?:-138|10060|10061|10065|10051)\b|connection refused'
+                             r'|no route to host|network is unreachable|failed to resolve|could not resolve'
+                             r'|host is down|i/o error')
+
+
+def camera_label(source, name=None):
+    """How a camera is shown: «its name», else its URL with the host masked (203.0.*.*), the port as ****, the
+    path and every credential or token left out (S7 V3)."""
+    if name:
+        return '«{}»'.format(name)
+    try:
+        parsed = urlsplit(str(source))
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        try:
+            host, port = urlsplit(str(source)).hostname, True     # a bad port: still mask it
+        except ValueError:
+            return 'rtsp://…'
+    if not host:
+        return 'rtsp://…'
+    from robot.privacy import mask_host
+    return '{}://{}{}/…'.format(parsed.scheme or 'rtsp', mask_host(host), ':****' if port else '')
+
+
+def mask_camera_text(text, source, name=None):
+    """`text` with everything of `source` that identifies the camera replaced: the URL itself (any form),
+    host, port, path, user, password and query values; other URLs and addresses masked as usual."""
+    out = mask_rtsp_text(str(text or ''))
+    label = camera_label(source, name)
+    try:
+        parsed = urlsplit(str(source))
+        port = parsed.port               # raises for a typo such as ':70000' or ':554a'
+    except ValueError:
+        parsed, port = urlsplit(''), None
+        _log_rate_limited('camera-mask', 'Camera URL does not parse; masking it as text only')
+    if parsed is not None and parsed.hostname:
+        out = re.sub(r'rtsps?://[^\s\'"()<>]*' + re.escape(parsed.hostname) + r'[^\s\'"()<>]*', label, out,
+                     flags=re.I)
+        secrets = [parsed.password, parsed.username, parsed.path.strip('/') if len(parsed.path) > 1 else None]
+        secrets += [value for _key, value in parse_qsl(parsed.query) if value]
+        for secret in sorted({x for x in secrets if x and len(x) >= 3}, key=len, reverse=True):
+            out = out.replace(secret, '***')
+        out = re.sub(re.escape(parsed.hostname) + (r':\d+' if port else ''), label, out, flags=re.I)
+        if port:
+            out = re.sub(r'(?<![\d.]){}(?!\d)'.format(port), '****', out)
+    from robot.privacy import mask
+    return mask(out)
+
+
+def rtsp_connection_error(transport, error_text='', source='', name=None):
+    """User-facing reason for a failed RTSP open (Ukrainian); the camera shown by name or masked (S7 V3).
 
     FFmpeg via OpenCV never passes the RTSP status (the app asks ffprobe, see
     ffmpeg_rtsp_failure_text); GStreamer reports a 461 as "No supported stream
-    was found ... allow more transport protocols".
+    was found ... allow more transport protocols". Only a 461 suggests the other transport: a timeout or a
+    refusal is the link, the tunnel or the address, and the other transport would fail the same way.
     """
     transport = normalize_rtsp_transport(transport)
     other = 'UDP' if transport == 'tcp' else 'TCP'
@@ -334,6 +384,9 @@ def rtsp_connection_error(transport, error_text='', source=''):
     elif re.search(r'\b461\b|unsupported transport|allow more transport protocols', lowered):
         hint = ('Камера не підтримує {0}: використайте {1} '
                 '(відповідь RTSP 461 Unsupported Transport).').format(transport.upper(), other)
+    elif re.search(r'\b404\b', lowered):
+        hint = ('Камера не знає такого шляху (RTSP 404 Not Found): перевірте шлях після адреси в URL '
+                '(наприклад, /Streaming/Channels/102 для другого потоку).')
     elif 'udp packets' in lowered or ('firewall' in lowered and transport == 'udp'):
         hint = ('UDP-пакети не надходять після PLAY (брандмауер або NAT). Спробуйте TCP або дозвольте '
                 'вхідний UDP для {} у брандмауері Windows.').format(sys.executable)
@@ -345,12 +398,15 @@ def rtsp_connection_error(transport, error_text='', source=''):
         hint = ('Кадр не надійшов за {} мс. Таймаут відкриття має покривати з’єднання і один GOP '
                 'камери (інтервал ключових кадрів): збільште «Таймаут відкриття RTSP» або зменште '
                 'GOP у налаштуваннях камери.').format(timeout.group(1))
+    elif _NOT_RESPONDING.search(lowered):
+        hint = ("Не вдалося підключитися по {0}: камера не відповідає на RTSP ({0}) — перевірте зв'язок / "
+                'тунель / адресу.').format(transport.upper())
     else:
-        hint = 'Не вдалося підключитися по {}. Спробуйте {}.'.format(transport.upper(), other)
+        hint = "Не вдалося підключитися по {}: перевірте зв'язок / тунель / адресу.".format(transport.upper())
     if text:
-        hint += ' Текст помилки: {}'.format(mask_rtsp_text(text.strip())[:300])
-    if source:
-        hint += ' URL: {}'.format(mask_rtsp_url(source))
+        hint += ' Текст помилки: {}'.format(mask_camera_text(text.strip(), source, name)[:300])
+    if source or name:
+        hint += ' Камера: {}'.format(camera_label(source, name))
     return hint
 
 
@@ -809,6 +865,7 @@ class CaptureWorker(QThread):
         self.screenshot_writer = screenshot_writer
         self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
         self._active_rtsp_transport = None
+        self.camera_name = None          # S7 V3: a robot profile's camera name; errors show it instead of the URL
         self.roi_zones = normalize_rects(roi_zones)
         self.stabilizer = FrameStabilizer(settings)
         self.corruption_filter = CorruptionFilter(settings)
@@ -1219,13 +1276,14 @@ class CaptureWorker(QThread):
                 break
             if attempt + 1 < attempts:
                 _log_rate_limited('rtsp-open-retry', 'RTSP open failed (%s, %s), retrying once: %s',
-                                  backend, transport, mask_rtsp_text(error_text) or 'no reason given')
+                                  backend, transport,
+                                  mask_camera_text(error_text, self.source, self.camera_name) or 'no reason given')
         if capture is None and backend == 'ffmpeg' and report and not error_text:
             # OpenCV hides the RTSP status: ask ffprobe once, for an open the user started
             error_text = ffmpeg_rtsp_failure_text(self.source, transport, timeout_ms / 1000.0)
         if capture is None and error_text:
             _log_rate_limited('rtsp-open-failed', 'RTSP open failed (%s, %s): %s', backend, transport,
-                              mask_rtsp_text(error_text))
+                              mask_camera_text(error_text, self.source, self.camera_name))
         if capture is not None:
             status = rtsp_status(transport, 'підключено')
             if backend == 'gstreamer':
@@ -1238,7 +1296,7 @@ class CaptureWorker(QThread):
         if report:
             self.statusChanged.emit(rtsp_status(transport, 'не вдалося підключитися'))
         raise RuntimeError(
-            rtsp_connection_error(transport, error_text, self.source)
+            rtsp_connection_error(transport, error_text, self.source, name=self.camera_name)
         )
 
     def _create_processor(self, settings):
@@ -1579,7 +1637,11 @@ class CaptureWorker(QThread):
                 if stream_lag_ms is not None:
                     with self._metrics_lock:
                         self._metrics['stream_lag_ms'] = float(stream_lag_ms)
-                    if not (is_rtsp and stream_lag_ms > float(settings.get('rtsp_latency_guard_ms', 1000))):
+                    # S7 V3: never on UDP. A UDP stream has no queue to drain (late packets are dropped, not
+                    # held), and a reopen there costs seconds of picture for nothing; on TCP the guard stays
+                    on_udp = (self._active_rtsp_transport or self.rtsp_transport) == 'udp'
+                    if not (is_rtsp and not on_udp
+                            and stream_lag_ms > float(settings.get('rtsp_latency_guard_ms', 1000))):
                         lag_over_since = None
                     elif lag_over_since is None:
                         lag_over_since = now
@@ -1797,7 +1859,8 @@ class CaptureWorker(QThread):
                 return None
             if capture is None or not capture.isOpened():
                 _log_rate_limited('rtsp-reopen', 'RTSP reopen attempt %d (%s) failed: %s',
-                                  attempt, reason, error or 'not opened')
+                                  attempt, reason,
+                                  mask_camera_text(error, self.source, self.camera_name) if error else 'not opened')
                 if capture is not None:
                     capture.release()
                 continue

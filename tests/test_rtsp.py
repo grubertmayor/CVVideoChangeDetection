@@ -182,24 +182,25 @@ class RtspStrictTransportTests(WatchdogTestCase):
         self.assertIn(hint, message)
         if note is not None:
             self.assertIn(note, message)
-        self.assertIn(app.mask_rtsp_url(url), message)
+        self.assertIn('Камера: rtsp://camera.*/…', message)          # S7 V3: the camera masked, no path
         self.assertNotIn('secret', message)
         self.assertIn(
             'RTSP · {} · не вдалося підключитися'.format(transport.upper()),
             statuses,
         )
 
-    def test_udp_failure_never_tries_tcp_and_shows_udp_hint(self):
+    def test_udp_failure_never_tries_tcp_and_points_at_the_link(self):
+        # S7 V3: a refusal is the link / tunnel / address; only a 461 suggests the other transport
         self.assert_single_failure(
             'udp',
-            'Не вдалося підключитися по UDP. Спробуйте TCP.',
+            "камера не відповідає на RTSP (UDP) — перевірте зв'язок / тунель / адресу",
             'connection refused',
         )
 
-    def test_tcp_failure_never_tries_udp_and_shows_tcp_hint(self):
+    def test_tcp_failure_never_tries_udp_and_points_at_the_link(self):
         self.assert_single_failure(
             'tcp',
-            'Не вдалося підключитися по TCP. Спробуйте UDP.',
+            "камера не відповідає на RTSP (TCP) — перевірте зв'язок / тунель / адресу",
             'connection refused',
         )
 

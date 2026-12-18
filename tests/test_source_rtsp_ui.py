@@ -125,12 +125,12 @@ class RtspSourceBlockTests(WatchdogTestCase):
         self.assertEqual(FakeCaptureWorker.calls[0][1], RTSP_URL)
         masked = app.rtsp_connection_error('tcp', '461', RTSP_URL)
         self.assertNotIn('password', self.window.event_label.text())
-        self.assertIn('***:***@camera.example', self.window.event_label.text())
+        self.assertIn('Камера: rtsp://camera.*:****/…', self.window.event_label.text())     # S7 V3: masked
         with self.assertLogs('app', 'WARNING') as logged:
             self.window._show_alert(masked)
         joined = ' | '.join(logged.output)
         self.assertNotIn('password', joined)
-        self.assertIn('***:***@camera.example', joined)
+        self.assertIn('Камера: rtsp://camera.*:****/…', joined)         # S7 V3: the error names the camera masked
 
 
 LEGACY_ROW_KEYS = tuple(
