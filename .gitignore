@@ -199,3 +199,6 @@ auto.key
 
 # robot event journal (robot/journal.py)
 logs/
+
+# S7 video bench: MediaMTX binary, run folders, results (tools/sim/bench_camera.py, video_bench.py)
+.bench/

@@ -913,6 +913,123 @@ Teleop shows the path itself (S6.6, `robot/tailscale.py`): for a 100.x / fd7a:11
 threads). The status line gets `TS direct 35 ms` or `TS relay waw 120 ms`; a change of path (direct ↔ relay,
 another DERP region, no reply) goes to the journal (relay = WARNING). `--no-tailscale` turns it off.
 
+## Video on a very bad link (S7)
+
+A bench that reproduces the field symptoms (smeared frames on UDP, freezes and seconds of delay on TCP, false
+reopens) without the robot. Everything runs on this PC; nothing touches a real camera or router.
+
+### Components
+
+| Part | What it does |
+|---|---|
+| `tools/sim/bench_camera.py` (`pixi run bench_camera`) | MediaMTX (`.bench/mediamtx/mediamtx.exe`, v1.22.1, downloaded once) + one FFmpeg encoder per camera profile, publishing `rtsp://127.0.0.1:8554/<profile>` (SRT on 8890). Every frame carries a burnt-in machine clock (`tools/video_clock.py`). |
+| `tools/video_clock.py` | 2 × 32 cells under the picture: wall clock ms (40 bit), frame index (16 bit), CRC-8. The receiver reads it back: delay = receive time − code (camera and receiver share one clock). It also renders the expected frame for an index, so a smeared frame is told from a clean one (16 × 9 blocks, mean abs diff > 28 in any block). |
+| `tools/sim/rtsp_impair_proxy.py` (`pixi run rtsp_impair_proxy`) | An RTSP proxy that rewrites SETUP ports and impairs the media: UDP per packet (`tools/link_impairment.py`), TCP interleaved as a reliable stream (losses become retransmission delay, never holes). |
+| `tools/video_link_check.py` (`pixi run video_link_check`) | Opens a camera the way the app does (PyAV, FFmpeg/OpenCV or GStreamer, the transport as given) for 60 s and reports delay, freezes, smears, reopens, the stream's GOP / key frame size / bitrate / B-frames, and what to change (S7 V1). |
+| `tools/sim/video_bench.py` (`pixi run video_bench`) | The matrix: camera profiles × link profiles × modes, one `video_link_check` process per cell; a table plus JSON. |
+| `tools/sim/clumsy_profile.ps1`, `tools/sim/netem_profile.sh` | The same link profiles for a real camera: Clumsy on Windows (restarted with new values on schedule), `tc netem` on Linux. The proxy stays the reproducible reference. |
+
+### Camera profiles (`bench_camera.PROFILES`)
+
+| Profile | Picture | Encoder |
+|---|---|---|
+| weak | 640×360, 12 fps | H.264 baseline, 300 kbit/s CBR, GOP 1 s |
+| typical480 | 640×480, 25 fps | H.264 high, 1.5 Mbit/s VBR, GOP 2 s |
+| typical720 | 1280×720, 25 fps | H.264 high, 2 Mbit/s VBR, GOP 4 s |
+| h265 | 640×480, 25 fps | H.265 (x265 ultrafast: this 4-core PC), 1 Mbit/s, GOP 2 s |
+| bframes | 640×480, 25 fps | H.264 high, 1.5 Mbit/s, GOP 2 s, 2 B-frames |
+
+### Link profiles (`tools/link_impairment.py` PROFILES, one way)
+
+| Profile | Delay ± jitter | Loss | Outages | Spikes |
+|---|---|---|---|---|
+| field-starlink | 65 ± 75 ms, in order | phases of 20–40 s: 5 % then 18 % | every 60–120 s for 0.7–1.7 s | every 15 s +100–300 ms for 0.5 s |
+| lte-bad | 110 ± 90 ms | 1 % + bursts | every 45 s for 0.5–3 s | every 20 s +200–600 ms for 1 s |
+| relay-tcp-like | 60 ± 20 ms | 0 | none | every 8 s +300–1500 ms for 1 s (a relay / TCP-in-TCP queue) |
+
+Any profile takes a small path MTU after a colon: `field-starlink:--mtu-bytes=1280:--mtu-mode=fragment` (UDP:
+a lost fragment loses the whole packet) or `...:--mtu-mode=drop` (a PMTU black hole: a too-big packet is
+dropped; on TCP the model learns the smaller MSS after 4 timeouts, as Windows' black-hole detection does).
+
+### Commands
+
+```
+pixi run bench_camera --profiles weak,typical480                       :: cameras on 8554 (Ctrl+C stops)
+pixi run rtsp_impair_proxy --upstream 127.0.0.1:8554 --listen 8654 --profile field-starlink
+pixi run video_link_check rtsp://127.0.0.1:8654/weak --backend pyav --transport udp --seconds 60
+pixi run video_bench --seconds 45 --out .bench/results/before.json     :: the whole matrix (~3 min a cell)
+```
+
+A real camera on a real bad link: run `video_link_check` against it from the operator PC. Without the burnt-in
+clock the delay is measured with a phone stopwatch: film the stopwatch with the camera and, in one phone photo,
+the stopwatch and the app window side by side; delay = stopwatch − the time shown in the app (5 photos, take
+the median).
+
+### Before S7 (measured 2026-12-18, 45 s per cell, this PC)
+
+Delay of the frame shown (burnt-in clock), ms; frozen = total time with no new frame for > 0.5 s; smeared =
+frames shown that differ from the expected picture; shown = frames that reached the screen; reopens = RTSP
+reopens by the app. The app's default settings were used (`--settings defaults`: stall 2000 ms, latency
+guard 1000 ms, backoff up to 4 s, GStreamer decoder auto, jitter buffer 0); transport as in the cell.
+
+| Camera | Link | Mode | p50 ms | p95 ms | max ms | frozen s | longest s | smeared | shown | reopens |
+|---|---|---|---|---|---|---|---|---|---|---|
+| weak | none | ffmpeg-udp | 104 | 141 | 181 | 0.0 | 0.0 | 0 | 522 | 0 |
+| weak | none | ffmpeg-tcp | 101 | 114 | 137 | 0.0 | 0.0 | 0 | 514 | 0 |
+| weak | none | gstreamer-udp | 109 | 129 | 146 | 0.0 | 0.0 | 0 | 520 | 0 |
+| weak | none | gstreamer-tcp | 111 | 131 | 174 | 0.0 | 0.0 | 0 | 526 | 0 |
+| weak | field-starlink | ffmpeg-udp | 201 | 283 | 454 | 0.0 | 0.0 | 251 | 503 | 0 |
+| weak | field-starlink | ffmpeg-tcp | 190 | 440 | 858 | 2.6 | 0.8 | 0 | 405 | 0 |
+| weak | field-starlink | gstreamer-udp | 195 | 379 | 582 | 0.0 | 0.0 | 281 | 419 | 0 |
+| weak | field-starlink | gstreamer-tcp | 201 | 477 | 879 | 7.6 | 0.9 | 0 | 346 | 0 |
+| weak | lte-bad | ffmpeg-udp | 251 | 326 | 813 | 0.6 | 0.6 | 69 | 496 | 0 |
+| weak | lte-bad | ffmpeg-tcp | 232 | 725 | 1584 | 12.4 | 5.7 | 0 | 343 | 2 |
+| weak | lte-bad | gstreamer-udp | 247 | 595 | 786 | 5.5 | 4.4 | 114 | 418 | 1 |
+| weak | lte-bad | gstreamer-tcp | 226 | 598 | 1102 | 17.4 | 10.0 | 0 | 305 | 2 |
+| weak | relay-tcp-like | ffmpeg-udp | 182 | 1374 | 1547 | 18.0 | 4.0 | 0 | 325 | 3 |
+| weak | relay-tcp-like | ffmpeg-tcp | 185 | 1031 | 1413 | 11.4 | 4.0 | 0 | 390 | 2 |
+| weak | relay-tcp-like | gstreamer-udp | 183 | 1280 | 1507 | 6.8 | 1.4 | 0 | 465 | 1 |
+| weak | relay-tcp-like | gstreamer-tcp | 183 | 1327 | 1633 | 7.6 | 1.6 | 0 | 456 | 1 |
+| typical480 | none | ffmpeg-udp | 58 | 67 | 81 | 0.0 | 0.0 | 0 | 1072 | 0 |
+| typical480 | none | ffmpeg-tcp | 56 | 68 | 84 | 0.0 | 0.0 | 0 | 1073 | 0 |
+| typical480 | none | gstreamer-udp | 60 | 69 | 95 | 0.0 | 0.0 | 0 | 1074 | 0 |
+| typical480 | none | gstreamer-tcp | 60 | 69 | 97 | 0.0 | 0.0 | 0 | 1077 | 0 |
+| typical480 | field-starlink | ffmpeg-udp | 135 | 268 | 412 | 0.0 | 0.0 | 965 | 1029 | 0 |
+| typical480 | field-starlink | ffmpeg-tcp | 261 | 614 | 942 | 4.8 | 0.7 | 0 | 643 | 0 |
+| typical480 | field-starlink | gstreamer-udp | 139 | 354 | 2440 | 0.0 | 0.0 | 651 | 734 | 0 |
+| typical480 | field-starlink | gstreamer-tcp | 266 | 690 | 1650 | 10.5 | 1.6 | 0 | 430 | 0 |
+| typical480 | lte-bad | ffmpeg-udp | 190 | 269 | 644 | 0.5 | 0.5 | 795 | 959 | 0 |
+| typical480 | lte-bad | ffmpeg-tcp | 387 | 1566 | 2275 | 29.5 | 6.3 | 19 | 367 | 3 |
+| typical480 | lte-bad | gstreamer-udp | 173 | 269 | 755 | 3.5 | 1.9 | 775 | 888 | 0 |
+| typical480 | lte-bad | gstreamer-tcp | 244 | 1166 | 2219 | 36.1 | 11.2 | 0 | 158 | 4 |
+| typical480 | relay-tcp-like | ffmpeg-udp | 132 | 1303 | 1493 | 17.5 | 5.2 | 0 | 662 | 3 |
+| typical480 | relay-tcp-like | ffmpeg-tcp | 131 | 974 | 1338 | 12.0 | 4.3 | 0 | 801 | 2 |
+| typical480 | relay-tcp-like | gstreamer-udp | 134 | 1248 | 1445 | 5.5 | 1.4 | 0 | 962 | 1 |
+| typical480 | relay-tcp-like | gstreamer-tcp | 132 | 1272 | 1576 | 7.6 | 1.5 | 0 | 931 | 1 |
+| typical720 | field-starlink | ffmpeg-udp | - | - | - | 0.0 | 0.0 | 0 | 0 | 11 |
+| typical720 | field-starlink | ffmpeg-tcp | 355 | 1158 | 1638 | 8.6 | 1.4 | 0 | 770 | 0 |
+| h265 | field-starlink | ffmpeg-udp | 218 | 294 | 539 | 26.9 | 3.8 | 347 | 389 | 1 |
+| h265 | field-starlink | ffmpeg-tcp | 380 | 973 | 1632 | 10.9 | 1.4 | 0 | 707 | 0 |
+| bframes | field-starlink | ffmpeg-udp | 984 | 1066 | 2775 | 0.7 | 0.7 | 931 | 947 | 0 |
+| bframes | field-starlink | ffmpeg-tcp | 1066 | 1446 | 2518 | 3.7 | 1.5 | 0 | 676 | 0 |
+| weak | field-starlink, MTU 1280 fragment | ffmpeg-udp | 203 | 305 | 539 | 1.0 | 1.0 | 329 | 486 | 0 |
+| weak | field-starlink, MTU 1280 drop | ffmpeg-tcp | - | - | - | 0.0 | 0.0 | 0 | 0 | 5 |
+
+Findings:
+
+- UDP with losses: no freezes, but most frames shown are smeared (typical480 on field-starlink: 965 of 1029).
+  OpenCV's FFmpeg capture and GStreamer hand every concealed frame on as a good one.
+- TCP with losses: no smears, but freezes and p95 delay of 0.4–1.4 s; on lte-bad up to 5.7 s in one freeze.
+- relay-tcp-like (delay spikes, no loss): p95 > 1 s on every mode, and the latency guard reopens even UDP.
+- typical720 (GOP 4 s, big key frames) on field-starlink UDP: not one frame in 45 s, 11 reopens: a key frame
+  of ~100 UDP packets never arrives whole at 5–18 % loss, and the stall timeout reopens again and again.
+- H.265 on UDP: 27 s of 45 frozen and 347 smeared. B-frames (2) on field-starlink: p50 ~1 s on both
+  transports, against 135 / 261 ms for the same stream without B-frames (typical480). Two B-frames alone
+  explain ~80 ms (2 frames at 25 fps); the rest is not explained yet (open question for V5/V6).
+- Path MTU 1280: on UDP (fragments) the smears stay as without it; on TCP with a black hole (too-big segments
+  dropped) not one frame: the app reopens every 2 s, before the model's black-hole detection (4 timeouts)
+  learns the smaller segment size, and each reopen starts over.
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing

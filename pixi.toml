@@ -19,7 +19,7 @@ rtsp_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m to
 # Robot tools (docs/robot_sim.md, "Як запускати"). pymavlink is pip-installed into the bgslibrary env
 # (not on conda-forge; a `pixi install` there may drop it): robot_deps puts the pinned version back.
 # Extra arguments are appended, e.g.  pixi run sim_smoke tcp:127.0.0.1:5762
-robot_deps = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m pip install pymavlink==2.4.50 pysdl2==0.9.17 pysdl2-dll==2.32.10"
+robot_deps = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m pip install pymavlink==2.4.50 pysdl2==0.9.17 pysdl2-dll==2.32.10 av==19.1.0"
 fake_robot = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.fake_robot"
 sim_smoke = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim_smoke"
 mav_probe = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.mav_probe"
@@ -30,6 +30,12 @@ robot_profile = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m
 robot_audit = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.robot_audit"
 robot_aux = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.robot_aux"
 lossy_relay = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.lossy_relay"
+# S7 video on a bad link (docs/robot_sim.md, "Video on a very bad link"): bench cameras (MediaMTX in .bench/mediamtx),
+# the bad-link RTSP proxy, the bench matrix, and the stream check for any camera
+bench_camera = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.bench_camera"
+rtsp_impair_proxy = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.rtsp_impair_proxy"
+video_bench = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.video_bench"
+video_link_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.video_link_check"
 # ArduPilot Rover SITL (Windows, Cygwin build from Mission Planner); no Python env needed
 sim_rover = "cmd /c tools\\sim\\run_ardupilot_rover.bat"
 # the same, forgetting saved parameters (.sim\\ardupilot-rover-N\\eeprom.bin) first, so the .parm files apply

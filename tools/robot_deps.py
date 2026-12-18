@@ -10,6 +10,7 @@ import sys
 PYMAVLINK_VERSION = '2.4.50'          # as pinned in requirements.txt and the robot_deps pixi task
 PYSDL2_VERSION = '0.9.17'
 PYSDL2_DLL_VERSION = '2.32.10'
+AV_VERSION = '19.1.0'                 # PyAV: S7 video stream analysis (tools/video_link_check.py)
 EXIT_NO_PYMAVLINK = 6
 EXIT_MISSING = EXIT_NO_PYMAVLINK
 
@@ -22,6 +23,17 @@ MESSAGE = ('Помилка: pymavlink не імпортується в цьом�
 SDL_MESSAGE = ('Помилка: pysdl2 (SDL2 для джойстика) не імпортується в цьому Python ({exe}): {error}. '
                'Виправлення: pixi run robot_deps (ставить pysdl2=={version} і pysdl2-dll=={dll} у середовище '
                'bgslibrary); запускайте інструменти лише в середовищі bgslibrary.')
+
+
+AV_MESSAGE = ('Помилка: PyAV (av) не імпортується в цьому Python ({exe}): {error}. '
+              'Виправлення: pixi run robot_deps (ставить av=={version} у середовище bgslibrary).')
+
+
+def require_av():
+    try:
+        import av  # noqa: F401
+    except ImportError as exc:
+        _fail(AV_MESSAGE.format(exe=sys.executable, error=exc, version=AV_VERSION))
 
 
 def require_pymavlink():

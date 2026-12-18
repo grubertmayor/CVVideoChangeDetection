@@ -35,6 +35,19 @@ packets sent while the oldest one waits for its timeout go with it; delivery is 
 behind a resent packet waits for it and then arrives in a burst. A model, not kernel TCP: no congestion
 window, no sender-buffer limit (at MAVLink rates a 64 kB buffer holds minutes), no connection reset.
 
+S7 (video on a very bad link):
+- `loss_phases` ((loss, min_s, max_s), ...): the random loss takes each value in turn for a seeded
+  uniform(min_s, max_s) phase (a Starlink link alternating 5 % / 18 %); `phase_schedule()` lists them.
+- delay **spikes**: in every `spike_every_s` window one `spike_len_s` stretch at a seeded time gets
+  uniform(spike_ms) more delay.
+- `interval_outages()`: outages at seeded uniform intervals (gaps between outages, not exponential).
+- a small **path MTU** (`mtu_bytes`): `mtu_mode` 'drop' loses every datagram above it (DF set, a router
+  drops it); 'fragment' sends it as ceil(size / mtu) fragments, each subject to the loss (one lost fragment
+  loses the datagram). In the TCP model ('drop'), a segment above the MTU is a PMTU black hole: every try
+  is lost until the sender, after `mtu_blackhole_timeouts` retransmission timeouts, sends smaller
+  segments for the rest of the connection (Windows / Linux black-hole detection; with detection off a real
+  connection stays stuck, which the model does not show).
+
 Legacy settings (delay, uniform jitter, random loss, outages) use the random numbers exactly as before
 S6.1, so the S0-S5 measurements repeat; the new features draw from their own seeded generators.
 """
@@ -62,6 +75,25 @@ PROFILES = {
                        rate_kbps=2000.0, queue_ms=1000.0, competing_kbps=1800.0, competing_fps=25.0,
                        competing_gop=25, competing_iframe=5.0),
 }
+# S7 N0 bench profiles (one-way values; docs/robot_sim.md, "Video on a very bad link"). field-starlink: the
+# 2026-12-15 ride (RTT ~130 ms, jitter +-150 ms RTT, MAVLink loss 5 % <-> 15-18 %, 0.7-1.7 s silences every
+# 1-2 min, a 100-300 ms delay spike every ~15 s); lte-bad: higher delay, bursty loss; relay-tcp-like: no
+# loss but large delay spikes, what a TCP relay (Tailscale DERP) looks like. Assumptions fitted to the ride
+# log, not a model of Starlink.
+_S7_PROFILES = {
+    'field-starlink': dict(delay_ms=65.0, jitter_ms=75.0, jitter_tau_s=1.0, in_order=True,
+                           loss_phases=((0.05, 20.0, 40.0), (0.18, 20.0, 40.0)),
+                           outage_every_min=60.0, outage_every_max=120.0, outage_min=0.7, outage_max=1.7,
+                           spike_every_s=15.0, spike_ms=(100.0, 300.0), spike_len_s=0.5),
+    'lte-bad': dict(delay_ms=110.0, jitter_ms=90.0, jitter_tau_s=1.0, in_order=True, loss=0.01,
+                    burst_loss=0.5, burst_len=20.0, burst_share=0.08, outage_every=45.0, outage_min=0.5,
+                    outage_max=3.0, spike_every_s=20.0, spike_ms=(200.0, 600.0), spike_len_s=1.0),
+    'relay-tcp-like': dict(delay_ms=60.0, jitter_ms=20.0, jitter_tau_s=1.0, in_order=True, loss=0.0,
+                           spike_every_s=8.0, spike_ms=(300.0, 1500.0), spike_len_s=1.0),
+}
+PROFILES.update(_S7_PROFILES)
+MTU_MODES = ('drop', 'fragment')
+MTU_BLACKHOLE_TIMEOUTS = 4          # TCP model: timeouts before the sender sends segments under the path MTU
 
 COMPETING_PACKET_BYTES = 1200
 OUTAGE_HORIZON_S = 86400.0          # random outages are scheduled this far ahead (a day)
@@ -79,7 +111,9 @@ class LinkImpairment:
     def __init__(self, delay_ms=0.0, jitter_ms=0.0, loss=0.0, seed=None, clock=time.perf_counter, outages=(),
                  burst_loss=0.0, burst_len=1.0, burst_share=0.0, reorder_p=0.0, reorder_ms=0.0,
                  rate_kbps=0.0, queue_ms=1000.0, competing_kbps=0.0, competing_fps=25.0, competing_gop=1,
-                 competing_iframe=1.0, jitter_tau_s=0.0, in_order=False, reliable=False, min_rto_ms=300.0):
+                 competing_iframe=1.0, jitter_tau_s=0.0, in_order=False, reliable=False, min_rto_ms=300.0,
+                 loss_phases=(), spike_every_s=0.0, spike_ms=(0.0, 0.0), spike_len_s=0.5, mtu_bytes=0,
+                 mtu_mode='drop', mtu_blackhole_timeouts=MTU_BLACKHOLE_TIMEOUTS, schedule_seed=None):
         if delay_ms < 0 or jitter_ms < 0:
             raise ValueError('delay_ms and jitter_ms must be >= 0')
         for name, value in (('loss', loss), ('burst_loss', burst_loss), ('reorder_p', reorder_p)):
@@ -92,6 +126,14 @@ class LinkImpairment:
             raise ValueError('reorder_ms, rate_kbps, competing_kbps, jitter_tau_s must be >= 0, queue_ms > 0')
         if competing_kbps > 0 and (competing_fps <= 0 or competing_gop < 1 or competing_iframe < 1):
             raise ValueError('competing stream: need fps > 0, gop >= 1, iframe >= 1')
+        for phase in loss_phases:
+            if len(phase) != 3 or not 0.0 <= phase[0] <= 1.0 or not 0 < phase[1] <= phase[2]:
+                raise ValueError('loss phase must be (loss 0..1, min_s > 0, max_s >= min_s), got {}'.format(phase))
+        if spike_every_s < 0 or spike_len_s <= 0 or not 0 <= spike_ms[0] <= spike_ms[1] \
+                or (spike_every_s > 0 and spike_len_s >= spike_every_s):
+            raise ValueError('spikes: need every_s >= 0, 0 < len_s < every_s, 0 <= ms min <= max')
+        if mtu_bytes < 0 or mtu_mode not in MTU_MODES or mtu_blackhole_timeouts < 1:
+            raise ValueError('mtu_bytes >= 0, mtu_mode in {}, mtu_blackhole_timeouts >= 1'.format(MTU_MODES))
         self.delay_s = delay_ms / 1000.0
         self.jitter_s = jitter_ms / 1000.0
         self.loss = loss
@@ -144,11 +186,68 @@ class LinkImpairment:
         self._stall_until = None             # a timeout resend of the oldest packet gets through then
         if reliable:
             self.in_order = True
+        # S7: loss phases, delay spikes, path MTU (own generators: the sequences above do not change)
+        self.loss_phases = tuple((float(a), float(b), float(c)) for a, b, c in loss_phases)
+        # the phase and spike schedules belong to the link, not to one direction: schedule_seed (impairment_pair
+        # passes one for both directions) shares them; the per-packet draws stay per direction
+        schedule = seed if schedule_seed is None else schedule_seed
+        self._rng_phase = random.Random(None if schedule is None else ('phases', schedule).__repr__())
+        self._rng_phase_loss = random.Random(None if seed is None else ('phase-loss', seed).__repr__())
+        self._phases = []                    # [(start_s, end_s, loss)] from the creation, extended on demand
+        self.spike_every_s, self.spike_len_s = float(spike_every_s), float(spike_len_s)
+        self.spike_s = (spike_ms[0] / 1000.0, spike_ms[1] / 1000.0)
+        self._spike_seed = None if schedule is None else ('spike', schedule).__repr__()
+        self._spikes = {}                    # window number -> (start_s, extra_s)
+        self.mtu_bytes, self.mtu_mode = int(mtu_bytes), mtu_mode
+        self.mtu_blackhole_timeouts = int(mtu_blackhole_timeouts)
+        self.mtu_dropped = 0
+        self.mtu_learnt = False              # TCP model: the sender now sends segments under the MTU
+
+    # -- S7: loss phases, spikes ------------------------------------------------------------------------------
+    def phase_schedule(self, until_s):
+        """[(start_s, end_s, loss)] of the loss phases from the creation up to `until_s` seconds."""
+        if not self.loss_phases:
+            return []
+        while not self._phases or self._phases[-1][1] < until_s:
+            n = len(self._phases)
+            loss, low, high = self.loss_phases[n % len(self.loss_phases)]
+            start = self._phases[-1][1] if self._phases else 0.0
+            self._phases.append((start, start + self._rng_phase.uniform(low, high), loss))
+        return [p for p in self._phases if p[0] < until_s]
+
+    def _phase_loss(self, now):
+        since = now - self._t0
+        for start, end, loss in reversed(self.phase_schedule(since + 1e-9)):
+            if start <= since:
+                return loss
+        return self.loss
+
+    def spike_extra_s(self, now):
+        """Extra delay of a spike at `now` (0 outside the spikes)."""
+        if self.spike_every_s <= 0 or self.spike_s[1] <= 0:
+            return 0.0
+        since = now - self._t0
+        window = int(since // self.spike_every_s)
+        if window not in self._spikes:
+            rng = random.Random('{}/{}'.format(self._spike_seed, window) if self._spike_seed else None)
+            start = window * self.spike_every_s + rng.uniform(0.0, self.spike_every_s - self.spike_len_s)
+            self._spikes[window] = (start, rng.uniform(*self.spike_s))
+        start, extra = self._spikes[window]
+        return extra if start <= since < start + self.spike_len_s else 0.0
+
+    def _fragments(self, nbytes):
+        if self.mtu_bytes <= 0 or nbytes <= self.mtu_bytes or self.mtu_mode != 'fragment':
+            return 1
+        return -(-nbytes // self.mtu_bytes)
+
+    def _too_big(self, nbytes):
+        return self.mtu_bytes > 0 and self.mtu_mode == 'drop' and nbytes > self.mtu_bytes
 
     @property
     def active(self):
         return (self.delay_s > 0 or self.jitter_s > 0 or self.loss > 0 or bool(self.outages) or self.blackout
-                or self.burst_share > 0 or self.reorder_p > 0 or self.rate_kbps > 0)
+                or self.burst_share > 0 or self.reorder_p > 0 or self.rate_kbps > 0 or bool(self.loss_phases)
+                or self.spike_every_s > 0 or self.mtu_bytes > 0)
 
     def cut(self, now):
         """True while the link is cut (a blackout, or inside an outage window)."""
@@ -189,8 +288,13 @@ class LinkImpairment:
             self._next_frame = self._t0 + self._frame_n / self.competing_fps
 
     # -- items ------------------------------------------------------------------------------------------
-    def _lost(self):
-        """Random or bursty loss of one packet."""
+    def _lost(self, now=None, fragments=1):
+        """Random or bursty loss of one packet (sent as `fragments` pieces: any one lost loses it)."""
+        if fragments > 1:
+            return any([self._lost(now) for _ in range(fragments)])
+        if self.loss_phases and self.burst_share <= 0:
+            p = self._phase_loss(self._clock() if now is None else now)
+            return p > 0 and self._rng_phase_loss.random() < p
         if self.burst_share <= 0:
             return self.loss > 0 and self._rng.random() < self.loss
         if self._bad:
@@ -221,8 +325,9 @@ class LinkImpairment:
         """TCP model: the time the item arrives, after as many tries as it takes (never dropped). One
         retransmission timer per connection: while the oldest packet waits for its timeout, the ones sent
         after it wait too and go with it when it gets through (cumulative ACK)."""
-        if self._stall_until is not None and now < self._stall_until:
-            return self._stall_until + max(0.0, self.delay_s + self._jitter(now))
+        black_hole = self._too_big(nbytes) and not self.mtu_learnt
+        if self._stall_until is not None and now < self._stall_until and not black_hole:
+            return self._stall_until + max(0.0, self.delay_s + self._jitter(now)) + self.spike_extra_s(now)
         t, tries, timeouts = now, 0, 0
         while True:
             depart = t
@@ -230,11 +335,16 @@ class LinkImpairment:
                 self._competing_until(t)
                 depart = self._enqueue_bytes(nbytes, t)
             arrive = None
-            if depart is not None and not self.cut(t):
-                arrive = depart + max(0.0, self.delay_s + self._jitter(t))
+            if self._too_big(nbytes) and not self.mtu_learnt:
+                self.mtu_dropped += 1                    # PMTU black hole: no try gets through, no dup ACKs
+                if timeouts + 1 >= self.mtu_blackhole_timeouts:
+                    self.mtu_learnt = True
+                depart = -1.0
+            if depart is not None and depart >= 0 and not self.cut(t):
+                arrive = depart + max(0.0, self.delay_s + self._jitter(t)) + self.spike_extra_s(t)
                 if self._cut_between(t, arrive):
                     arrive = None
-                elif self._lost():
+                elif self._lost(t):
                     arrive = None
                     if tries == 0:
                         t, tries = t + self.fast_retransmit_s, 1
@@ -268,18 +378,23 @@ class LinkImpairment:
             self.dropped += 1
             self.outage_dropped += 1
             return False
+        nbytes = item_size(item) if size is None else size
+        if self._too_big(nbytes):
+            self.dropped += 1
+            self.mtu_dropped += 1
+            return False
         depart = now
         if self.rate_kbps > 0:
             self._competing_until(now)
-            depart = self._enqueue_bytes(item_size(item) if size is None else size, now)
+            depart = self._enqueue_bytes(nbytes, now)
             if depart is None:
                 self.dropped += 1
                 self.queue_dropped += 1
                 return False
-        if self._lost():
+        if self._lost(now, self._fragments(nbytes)):
             self.dropped += 1
             return False
-        release = depart + max(0.0, self.delay_s + self._jitter(now))
+        release = depart + max(0.0, self.delay_s + self._jitter(now)) + self.spike_extra_s(now)
         held = self.reorder_p > 0 and self._rng_reorder.random() < self.reorder_p
         if held:
             self.reordered += 1
@@ -339,11 +454,29 @@ def random_outages(seed, every_s, min_s=1.0, max_s=5.0, horizon_s=OUTAGE_HORIZON
         t += duration
 
 
+def interval_outages(seed, every_min_s, every_max_s, min_s=0.7, max_s=1.7, horizon_s=OUTAGE_HORIZON_S):
+    """Seeded [(start_s, duration_s)]: the gap from one outage's end to the next start uniform(every_min_s,
+    every_max_s), each outage uniform(min_s, max_s) long (S7: Starlink silences every 1-2 min)."""
+    if not 0 < every_min_s <= every_max_s or not 0 <= min_s <= max_s:
+        raise ValueError('need 0 < every_min_s <= every_max_s and 0 <= min_s <= max_s')
+    rng = random.Random(('interval-outages', seed).__repr__())
+    out, t = [], 0.0
+    while True:
+        t += rng.uniform(every_min_s, every_max_s)
+        if t >= horizon_s:
+            return out
+        duration = rng.uniform(min_s, max_s)
+        out.append((round(t, 6), round(duration, 6)))
+        t += duration
+
+
 IMPAIRMENT_DEFAULTS = dict(delay_ms=0.0, jitter_ms=0.0, loss=0.0, seed=1, outage=[], outage_every=0.0,
                            outage_min=1.0, outage_max=5.0, burst_loss=0.0, burst_len=8.0, burst_share=0.0,
                            reorder_p=0.0, reorder_ms=150.0, rate_kbps=0.0, queue_ms=1000.0, competing_kbps=0.0,
                            competing_fps=25.0, competing_gop=1, competing_iframe=1.0, jitter_tau_s=0.0,
-                           in_order=False, profile=None)
+                           in_order=False, profile=None, loss_phases=(), spike_every_s=0.0, spike_ms=(0.0, 0.0),
+                           spike_len_s=0.5, outage_every_min=0.0, outage_every_max=0.0, mtu_bytes=0,
+                           mtu_mode='drop')
 
 
 def add_impairment_arguments(parser):
@@ -387,6 +520,12 @@ def add_impairment_arguments(parser):
                         help='S6.1: an I-frame every this many frames (default 1 = all frames equal)')
     parser.add_argument('--competing-iframe', type=float, default=d['competing_iframe'],
                         help='S6.1: I-frame size / P-frame size at the same mean rate (default 1)')
+    parser.add_argument('--mtu-bytes', type=int, default=d['mtu_bytes'],
+                        help='S7: path MTU, bytes: larger packets are dropped or fragmented (default 0 = none)')
+    parser.add_argument('--mtu-mode', choices=MTU_MODES, default=d['mtu_mode'],
+                        help='S7: drop = a packet above the MTU is lost (TCP: a PMTU black hole until the '
+                             'sender sends smaller segments); fragment = sent in pieces, each can be lost '
+                             '(default drop)')
     parser.add_argument('--seed', type=int, default=d['seed'],
                         help='random seed for loss, jitter, outages and sensor noise (default 1)')
     parser.add_argument('--outage', type=outage_arg, action='append', default=[], metavar='START:DUR',
@@ -444,10 +583,15 @@ def impairment_pair(args):
     outages = list(get('outage') or ())
     if get('outage_every') > 0:
         outages += random_outages(args.seed, get('outage_every'), get('outage_min'), get('outage_max'))
-    common = dict(reliable=getattr(args, 'reliable', False), burst_loss=get('burst_loss'), burst_len=get('burst_len'), burst_share=get('burst_share'),
+    if get('outage_every_max') > 0:
+        outages += interval_outages(args.seed, get('outage_every_min'), get('outage_every_max'), get('outage_min'),
+                                    get('outage_max'))
+    common = dict(loss_phases=get('loss_phases'), spike_every_s=get('spike_every_s'), spike_ms=get('spike_ms'),
+                  spike_len_s=get('spike_len_s'), mtu_bytes=get('mtu_bytes'), mtu_mode=get('mtu_mode'),
+                  reliable=getattr(args, 'reliable', False), burst_loss=get('burst_loss'), burst_len=get('burst_len'), burst_share=get('burst_share'),
                   reorder_p=get('reorder_p'), reorder_ms=get('reorder_ms'), rate_kbps=get('rate_kbps'),
                   queue_ms=get('queue_ms'), jitter_tau_s=get('jitter_tau_s'), in_order=get('in_order'),
-                  outages=sorted(outages))
+                  outages=sorted(outages), schedule_seed=args.seed * 2 + 2)   # the downlink's: S7 N0 numbers hold
     up = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 1, **common)
     down = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 2,
                           competing_kbps=get('competing_kbps'), competing_fps=get('competing_fps'),

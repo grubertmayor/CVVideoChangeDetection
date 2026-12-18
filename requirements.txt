@@ -19,3 +19,6 @@ pymavlink==2.4.50
 # pysdl2-dll ships SDL2.dll. pip-installed in the pixi env by `pixi run robot_deps`.
 pysdl2==0.9.17
 pysdl2-dll==2.32.10
+# Video stream analysis (S7: tools/video_link_check.py, video_stats.py): PyAV (FFmpeg 9.1 bundled, ~30 MB),
+# pip-installed in the pixi env by `pixi run robot_deps`.
+av==19.1.0

@@ -44,8 +44,9 @@ class PixiTasksTest(WatchdogTestCase):
 
     def test_robot_deps_installs_the_pinned_pymavlink_into_that_env(self):
         self.assertEqual(pixi_tasks().get('robot_deps'),
-                         '{} -m pip install pymavlink=={} pysdl2=={} pysdl2-dll=={}'.format(
-                             ENV_PREFIX, pinned('pymavlink'), pinned('pysdl2'), pinned('pysdl2-dll')))
+                         '{} -m pip install pymavlink=={} pysdl2=={} pysdl2-dll=={} av=={}'.format(
+                             ENV_PREFIX, pinned('pymavlink'), pinned('pysdl2'), pinned('pysdl2-dll'),
+                             pinned('av')))                                   # S7: PyAV
 
     def test_robot_deps_pins_match_the_sdl_fix_hint(self):
         from tools import robot_deps
