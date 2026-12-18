@@ -28,7 +28,10 @@ class LinkSettings:
     gcs_sysid: int = 255
     gcs_compid: int = 25
     target_sysid: int = 0               # 0 = the first vehicle that answers
-    heartbeat_interval_s: float = 1.0   # our GCS HEARTBEAT
+    # S7 C2: our GCS HEARTBEAT rate. ArduPilot counts HEARTBEAT, MANUAL_CONTROL and RC_CHANNELS_OVERRIDE from
+    # SYSID_MYGCS as «GCS seen» (its GCS failsafe, FS_GCS_TIMEOUT); between sticks only the HEARTBEAT does. 2 Hz:
+    # 10 chances in the default 5 s instead of 5 (a 1.7 s outage + 18 % loss lose few); ≈ 0.9 kbit/s with headers.
+    gcs_heartbeat_hz: float = 2.0
     degraded_after_s: float = 1.5       # vehicle HEARTBEAT age -> DEGRADED
     lost_after_s: float = 3.0           # S7 C1: no message at all from the vehicle this long -> LOST
     no_heartbeat_hint_s: float = 5.0    # no vehicle HEARTBEAT this long after connecting -> a hint
@@ -43,6 +46,11 @@ class LinkSettings:
     stats_window_s: float = 10.0        # "last N s" figures in LinkStatus
     command_timeout_s: float = 1.5      # per COMMAND_LONG attempt
     command_attempts: int = 3
+
+    @property
+    def heartbeat_interval_s(self):
+        """Seconds between our GCS HEARTBEATs (from gcs_heartbeat_hz)."""
+        return 1.0 / self.gcs_heartbeat_hz
 
     def validate(self):
         """Raise ValueError naming the first bad field."""
@@ -64,7 +72,9 @@ class LinkSettings:
                 self.degraded_after_s, self.lost_after_s))
         if not 0 < self.reconnect_min_s <= self.reconnect_max_s:
             raise ValueError('need 0 < reconnect_min_s <= reconnect_max_s')
-        for name in ('heartbeat_interval_s', 'no_heartbeat_hint_s', 'tcp_connect_timeout_s', 'timesync_interval_s',
+        if not 0.5 <= self.gcs_heartbeat_hz <= 10:
+            raise ValueError('gcs_heartbeat_hz must be 0.5..10, got {}'.format(self.gcs_heartbeat_hz))
+        for name in ('no_heartbeat_hint_s', 'tcp_connect_timeout_s', 'timesync_interval_s',
                      'stats_window_s', 'command_timeout_s'):
             if getattr(self, name) <= 0:
                 raise ValueError('{} must be > 0'.format(name))

@@ -20,7 +20,13 @@ ArduPilot Rover 4.7.3 (source of the SITL build; measured on SITL, docs/robot_si
 - FS_ACTION (after RC_FS_TIMEOUT + FS_TIMEOUT) changes the mode (2 = HOLD). For manual_control that stops our
   control until the next ARM (S4.6.2): critical. For pass-through outputs the mode does not matter (measured:
   HOLD at 2.58 s, the rover kept 1.6 m/s): information only.
-Critical: unbounded, longer than CRITICAL_RUN_ON_S, or (manual_control) a mode change.
+- S7 C2, ArduRover 4.6.2 source (Rover/radio.cpp, failsafe.cpp): the Rover's own RC failsafe starts 0.5 s (fixed,
+  not RC_FS_TIMEOUT) after the last RC frame or new override (MANUAL_CONTROL counts); FS_TIMEOUT later it says
+  «Radio Failsafe» and runs FS_ACTION; 5 = Terminate = DISARM («Throttle disarmed»). bucefal2 on 2026-12-15: 2.1 s
+  from our last MANUAL_CONTROL to the disarm (0.5 + FS_TIMEOUT 1.5 + the link). The GCS failsafe (FS_GCS_ENABLE,
+  FS_GCS_TIMEOUT) runs the same FS_ACTION when nothing «from our GCS» came: HEARTBEAT, MANUAL_CONTROL or
+  RC_CHANNELS_OVERRIDE with sysid SYSID_MYGCS (GCS_Common.cpp sysid_myggcs_seen).
+Critical: unbounded, longer than CRITICAL_RUN_ON_S, or (manual_control) a mode change or a disarm.
 """
 import dataclasses
 import threading
@@ -42,6 +48,8 @@ def confirmed(answer):
     return (answer or '').strip().lower() in CONFIRM_WORDS
 FS_ACTIONS = {0: 'нічого', 1: 'RTL', 2: 'HOLD', 3: 'SmartRTL або RTL', 4: 'SmartRTL або HOLD', 5: 'Terminate',
               6: 'Loiter або HOLD'}
+TERMINATE = 5                     # FS_ACTION 5: Terminate, a disarm in Rover
+ROVER_FIXED_RC_LOSS_S = 0.5       # S7 C2: Rover before 4.7 starts its RC failsafe 0.5 s after the last RC input
 SET_TIMEOUT_S = 2.0
 SET_ATTEMPTS = 3
 
@@ -108,13 +116,20 @@ def audit_config(config, aux_rc=()):
         return Audit('unknown', outputs.method, text='Обрив зв’язку: поведінка невідома — виходи моторів не знайдено')
     override_time = _num(params, 'RC_OVERRIDE_TIME', 3.0)
     fs_timeout = _num(params, 'RC_FS_TIMEOUT', 1.0)
+    rc_loss_s = fs_timeout               # the passthrough trim: the RC library's RC_FS_TIMEOUT in every version
+    if outputs.method == vc.MANUAL_CONTROL and _rover_version(config.firmware) < (4, 7):
+        rc_loss_s = ROVER_FIXED_RC_LOSS_S
     thr_enable = int(_num(params, 'FS_THR_ENABLE', 1))
     action = int(_num(params, 'FS_ACTION', 2))
     action_delay = _num(params, 'FS_TIMEOUT', 1.5)
     mode_change = None
-    if thr_enable and action != 0:
+    if thr_enable and action == TERMINATE:
+        mode_change = ('DISARM через ≈ {:.1f} с (FS_ACTION 5 Terminate; у журналі «Radio Failsafe» → «Throttle '
+                       'disarmed»)'.format(rc_loss_s + action_delay))
+    elif thr_enable and action != 0:
         mode_change = 'режим → {} через ≈ {:.1f} с'.format(FS_ACTIONS.get(action, str(action)),
-                                                            fs_timeout + action_delay)
+                                                            rc_loss_s + action_delay)
+    gcs_text = _gcs_failsafe_text(params, action)
     if override_time < 0:
         receiver_text = ('з увімкненим радіоприймачем: RC_OVERRIDE_TIME {} — наша команда не закінчується ніколи, '
                          'робот їде далі'.format(_fmt(override_time)))
@@ -124,8 +139,29 @@ def audit_config(config, aux_rc=()):
         receiver_text = ('з увімкненим радіоприймачем: через RC_OVERRIDE_TIME {} с робот виконує стіки приймача '
                          '(тримайте їх у центрі)'.format(_fmt(override_time)))
     if outputs.method == vc.MANUAL_CONTROL:
-        return _audit_rover(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text)
-    return _audit_passthrough(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text, override_time)
+        audit = _audit_rover(outputs, params, rc_loss_s, thr_enable, mode_change, receiver_text)
+    else:
+        audit = _audit_passthrough(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text, override_time)
+    if gcs_text:
+        audit = dataclasses.replace(audit, text=audit.text + '. ' + gcs_text)
+    return audit
+
+
+def _rover_version(firmware):
+    """(major, minor) from «ArduRover 4.6.2»; (99, 0) when unknown (the current rules)."""
+    import re
+    match = re.search(r'(\d+)\.(\d+)', firmware or '')
+    return (int(match.group(1)), int(match.group(2))) if match else (99, 0)
+
+
+def _gcs_failsafe_text(params, action):
+    """S7 C2: the GCS failsafe, when on: what keeps it quiet and what it does."""
+    if not int(_num(params, 'FS_GCS_ENABLE', 0)):
+        return None
+    timeout = _num(params, 'FS_GCS_TIMEOUT', 5.0)
+    what = 'DISARM' if action == TERMINATE else 'режим → {}'.format(FS_ACTIONS.get(action, str(action)))
+    return ('GCS failsafe увімкнено (FS_GCS_ENABLE): {} с без нашого HEARTBEAT / MANUAL_CONTROL → {}'.format(
+        _fmt(timeout), what))
 
 
 def _audit_rover(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text):

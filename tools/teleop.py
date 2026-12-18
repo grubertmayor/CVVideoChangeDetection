@@ -1181,6 +1181,12 @@ def parse_args(argv=None):
     parser.add_advanced('--tcp-hold-silence', type=float, default=LinkSettings.tcp_hold_silence_s, metavar='S',
                         help='TCP: стільки секунд нічого від робота → одна нейтраль, далі без команд стіків, доки '
                              'робот не відповість (без черги в сокеті); 0 — вимкнено (типово %(default)s с)')
+    parser.add_advanced('--gcs-heartbeat-hz', type=float, default=LinkSettings.gcs_heartbeat_hz, metavar='HZ',
+                        help='[NEW] частота нашого HEARTBEAT, 0.5..10 Гц (типово %(default)s). ArduPilot вважає '
+                             '«наземна станція на зв’язку», поки приходять HEARTBEAT, MANUAL_CONTROL або '
+                             'RC_CHANNELS_OVERRIDE з нашим sysid (SYSID_MYGCS); без стіків — лише HEARTBEAT. Більше: '
+                             'GCS failsafe (FS_GCS_ENABLE) не спрацює від коротких втрат, трафік ≈ 0.5 кбіт/с на '
+                             'кожен 1 Гц. Менше: трафіку менше, але на поганому зв’язку GCS failsafe ближче')
     parser.add_advanced('--observe-after-quit', type=float, default=0.0, metavar='S',
                         help='тримати зв’язок і запис ще S секунд після зупинки teleop (типово 0)')
     parser.add_advanced('--rate', type=float, default=TeleopSettings.control_rate_hz,
@@ -1202,7 +1208,7 @@ def parse_args(argv=None):
         if args.seconds < 0 or args.observe_after_quit < 0:
             raise ValueError('--seconds and --observe-after-quit must be >= 0')
         overrides = {'target_sysid': args.sysid, 'tcp_stale_reconnect_s': args.tcp_stale_reconnect,
-                     'tcp_hold_silence_s': args.tcp_hold_silence}
+                     'tcp_hold_silence_s': args.tcp_hold_silence, 'gcs_heartbeat_hz': args.gcs_heartbeat_hz}
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), **overrides)   # S6.10.1
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
     except ValueError as exc:

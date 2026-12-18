@@ -12,7 +12,7 @@ CONN = ['udp_client', '127.0.0.1', '14550']
 TELEOP_ADVANCED = ('--arm', '--force-arm', '--control', '--expo-max', '--expo-levels', '--throttle-slew',
                    '--steering-slew', '--battery-hysteresis', '--battery-hold', '--tcp-stale-reconnect',
                    '--tcp-hold-silence', '--observe-after-quit', '--rate', '--sysid', '--no-tailscale',
-                   '--show-addresses')
+                   '--show-addresses', '--gcs-heartbeat-hz')
 
 
 def tools():
@@ -77,6 +77,9 @@ class HelpTest(WatchdogTestCase):
         self.assertEqual((args.rc_arm, args.rate, args.tcp_hold_silence, args.tailscale, args.show_addresses),
                          ('force', 20.0, 0.5, False, True))
         self.assertTrue(joy_probe.parse_args(['--with-deadman']).with_deadman)
+        hb = teleop.parse_args(CONN + ['--gcs-heartbeat-hz', '4'])                 # S7 C2
+        self.assertEqual(hb.settings.gcs_heartbeat_hz, 4.0)
+        self.assertEqual(teleop.parse_args(CONN).settings.gcs_heartbeat_hz, 2.0)
         self.assertEqual(robot_setup.parse_args(CONN + ['--pulse', '0.5', '--arm', 'software']).rc_arm, 'software')
         self.assertTrue(robot_audit.parse_args(CONN + ['--show-addresses']).show_addresses)
 

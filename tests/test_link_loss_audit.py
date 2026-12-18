@@ -73,6 +73,34 @@ class AuditTest(WatchdogTestCase):
         contract = la.audit_config(config_for(sets.classic_skid()))
         self.assertIn('≈ 0.7 с, потім газ і кермо в нуль, режим не змінюється', contract.text)
 
+    def test_terminate_says_disarm_with_the_firmware_s_timing(self):
+        # S7 C2: bucefal2 (ArduRover 4.6.2, FS_ACTION 5) disarmed twice on 2026-12-15: «Radio Failsafe» → «Throttle
+        # disarmed». Terminate is a disarm, not a mode; Rover 4.6 declares the RC lost after a fixed 0.5 s
+        # (radio.cpp), 4.7 after RC_FS_TIMEOUT; FS_ACTION follows FS_TIMEOUT later. Measured on the ride: 2.1 s
+        # from our last MANUAL_CONTROL to the disarm.
+        from robot import vehicle_config as vc
+        params = sets.classic_skid(FS_ACTION=5, RC_FS_TIMEOUT=1.0, FS_TIMEOUT=1.5)
+        old = self.la.audit_config(vc.VehicleConfig('k', 'ArduRover 4.6.2', params, (), vc.classify(params)))
+        self.assertEqual(old.level, 'critical')
+        self.assertIn('≈ 0.5 с, потім газ і кермо в нуль', old.text)
+        self.assertIn('DISARM через ≈ 2.0 с', old.text)
+        self.assertIn('«Radio Failsafe» → «Throttle disarmed»', old.text)
+        self.assertNotIn('режим → Terminate', old.text)
+        self.assertEqual(changes(old)['FS_ACTION'], (5, 0))
+        new = self.la.audit_config(vc.VehicleConfig('k', 'ArduRover 4.7.3', params, (), vc.classify(params)))
+        self.assertIn('DISARM через ≈ 2.5 с', new.text)
+
+    def test_gcs_failsafe_is_explained(self):
+        # S7 C2: FS_GCS_ENABLE: no HEARTBEAT / MANUAL_CONTROL / RC_CHANNELS_OVERRIDE from SYSID_MYGCS for
+        # FS_GCS_TIMEOUT -> the same FS_ACTION
+        from robot import vehicle_config as vc
+        params = sets.classic_skid(FS_ACTION=2, FS_GCS_ENABLE=1, FS_GCS_TIMEOUT=5)
+        audit = self.la.audit_config(vc.VehicleConfig('k', 'ArduRover 4.6.2', params, (), vc.classify(params)))
+        self.assertIn('GCS failsafe', audit.text)
+        self.assertIn('5 с', audit.text)
+        off = self.la.audit_config(config_for(sets.classic_skid()))
+        self.assertNotIn('GCS failsafe', off.text)
+
     def test_unknown(self):
         la = self.la
         for config in (config_for({}, readable=False), config_for(sets.nothing()), None):

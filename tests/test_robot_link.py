@@ -430,7 +430,12 @@ class SettingsTest(WatchdogTestCase):
     def test_defaults(self):
         from robot.settings import LinkSettings
         s = LinkSettings()
-        self.assertEqual((s.degraded_after_s, s.lost_after_s, s.heartbeat_interval_s), (1.5, 3.0, 1.0))
+        self.assertEqual((s.degraded_after_s, s.lost_after_s), (1.5, 3.0))
+        # S7 C2: our GCS HEARTBEAT at 2 Hz (was 1 Hz): ArduPilot's GCS failsafe sees us through 18 % loss bursts
+        self.assertEqual((s.gcs_heartbeat_hz, s.heartbeat_interval_s), (2.0, 0.5))
+        for bad in (0.1, 20.0):
+            with self.assertRaises(ValueError):
+                LinkSettings(gcs_heartbeat_hz=bad).validate()
         self.assertEqual((s.reconnect_min_s, s.reconnect_max_s), (0.5, 5.0))
         self.assertEqual((s.gcs_sysid, s.gcs_compid), (255, 25))
         with self.assertRaises(ValueError):
