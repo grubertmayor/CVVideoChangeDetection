@@ -62,6 +62,8 @@ def build_parser():
     parser.add_argument('--label', default='', help='позначка рядка підсумку (для таблиць стенду)')
     parser.add_argument('--settings', choices=('saved', 'defaults'), default='saved',
                         help='налаштування застосунку: збережені (типово) або типові (стенд)')
+    parser.add_argument('--weak-link', action='store_true',
+                        help="«слабкий зв'язок»: камера профілю з роллю sub (під-потік), детектор у її розмірі")
     parser.add_argument('--set', action='append', default=[], metavar='КЛЮЧ=ЗНАЧЕННЯ',
                         help='змінити одне налаштування для цієї перевірки (можна кілька разів), '
                              'напр. --set rtsp_latency_guard_ms=1000')
@@ -146,10 +148,13 @@ def pyav_options(transport, timeout_s=5.0):
             'timeout': str(int(timeout_s * 1_000_000)), 'probesize': '1000000', 'analyzeduration': '1000000'}
 
 
-def resolve_camera(word, store=None):
+def resolve_camera(word, store=None, weak_link=False):
     """(url, name): an rtsp:// URL as given (named by --name), or 'robot/camera' / 'robot' (its main camera) from
     the robot profiles. Raises ValueError (Ukrainian) for a name it cannot find."""
     if '://' in word:
+        if weak_link:
+            raise ValueError("--weak-link бере камеру з роллю sub із профілю робота; для URL під-потоку "
+                             'дайте його самого без --weak-link')
         return word, None
     from robot.robot_profiles import ProfileStore
     robot, _, camera = word.partition('/')
@@ -158,8 +163,16 @@ def resolve_camera(word, store=None):
     except (KeyError, ValueError):
         raise ValueError('немає профілю робота «{}» (pixi run robot_profile list)'.format(robot)) from None
     cameras = list(profile.cameras)
+    if camera and weak_link:
+        raise ValueError('--weak-link з іменем камери: дайте лише робота («{}»), під-потік знайдеться за роллю sub'
+                         .format(robot))
     if camera:
         cameras = [c for c in cameras if c.name == camera]
+    elif weak_link:                          # S7 V6: the sub stream, strictly
+        cameras = [c for c in cameras if c.role == 'sub']
+        if not cameras:
+            raise ValueError("у профілі «{}» немає камери з роллю sub (під-потік) для «слабкого зв'язку»"
+                             .format(robot))
     else:
         cameras = sorted(cameras, key=lambda c: c.role != 'main')
     if not cameras:
@@ -253,7 +266,7 @@ class _LogCount(logging.Handler):
         self.lines.append(message)
 
 
-def run_app(url, transport, backend, seconds, say=print, settings=None, name=None):
+def run_app(url, transport, backend, seconds, say=print, settings=None, name=None, weak_link=False):
     import app
     from PySide6.QtCore import QCoreApplication
     from tools.rtsp_check import saved_settings
@@ -263,6 +276,7 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
     logging.getLogger('app').addHandler(log_count)
     worker = app.CaptureWorker('rtsp', url, None, settings, rtsp_transport=transport)
     worker.camera_name = name                # S7 V3: errors name the camera instead of showing its URL
+    worker.native_processing = weak_link     # S7 V6: as the app's «слабкий зв'язок»
     statuses = []
     worker.statusChanged.connect(lambda text: statuses.append(text))
     errors = []
@@ -349,7 +363,7 @@ def main(argv=None):
         from tools.robot_deps import require_av
         require_av()
     try:
-        args.url, profile_name = resolve_camera(args.url)
+        args.url, profile_name = resolve_camera(args.url, weak_link=args.weak_link)
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 3
@@ -379,7 +393,7 @@ def main(argv=None):
         if args.set:
             settings = apply_overrides(settings if settings is not None else saved_settings(), args.set)
         app_result = run_app(args.url, args.transport, args.backend, args.seconds, say=say, settings=settings,
-                             name=args.name)
+                             name=args.name, weak_link=args.weak_link)
         result.update({k: v for k, v in app_result.items() if k not in ('stream', 'packets')})
     say('— підсумок —')
     for line in describe(result):

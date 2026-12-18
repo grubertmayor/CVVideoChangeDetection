@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 PROFILES_FILE = 'robot_profiles.json'
 FORMAT_VERSION = 1
 NAME_RE = re.compile(r'^[\w.-]{1,40}$')
-CAMERA_ROLES = ('main', 'extra')
+CAMERA_ROLES = ('main', 'extra', 'sub')      # sub: the main camera's sub stream (S7 V6 «слабкий зв'язок»)
 ADD_HINT = 'pixi run robot_profile add'
 
 

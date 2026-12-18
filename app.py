@@ -41,6 +41,7 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
@@ -121,6 +122,7 @@ SOURCE_WIDGET_KEYS = frozenset({
     'gst_decoder',
     'gst_drop_on_latency',
     'gst_retransmission',
+    'weak_link_mode',
 })
 
 LOG = logging.getLogger('app')
@@ -504,6 +506,30 @@ def _rtsp_stalled(capture, frame_age_s, stall_s):
     return frame_age_s >= NO_CLEAN_FRAME_FACTOR * stall_s
 
 
+WEAK_LINK_MAX_DIMENSION = 640       # S7 V6: a sub stream up to 640 px runs at its own size
+HUD_KBPS_STALE_S = 2.0               # no packet for this long: the HUD hides kbit/s
+HUD_STATES = {'ok': 'OK', 'loss': 'втрата пакетів', 'catchup': 'наздоганяю', 'no_signal': 'немає сигналу',
+              'dead': 'з’єднання втрачено', 'reconnect': 'перепідключення'}
+
+
+def video_hud_text(state, lag_ms, kbps, weak_link, attempt=None):
+    """S7 V6: the line over the live video: state, how far behind (ms), the video kbit/s, the weak-link mode.
+
+    The lag is measured against the best frame of the session (PTS vs arrival): the network's constant delay is
+    not in it, a backlog or a stall is."""
+    words = [HUD_STATES.get(state, state)]
+    if state == 'reconnect' and attempt:
+        words[0] += ' · спроба {}'.format(attempt)
+    parts = ['відео: ' + words[0]]
+    if lag_ms is not None and state != 'reconnect':
+        parts.append('відставання {:.0f} мс'.format(lag_ms))
+    if kbps is not None:
+        parts.append('{:.0f} кбіт/с'.format(kbps))
+    if weak_link:
+        parts.append("слабкий зв'язок")
+    return ' · '.join(parts)
+
+
 def stale_signal_text(age_s, stall_s):
     """Overlay text once no new frame arrived for the stall timeout ('' before that)."""
     if age_s < stall_s:
@@ -872,6 +898,8 @@ class CaptureWorker(QThread):
         self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
         self._active_rtsp_transport = None
         self.camera_name = None          # S7 V3: a robot profile's camera name; errors show it instead of the URL
+        self.native_processing = False   # S7 V6 weak link: the detector runs on the sub stream at its own size
+        self._reconnect_attempt = None   # S7 V6: the HUD says «перепідключення · спроба K» meanwhile
         self.roi_zones = normalize_rects(roi_zones)
         self.stabilizer = FrameStabilizer(settings)
         self.corruption_filter = CorruptionFilter(settings)
@@ -990,6 +1018,28 @@ class CaptureWorker(QThread):
     def take_metrics(self):
         with self._metrics_lock:
             return dict(self._metrics)
+
+    def hud_state(self):
+        """S7 V6: ('reconnect', K) while reopening, else (state, text) of the capture; OpenCV/GStreamer: 'ok'."""
+        if self._reconnect_attempt is not None:
+            return 'reconnect', self._reconnect_attempt
+        state = _capture_state(getattr(self, '_capture', None))
+        return state if state is not None else ('ok', '')
+
+    def video_kbps(self):
+        """Received video kbit/s (PyAV counts its packets); None when the capture does not count them."""
+        capture = getattr(self, '_capture', None)
+        snapshot = getattr(getattr(capture, 'packets', None), 'snapshot', None)
+        if not callable(snapshot):
+            return None
+        age = getattr(capture, 'packet_age_s', None)
+        if callable(age) and age() >= HUD_KBPS_STALE_S:
+            return None                      # no packets: an old rate would say data still flows
+        return snapshot().get('bitrate_kbps')
+
+    def _processing_dimension(self, settings):
+        # weak link: the sub stream's own size, but never above 640 px, so SuBSENSE stays in its 50 ms budget
+        return WEAK_LINK_MAX_DIMENSION if self.native_processing else settings['processing_max_dimension']
 
     def video_state_text(self):
         """S7 V2: the capture's own state text for the overlay ('' when it has none or all is well)."""
@@ -1714,7 +1764,7 @@ class CaptureWorker(QThread):
                 # for immediate display in the UI thread.
                 processing_frame = self._processing_frame_for(
                     frame,
-                    settings['processing_max_dimension'],
+                    self._processing_dimension(settings),
                 )
 
                 # Update on user edits and once the source FPS is known from
@@ -1872,6 +1922,13 @@ class CaptureWorker(QThread):
         """
         transport = self._active_rtsp_transport or self.rtsp_transport
         self.statusChanged.emit(rtsp_status(transport, 'перепідключення'))
+        self._reconnect_attempt = 0
+        try:
+            return self._reopen_rtsp(reader, reason, transport)
+        finally:
+            self._reconnect_attempt = None
+
+    def _reopen_rtsp(self, reader, reason, transport):
         if not reader.stop():
             raise RuntimeError('Could not stop the reader thread.')
         self._reader = None
@@ -1883,6 +1940,7 @@ class CaptureWorker(QThread):
             if self._stop_event.wait(reconnect_delay_s(attempt, cap_s)):
                 return None
             attempt += 1
+            self._reconnect_attempt = attempt
             status = rtsp_status(transport, 'перепідключення · спроба {}'.format(attempt))
             if getattr(self, '_empty_tcp_sessions', 0) >= MTU_HINT_EMPTY_SESSIONS:
                 status += ' · ' + MTU_HINT.format(self._empty_tcp_sessions)    # shown for every attempt
@@ -1996,7 +2054,7 @@ class CaptureWorker(QThread):
 
             # Process a reusable buffer and keep the source frame intact.
             processing_frame = self._processing_frame_for(
-                frame, settings['processing_max_dimension']
+                frame, self._processing_dimension(settings)
             )
 
             # Keep the confirmation window scaled to the video FPS even when
@@ -2269,6 +2327,7 @@ class VideoCanvas(QWidget):
         self.last_overlay_labels = []          # what the last paint wrote on the boxes (for tests)
         self.last_overlay_label_rects = []     # and where (canvas QRect per label)
         self.stale_text = ''
+        self.hud_text = ''                  # S7 V6: live video state / lag / kbit/s
         self._source_size = None            # (w, h) of the camera frame the overlays refer to
         self.last_paint_scaled = False
         self.resized = None                 # callback: the display target size changed
@@ -2415,6 +2474,28 @@ class VideoCanvas(QWidget):
             self._paint_corrupted_marker(painter, target)
         if self.stale_text:
             self._paint_stale_banner(painter, target)
+        if self.hud_text:
+            self._paint_hud(painter, target)
+
+    def _paint_hud(self, painter, target):
+        """S7 V6: state, lag and kbit/s of the live video in the bottom-left corner of the picture."""
+        font = QFont(painter.font())
+        font.setPixelSize(max(12, self._label_font_px() - 2))
+        metrics = QFontMetrics(font)
+        pad = max(3, font.pixelSize() // 4)
+        height = metrics.height() + pad          # bottom-left: the top-left is the БИТИЙ КАДР badge's
+        plate = QRect(target.left() + pad, target.bottom() - pad - height,
+                      metrics.horizontalAdvance(self.hud_text) + 2 * pad, height)
+        warn = not self.hud_text.startswith('відео: OK')
+        painter.fillRect(plate, QColor(120, 20, 20, 200) if warn else QColor(8, 13, 22, 190))
+        painter.setFont(font)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(plate, Qt.AlignmentFlag.AlignCenter, self.hud_text)
+
+    def set_hud_text(self, text):
+        if text != self.hud_text:
+            self.hud_text = text
+            self.update()
 
     def _label_font_px(self):
         """Label font follows the shown image height (~3 %), readable from 13 to 28 px."""
@@ -2639,6 +2720,7 @@ class VideoCanvas(QWidget):
         self._overlay_boxes = []
         self._overlay_age = 0
         self.stale_text = ''
+        self.hud_text = ''
         self._empty_label.show()
         self.update()
 
@@ -2755,7 +2837,9 @@ class MainWindow(QMainWindow):
             ))
         elif initial_args and getattr(initial_args, 'rtsp', None):
             QTimer.singleShot(0, lambda: self._start_rtsp_from_arguments(
-                initial_args.rtsp, getattr(initial_args, 'transport', None)))
+                initial_args.rtsp, getattr(initial_args, 'transport', None),
+                weak_link=bool(getattr(initial_args, 'weak_link', False)),
+                sub_url=getattr(initial_args, 'sub_url', None)))
 
     def _enable_label_text_selection(self):
         selectable = Qt.TextInteractionFlag.TextSelectableByMouse
@@ -3433,6 +3517,23 @@ class MainWindow(QMainWindow):
         rtsp_hint.setObjectName('hintLabel')
         rtsp_hint.setWordWrap(True)
         rtsp_controls_layout.addWidget(rtsp_hint)
+        # S7 V6: «слабкий зв'язок» — the camera's sub stream instead of the main one, strictly by the user
+        self.weak_link = QCheckBox()
+        self.weak_link.setObjectName('sourceWeakLink')
+        self.weak_link.setChecked(bool(self.settings_values['weak_link_mode']))
+        self.weak_link.toggled.connect(lambda value: self._setting_changed('weak_link_mode', bool(value)))
+        self._add_source_row(rtsp_controls_layout, 'weak_link_mode', self.weak_link)
+        self.rtsp_sub_url = QLineEdit()
+        self.rtsp_sub_url.setObjectName('sourceRtspSubUrl')
+        self.rtsp_sub_url.setPlaceholderText('rtsp://camera-address:554/sub-stream')
+        self.rtsp_sub_url.setToolTip(
+            "URL під-потоку тієї ж камери (менша роздільність і бітрейт) для режиму «слабкий зв'язок». "
+            'Як і основний URL, не зберігається.')
+        sub_label = QLabel("URL під-потоку (слабкий зв'язок)")
+        sub_label.setObjectName('sourceRtspSubUrlLabel')
+        sub_label.setToolTip(self.rtsp_sub_url.toolTip())
+        rtsp_controls_layout.addWidget(sub_label)
+        rtsp_controls_layout.addWidget(self.rtsp_sub_url)
         rtsp_transport_row_widget = QWidget()
         rtsp_transport_row_widget.setObjectName('sourceWidget:rtsp_transport')
         rtsp_transport_row_layout = QHBoxLayout(rtsp_transport_row_widget)
@@ -4392,6 +4493,7 @@ class MainWindow(QMainWindow):
         self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
         self._set_control_value(self.gst_drop_on_latency, self.settings_values['gst_drop_on_latency'])
         self._set_control_value(self.gst_retransmission, self.settings_values['gst_retransmission'])
+        self._set_control_value(self.weak_link, self.settings_values['weak_link_mode'])
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])
 
@@ -4723,7 +4825,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(row)
         self._register_copyable_row(
             row, label,
-            lambda field=field: field.currentText() if isinstance(field, QComboBox) else field.value(),
+            lambda field=field: (field.currentText() if isinstance(field, QComboBox)
+                                 else field.isChecked() if isinstance(field, QAbstractButton) else field.value()),
         )
 
     def _set_gstreamer_choice_enabled(self, enabled, reason):
@@ -4751,7 +4854,18 @@ class MainWindow(QMainWindow):
         self._set_gstreamer_choice_enabled(status.available, status.message)
 
     def _start_rtsp(self):
+        weak_link = self.weak_link.isChecked()
         url = self.rtsp_url.text().strip()
+        if weak_link:
+            # strict: the sub stream or nothing, never a silent fall back to the main stream
+            url = self.rtsp_sub_url.text().strip()
+            if not is_valid_rtsp_url(url):
+                QMessageBox.warning(
+                    self, "Слабкий зв'язок",
+                    "Увімкнено «слабкий зв'язок», але URL під-потоку не задано або він неправильний. "
+                    'Введіть URL під-потоку камери або вимкніть режим.',
+                )
+                return
         if not is_valid_rtsp_url(url):
             QMessageBox.warning(
                 self,
@@ -4769,15 +4883,17 @@ class MainWindow(QMainWindow):
                 )
                 return
         if self._ensure_stopped():
+            extra = {'weak_link': True} if weak_link else {}     # the usual call stays as it was
             self._start_worker(
                 'rtsp',
                 url,
                 '',
                 None,
                 self.rtsp_transport.currentData(),
+                **extra,
             )
 
-    def _start_rtsp_from_arguments(self, url, transport=None):
+    def _start_rtsp_from_arguments(self, url, transport=None, weak_link=False, sub_url=None):
         """--rtsp URL [--transport]: fill the form for this session only and connect.
 
         The saved URL and transport are not changed (signals blocked); the transport
@@ -4788,10 +4904,12 @@ class MainWindow(QMainWindow):
             # the GStreamer probe is still running: start once it has reported
             def start_after_probe(_status):
                 self.gstreamerProbed.disconnect(start_after_probe)
-                self._start_rtsp_from_arguments(url, transport)
+                self._start_rtsp_from_arguments(url, transport, weak_link, sub_url)
             self.gstreamerProbed.connect(start_after_probe)
             return
         for widget, apply in ((self.rtsp_url, lambda: self.rtsp_url.setText(url)),
+                              (self.rtsp_sub_url, lambda: sub_url and self.rtsp_sub_url.setText(sub_url)),
+                              (self.weak_link, lambda: self.weak_link.setChecked(bool(weak_link))),
                               (self.rtsp_transport, lambda: transport and self.rtsp_transport.setCurrentIndex(
                                   self.rtsp_transport.findData(transport)))):
             blocked = widget.blockSignals(True)
@@ -4832,8 +4950,10 @@ class MainWindow(QMainWindow):
             return
         self._start_worker('video', str(source_path), str(output_path), fps)
 
-    def _start_worker(self, source_type, source, output_path, output_fps, rtsp_transport='tcp'):
+    def _start_worker(self, source_type, source, output_path, output_fps, rtsp_transport='tcp',
+                      weak_link=False):
         self._last_error = None
+        self._weak_link_active = bool(weak_link) and source_type == 'rtsp'
         if source_type == 'camera':
             self.current_source = 'Webcam {}'.format(source)
         elif source_type == 'rtsp':
@@ -4862,6 +4982,7 @@ class MainWindow(QMainWindow):
             rtsp_transport,
             self.canvas.roi_state.committed,
         )
+        worker.native_processing = self._weak_link_active
         self._attach_worker_settings(worker_settings)
         self.worker = worker
         self._stop_display_scaler()
@@ -5228,6 +5349,23 @@ class MainWindow(QMainWindow):
             state_text = worker.video_state_text()
         text = '' if last is None else video_overlay_text(now - last, stall_s, state_text)
         self.canvas.set_stale_text(text)
+        self.canvas.set_hud_text(self._hud_text(worker, now, last, stall_s))
+
+    def _hud_text(self, worker, now, last, stall_s):
+        if worker is None or self.worker_source_type != 'rtsp':
+            return ''
+        try:
+            state, attempt = worker.hud_state()
+        except (TypeError, ValueError) as error:        # a worker without a HUD state (stand-ins)
+            _log_rate_limited('hud-state', 'Video HUD: no state from the worker: %s', error)
+            return ''
+        if state == 'ok' and last is not None and now - last >= stall_s:
+            state = 'no_signal'                        # OpenCV / GStreamer: no state of their own
+        metrics = worker.take_metrics()
+        # the lag comes with frames: in any other state it is an old number, the banner shows the age
+        lag = metrics.get('stream_lag_ms') if state in ('ok', 'catchup') else None
+        return video_hud_text(state, lag, worker.video_kbps(), getattr(self, '_weak_link_active', False),
+                              attempt=attempt if state == 'reconnect' else None)
 
     def _set_latency_labels(self, display, metrics):
         captured_at = float(display.get('captured_at', 0.0))
@@ -5567,11 +5705,23 @@ def parse_arguments(argv):
     parser.add_argument('--rtsp', metavar='URL', help='open an RTSP stream (like the start form)')
     parser.add_argument('--transport', choices=('tcp', 'udp'),
                         help='RTSP transport for --rtsp, used strictly (default: the saved choice)')
+    parser.add_argument('--weak-link', action='store_true',
+                        help="S7: «слабкий зв'язок» for this session: open --sub-url instead of --rtsp, "
+                             'detector at its native size')
+    parser.add_argument('--sub-url', metavar='URL', help="the camera's sub-stream URL for --weak-link")
     return parser.parse_args(argv)
+
+
+def check_arguments(args):
+    if args.weak_link and not (args.rtsp and args.sub_url):
+        raise SystemExit('--weak-link needs --rtsp and --sub-url (no fall back to the main stream).')
+    if args.sub_url and not is_valid_rtsp_url(args.sub_url):
+        raise SystemExit('--sub-url must be an rtsp:// or rtsps:// URL.')
 
 
 def main(argv=None):
     args = parse_arguments(sys.argv[1:] if argv is None else argv)
+    check_arguments(args)
     if sum((bool(args.input), args.webcam is not None, bool(args.rtsp))) > 1:
         raise SystemExit('Choose one source: a video file, a webcam or an RTSP URL.')
     if args.transport and not args.rtsp:

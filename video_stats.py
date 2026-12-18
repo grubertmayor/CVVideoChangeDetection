@@ -44,8 +44,14 @@ class PacketStats:
         self._last_pts = None
         self.key_sizes = deque(maxlen=50)
         self.key_times = deque(maxlen=50)
+        # S7 V6: the reader thread adds while the UI thread reads the HUD's kbit/s
+        self._lock = threading.Lock()
 
     def add(self, arrival_s, size, key, pts_s=None, dts_s=None):
+        with self._lock:
+            self._add(arrival_s, size, key, pts_s, dts_s)
+
+    def _add(self, arrival_s, size, key, pts_s=None, dts_s=None):
         self._packets.append((arrival_s, int(size), bool(key), pts_s, dts_s))
         self.total_packets += 1
         self.total_bytes += int(size)
@@ -72,6 +78,10 @@ class PacketStats:
         return max(0.0, (newest - min(offset for _t, offset in self._offsets)) * 1000.0)
 
     def snapshot(self):
+        with self._lock:
+            return self._snapshot()
+
+    def _snapshot(self):
         packets = list(self._packets)
         out = {'packets': self.total_packets, 'bytes': self.total_bytes, 'keyframes': self.keyframes,
                'b_frames': self.reordered_pts > 0}

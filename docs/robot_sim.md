@@ -1207,6 +1207,34 @@ Findings:
 - Exposed as settings (NEW, guessed): `gst_drop_on_latency` (on), `gst_retransmission` (off; UDP only,
   needs a server with RTX). Not measured on the bench: MediaMTX offers no RTX.
 
+### V6: HUD and «слабкий зв'язок» (measured 2026-12-18)
+
+- HUD (bottom-left of the live picture, RTSP only): «відео: OK / втрата пакетів / наздоганяю / немає
+  сигналу / перепідключення · спроба K · відставання N мс · M кбіт/с · слабкий зв'язок»; red when not OK.
+  «відставання» is measured against the session's best frame (PTS vs arrival), so the link's constant delay
+  is not in it; it is shown only in OK / наздоганяю (in other states it is an old number). kbit/s: PyAV only
+  (it counts packets), hidden after 2 s without packets.
+- «Слабкий зв'язок» (NEW setting `weak_link_mode`, off; form checkbox + «URL під-потоку»; app
+  `--weak-link --sub-url URL`; `video_link_check ROBOT --weak-link` takes the profile camera with the new role
+  `sub`): opens the sub stream instead of the main one, strictly — no sub URL, no connection, never a fall
+  back. The detector runs on the sub stream at its own size up to 640 px (larger sub streams are scaled to
+  640 to keep SuBSENSE in its 50 ms budget). A CLI start without `--weak-link` turns the switch off for that
+  session. The app shows one camera, so there are no extra cameras to pause.
+
+Bandwidth: `tools.sim.command_age` (fake robot, UDP, MANUAL_CONTROL 25 Hz, our telemetry streams, 60 s) through
+a 600 kbit/s bottleneck with a 1 s queue; the dummy video stream shares the robot → us direction:
+
+| Video in the bottleneck | telemetry samples | telemetry delay p95 | link loss | RTT median | commands applied |
+|---|---|---|---|---|---|
+| none | 630 | 16 ms | 0 % | 15 ms | 1500 / 1500 |
+| 300 kbit/s (a weak sub stream) | 630 | 17 ms | 0 % | 30 ms | 1500 / 1500 |
+| 550 kbit/s (sub stream near the cap) | 630 | 39 ms | 0 % | 46 ms | 1500 / 1500 |
+| 1500 kbit/s (a typical main stream) | 482 | 41 ms | 19 % | 1005 ms | 1500 / 1500 |
+
+A sub stream that fits leaves MAVLink untouched; a main stream above the link's rate fills the queue
+(RTT 1 s) and drops 19 % of the robot's messages. Commands (the other direction) were not affected here:
+the dummy video is one-way. Not measured with a real rate-limited radio.
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing
