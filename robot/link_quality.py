@@ -114,7 +114,8 @@ class LinkQuality:
             return None, ()                  # «good» needs an RTT: right after connecting `bad` looked good
         if status.state == LinkState.LOST and worst != BAD:
             worst = BAD
-            reasons.insert(0, Reason('heartbeat', BAD, status.heartbeat_age_s or 0.0, "зв'язок втрачено"))
+            # S7 C1: LOST means silence (no message at all); the HEARTBEAT age stays its own reason
+            reasons.insert(0, Reason('silence', BAD, getattr(status, 'rx_silence_s', None) or 0.0, "зв'язок втрачено"))
         return worst, tuple(reasons)
 
     def update(self, status, now):

@@ -223,6 +223,27 @@ _GCS_BROADCASTS = frozenset({'TIMESYNC', 'COMMAND_LONG', 'COMMAND_INT', 'REQUEST
                              'RC_CHANNELS_OVERRIDE'})
 
 
+def link_state(silence_s, heartbeat_age_s, settings, transport_up=True, heard_on_socket=True):
+    """S7 C1: LOST only when nothing at all came for lost_after_s. A HEARTBEAT that is late while other messages
+    still arrive is DEGRADED (the 2026-12-15 rides: six LOSTs with messages 3-1100 ms apart, the HEARTBEATs lost).
+
+    DEGRADED: the socket is gone or not heard on yet, or the HEARTBEAT is older than degraded_after_s."""
+    if silence_s > settings.lost_after_s:
+        return LinkState.LOST
+    if not transport_up or not heard_on_socket or heartbeat_age_s > settings.degraded_after_s:
+        return LinkState.DEGRADED
+    return LinkState.CONNECTED
+
+
+def vehicle_state_stale(state, heartbeat_age_s, settings, hb_on_socket=True):
+    """Armed / mode come only from the HEARTBEAT: stale unless CONNECTED / DEGRADED with HEARTBEATs on this socket,
+    and (S7 C1: DEGRADED may now last with telemetry but no HEARTBEAT) when the HEARTBEAT is older than
+    lost_after_s."""
+    state = getattr(state, 'name', state)
+    return (state not in ('CONNECTED', 'DEGRADED') or not hb_on_socket or heartbeat_age_s is None
+            or heartbeat_age_s > settings.lost_after_s)
+
+
 @dataclasses.dataclass(frozen=True)
 class LinkStatus:
     """A snapshot of the link (all times in seconds; None = not known yet)."""
@@ -294,7 +315,7 @@ HINTS = {
     'socket_error': 'Помилка сокета для {addr}: {error}.',
     'only_other_sources': 'Чути лише {who} ({ids}), але не робота: перевірте, що автопілот увімкнено і '
                           'під\'єднано до цього каналу.',
-    'heartbeat_lost': 'Втрачено HEARTBEAT робота: {s:.1f} с без нього. Перевірте живлення робота і мережу.',
+    'heartbeat_lost': 'Від робота {s:.1f} с не надходить жодного повідомлення. Перевірте живлення робота і мережу.',
 }
 
 
@@ -513,6 +534,7 @@ class MavLink:
         self._rtt_sources = set()
         self._traffic = {'msgs': collections.deque(), 'rx': collections.deque(), 'tx': collections.deque()}
         self._hb_this_connection = False      # a target HEARTBEAT arrived on the current socket
+        self._lost_since_hb = False           # S7 C1: LOST came after the last HEARTBEAT (its gap is an outage)
         self._reconnecting = False
         self._reconnect_attempts = 0
         self._next_retry_at = None
@@ -711,8 +733,9 @@ class MavLink:
                 mode_name=profile.mode_name(last_hb.custom_mode) if last_hb else None,
                 vehicle_state_age_s=now - self._last_hb[0] if self._last_hb else None,
                 # stale unless CONNECTED / DEGRADED, and also while no socket delivers HEARTBEATs
-                vehicle_state_stale=(self._state not in (LinkState.CONNECTED, LinkState.DEGRADED)
-                                     or self._transport is None or not self._hb_this_connection),
+                vehicle_state_stale=vehicle_state_stale(
+                    self._state, now - self._last_hb[0] if self._last_hb else None, self.settings,
+                    hb_on_socket=self._transport is not None and self._hb_this_connection),
                 heartbeat_age_s=now - self._last_hb[0] if self._last_hb else None,
                 hb_interval_max_window_s=max(intervals) if intervals else None,
                 hb_interval_max_s=self._hb_interval_max,
@@ -1029,13 +1052,16 @@ class MavLink:
             self._events.append(('target', (self._target,)))
         if self._target is not None and key == (self._target.sysid, self._target.compid):
             # an outage (LOST, or a new socket) is reported as such, not as one long heartbeat interval
-            if self._last_hb is not None and self._hb_this_connection and self._state != LinkState.LOST:
+            # S7 C1: another message can end LOST before the first HEARTBEAT: _lost_since_hb remembers it
+            if (self._last_hb is not None and self._hb_this_connection and self._state != LinkState.LOST
+                    and not self._lost_since_hb):
                 interval = now - self._last_hb[0]
                 self._hb_intervals.append((now, interval))
                 self._trim(self._hb_intervals, now)
                 self._hb_interval_max = max(self._hb_interval_max or 0.0, interval)
             self._last_hb = (now, msg)
             self._hb_this_connection = True
+            self._lost_since_hb = False
             self._update_state(now)
 
     def _add_rtt(self, now, rtt, source):
@@ -1063,6 +1089,8 @@ class MavLink:
 
     # -- state and hints (called with the lock held) ---------------------------------------------
     def _set_state(self, state, now):
+        if state == LinkState.LOST:
+            self._lost_since_hb = True
         if state != self._state:
             old = self._state
             self._state, self._state_since = state, now
@@ -1072,15 +1100,16 @@ class MavLink:
         if self._last_hb is None:                  # the vehicle was never heard: the socket's progress
             self._set_state(LinkState.CONNECTING if self._transport is None else LinkState.WAITING_HEARTBEAT, now)
             return
-        age = now - self._last_hb[0]
-        if age > self.settings.lost_after_s:
-            self._set_state(LinkState.LOST, now)
-        elif self._transport is None or not self._hb_this_connection:
-            self._set_state(LinkState.DEGRADED, now)     # the socket is gone or not heard on yet
-        elif age > self.settings.degraded_after_s:
-            self._set_state(LinkState.DEGRADED, now)
-        else:
-            self._set_state(LinkState.CONNECTED, now)
+        self._set_state(link_state(self._silence_s(now), now - self._last_hb[0], self.settings,
+                                   transport_up=self._transport is not None,
+                                   heard_on_socket=self._hb_this_connection), now)
+
+    def _silence_s(self, now):
+        """S7 C1: since the last message of any kind from the target (the HEARTBEAT's time if none came later)."""
+        last = self._last_hb[0]
+        if self._last_target_rx is not None:
+            last = max(last, self._last_target_rx)
+        return now - last
 
     def _update_hint(self, now, transport):
         s = self.settings
@@ -1088,7 +1117,7 @@ class MavLink:
             self._set_hint(None, None)
             return
         if self._state == LinkState.LOST:
-            self._set_hint('heartbeat_lost', HINTS['heartbeat_lost'].format(s=now - self._last_hb[0]))
+            self._set_hint('heartbeat_lost', HINTS['heartbeat_lost'].format(s=self._silence_s(now)))
             return
         if self._state != LinkState.WAITING_HEARTBEAT or now - self._connected_at < s.no_heartbeat_hint_s:
             return

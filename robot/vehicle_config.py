@@ -430,6 +430,7 @@ class VehicleConfigWatch:
         self._version = None
         self._same_listeners = []        # S6.8.4: fn(key) when a reconnect finds the same board
         self._retry_at = None
+        self._outage = False              # S7 C1: LOST seen since the last CONNECTED
         self._errors = _RateLimitedLog('vehicle config: ')
         self._unsubscribe = [link.subscribe('state', self._on_state), link.subscribe('statustext', self._on_text),
                              link.subscribe('message', self._on_message)]
@@ -470,7 +471,10 @@ class VehicleConfigWatch:
 
     # -- triggers ------------------------------------------------------------------------------------
     def _on_state(self, old, new, status):
-        if new == LinkState.CONNECTED and old != LinkState.DEGRADED:
+        if new == LinkState.LOST:
+            self._outage = True          # S7 C1: LOST may end in DEGRADED (a message before the HEARTBEAT)
+        if new == LinkState.CONNECTED and (old != LinkState.DEGRADED or self._outage):
+            self._outage = False
             self._request('connected')
 
     def _request(self, reason):

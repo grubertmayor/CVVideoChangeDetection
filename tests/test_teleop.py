@@ -292,7 +292,8 @@ class SendLoopTest(Base):
         time.sleep(0.4)
         self.assertGreaterEqual(len(self.link.manual(t0)), 8)
         self.assertEqual(self.last().x, 400)
-        lost = [t for t in self.journal.texts() if 'втрачено' in t]
+        # teleop's own line once (the link grade «Зв'язок дуже поганий: зв'язок втрачено» is the quality watch's)
+        lost = [t for t in self.journal.texts() if t.startswith('Зв’язок втрачено')]
         self.assertEqual(len(lost), 1, self.journal.texts())
 
 

@@ -85,6 +85,7 @@ class Streams:
         self._report = None
         self._thread = None
         self._seen_connected = False
+        self._outage = False             # S7 C1: LOST seen since the last CONNECTED
         self._request_started = None        # the current / last request (perf_counter)
         self._listeners = {name: [] for name in EVENTS}
         self._errors = _RateLimitedLog()
@@ -124,16 +125,19 @@ class Streams:
 
     # -- triggers (link / telemetry threads) -------------------------------------------------------
     def _on_state(self, old, new, status):
+        if new == LinkState.LOST:
+            self._outage = True          # S7 C1: LOST may end in DEGRADED (a message before the HEARTBEAT)
         if new != LinkState.CONNECTED:
             return
         if not self._seen_connected:
             self._seen_connected = True
             self._request_later('connected')
-        elif old == LinkState.LOST:
+        elif old == LinkState.LOST or self._outage:
             self._request_later('reconnected')
+        self._outage = False
 
     def _on_reboot(self, old_boot_s, new_boot_s):
-        if self.link.state in (LinkState.LOST, LinkState.CONNECTING, LinkState.WAITING_HEARTBEAT):
+        if self.link.state in (LinkState.LOST, LinkState.CONNECTING, LinkState.WAITING_HEARTBEAT) or self._outage:
             return                       # the LOST -> CONNECTED request covers it
         with self._lock:
             started = self._request_started

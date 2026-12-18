@@ -191,10 +191,11 @@ class HeartbeatTimeoutTest(LinkCase):
         robot.stop()
         last_hb = time.perf_counter() - link.status().heartbeat_age_s
         self.wait_state(link, LinkState.LOST, timeout=5)
+        last_rx = time.perf_counter() - link.status().rx_silence_s     # S7 C1: LOST counts from the last message
         degraded = rec.state_time(LinkState.DEGRADED, after=last_hb)
         lost = rec.state_time(LinkState.LOST, after=last_hb)
         self.assertAlmostEqual(degraded - last_hb, 1.5, delta=0.3)
-        self.assertAlmostEqual(lost - last_hb, 3.0, delta=0.3)
+        self.assertAlmostEqual(lost - last_rx, 3.0, delta=0.3)
         self.assertEqual(link.status().hint_code, 'heartbeat_lost')
         self.robot(listen='udp:127.0.0.1:{}'.format(port))           # restarted on the same port
         self.wait_state(link, LinkState.CONNECTED, timeout=3)

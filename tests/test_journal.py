@@ -204,8 +204,8 @@ class LinkEventsTest(JournalCase):
 
 
 class FlapTest(JournalCase):
-    """CONNECTED <-> DEGRADED flaps: a state is journaled once it lasted 1 s; short flaps are collapsed
-    into one entry per 10 s window. LOST and recovery from LOST at once."""
+    """CONNECTED <-> DEGRADED flaps: a state is journaled once it lasted 1 s; short flaps make one episode: a
+    line at its start and a summary after 30 s without a flap (S7 C1). LOST and recovery from LOST at once."""
     def setUp(self):
         super().setUp()
         from robot.journal import Journal
@@ -228,16 +228,23 @@ class FlapTest(JournalCase):
     def links(self):
         return [(round(e.t, 2), e.text) for e in self.journal_.entries() if e.source == 'link']
 
-    def test_short_flaps_are_one_entry_per_10_s(self):
+    def test_short_flaps_are_one_episode_start_and_summary(self):
+        # S7 C1: one line when the flapping starts, one summary once 30 s passed without a flap
         self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
-        for t, hb in ((1.0, 1.6), (3.0, 2.0), (5.0, 1.7)):
+        for t, hb in ((1.0, 1.6), (3.0, 2.0), (25.0, 1.7)):
             self.state(t, 'CONNECTED', 'DEGRADED')
             self.state(t + 0.4, 'DEGRADED', 'CONNECTED', hb_max=hb)
-        self.tick(9.0)
-        self.assertEqual(self.links(), [(0.0, "Зв'язок: WAITING_HEARTBEAT → CONNECTED")])
-        self.tick(11.5)
-        self.assertEqual(self.links()[1:], [(1.0, "Зв'язок нестабільний: 6 перемикань за 10 с, макс. вік HB 2.0 с")])
+        self.tick(55.0)
+        self.assertEqual(self.links(), [
+            (0.0, "Зв'язок: WAITING_HEARTBEAT → CONNECTED"),
+            (1.0, "Зв'язок нестабільний: короткі перемикання CONNECTED ↔ DEGRADED, вік HB до 1.6 с; "
+                  "підсумок буде, коли 30 с без перемикань")])
+        self.tick(55.5)
+        self.assertEqual(self.links()[2:],
+                         [(1.0, "Зв'язок нестабільний (підсумок): 6 перемикань за 24.4 с, макс. вік HB 2.0 с")])
         self.assertEqual(self.journal_.entries()[-2].level, 'ПОПЕРЕДЖЕННЯ')
+        times = [e.time for e in self.journal_.entries()]
+        self.assertEqual(times, sorted(set(times)))                   # strictly increasing
 
     def test_a_state_that_lasted_1_s_is_journaled(self):
         self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
@@ -260,16 +267,19 @@ class FlapTest(JournalCase):
         self.state(6.5, 'DEGRADED', 'LOST')
         self.state(9.0, 'LOST', 'CONNECTED')
         self.assertEqual(self.links()[1:], [
-            (1.0, "Зв'язок нестабільний: 2 перемикання за 10 с, макс. вік HB 1.6 с"),
-            (5.0, "Зв'язок: CONNECTED → DEGRADED"), (6.5, "Зв'язок: DEGRADED → LOST"),
-            (9.0, "Зв'язок: LOST → CONNECTED")])
+            (1.0, "Зв'язок нестабільний: короткі перемикання CONNECTED ↔ DEGRADED, вік HB до 1.6 с; "
+                  "підсумок буде, коли 30 с без перемикань"),
+            (1.0, "Зв'язок нестабільний (підсумок): 2 перемикання за 0.3 с, макс. вік HB 1.6 с"),
+            (5.0, "Зв'язок: CONNECTED → DEGRADED"),
+            (6.5, "Зв'язок: DEGRADED → LOST"), (9.0, "Зв'язок: LOST → CONNECTED")])
 
     def test_pending_flaps_are_written_on_close(self):
         self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
         self.state(1.0, 'CONNECTED', 'DEGRADED')
         self.state(1.2, 'DEGRADED', 'CONNECTED')
         self.journal_.close()
-        self.assertEqual(self.links()[1:], [(1.0, "Зв'язок нестабільний: 2 перемикання за 10 с, макс. вік HB 1.0 с")])
+        self.assertEqual(self.links()[-1],
+                         (1.0, "Зв'язок нестабільний (підсумок): 2 перемикання за 0.2 с, макс. вік HB 1.0 с"))
 
 
 class LossyRobotFlapTest(LinkCase):

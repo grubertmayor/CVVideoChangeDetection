@@ -30,7 +30,7 @@ class LinkSettings:
     target_sysid: int = 0               # 0 = the first vehicle that answers
     heartbeat_interval_s: float = 1.0   # our GCS HEARTBEAT
     degraded_after_s: float = 1.5       # vehicle HEARTBEAT age -> DEGRADED
-    lost_after_s: float = 3.0           # vehicle HEARTBEAT age -> LOST
+    lost_after_s: float = 3.0           # S7 C1: no message at all from the vehicle this long -> LOST
     no_heartbeat_hint_s: float = 5.0    # no vehicle HEARTBEAT this long after connecting -> a hint
     tcp_connect_timeout_s: float = 3.0
     reconnect_min_s: float = 0.5        # TCP reconnect backoff, doubled up to reconnect_max_s

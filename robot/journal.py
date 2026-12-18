@@ -16,7 +16,8 @@ link, vehicle, streams, command), text; STATUSTEXT entries keep their MAV_SEVERI
   text decoded from the raw bytes (UTF-8, bad bytes replaced, control chars dropped).
 - Link: state changes, hints, reconnect attempts (the first REPEAT_FIRST, then one per REPEAT_EVERY_S).
   CONNECTED <-> DEGRADED is debounced (the link state itself is not): a state is journaled once it lasted
-  STABLE_S, shorter flaps are collapsed into one entry per FLAP_WINDOW_S. LOST and leaving LOST at once.
+  STABLE_S; shorter flaps make one episode (S7 C1): one line when it starts, one summary with the count once
+  no flap came for FLAP_WINDOW_S (or at LOST / close). LOST and leaving LOST at once.
 - Vehicle: armed / disarmed, mode changes; one announced with expect_mode() / expect_armed() (stage 4) is
   "нашою командою", any other "змінено не нами" (the autopilot, e.g. a failsafe, or another GCS).
 - Stream request results and missing messages (robot/streams.py).
@@ -52,7 +53,8 @@ SEVERITY_LEVEL = {0: EMERGENCY, 1: EMERGENCY, 2: CRITICAL, 3: ERROR, 4: WARNING,
 ARMING_REFUSAL = ('PreArm:', 'Arm:')     # ArduPilot / PX4 arming refusals: ПОМИЛКА whatever the severity
 OURS, NOT_OURS = ' (нашою командою)', ' (змінено не нами)'
 STABLE_S = 1.0                    # a DEGRADED / recovery is journaled once it lasted this long
-FLAP_WINDOW_S = 10.0              # shorter flaps: one entry per this long
+JOURNAL_TIME_STEP = datetime.timedelta(milliseconds=1)      # S7 C1: the least step between two entries' times
+FLAP_WINDOW_S = 30.0              # S7 C1: a flap episode ends after this long without a flap (was a 10 s window)
 FLAPPING = (LinkState.CONNECTED, LinkState.DEGRADED)
 STATE_LEVEL = {LinkState.LOST: ERROR, LinkState.DEGRADED: WARNING, LinkState.CONNECTED: INFO}
 FAILED_RESULTS = ('DENIED', 'FAILED')
@@ -127,6 +129,7 @@ class Journal:
         self.settings = (settings or JournalSettings()).validate()
         self.robot_name = robot_name
         self.clock = clock
+        self._last_wall = None            # S7 C1: the time of the last entry (times only go forward)
         self._monotonic = monotonic       # the link-state debounce and expect_*() deadlines
         self._lock = threading.RLock()
         self._entries = collections.deque(maxlen=self.settings.journal_size)
@@ -139,7 +142,7 @@ class Journal:
         self._vehicle = None              # (armed, custom_mode) last seen
         self._expected_mode = None        # (custom_mode, until)
         self._expected_armed = None       # (armed, until)
-        self._flaps = None                # (window start, switches, max HB interval) not journaled one by one
+        self._flaps = None                # (episode start, switches, max HB interval, last flap): S7 C1
         self._reconnects = (0, 0.0)       # (attempts journaled one by one, last entry t)
         self._file = None
         self._file_path = None
@@ -278,9 +281,14 @@ class Journal:
         self._link_tick(now)                          # the state that is ending may have lasted STABLE_S
         state, _from, since = self._actual
         if state != self._shown:                     # a deviation shorter than STABLE_S ended: a flap
-            start, count, hb_max = self._flaps or (since, 0, 0.0)
             hb = status.hb_interval_max_window_s or status.heartbeat_age_s or 0.0
-            self._flaps = (start, count + 2, max(hb_max, hb))
+            if self._flaps is None:                  # S7 C1: the episode starts: one line, then the summary
+                self._add(WARNING, 'link', "Зв'язок нестабільний: короткі перемикання {} ↔ {}, вік HB до {:.1f} с; "
+                          'підсумок буде, коли {:g} с без перемикань'.format(
+                              self._shown.value, state.value, hb, FLAP_WINDOW_S), since, back_s=max(0.0, now - since))
+                self._flaps = (since, 0, 0.0, now)
+            start, count, hb_max, _last = self._flaps
+            self._flaps = (start, count + 2, max(hb_max, hb), now)
         self._actual = (new, old, now)
 
     def _link_tick(self, now):
@@ -289,18 +297,18 @@ class Journal:
             self._add(STATE_LEVEL.get(state, INFO), 'link', "Зв'язок: {} → {}".format(old.value, state.value),
                       since, back_s=now - since)
             self._shown = state
-        if self._flaps is not None and now - self._flaps[0] >= FLAP_WINDOW_S:
+        if self._flaps is not None and now - self._flaps[3] >= FLAP_WINDOW_S:
             self._flush_flaps()
 
     def _flush_flaps(self):
         if self._flaps is None:
             return
         now = self._monotonic()
-        start, count, hb_max = self._flaps
+        start, count, hb_max, last = self._flaps
         self._flaps = None
-        self._add(WARNING, 'link', "Зв'язок нестабільний: {} {} за {:g} с, макс. вік HB {:.1f} с".format(
-            count, plural(count, 'перемикання', 'перемикання', 'перемикань'), FLAP_WINDOW_S, hb_max), start,
-            back_s=max(0.0, now - start))
+        self._add(WARNING, 'link', "Зв'язок нестабільний (підсумок): {} {} за {:.1f} с, макс. вік HB {:.1f} с".format(
+            count, plural(count, 'перемикання', 'перемикання', 'перемикань'), max(0.0, last - start), hb_max),
+            start, back_s=0.0)
 
     def _on_hint(self, code, text):
         if code is not None:
@@ -450,9 +458,14 @@ class Journal:
         text = privacy.mask(text)          # S6.10.2: no address or port in the journal, in any form
         with self._lock:
             wall = self.clock() - datetime.timedelta(seconds=back_s)
+            # S7 C1: the file is read in order: a debounced entry dated back must not land before one already
+            # written, and two entries never share a time (the line shows milliseconds)
+            if self._last_wall is not None and wall <= self._last_wall:
+                wall = self._last_wall + JOURNAL_TIME_STEP
             if self._closed:
                 return Entry(0, wall, t, level, source, text, severity=severity)     # not kept, not written
             self._seq += 1
+            self._last_wall = wall
             entry = Entry(self._seq, wall, t, level, source, text, severity=severity)
             self._entries.append(entry)
             self._outbox.append(entry)
