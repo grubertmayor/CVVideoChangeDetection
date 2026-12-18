@@ -274,6 +274,27 @@ class LinkLossTextTest(WatchdogTestCase):
             self.assertNotIn('програма вимкне', link_loss(output)[1])
 
 
+class RowsTest(SenderBase):
+    """S8.7: the model a UI «Функції» block shows."""
+
+    def test_rows(self):
+        import types
+        self.aux.set_robot('k1', outputs(), {'RC_OVERRIDE_TIME': 3.0})
+        c = types.SimpleNamespace(aux_values={'лампа': 0.0, 'гудок': 0.0}, aux_kinds={'лампа': 'toggle', 'гудок': 'hold'},
+                                  labels={'лампа': 'SC', 'гудок': 'B9'})
+        self.aux.update(c, armed=True)
+        self.aux.set('лампа', 1.0, 'Екран')
+        self.aux.update(c, armed=True)
+        rows = {r.name: r for r in self.aux.rows()}
+        self.assertEqual(sorted(rows), ['гудок', 'захват', 'лампа', 'прожектор', 'сирена'])
+        lamp = rows['лампа']
+        self.assertEqual((lamp.output, lamp.control, lamp.kind, lamp.state, lamp.verified),
+                         ('rc 9: 1100 / 1900 мкс', 'SC', 'toggle', 'ON', False))
+        self.assertIn('RC_OVERRIDE_TIME', lamp.link_loss)
+        self.assertEqual((rows['гудок'].output, rows['гудок'].control), ('не налаштовано на цьому роботі', 'B9'))
+        self.assertTrue(rows['захват'].stop_off)
+
+
 class SenderReviewFixTest(SenderBase):
     def test_stop_off_is_sent_while_disarmed(self):
         from robot.aux_outputs import parse_output

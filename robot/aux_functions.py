@@ -27,6 +27,7 @@ Journal: the operator's change comes from ControlMapper (source «Пульт: SC
 discrete output (failures of analog ones), «не перевірено» once per function and robot per session, a control
 bound on this PC but not on this robot once.
 """
+import dataclasses
 import threading
 import time
 
@@ -53,6 +54,20 @@ def state_text(output, share):
     return '{}/{}'.format(output.index(share) + 1, n)
 
 
+@dataclasses.dataclass(frozen=True)
+class FunctionRow:
+    """S8.7: one function as a UI «Функції» block shows it (a click: AuxSender.set(name, share))."""
+    name: str
+    output: str                   # «rc 9: 1100 / 1900 мкс», or NOT_CONFIGURED
+    control: str                  # the radio's control («SC»), '' = none on this PC
+    kind: str                     # toggle / hold / levels / analog (the control's), '' = no control
+    state: str                    # «ON», «off», «2/3», «40 %», '?' = not sent yet
+    verified: bool
+    result: str                   # the robot's answer to the last command (servo / relay / command), None
+    link_loss: str                # what the robot does with it when the link is lost (aux_outputs.link_loss)
+    stop_off: bool
+
+
 class AuxSender:
     def __init__(self, link, journal, robot=None, rate_hz=ANALOG_RATE_HZ):
         self.link = link
@@ -63,6 +78,7 @@ class AuxSender:
         self._key = None
         self._params = {}
         self._outputs = {}
+        self._controls = {}               # name -> (label, kind) of the last ControlInput (S8.7 rows)
         self._seen = {}                   # name -> the control's share when this robot was set (None = no control)
         self._active = set()              # functions that may be sent (changed / startup / reconnect)
         self._override = {}               # name -> (share, the control's share it was set at): until it moves
@@ -130,9 +146,12 @@ class AuxSender:
         values = dict(getattr(c, 'aux_values', None) or {})
         kinds = dict(getattr(c, 'aux_kinds', None) or {})
         notes, pwms = [], {}
+        labels = getattr(c, 'labels', None) or {}
         with self._lock:
             if self._suspended:
                 return {}
+            self._controls = {name: (labels.get(name, ''), kinds.get(name, '')) for name in values
+                              if name not in BUILTIN_AUX}
             for name in values if self._key is not None else ():     # not before this robot's functions are read
                 if name not in self._outputs and name not in BUILTIN_AUX:
                     notes.append((name, 'none', 'Функція {}: на пульті є, але {} (pixi run robot_aux {} add {} ...)'
@@ -284,6 +303,21 @@ class AuxSender:
                     text += ' ({})'.format(UNVERIFIED)
                 parts.append(text)
         return ' · '.join(parts)
+
+    def rows(self):
+        """S8.7: [FunctionRow] of this robot's functions and of the controls on this PC, by name."""
+        with self._lock:
+            names = sorted(set(self._outputs) | set(self._controls))
+            out = []
+            for name in names:
+                output = self._outputs.get(name)
+                label, kind = self._controls.get(name, ('', ''))
+                out.append(FunctionRow(
+                    name, output.describe() if output else NOT_CONFIGURED, label, kind,
+                    state_text(output, self._shares.get(name)) if output else '', bool(output and output.verified),
+                    self._results.get(name), ao.link_loss(output, self._params)[1] if output else '',
+                    bool(output and output.stop_off)))
+        return out
 
     def summary(self):
         """(configured, unverified) on this robot."""
