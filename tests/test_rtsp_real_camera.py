@@ -145,7 +145,8 @@ class ErrorHintTests(WatchdogTestCase):
         self.assertEqual((run.call_args.kwargs['encoding'], run.call_args.kwargs['errors']), ('utf-8', 'replace'))
 
     def test_a_user_open_with_ffmpeg_reports_the_ffprobe_reason(self):
-        worker = app.CaptureWorker('rtsp', TOKEN_URL, None, dict(app.DEFAULT_SETTINGS), rtsp_transport='udp')
+        worker = app.CaptureWorker('rtsp', TOKEN_URL, None, dict(app.DEFAULT_SETTINGS, capture_backend='ffmpeg'),
+                                   rtsp_transport='udp')
         with patch.object(worker, '_open_rtsp_once', return_value=None), \
                 patch.object(app, 'ffmpeg_rtsp_failure_text',
                              return_value='method SETUP failed: 461 (Unsupported Transport)') as diagnose:

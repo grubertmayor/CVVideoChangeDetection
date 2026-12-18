@@ -720,6 +720,8 @@ class UiWorkflowTests(WatchdogTestCase):
         self.choose_source('rtsp')
         url = 'rtsp://viewer:secret@camera.example/live'
         capture = FakeCapture(opened=False)
+        backend = self.window.capture_backend
+        backend.setCurrentIndex(backend.findData('ffmpeg'))       # this test covers the OpenCV capture
 
         with patch('app.cv2.VideoCapture', return_value=capture), patch(
             'app.QMessageBox.critical'

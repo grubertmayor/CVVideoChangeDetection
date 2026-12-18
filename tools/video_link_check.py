@@ -49,7 +49,9 @@ def build_parser():
     parser.add_argument('--onvif', action='store_true', help='прочитати профілі кодування камери через ONVIF '
                                                              '(лише читання)')
     parser.add_argument('--mtu', action='store_true', help='виміряти MTU шляху до камери (ping з DF)')
-    parser.add_argument('--backend', choices=('ffmpeg', 'gstreamer', 'pyav'), default='ffmpeg')
+    parser.add_argument('--backend', choices=('pyav', 'ffmpeg', 'gstreamer', 'pyav-raw'), default='pyav',
+                        help='бекенд застосунку (pyav — типовий, ffmpeg = OpenCV, gstreamer); pyav-raw — пряме '
+                             'читання PyAV без застосунку (кожен декодований кадр, і битий теж)')
     parser.add_argument('--transport', choices=('udp', 'tcp'), default='udp')
     parser.add_argument('--seconds', type=float, default=60.0)
     parser.add_argument('--analyze-s', type=float, default=10.0,
@@ -267,6 +269,9 @@ def run_app(url, transport, backend, seconds, say=print, settings=None):
                     say('  ' + line)
                 say('')
         frames.close(time.perf_counter())
+        stats = getattr(getattr(worker, '_capture', None), 'stats', None)
+        if callable(stats):
+            result['capture'] = stats()          # PyAV: frames held back after a loss, waits for a key frame
     finally:
         worker.request('stop')
         worker.wait(15000)
@@ -314,7 +319,7 @@ def main(argv=None):
     if args.seconds <= 0:
         print('--seconds має бути більше 0', file=sys.stderr)
         return 3
-    if args.backend == 'pyav' or args.analyze_s > 0:
+    if args.backend in ('pyav', 'pyav-raw') or args.analyze_s > 0:
         from tools.robot_deps import require_av
         require_av()
     try:
@@ -331,7 +336,7 @@ def main(argv=None):
     say('{} · {} · {} · {:.0f} с'.format(args.url if args.show_addresses else args.name, args.backend,
                                          args.transport.upper(), args.seconds))
     result = {'label': args.label}
-    if args.backend == 'pyav':
+    if args.backend == 'pyav-raw':
         result.update(run_pyav(args.url, args.transport, args.seconds, say=say))
     else:
         if args.analyze_s > 0:

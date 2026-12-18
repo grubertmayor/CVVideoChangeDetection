@@ -4,6 +4,7 @@ The registry is the single source of truth for defaults, limits, UI controls,
 tooltips and validation.  Values in ``DEFAULT_SETTINGS`` are derived from it.
 """
 
+import importlib.util
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -186,6 +187,9 @@ def _spec(
     )
 
 
+# S7 V2: new settings read RTSP through PyAV when it is installed (pixi run robot_deps), else through FFmpeg
+DEFAULT_CAPTURE_BACKEND = 'pyav' if importlib.util.find_spec('av') is not None else 'ffmpeg'
+
 _SPECS = (
     # 1. Джерело та захоплення
     _spec(
@@ -236,14 +240,30 @@ _SPECS = (
         PIPELINE_ORDER[0], impact='latency', new=True, guessed=True, ui=False,
     ),
     _spec(
-        'capture_backend', 'Бекенд захоплення RTSP', 'choice', 'ffmpeg', 0, 1, 1, '',
-        'Чим читати RTSP: FFmpeg (вбудований в OpenCV) або GStreamer (PyGObject, appsink). '
-        'Вибраний бекенд використовується строго, без автоматичного переходу на інший.',
-        'GStreamer: власний jitter-буфер і вибір апаратного декодера; потребує встановлення '
-        '(docs/gstreamer_setup.md).',
-        'FFmpeg: працює без додаткових пакетів.',
-        PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True,
-        options=('ffmpeg', 'gstreamer'), ui=False,   # hand-written, next to the transport
+        'capture_backend', 'Бекенд захоплення RTSP', 'choice', DEFAULT_CAPTURE_BACKEND, 0, 2, 1, '',
+        'Чим читати RTSP: PyAV (FFmpeg з контролем втрат), FFmpeg (вбудований в OpenCV) або '
+        'GStreamer (PyGObject, appsink). PyAV бачить втрачені пакети й помилки декодера: після втрати '
+        'показує останній цілий кадр, затемнений, з написом «втрата пакетів · чекаю ключовий кадр», '
+        'доки не прийде цілий ключовий кадр; розмазаний кадр не потрапляє ні на екран, ні в детектор. '
+        'FFmpeg з OpenCV битих кадрів не розрізняє. Вибраний бекенд використовується строго, без '
+        'автоматичного переходу на інший',
+        'PyAV: жодного розмазаного кадру, але після втрати картинка стоїть до наступного ключового '
+        'кадру (GOP камери). GStreamer: власний jitter-буфер і вибір апаратного декодера; потребує '
+        'встановлення (docs/gstreamer_setup.md)',
+        'FFmpeg (OpenCV): картинка не зупиняється, але на втратах показує розмазані кадри',
+        PIPELINE_ORDER[0], impact='both', apply_mode='restarts_source', new=True,
+        options=('pyav', 'ffmpeg', 'gstreamer'), ui=False,   # hand-written, next to the transport
+        note='PyAV ставиться командою pixi run robot_deps. Докладно: docs/weak_link_video.md.',
+    ),
+    _spec(
+        'rtsp_udp_buffer_kb', 'RTSP: буфер прийому UDP (КБ)', 'int', 4096, 256, 32768, 256, 'КБ',
+        'Розмір буфера сокета, у який ОС складає UDP-пакети відео, поки програма їх не забрала '
+        '(PyAV, транспорт UDP). Ключовий кадр приходить пачкою з десятків пакетів; якщо буфер '
+        'малий, частина пакетів губиться вже на цьому ПК, а не в мережі',
+        'менше власних втрат на великих ключових кадрах і під навантаженням CPU; затримки не додає, '
+        'бо читач забирає пакети безперервно',
+        'менше пам’яті; нижче ~1 МБ ключовий кадр 720p/1080p може не поміститися',
+        PIPELINE_ORDER[0], impact='both', apply_mode='restarts_source', new=True, guessed=True, ui=False,
     ),
     _spec(
         'gst_latency_ms', 'GStreamer: jitter-буфер (мс)', 'int', 0, 0, 2000, 10, 'мс',

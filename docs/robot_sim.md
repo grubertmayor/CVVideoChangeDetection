@@ -1036,6 +1036,63 @@ Findings:
   dropped) not one frame: the app reopens every 2 s, before the model's black-hole detection (4 timeouts)
   learns the smaller segment size, and each reopen starts over.
 
+### After V2: PyAV capture, no smeared frame (measured 2026-12-18)
+
+The app reads RTSP through PyAV (`pyav_capture.py`, backend `pyav`, the default for new settings when PyAV is
+installed; FFmpeg/OpenCV and GStreamer stay as the user's choice). FFmpeg's messages on the reader's thread
+('RTP: missed N packets', 'error while decoding MB ...', late packets) mark the packet as damaged; from then on
+every frame is held back until a key frame decodes with no new damage. The screen keeps the last good frame,
+darkened, with «втрата пакетів · чекаю ключовий кадр»; the detector gets nothing in between. Silence is measured
+on packets: waiting for a key frame is not a stall; the session is reopened when it died, when no packet came
+for the stall timeout, or after 5 × the stall timeout with packets but no clean frame. UDP receive buffer:
+`rtsp_udp_buffer_kb` (4096 KB). Same cells, same settings as the "before" table:
+
+| Camera | Link | Mode | p50 ms | p95 ms | max ms | frozen s | longest s | smeared | shown | reopens |
+|---|---|---|---|---|---|---|---|---|---|---|
+| weak | none | pyav-udp | 111 | 132 | 159 | 0.0 | 0.0 | 0 | 513 | 0 |
+| weak | none | pyav-tcp | 113 | 132 | 150 | 0.0 | 0.0 | 0 | 514 | 0 |
+| weak | field-starlink | pyav-udp | 214 | 246 | 269 | 34.6 | 9.0 | 0 | 108 | 0 |
+| weak | field-starlink | pyav-tcp | 195 | 406 | 889 | 2.8 | 0.8 | 0 | 393 | 0 |
+| weak | lte-bad | pyav-udp | 256 | 351 | 819 | 8.9 | 1.8 | 0 | 400 | 0 |
+| weak | lte-bad | pyav-tcp | 229 | 447 | 1274 | 15.1 | 7.2 | 0 | 317 | 2 |
+| weak | relay-tcp-like | pyav-udp | 192 | 1362 | 1552 | 15.3 | 3.6 | 0 | 348 | 3 |
+| weak | relay-tcp-like | pyav-tcp | 189 | 1041 | 1405 | 11.4 | 4.0 | 0 | 383 | 2 |
+| typical480 | none | pyav-udp | 59 | 73 | 90 | 0.0 | 0.0 | 0 | 1067 | 0 |
+| typical480 | none | pyav-tcp | 59 | 73 | 86 | 0.0 | 0.0 | 0 | 1071 | 0 |
+| typical480 | field-starlink | pyav-udp | - | - | - | 0.0 | 0.0 | 0 | 0 | 3 |
+| typical480 | field-starlink | pyav-tcp | 278 | 1136 | 1640 | 8.3 | 1.5 | 0 | 592 | 0 (*) |
+| typical480 | lte-bad | pyav-udp | 146 | 235 | 435 | 35.1 | 7.7 | 0 | 145 | 0 |
+| typical480 | lte-bad | pyav-tcp | 261 | 1405 | 2144 | 29.9 | 8.1 | 0 | 323 | 2 (*) |
+| typical480 | relay-tcp-like | pyav-udp | 133 | 1449 | 1595 | 17.2 | 4.9 | 0 | 682 | 3 |
+| typical480 | relay-tcp-like | pyav-tcp | 134 | 1286 | 1504 | 12.2 | 5.2 | 0 | 786 | 2 |
+| typical720 | field-starlink | pyav-udp | - | - | - | 0.0 | 0.0 | 0 | 0 | 3 |
+| typical720 | field-starlink | pyav-tcp | 355 | 1249 | 1708 | 15.2 | 7.7 | 0 | 430 | 1 |
+| h265 | field-starlink | pyav-udp | 198 | 486 | 513 | 25.9 | 9.6 | 0 | 41 | 1 |
+| h265 | field-starlink | pyav-tcp | 376 | 1120 | 1776 | 10.3 | 1.4 | 0 | 639 | 0 |
+| bframes | field-starlink | pyav-udp | - | - | - | 0.0 | 0.0 | 0 | 0 | 3 |
+| bframes | field-starlink | pyav-tcp | 1147 | 1950 | 2467 | 19.9 | 8.0 | 0 | 447 | 1 |
+| weak | field-starlink, MTU 1280 fragment | pyav-udp | 206 | 365 | 455 | 36.9 | 7.7 | 0 | 57 | 0 |
+| weak | field-starlink, MTU 1280 drop | pyav-tcp | 196 | 694 | 5839 | 0.5 | 0.5 | 0 | 306 | 1 |
+
+(*) re-measured after the last fix (a new session holds frames until its first clean key frame; before it the
+first P-frames after a reopen, decoded without a reference, showed 8 smeared frames in typical480 · lte-bad).
+
+Findings (V2):
+
+- Smeared frames shown: 0 in every cell (before: 251–965 per cell on UDP with losses, 19 on TCP lte-bad).
+- The price on UDP: the picture now waits for a clean key frame. weak on field-starlink UDP shows 108 frames in
+  45 s (35 s frozen, counted between frames shown); typical480, typical720 and bframes on field-starlink UDP show
+  none at all: a key frame of typical480 (77 KB ≈ 55 packets, measured) arrives whole at 18 % loss in ~0.002 % of
+  tries (0.82^55) (before, the same cells showed 965 smeared of 1029, or none).
+  This is the camera side (GOP, key frame size: docs/weak_link_setup.md, section 1), not something the program can
+  repair; such a stream is usable on this link only over TCP or with a smaller key frame.
+- TCP cells: like before (no smears before either); p95 delay 0.4–1.4 s stays: V3/V4 (latency guard on TCP).
+- relay-tcp-like: still 2–3 reopens per 45 s from the latency guard, also on UDP: V3.
+- Path MTU 1280 with a black hole on TCP: 306 frames shown and 1 reopen (before: none, 5 reopens); probably
+  because PyAV's stall is measured on packets, so the session outlives the model's 4 black-hole timeouts (not
+  checked further).
+
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing

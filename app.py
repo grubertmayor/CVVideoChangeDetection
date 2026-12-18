@@ -97,6 +97,7 @@ import gst_support
 from rtsp_secrets import mask_rtsp_text, mask_rtsp_url  # noqa: F401  (re-exported)
 from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
 from gst_capture import GstreamerOpenError, GstRtspCapture
+from pyav_capture import PyAvOpenError, PyAvRtspCapture
 from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_names
 import alarm
 from stabilizer import FrameStabilizer
@@ -114,6 +115,7 @@ SOURCE_WIDGET_KEYS = frozenset({
     'rtsp_reconnect_backoff_max_s',
     'rtsp_latency_guard_ms',
     'capture_backend',
+    'rtsp_udp_buffer_kb',
     'gst_latency_ms',
     'gst_decoder',
 })
@@ -393,6 +395,51 @@ def ffmpeg_rtsp_failure_text(url, transport, timeout_s):
     if completed.returncode == 0 and not lines:
         return FFPROBE_OPENED_TEXT
     return mask_rtsp_text(' '.join(lines[-3:]))
+
+
+def video_overlay_text(age_s, stall_s, capture_state_text=''):
+    """S7 V2: the text over the last good frame: the capture's own state (PyAV: «втрата пакетів · чекаю
+    ключовий кадр», «немає сигналу N с»), else «немає сигналу N с» once no new frame came for the stall
+    timeout; '' while frames flow."""
+    if capture_state_text:
+        return capture_state_text
+    return stale_signal_text(age_s, stall_s)
+
+
+NO_CLEAN_FRAME_FACTOR = 5      # PyAV: reopen after 5 x the stall timeout with packets but no clean frame
+PYAV_MISSING = ('PyAV (av) не встановлено в цьому Python: бекенд PyAV недоступний. Встановіть: pixi run '
+                'robot_deps, або виберіть інший бекенд захоплення у формі.')
+
+
+def pyav_available():
+    import importlib.util
+    return PyAvRtspCapture is not None and importlib.util.find_spec('av') is not None
+
+
+def _capture_state(capture):
+    """(state, text) of a capture that reports its own state (PyAV), else None."""
+    state = getattr(capture, 'state', None)
+    if state is None:
+        return None
+    try:
+        return state()
+    except (RuntimeError, ValueError) as error:
+        _log_rate_limited('capture-state', 'Capture state unavailable: %s', error)
+        return None
+
+
+def _rtsp_stalled(capture, frame_age_s, stall_s):
+    """S7 V2/V3: when to reopen. A capture that sees its packets (PyAV) reopens only when its session died or
+    no packet came for the stall timeout: waiting for a clean key frame after a loss is not a stall. Others
+    (OpenCV, GStreamer) reopen when no frame came for the stall timeout."""
+    reason = getattr(capture, 'stall_reason', None)
+    packet_age = getattr(capture, 'packet_age_s', None)
+    if reason is None or packet_age is None:
+        return frame_age_s >= stall_s
+    if reason() == 'dead' or packet_age() >= stall_s:
+        return True
+    # packets come but no clean frame for this long: a fresh session (a new key frame) is the last resort
+    return frame_age_s >= NO_CLEAN_FRAME_FACTOR * stall_s
 
 
 def stale_signal_text(age_s, stall_s):
@@ -789,6 +836,7 @@ class CaptureWorker(QThread):
             'reconnects': 0,
             'last_recover_s': 0.0,
             'stream_lag_ms': 0.0,
+            'video_state': '',          # S7 V2: the capture's own state text (PyAV), '' when fine
         }
         self._processing_buffer = None
         self._overlay_lock = threading.Lock()
@@ -879,6 +927,11 @@ class CaptureWorker(QThread):
     def take_metrics(self):
         with self._metrics_lock:
             return dict(self._metrics)
+
+    def video_state_text(self):
+        """S7 V2: the capture's own state text for the overlay ('' when it has none or all is well)."""
+        state = _capture_state(getattr(self, '_capture', None))
+        return state[1] if state is not None else ''
 
     def publish_processing_result(
         self,
@@ -1122,6 +1175,8 @@ class CaptureWorker(QThread):
         settings = self._settings_snapshot()
         timeout_ms = _rtsp_open_timeout_ms(settings)
         error_text = ''
+        # settings without the key (callers and tools from before S7) keep FFmpeg; the form's defaults and every
+        # saved form carry the key (PyAV for new settings)
         backend = settings.get('capture_backend', 'ffmpeg')
         # A user-started open gets one more attempt on a new connection, same backend and
         # transport (no fallback): a relay ignored ~1 in 10 TCP connects for >10 s while the
@@ -1134,7 +1189,18 @@ class CaptureWorker(QThread):
                 break
             error_text = ''
             try:
-                if backend == 'gstreamer':
+                if backend == 'pyav':
+                    # strictly the chosen backend and transport: no fallback to OpenCV or the other transport
+                    if not pyav_available():
+                        raise PyAvOpenError(PYAV_MISSING)      # the usual failure path: status, log, hint
+                    capture = PyAvRtspCapture(
+                        self.source,
+                        transport=transport,
+                        open_timeout_ms=timeout_ms,
+                        silence_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
+                        udp_buffer_kb=int(settings.get('rtsp_udp_buffer_kb', 4096)),
+                    )
+                elif backend == 'gstreamer':
                     # strictly the chosen backend and transport: no fallback to FFmpeg or the other transport
                     capture = GstRtspCapture(
                         self.source,
@@ -1146,7 +1212,7 @@ class CaptureWorker(QThread):
                     )
                 else:
                     capture = self._open_rtsp_once(transport, timeout_ms)
-            except (cv2.error, OSError, GstreamerOpenError) as error:
+            except (cv2.error, OSError, GstreamerOpenError, PyAvOpenError) as error:
                 error_text = str(error)
                 capture = None
             if capture is not None or _is_definite_rtsp_refusal(error_text):
@@ -1154,7 +1220,7 @@ class CaptureWorker(QThread):
             if attempt + 1 < attempts:
                 _log_rate_limited('rtsp-open-retry', 'RTSP open failed (%s, %s), retrying once: %s',
                                   backend, transport, mask_rtsp_text(error_text) or 'no reason given')
-        if capture is None and backend != 'gstreamer' and report and not error_text:
+        if capture is None and backend == 'ffmpeg' and report and not error_text:
             # OpenCV hides the RTSP status: ask ffprobe once, for an open the user started
             error_text = ffmpeg_rtsp_failure_text(self.source, transport, timeout_ms / 1000.0)
         if capture is None and error_text:
@@ -1164,6 +1230,8 @@ class CaptureWorker(QThread):
             status = rtsp_status(transport, 'підключено')
             if backend == 'gstreamer':
                 status += ' · GStreamer · {}'.format(getattr(capture, 'decoder_name', '') or '?')
+            elif backend == 'pyav':
+                status += ' · PyAV'
             if report:
                 self.statusChanged.emit(status)
             return capture
@@ -1426,10 +1494,14 @@ class CaptureWorker(QThread):
                 read_error = frame_details['error']
                 self._record_capture_timestamp(frame_details['captured_at'])
                 now = time.perf_counter()
+                capture_state = _capture_state(self._capture)
+                if capture_state is not None:
+                    with self._metrics_lock:
+                        self._metrics['video_state'] = capture_state[1]
                 if not ret:
                     frames_since_good += 1
                     stall_s = max(0.1, float(settings.get('rtsp_stall_timeout_ms', 2000)) / 1000.0)
-                    stalled = is_rtsp and (now - last_good_frame_time) >= stall_s
+                    stalled = is_rtsp and _rtsp_stalled(self._capture, now - last_good_frame_time, stall_s)
                     if failure_count == 0 and not stalled:
                         continue
                     if self._snapshots is not None:
@@ -2311,6 +2383,7 @@ class VideoCanvas(QWidget):
             self.update()
 
     def _paint_stale_banner(self, painter, target):
+        painter.fillRect(target, QColor(0, 0, 0, 110))      # S7 V2: the last good frame, darkened
         banner = QRect(target.left(), target.top() + target.height() // 2 - 20, target.width(), 40)
         painter.fillRect(banner, QColor(0, 0, 0, 170))
         painter.setPen(QColor(255, 200, 60))
@@ -2765,6 +2838,8 @@ class MainWindow(QMainWindow):
                           if self.settings_store.contains(key)]
         for key in old_morph_keys:
             stored[key] = self.settings_store.value(key)
+        if stored and 'capture_backend' not in stored:
+            stored['capture_backend'] = 'ffmpeg'      # saved before the choice existed: they read with FFmpeg
         stored = migrate_warmup_settings(stored)
         stored = migrate_morphology_settings(stored)
         stored = migrate_min_area_settings(stored)
@@ -3289,11 +3364,16 @@ class MainWindow(QMainWindow):
         backend_spec = PARAM_SPECS['capture_backend']
         self.capture_backend = QComboBox()
         self.capture_backend.setObjectName('sourceCaptureBackend')
+        self.capture_backend.addItem('PyAV · NEW', 'pyav')
         self.capture_backend.addItem('FFmpeg', 'ffmpeg')
         self.capture_backend.addItem('GStreamer · NEW', 'gstreamer')
         self.capture_backend.setCurrentIndex(max(0, self.capture_backend.findData(
-            self.settings_values.get('capture_backend', 'ffmpeg'))))
+            self.settings_values.get('capture_backend', backend_spec.default))))
         self._capture_backend_tooltip = backend_spec.tooltip
+        if not pyav_available():
+            # shown, not hidden: the user sees why; no automatic switch to another backend
+            self.capture_backend.model().item(self.capture_backend.findData('pyav')).setEnabled(False)
+            self._capture_backend_tooltip += '\n\nPyAV: ' + PYAV_MISSING
         self.capture_backend.setToolTip(backend_spec.tooltip)
         self.capture_backend.currentIndexChanged.connect(
             lambda _index, field=self.capture_backend: self._setting_changed(
@@ -3391,6 +3471,16 @@ class MainWindow(QMainWindow):
         self.rtsp_latency_guard.valueChanged.connect(
             lambda value: self._setting_changed('rtsp_latency_guard_ms', value))
         self._add_source_row(rtsp_controls_layout, 'rtsp_latency_guard_ms', self.rtsp_latency_guard)
+        self.rtsp_udp_buffer = NoWheelSpinBox()
+        self.rtsp_udp_buffer.setObjectName('sourceRtspUdpBuffer')
+        buffer_spec = PARAM_SPECS['rtsp_udp_buffer_kb']
+        self.rtsp_udp_buffer.setRange(int(buffer_spec.min), int(buffer_spec.max))
+        self.rtsp_udp_buffer.setSingleStep(int(buffer_spec.step))
+        self.rtsp_udp_buffer.setKeyboardTracking(False)
+        self.rtsp_udp_buffer.setValue(int(self.settings_values['rtsp_udp_buffer_kb']))
+        self.rtsp_udp_buffer.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_udp_buffer_kb', value))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_udp_buffer_kb', self.rtsp_udp_buffer)
         self.gst_latency = NoWheelSpinBox()
         self.gst_latency.setObjectName('sourceGstLatency')
         latency_spec = PARAM_SPECS['gst_latency_ms']
@@ -4179,6 +4269,7 @@ class MainWindow(QMainWindow):
         self._set_control_value(self.rtsp_backoff, self.settings_values['rtsp_reconnect_backoff_max_s'])
         self._set_control_value(self.rtsp_latency_guard, self.settings_values['rtsp_latency_guard_ms'])
         self._set_control_value(self.gst_latency, self.settings_values['gst_latency_ms'])
+        self._set_control_value(self.rtsp_udp_buffer, self.settings_values['rtsp_udp_buffer_kb'])
         self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])
@@ -5010,7 +5101,11 @@ class MainWindow(QMainWindow):
         """Live sources: 'немає сигналу N с' once no new frame came for the stall timeout."""
         stall_s = float(self.settings_values.get('rtsp_stall_timeout_ms', 2000)) / 1000.0
         last = getattr(self, '_last_new_frame_at', None)
-        text = '' if last is None else stale_signal_text(now - last, stall_s)
+        worker = getattr(self, 'worker', None)
+        state_text = ''
+        if worker is not None and self.worker_source_type == 'rtsp':
+            state_text = worker.video_state_text()
+        text = '' if last is None else video_overlay_text(now - last, stall_s, state_text)
         self.canvas.set_stale_text(text)
 
     def _set_latency_labels(self, display, metrics):

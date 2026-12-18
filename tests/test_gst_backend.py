@@ -26,7 +26,8 @@ URL = 'rtsp://user:secret@camera.example/live'
 class BackendSettingsTests(WatchdogTestCase):
     def test_backend_latency_and_decoder_are_registered_new_settings(self):
         backend = PARAM_SPECS['capture_backend']
-        self.assertEqual((backend.default, tuple(backend.options)), ('ffmpeg', ('ffmpeg', 'gstreamer')))
+        self.assertEqual((backend.default, tuple(backend.options)),          # S7 V2: PyAV is the new default
+                         ('pyav', ('pyav', 'ffmpeg', 'gstreamer')))
         latency = PARAM_SPECS['gst_latency_ms']
         self.assertEqual(latency.default, 0)
         decoder = PARAM_SPECS['gst_decoder']
@@ -87,6 +88,25 @@ class BackendSelectionTests(WatchdogTestCase):
             CaptureWorker('rtsp', URL, '', {}, rtsp_transport='tcp')._open_rtsp_capture()
         make.assert_not_called()
 
+    def test_the_form_defaults_open_pyav(self):
+        """S7 V2: new settings (the form's defaults) read through PyAV; settings without the key keep FFmpeg."""
+        capture = Mock()
+        capture.isOpened.return_value = True
+        with patch.object(app, 'GstRtspCapture') as make, patch.object(app, 'PyAvRtspCapture',
+                                                                      return_value=capture) as pyav, \
+                patch('app.cv2.VideoCapture') as ffmpeg:
+            CaptureWorker('rtsp', URL, '', dict(app.DEFAULT_SETTINGS), rtsp_transport='tcp')._open_rtsp_capture()
+        make.assert_not_called()
+        ffmpeg.assert_not_called()
+        pyav.assert_called_once()
+
+    def test_saved_ffmpeg_still_opens_ffmpeg(self):
+        capture = Mock()
+        capture.isOpened.return_value = True
+        with patch.object(app, 'PyAvRtspCapture') as pyav, patch('app.cv2.VideoCapture', return_value=capture):
+            CaptureWorker('rtsp', URL, '', {'capture_backend': 'ffmpeg'}, rtsp_transport='tcp')._open_rtsp_capture()
+        pyav.assert_not_called()
+
 
 class BackendChoiceUiTests(WatchdogTestCase):
     @classmethod
@@ -114,7 +134,7 @@ class BackendChoiceUiTests(WatchdogTestCase):
         try:
             combo = window.findChild(QComboBox, 'sourceCaptureBackend')
             self.assertIsNotNone(combo)
-            self.assertEqual(combo.currentData(), 'ffmpeg')
+            self.assertEqual(combo.currentData(), 'pyav')                    # S7 V2: the new default
             transport_row = window.rtsp_transport.parentWidget()
             self.assertIs(combo.parentWidget(), transport_row)
             combo.setCurrentIndex(combo.findData('gstreamer'))
@@ -136,7 +156,7 @@ class BackendChoiceUiTests(WatchdogTestCase):
             combo = window.findChild(QComboBox, 'sourceCaptureBackend')
             item = combo.model().item(combo.findData('gstreamer'))
             self.assertFalse(item.isEnabled())
-            self.assertEqual(combo.currentData(), 'ffmpeg')
+            self.assertEqual(combo.currentData(), 'pyav')
             self.assertIn('avdec_h264', combo.toolTip())
             self.assertIn('docs/gstreamer_setup.md', combo.toolTip())
         finally:
