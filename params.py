@@ -188,7 +188,7 @@ def _spec(
 
 
 # S7 V2: new settings read RTSP through PyAV when it is installed (pixi run robot_deps), else through FFmpeg
-PYAV_MODULE = 'av'                   # a name, not a literal call: tools.presets reads _spec('key' ...) calls
+PYAV_MODULE = 'av'                   # a name: tools.presets collects every literal spec-call key by regex
 DEFAULT_CAPTURE_BACKEND = 'pyav' if importlib.util.find_spec(PYAV_MODULE) is not None else 'ffmpeg'
 
 _SPECS = (
