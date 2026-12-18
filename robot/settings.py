@@ -99,6 +99,7 @@ class TelemetrySettings:
     rate_attitude_hz: float = 10.0
     rate_imu_hz: float = 5.0            # the IMU message (HIGHRES_IMU / SCALED_IMU* / RAW_IMU)
     rate_vfr_hud_hz: float = 2.0
+    rate_servo_hz: float = 5.0          # S7 C4: SERVO_OUTPUT_RAW (the motor outputs: stick -> motor delay); 0 = off
     trim_streams: bool = True           # turn off, on our channel only, the autopilot's streams we do not use
                                         # (on by default: SITL 1616 -> 1030 B/s, another GCS unaffected)
     battery_cells: int = 0              # 0 = per-cell values from BATTERY_STATUS, else ceil(V / 4.25)
@@ -115,6 +116,8 @@ class TelemetrySettings:
     RATES = ('rate_sys_status_hz', 'rate_battery_hz', 'rate_attitude_hz', 'rate_imu_hz', 'rate_vfr_hud_hz')
 
     def validate(self):
+        if not 0 <= self.rate_servo_hz <= 20:
+            raise ValueError('rate_servo_hz must be 0..20 Hz, got {}'.format(self.rate_servo_hz))
         for name in self.RATES:
             if not 0 <= getattr(self, name) <= 50:
                 raise ValueError('{} must be 0..50 Hz, got {}'.format(name, getattr(self, name)))

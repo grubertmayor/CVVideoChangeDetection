@@ -39,6 +39,7 @@ class Facts:
     tailscale: object = None      # tailscale.TailscalePath (S6.6; kept for callers that have only that)
     tunnel: object = None         # tunnel.TunnelPath (S7 V1): Tailscale / WireGuard / none; None = not checked
     aux: tuple = None             # S8.4: (configured, unverified) user functions of this robot; None = not read
+    motor_delay: object = None    # S7 C4: motor_delay.DelaySummary; None = not measured
 
 
 @dataclasses.dataclass(frozen=True)
@@ -166,12 +167,26 @@ def _aux(f):
     return Line(OK, 'додаткові функції', text)
 
 
-CHECKS = (_link, _method, _mapping, _audit, _battery, _receiver, _foreign, _joystick, _tunnel, _aux)
+def _motor_delay(f):
+    """S7 C4: do our commands reach the motors (SERVO_OUTPUT_RAW), and how late."""
+    d = f.motor_delay
+    name = 'стік → мотор'
+    if d is None:
+        return Line(OK, name, 'не вимірюється')
+    text = d.text().split(': ', 1)[1]
+    if d.count and not d.missed:
+        return Line(OK, name, text)
+    if d.missed or not d.servo_seen:
+        return Line(WARN, name, text)
+    return Line(OK, name, text)
+
+
+CHECKS = (_link, _method, _mapping, _audit, _battery, _receiver, _foreign, _joystick, _tunnel, _aux, _motor_delay)
 
 
 def readiness(facts):
     """[Line] in a fixed order: link, control method, mapping, link-loss audit, battery, receiver, another program,
-    joystick, tunnel (S7 V1), user functions (S8.4)."""
+    joystick, tunnel (S7 V1), user functions (S8.4), stick -> motor delay (S7 C4)."""
     return [check(facts) for check in CHECKS]
 
 

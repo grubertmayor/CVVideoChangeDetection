@@ -110,6 +110,19 @@ QUESTION_NOTE = 'питання в консолі: нейтраль, доки й
 TCP_HOLD_WHY = 'TCP: тиша від робота: команди не накопичую, керування відновиться з першими даними від робота'
 
 
+def command_magnitude(fields=None, rc=None, neutral=None):
+    """S7 C4: how far a command is from neutral, 0..1: MANUAL_CONTROL fields (±1000 around the profile's neutral, e.g.
+    PX4 z 500 of 0..1000) or RC override PWM (1500 ± 500; the trim of each channel is not known here, so a trim off
+    1500 reads as a small move)."""
+    if fields:
+        neutral = neutral or {}
+        return max(abs((fields.get(k, 0) or 0) - neutral.get(k, 0)) / max(1, 1000 - abs(neutral.get(k, 0)))
+                   for k in ('x', 'y', 'z', 'r'))                                     # rover: z gas, y steer
+    if rc:
+        return max(abs(v - 1500) for v in rc.values()) / 500.0
+    return 0.0
+
+
 @dataclasses.dataclass(frozen=True)
 class TeleopStatus:
     sending: bool = False
@@ -196,6 +209,7 @@ class Teleop:
         self._skipped = 0
         self._last_fields = None
         self._last_sent_t = None
+        self.on_sent = None                # S7 C4: fn(t, magnitude 0..1) after each counted command
         self._sending, self._not_sending, self._output_note = False, NOT_SENDING_JOYSTICK, None
         self._input = None                 # the last ControlInput
         self._joystick_lost_at = None      # perf_counter when the joystick went away (after being connected)
@@ -542,6 +556,14 @@ class Teleop:
             self._sent_times.append(t)
             while self._sent_times and self._sent_times[0] < t - STATS_WINDOW_S:
                 self._sent_times.popleft()
+        hook = self.on_sent
+        if hook is not None:                       # S7 C4: the stick -> motor delay
+            try:
+                profile = self._profile()
+                neutral = dict(profile.manual.neutral) if profile is not None and profile.manual else None
+                hook(t, command_magnitude(fields, rc, neutral))
+            except Exception as exc:               # a consumer's bug must not stop sending
+                self._errors('on_sent', 'on_sent hook failed: %s', exc)
         return ok
 
     def _note_link(self, state):

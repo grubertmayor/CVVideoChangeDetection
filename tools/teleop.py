@@ -56,6 +56,7 @@ from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUF
                                 RcMappingStore, accept_guess, choose_plan, is_guess)
 from robot.dropout import DropoutWatch, Sample  # noqa: E402
 from robot.aux_outputs import AuxOutputStore, audit_channels, usable  # noqa: E402
+from robot.motor_delay import MotorDelay  # noqa: E402
 from robot.rc_monitor import RcMonitor, receiver_text  # noqa: E402
 from robot import readiness  # noqa: E402
 from robot.stand_wizard import StandTest  # noqa: E402
@@ -271,7 +272,11 @@ class TeleopTool:
         self.link = MavLink(args.settings)
         self.telemetry = Telemetry(self.link, TelemetrySettings(
             rate_vfr_hud_hz=VFR_HUD_HZ, battery_hysteresis_v=args.battery_hysteresis,
-            battery_hold_s=args.battery_hold))
+            battery_hold_s=args.battery_hold, rate_servo_hz=getattr(args, 'servo_rate_hz', 5.0)))
+        # S7 C4: SERVO_OUTPUT_RAW (any control method) -> servo_out in --record and the stick -> motor delay
+        self.motor_delay = MotorDelay()
+        self._servo_last = None              # ({output: pwm}, arrival) of the last SERVO_OUTPUT_RAW of the target
+        self.link.subscribe('message', self._on_servo_message)
         self.streams = Streams(self.link, self.telemetry)
         self.journal = Journal(self.link, streams=self.streams, robot_name=getattr(args, 'profile', None),
                                settings=JournalSettings(journal_file=args.journal or ''))
@@ -305,6 +310,7 @@ class TeleopTool:
         self.stand_pulse_s = 1.0
         self.stand_monitor = True              # S6.8.2: RC input / output diagnostics during the stand test
         self._watch_state = (None, None, None)  # S6.8.4: (Sample, {rc: dropout cause}, outputs {rc: [out]})
+        self.teleop.on_sent = self.motor_delay.on_sent          # S7 C4
         self._watch_thread = None
         self._rc_monitor = None              # S6.10.6: the output watch's RcMonitor while it runs (receiver)
         self._config_t = None                # S6.10.6: when the first configuration came
@@ -360,6 +366,7 @@ class TeleopTool:
         aux_rc = set() if config.identity_doubt else audit_channels(     # S8.5: a lamp is not a wheel
             self.aux_store.load(config.key), self.rc_store.load(config.key))
         audit = loss_audit.audit_config(config, aux_rc)
+        self.motor_delay.set_motors(motor_outputs(config))           # S7 C4
         with self._lock:
             self._config, self._audit = config, audit
             self._rereading = None
@@ -609,7 +616,7 @@ class TeleopTool:
                     continue
             return ''
 
-        monitor = RcMonitor(self.link) if self.stand_monitor and config.outputs.method != 'manual_control' else None
+        monitor = self._new_rc_monitor() if self.stand_monitor and config.outputs.method != 'manual_control' else None
         test = StandTest(self.link, config, ask, lambda text: self.console.line('{} {}'.format(stamp(), text)),
                          pulse_s=self.stand_pulse_s, monitor=monitor,
                          mapping=self.rc_store.load(config.key),       # S6.8.2: a stored mapping is checked
@@ -777,7 +784,8 @@ class TeleopTool:
             joystick=js.connected, joystick_name=js.device, arm_switch=js.arm_switch,
             arm_needs_reset=js.arm_switch_needs_reset, sticks_centred=js.throttle == 0 and js.steering == 0,
             tunnel=watch.path() if watch is not None else None,
-            aux=self.teleop.aux.summary() if config is not None else None)
+            aux=self.teleop.aux.summary() if config is not None else None,
+            motor_delay=self.motor_delay.summary())
 
     def _stop_ready_monitor(self):
         monitor, self._ready_monitor = self._ready_monitor, None
@@ -807,7 +815,7 @@ class TeleopTool:
         if not self._ready_shown:
             if config_t is not None and self.link.state in CONNECTED[:2]:
                 if self._rc_monitor is None and self._ready_monitor is None:
-                    self._ready_monitor = RcMonitor(self.link)     # RC_CHANNELS for the receiver line, any robot
+                    self._ready_monitor = self._new_rc_monitor()     # RC_CHANNELS for the receiver line, any robot
                     self._ready_monitor.start(wait=False)
                 monitor = self._rc_monitor or self._ready_monitor
                 heard = monitor.snapshot().rc_t is not None
@@ -859,7 +867,7 @@ class TeleopTool:
                         self._watch_state = (None, None, None)
                     continue
                 if monitor is None:
-                    monitor = RcMonitor(self.link)
+                    monitor = self._new_rc_monitor()
                     monitor.start(wait=False)
                     asked = now
                     self._rc_monitor = monitor
@@ -895,7 +903,8 @@ class TeleopTool:
         rtt = '{:.0f}'.format(s.rtt_last_s * 1000) if s.rtt_last_s is not None else ''
         silence = '{:.0f}'.format(s.rx_silence_s * 1000) if s.rx_silence_s is not None else ''
         if sample is None:
-            return ['', '', '', '', rtt, silence, tx, rx, '']
+            servo, age = self._servo_columns(time.perf_counter())
+            return ['', '', servo, age, rtt, silence, tx, rx, '']
 
         def pairs(values, keys):
             return ' '.join('{}:{}'.format(k, values[k]) for k in keys if values and k in values)
@@ -904,6 +913,33 @@ class TeleopTool:
         return [pairs(sample.sent, rcs), pairs(sample.rc_in, rcs), pairs(sample.servo, outs),
                 '{:.0f}'.format(sample.servo_age_s * 1000) if sample.servo_age_s is not None else '',
                 rtt, silence, tx, rx, ' '.join('RC{}:{}'.format(rc, c) for rc, c in sorted(causes.items()))]
+
+    def _new_rc_monitor(self):
+        """An RcMonitor that gives SERVO_OUTPUT_RAW back at --servo-rate-hz on stop (S7 C4), not off."""
+        return RcMonitor(self.link, restore_hz={'SERVO_OUTPUT_RAW': self.telemetry.settings.rate_servo_hz})
+
+    def _on_servo_message(self, msg, now):
+        """S7 C4 (link thread): the target's SERVO_OUTPUT_RAW -> the motor delay and the record."""
+        if msg.get_type() != 'SERVO_OUTPUT_RAW':
+            return
+        target = self.link.status().target
+        if target is not None and msg.get_srcSystem() != target.sysid:
+            return
+        values = {n: getattr(msg, 'servo{}_raw'.format(n), 0) for n in range(1, 17)}
+        values = {n: v for n, v in values.items() if v}
+        self._servo_last = (values, now)
+        self.motor_delay.on_servo(now, values)
+
+    def _servo_columns(self, now):
+        """S7 C4: servo_out / servo_age_ms from SERVO_OUTPUT_RAW when the RC-override watch has none: the motors'
+        outputs (all when not known)."""
+        last = self._servo_last
+        if last is None:
+            return '', ''
+        values, t = last
+        motors = self.motor_delay.motors
+        shown = ' '.join('{}:{}'.format(n, v) for n, v in sorted(values.items()) if not motors or n in motors)
+        return shown, '{:.0f}'.format((now - t) * 1000)
 
     def _record_robot(self, waited):
         """S6.10.9: the robot part of the record's name: the profile, sysidN, or None while still waiting for the
@@ -1113,6 +1149,7 @@ class TeleopTool:
                     tp.rate_hz, tp.interval_p50_s * 1000, tp.interval_p95_s * 1000, tp.interval_max_s * 1000))
             if tp.last_command:
                 lines.append('last command {}: {}'.format(tp.last_command, tp.last_result))
+        lines.append(self.motor_delay.summary().text())               # S7 C4
         if self._journal_path:
             lines.append('journal file {}'.format(self._journal_path))
         if getattr(self, 'record_path', None):
@@ -1123,6 +1160,14 @@ class TeleopTool:
             self.exit_code()]))
         for line in lines:
             self.console.line(line)
+
+
+def motor_outputs(config):
+    """S7 C4: the SERVOn outputs that drive the wheels: rover motor functions, else the pass-through outputs."""
+    outputs = config.outputs
+    if outputs.motors:
+        return tuple(sorted(o for o, _name in outputs.motors))
+    return tuple(sorted(p.output for p in outputs.passthrough))
 
 
 def expo_levels_arg(text):
@@ -1181,6 +1226,11 @@ def parse_args(argv=None):
     parser.add_advanced('--tcp-hold-silence', type=float, default=LinkSettings.tcp_hold_silence_s, metavar='S',
                         help='TCP: стільки секунд нічого від робота → одна нейтраль, далі без команд стіків, доки '
                              'робот не відповість (без черги в сокеті); 0 — вимкнено (типово %(default)s с)')
+    parser.add_advanced('--servo-rate-hz', type=float, default=TelemetrySettings.rate_servo_hz, metavar='HZ',
+                        help='[NEW] частота SERVO_OUTPUT_RAW (виходи моторів), 0..20 Гц, 0 — не просити (типово '
+                             '%(default)s). Дає колонки servo_out / servo_age_ms у --record і «затримка стік → вихід '
+                             'мотора» в підсумку й готовності. Більше: точніша затримка (крок 1/частота), трафік '
+                             '≈ 0.4 кбіт/с на кожен 1 Гц. Менше: менше трафіку, затримка грубіша')
     parser.add_advanced('--gcs-heartbeat-hz', type=float, default=LinkSettings.gcs_heartbeat_hz, metavar='HZ',
                         help='[NEW] частота нашого HEARTBEAT, 0.5..10 Гц (типово %(default)s). ArduPilot вважає '
                              '«наземна станція на зв’язку», поки приходять HEARTBEAT, MANUAL_CONTROL або '

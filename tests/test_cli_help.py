@@ -12,7 +12,7 @@ CONN = ['udp_client', '127.0.0.1', '14550']
 TELEOP_ADVANCED = ('--arm', '--force-arm', '--control', '--expo-max', '--expo-levels', '--throttle-slew',
                    '--steering-slew', '--battery-hysteresis', '--battery-hold', '--tcp-stale-reconnect',
                    '--tcp-hold-silence', '--observe-after-quit', '--rate', '--sysid', '--no-tailscale',
-                   '--show-addresses', '--gcs-heartbeat-hz')
+                   '--show-addresses', '--gcs-heartbeat-hz', '--servo-rate-hz')
 
 
 def tools():

@@ -51,7 +51,8 @@ class RequestTest(StreamsCase):
         self.assertEqual(report.results['HIGHRES_IMU'], 'DENIED')     # fake_robot --imu scaled has no HIGHRES_IMU
         self.assertEqual(report.imu_message, 'SCALED_IMU')
         self.assertEqual(report.requested, {'SYS_STATUS': 1.0, 'BATTERY_STATUS': 1.0, 'ATTITUDE': 4.0,
-                                            'VFR_HUD': 2.0, 'SCALED_IMU': 5.0})
+                                            'VFR_HUD': 2.0, 'SCALED_IMU': 5.0,
+                                            'SERVO_OUTPUT_RAW': 5.0})            # S7 C4: the motor outputs
         for name, hz in report.requested.items():
             self.assertRate(report, name, hz)
         self.assertEqual(report.problems, [])

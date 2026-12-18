@@ -270,14 +270,16 @@ class Streams:
             else:
                 report.problems.append('IMU: no IMU message accepted ({})'.format(', '.join(
                     '{} {}'.format(name, report.results[name]) for name in IMU_PRIORITY)))
+            servo_hz = getattr(self.settings, 'rate_servo_hz', 0.0)
+            if servo_hz > 0:                  # S7 C4: the motor outputs, for the stick -> motor delay
+                report.requested['SERVO_OUTPUT_RAW'] = servo_hz
+                report.results['SERVO_OUTPUT_RAW'] = self._command(mavlink.MAVLINK_MSG_ID_SERVO_OUTPUT_RAW,
+                                                                   self._interval_us(servo_hz))
         else:
             report.method = 'REQUEST_DATA_STREAM'
             report.fallback_reason = 'SET_MESSAGE_INTERVAL SYS_STATUS: {}'.format(first)
             target = self.link.target_ids()
-            groups = {}
-            for name, group in GROUP_OF.items():
-                groups[group] = max(groups.get(group, 0), rates[name])
-            for group, hz in groups.items():
+            for group, hz in self._groups(rates).items():
                 self.link.send(mavlink.MAVLink_request_data_stream_message(
                     target[0], target[1], group, int(round(hz)), 1 if hz > 0 else 0))
             for name in ('SYS_STATUS', 'BATTERY_STATUS', 'ATTITUDE', 'VFR_HUD'):

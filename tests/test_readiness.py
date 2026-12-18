@@ -49,7 +49,7 @@ class ReadinessTest(WatchdogTestCase):
         lines = readiness(good_facts())
         self.assertEqual([x.name for x in lines], ['зв’язок', 'спосіб керування', 'мапінг RC', 'обрив зв’язку',
                                                    'батарея', 'радіоприймач', 'інша програма керування', 'пульт',
-                                                   'тунель', 'додаткові функції'])        # S8.4, S7 V1
+                                                   'тунель', 'додаткові функції', 'стік → мотор'])   # S8.4, S7 V1, S7 C4
         self.assertEqual({x.mark for x in lines}, {OK}, [str(x) for x in lines])
         text = text_lines(lines)
         self.assertEqual(text[0], 'Готовність до поїздки (усе гаразд):')

@@ -142,9 +142,11 @@ def receiver_text(snapshot):
 class RcMonitor:
     """The target's RC_CHANNELS / SERVO_OUTPUT_RAW while a stand test or a recording needs them."""
 
-    def __init__(self, link, hz=RATE_HZ):
+    def __init__(self, link, hz=RATE_HZ, restore_hz=None):
         self.link = link
         self.hz = hz
+        # S7 C4: {name: Hz} to set on stop instead of off (teleop keeps SERVO_OUTPUT_RAW for the motor delay)
+        self.restore_hz = dict(restore_hz or {})
         self._lock = threading.Lock()
         self._snap = Snapshot()
         self._unsubscribe = link.subscribe('message', self._on_message)
@@ -175,7 +177,8 @@ class RcMonitor:
     def stop(self, wait=True):
         try:
             for name in MESSAGES:
-                self._interval(name, RESTORE_INTERVAL_US, wait)
+                hz = self.restore_hz.get(name, 0)
+                self._interval(name, int(1e6 / hz) if hz > 0 else RESTORE_INTERVAL_US, wait)
         finally:
             self._unsubscribe()
 
