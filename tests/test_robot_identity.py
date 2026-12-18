@@ -1,6 +1,7 @@
 """S6.9.1: the robot's identity and RC mapping survive reconnects; a guess never allows ARM; a mapping never
 changes silently (robot1, 2026-12-12: after a Wi-Fi outage AUTOPILOT_VERSION went unanswered, the key fell back
 to the address and the verified direct mapping RC3/RC1 with a 40 % dead band became the tank guess)."""
+import re
 import tempfile
 import time
 
@@ -234,7 +235,9 @@ class ReconnectScenarioTest(WatchdogTestCase):
         rig.robot.answer_version = False
         rig.robot.outage(4.0)
         self.assertTrue(wait_for(lambda: '→ LOST' in rig.text(), 6), rig.text())
-        self.assertTrue(wait_for(lambda: 'LOST → CONNECTED' in rig.text(), 10), rig.text())
+        # S7 C1: the first message after the outage may come before the HEARTBEAT: LOST -> DEGRADED -> CONNECTED
+        self.assertTrue(wait_for(lambda: re.search(r'LOST → (DEGRADED[\s\S]*→ )?CONNECTED', rig.text()), 10),
+                        rig.text())
         rig.robot.drop_client(reset=True)
         self.assertTrue(wait_for(lambda: 'uid плати не прочитано' in rig.text(), 20), rig.text())
         mark = len(rig.text())
