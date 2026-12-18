@@ -38,6 +38,13 @@ bgslibrary\.pixi\envs\default\python.exe -m tools.sim_smoke tcp:127.0.0.1:5762
 Якщо pymavlink не імпортується, інструмент друкує один рядок з виправленням (`pixi run robot_deps`) і
 виходить з кодом 6.
 
+**Додаткові функції (S8.6).** Реплика robot1 з лампою (RC9 → вихід 9), вільним виходом 10, реле 0 (RELAY1, пін 13)
+і перемикачем `RC10_OPTION 28`: `set SITL_CONTRACT=0`, `set SITL_EXTRA_PARM=%CD%\tools\sim\robot1_replica.parm`,
+`set SITL_EXTRA_PARM2=%CD%\tools\sim\robot1_aux.parm`, `tools\sim\run_ardupilot_rover.bat --wipe`; на 5760 має
+висіти клієнт (Mission Planner або будь-який читач). Обрив: `python -m tools.sim.aux_link_loss_probe [--receiver
+present]` (результати 2026-12-16 — docs/robot_aux.md). fake_robot: `--param RELAY1_FUNCTION=1 --param RELAY1_PIN=13`
+вмикає реле, `--aux-ack-fail N` — перші N команд DO_SET_SERVO / DO_SET_RELAY без ACK.
+
 ## Link core: `robot/` (Qt-free)
 
 `robot.link.MavLink` is one robot connection for the tools now and the UI later: transport chosen
