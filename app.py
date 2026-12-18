@@ -119,6 +119,8 @@ SOURCE_WIDGET_KEYS = frozenset({
     'rtsp_udp_buffer_kb',
     'gst_latency_ms',
     'gst_decoder',
+    'gst_drop_on_latency',
+    'gst_retransmission',
 })
 
 LOG = logging.getLogger('app')
@@ -1270,6 +1272,8 @@ class CaptureWorker(QThread):
                         transport=transport,
                         latency_ms=int(settings.get('gst_latency_ms', 0)),
                         decoder=settings.get('gst_decoder', 'auto'),
+                        drop_on_latency=bool(settings.get('gst_drop_on_latency', True)),
+                        retransmission=bool(settings.get('gst_retransmission', False)),
                         open_timeout_ms=timeout_ms,
                         stall_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
                     )
@@ -3601,6 +3605,18 @@ class MainWindow(QMainWindow):
         self.gst_decoder.currentIndexChanged.connect(
             lambda _index, field=self.gst_decoder: self._setting_changed('gst_decoder', field.currentData()))
         self._add_source_row(rtsp_controls_layout, 'gst_decoder', self.gst_decoder)
+        self.gst_drop_on_latency = QCheckBox()
+        self.gst_drop_on_latency.setObjectName('sourceGstDropOnLatency')
+        self.gst_drop_on_latency.setChecked(bool(self.settings_values['gst_drop_on_latency']))
+        self.gst_drop_on_latency.toggled.connect(
+            lambda value: self._setting_changed('gst_drop_on_latency', bool(value)))
+        self._add_source_row(rtsp_controls_layout, 'gst_drop_on_latency', self.gst_drop_on_latency)
+        self.gst_retransmission = QCheckBox()
+        self.gst_retransmission.setObjectName('sourceGstRetransmission')
+        self.gst_retransmission.setChecked(bool(self.settings_values['gst_retransmission']))
+        self.gst_retransmission.toggled.connect(
+            lambda value: self._setting_changed('gst_retransmission', bool(value)))
+        self._add_source_row(rtsp_controls_layout, 'gst_retransmission', self.gst_retransmission)
         self.connect_rtsp_button = QPushButton('Connect IP camera')
         self.connect_rtsp_button.setToolTip(
             'Connect to the RTSP stream. Detection remains off until you enable it.'
@@ -4374,6 +4390,8 @@ class MainWindow(QMainWindow):
         self._set_control_value(self.rtsp_udp_buffer, self.settings_values['rtsp_udp_buffer_kb'])
         self._set_control_value(self.rtsp_catchup, self.settings_values['rtsp_catchup_timeout_s'])
         self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
+        self._set_control_value(self.gst_drop_on_latency, self.settings_values['gst_drop_on_latency'])
+        self._set_control_value(self.gst_retransmission, self.settings_values['gst_retransmission'])
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])
 

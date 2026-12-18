@@ -17,7 +17,10 @@ cv2.VideoCapture (FFmpeg) already has it; GstRtspCapture provides it for GStream
       -> decoder (auto | hardware | software; avdec_* with output-corrupt=false)
       -> queue leaky=downstream max-size-buffers=1  (a slow conversion drops, never queues)
       -> [d3d11 decoders: d3d11convert -> BGRA -> d3d11download]
-      -> videoconvert -> video/x-raw,format=BGR
+      -> videoconvert (passthrough for the formats below) -> video/x-raw,format={I420,NV12,BGRA,BGRx,BGR}
+      -> appsink; retrieve() converts to BGR with OpenCV (S7 V5: videoconvert's YUV->BGR took 55 ms (I420)
+         and 134 ms (NV12) per 1080p frame on one thread, OpenCV 2.6 ms: over the 40 ms frame budget the
+         leaky queue dropped frames)
       -> appsink drop=true max-buffers=1 sync=false
 
 No scaling. ``retrieve()`` makes exactly one copy (mapped buffer -> numpy).
@@ -54,6 +57,130 @@ def _log_rate_limited(key, message, *args):
         LOG.warning(message, *args)
 
 DECODER_PREFERENCES = ('auto', 'hardware', 'software')
+SINK_CAPS = 'video/x-raw,format={I420,NV12,BGRA,BGRx,BGR}'
+
+
+def _plane(data, offset, stride, rows, width):
+    """rows x width bytes at offset, rows stride apart; the last row needs only width bytes (tight buffers)."""
+    flat = np.frombuffer(data, dtype=np.uint8, count=stride * (rows - 1) + width, offset=offset)
+    return np.lib.stride_tricks.as_strided(flat, shape=(rows, width), strides=(stride, 1), writeable=False)
+
+
+# Kr, Kb of the YUV matrices a camera may signal (VUI matrix_coefficients)
+_MATRIX_K = {'bt601': (0.299, 0.114), 'bt709': (0.2126, 0.0722), 'bt2020': (0.2627, 0.0593)}
+
+
+def _decode_matrix(kr, kb):
+    kg = 1.0 - kr - kb
+    return np.array([[1.0, 0.0, 2 * (1 - kr)],
+                     [1.0, -2 * kb * (1 - kb) / kg, -2 * kr * (1 - kr) / kg],
+                     [1.0, 2 * (1 - kb), 0.0]])
+
+
+def remap_to_bt601(matrix):
+    """3x3 A with M601 @ A == M(matrix) on centred limited-range [Y, U, V]: OpenCV's fast BT.601 decode of
+    A @ yuv gives the colours of ``matrix``. Column 0 is [1, 0, 0]: luma only gains a chroma term."""
+    return np.linalg.solve(_decode_matrix(*_MATRIX_K['bt601']), _decode_matrix(*_MATRIX_K[matrix]))
+
+
+_REMAPS = {}
+
+
+def _remap_planes(y, u, v, matrix, full_range):
+    """(y, u, v) uint8 planes that cv2's BT.601 limited-range decode turns into this stream's colours (S7 V5).
+    Chroma work is at chroma size; at full size only one int16 plane (the luma's chroma term) is added."""
+    if matrix not in _REMAPS:
+        _REMAPS[matrix] = remap_to_bt601(matrix)
+    a = _REMAPS[matrix]
+    u, v, y = np.ascontiguousarray(u), np.ascontiguousarray(v), np.ascontiguousarray(y)
+    c = 224.0 / 255.0 if full_range else 1.0        # full range: chroma to limited range first
+
+    def mix(row, offset, dtype):                     # a[row] . [U-128, V-128] * c + offset, saturated
+        wu, wv = a[row, 1] * c, a[row, 2] * c
+        return cv2.addWeighted(u, wu, v, wv, offset - 128.0 * (wu + wv), dtype=dtype)
+
+    u2, v2 = mix(1, 128.0, cv2.CV_8U), mix(2, 128.0, cv2.CV_8U)
+    if full_range:
+        y = cv2.LUT(y, _FULL_TO_LIMITED_Y)
+    if matrix != 'bt601':
+        dy = cv2.resize(mix(0, 0.0, cv2.CV_16S), (2 * u.shape[1], 2 * u.shape[0]),
+                        interpolation=cv2.INTER_NEAREST)[:y.shape[0], :y.shape[1]]
+        y = cv2.add(y, dy, dtype=cv2.CV_8U)                                  # saturates
+    return y, u2, v2
+
+
+# the properties worth printing: what decides latency, loss handling and dropping
+_SHOWN_PROPERTIES = ('protocols', 'latency', 'drop-on-latency', 'do-retransmission', 'ntp-sync', 'leaky',
+                     'max-size-buffers', 'max-size-time', 'max-size-bytes', 'output-corrupt',
+                     'discard-corrupted-frames', 'caps', 'drop', 'max-buffers', 'sync')
+
+
+def describe_pipeline(source, chain):
+    """gst-launch-like text of the running pipeline (S7 V5): factory names and the properties that matter."""
+    parts = []
+    for element in [source] + list(chain):
+        factory = element.get_factory()
+        words = [factory.get_name() if factory is not None else element.get_name()]
+        for name in _SHOWN_PROPERTIES:
+            if element.find_property(name) is None:
+                continue
+            value = element.get_property(name)
+            if value is None:                            # appsink without caps of its own
+                continue
+            if hasattr(value, 'value_nicks'):            # flags: protocols 'tcp'
+                value = '+'.join(n for n in value.value_nicks if n not in ('unknown', 'none'))
+            elif hasattr(value, 'to_string'):            # caps
+                value = value.to_string()
+            elif hasattr(value, 'value_nick'):           # enums and flags: 'downstream', 'tcp'
+                value = value.value_nick
+            elif isinstance(value, bool):
+                value = 'true' if value else 'false'
+            if name == 'caps':
+                words = [str(value)]
+                break
+            words.append('{}={}'.format(name, value))
+        parts.append(' '.join(words))
+    return ' ! '.join(parts)
+
+
+_FULL_TO_LIMITED_Y = np.round(16.0 + np.arange(256) * 219.0 / 255.0).astype(np.uint8).reshape(1, 256)
+
+
+def to_bgr(data, fmt, width, height, offsets, strides, matrix='bt601', full_range=False):
+    """A mapped raw video buffer -> a new contiguous BGR uint8 array, in the stream's colorimetry.
+
+    BT.601 limited range (most SD streams) goes through cv2.cvtColor; other matrices or full range
+    (yuvj, VUI full_range_flag) are first remapped so that the same fast decode gives their colours."""
+    if fmt == 'BGR':
+        return _plane(data, offsets[0], strides[0], height, width * 3).reshape(height, width, 3).copy()
+    if fmt in ('BGRA', 'BGRx'):
+        return cv2.cvtColor(_plane(data, offsets[0], strides[0], height, width * 4).reshape(height, width, 4),
+                            cv2.COLOR_BGRA2BGR)
+    ch, cw = (height + 1) // 2, (width + 1) // 2
+    y = _plane(data, offsets[0], strides[0], height, width)
+    if fmt == 'I420':
+        u = _plane(data, offsets[1], strides[1], ch, cw)
+        v = _plane(data, offsets[2], strides[2], ch, cw)
+        code = cv2.COLOR_YUV2BGR_I420
+    elif fmt == 'NV12':
+        uv = _plane(data, offsets[1], strides[1], ch, cw * 2)
+        u, v = uv[:, 0::2], uv[:, 1::2]
+        code = cv2.COLOR_YUV2BGR_NV12
+    else:
+        raise ValueError('unsupported raw format {!r}'.format(fmt))
+    if matrix not in _MATRIX_K:
+        matrix = 'bt709' if height > 576 else 'bt601'       # unsignalled: GStreamer's own default
+    if matrix != 'bt601' or full_range:
+        y, u, v = _remap_planes(y, u, v, matrix, full_range)
+        code = cv2.COLOR_YUV2BGR_I420
+    if code == cv2.COLOR_YUV2BGR_I420:
+        chroma = np.concatenate([np.ascontiguousarray(u).ravel(), np.ascontiguousarray(v).ravel()])
+    else:
+        chroma = np.ascontiguousarray(uv).ravel()
+    if height % 2 or width % 2:                # OpenCV wants even sizes: pad Y by one row / column
+        y = cv2.copyMakeBorder(np.ascontiguousarray(y), 0, height % 2, 0, width % 2, cv2.BORDER_REPLICATE)
+    packed = np.concatenate([np.ascontiguousarray(y).ravel(), chroma]).reshape(-1, y.shape[1])
+    return np.ascontiguousarray(cv2.cvtColor(packed, code)[:height, :width])
 _PROTOCOLS = {'tcp': 0x4, 'udp': 0x1}          # GstRTSPLowerTrans: TCP, UDP
 _PARSERS = {'H264': ('rtph264depay', 'h264parse', 'h264'), 'H265': ('rtph265depay', 'h265parse', 'h265')}
 
@@ -154,7 +281,7 @@ class GstRtspCapture:
     """cv2.VideoCapture-like RTSP capture via a GStreamer appsink pipeline."""
 
     def __init__(self, url, transport='tcp', latency_ms=0, decoder='auto',
-                 open_timeout_ms=5000, stall_timeout_ms=2000):
+                 open_timeout_ms=5000, stall_timeout_ms=2000, drop_on_latency=True, retransmission=False):
         status = gst_support.gstreamer_status()
         if not status.available:
             raise GstreamerOpenError(status.message)
@@ -162,7 +289,10 @@ class GstRtspCapture:
         from gi.repository import GstVideo
         self._GstVideo = GstVideo
         self._caps = None
-        self._stride = 0
+        self._format = 'BGR'
+        self._matrix, self._full_range = 'bt601', False
+        self._offsets = (0,)
+        self._strides = (0,)
         self.transport = transport
         self.decoder_preference = decoder if decoder in DECODER_PREFERENCES else 'auto'
         self.decoder_name = ''
@@ -185,18 +315,21 @@ class GstRtspCapture:
         source.set_property('location', url)
         source.set_property('protocols', _PROTOCOLS[transport])
         source.set_property('latency', int(latency_ms))
-        source.set_property('drop-on-latency', True)
-        source.set_property('do-retransmission', False)
+        source.set_property('drop-on-latency', bool(drop_on_latency))
+        # RTX (RFC 4588) asks the server to resend lost UDP packets; only when it offers RTX, and only on UDP
+        source.set_property('do-retransmission', bool(retransmission) and transport == 'udp')
         source.set_property('ntp-sync', False)
         source.set_property('timeout', int(stall_timeout_ms) * 1000)          # UDP: µs without data
         source.set_property('tcp-timeout', int(open_timeout_ms) * 1000)       # µs per TCP operation
         source.set_property('teardown-timeout', 200 * 1_000_000)             # ns, keeps stop fast
         self._convert = Gst.ElementFactory.make('videoconvert', 'convert')
         caps = Gst.ElementFactory.make('capsfilter', 'bgr')
-        caps.set_property('caps', Gst.Caps.from_string('video/x-raw,format=BGR'))
+        caps.set_property('caps', Gst.Caps.from_string(SINK_CAPS))
         self._sink = Gst.ElementFactory.make('appsink', 'sink')
         for name, value in (('drop', True), ('max-buffers', 1), ('sync', False), ('emit-signals', False)):
             self._sink.set_property(name, value)
+        self._source, self._caps_filter = source, caps
+        self.pipeline = ''
         for element in (source, self._convert, caps, self._sink):
             self._pipeline.add(element)
         self._convert.link(caps)
@@ -310,7 +443,8 @@ class GstRtspCapture:
             self._set_error('cannot link the RTSP pad to {}'.format(depay_name))
             return
         self.codec, self.decoder_name = codec, decoder_name
-        LOG.info('GStreamer RTSP %s via %s (%s)', codec, decoder_name, self.transport)
+        self.pipeline = describe_pipeline(self._source, chain + [self._convert, self._caps_filter, self._sink])
+        LOG.info('GStreamer RTSP %s via %s (%s): %s', codec, decoder_name, self.transport, self.pipeline)
 
     def _set_error(self, text):
         text = mask_rtsp_text(text)
@@ -349,7 +483,12 @@ class GstRtspCapture:
                 _log_rate_limited('caps', 'GStreamer sample without video caps: %s', caps.to_string())
                 return False
             self._caps = caps
-            self._width, self._height, self._stride = info.width, info.height, info.stride[0]
+            self._width, self._height = info.width, info.height
+            planes = info.finfo.n_planes
+            self._format = info.finfo.name
+            self._offsets = tuple(info.offset[:planes])
+            self._strides = tuple(info.stride[:planes])
+            self._matrix, self._full_range = self._colorimetry(info)
             self._fps = info.fps_n / info.fps_d if info.fps_d and info.fps_n else 0.0
         return True
 
@@ -392,16 +531,44 @@ class GstRtspCapture:
         if not ok:
             return False, None
         try:
-            height, width, stride = self._height, self._width, self._stride
-            rows = np.frombuffer(info.data, dtype=np.uint8, count=stride * height).reshape(height, stride)
-            frame = rows[:, :width * 3].reshape(height, width, 3).copy()   # the one copy
-        except ValueError as error:
-            _log_rate_limited('layout', 'GStreamer frame does not match its caps (%sx%s, stride %s): %s',
-                              width, height, stride, error)
+            offsets, strides = self._layout(buffer)
+            frame = to_bgr(info.data, self._format, self._width, self._height, offsets, strides,
+                           self._matrix, self._full_range)
+        except (ValueError, cv2.error) as error:
+            _log_rate_limited('layout', 'GStreamer frame does not match its caps (%s %sx%s, strides %s): %s',
+                              self._format, self._width, self._height, self._strides, error)
             return False, None
         finally:
             buffer.unmap(info)
         return True, frame
+
+    def _layout(self, buffer):
+        """(offsets, strides): a decoder's padded layout (GstVideoMeta) overrides the caps' one."""
+        try:
+            meta = self._GstVideo.buffer_get_video_meta(buffer)
+            if meta is None:
+                return self._offsets, self._strides
+            planes = len(self._offsets)
+            return tuple(meta.offset[:planes]), tuple(meta.stride[:planes])
+        except (AttributeError, TypeError, ValueError, NotImplementedError, RuntimeError) as error:
+            _log_rate_limited('video-meta', 'GStreamer video meta unreadable, using the caps layout: %s', error)
+            return self._offsets, self._strides
+
+    def _colorimetry(self, info):
+        """(matrix, full_range) of the stream's caps; unknown -> None (to_bgr picks by size)."""
+        GstVideo = self._GstVideo
+        try:
+            colorimetry = info.colorimetry
+            matrix = {GstVideo.VideoColorMatrix.BT601: 'bt601', GstVideo.VideoColorMatrix.BT709: 'bt709',
+                      GstVideo.VideoColorMatrix.BT2020: 'bt2020'}.get(colorimetry.matrix)
+            full = colorimetry.range == GstVideo.VideoColorRange._0_255
+        except (AttributeError, TypeError) as error:
+            _log_rate_limited('colorimetry', 'GStreamer colorimetry unreadable, assuming BT.601 limited: %s',
+                              error)
+            return 'bt601', False
+        LOG.info('GStreamer frames: %s, %s %s range, converted by OpenCV', info.finfo.name,
+                 matrix or 'unknown matrix', 'full' if full else 'limited')
+        return matrix, full
 
     def get(self, prop):
         if prop == cv2.CAP_PROP_FPS:

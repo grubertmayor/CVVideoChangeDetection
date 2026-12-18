@@ -1159,6 +1159,54 @@ same cells, guard 600 vs 1000:
 
 With FFmpeg, 600 ms buys 105–250 ms of p95 for one or two extra reopens and 1–2 s more frozen time.
 
+### V5: why GStreamer was slower (measured 2026-12-18)
+
+The pipeline as it runs (`video_link_check --backend gstreamer` prints it, and the app logs it on open):
+
+    rtspsrc protocols=tcp latency=0 drop-on-latency=true do-retransmission=false ntp-sync=false
+      ! rtph264depay ! h264parse ! d3d11h264dec discard-corrupted-frames=true
+      ! queue leaky=downstream max-size-buffers=1 max-size-time=0 max-size-bytes=0
+      ! d3d11convert ! video/x-raw(memory:D3D11Memory),format=BGRA ! d3d11download
+      ! videoconvert ! video/x-raw,format={I420,NV12,BGRA,BGRx,BGR} ! appsink drop=true max-buffers=1 sync=false
+
+The suspects from the task were already handled (rtspsrc latency 0, drop-on-latency, appsink drop / one
+buffer / no sync, no decodebin). The root cause was the colour conversion: `videoconvert` (one thread)
+turned the software decoder's I420 (or a hardware decoder's NV12) into BGR. Measured per frame:
+
+| Frame | videoconvert I420 | videoconvert NV12 | OpenCV BT.601 | OpenCV BT.709 (remap) |
+|---|---|---|---|---|
+| 640x480 | 7.7 ms | 20.1 ms | 0.3 ms | — |
+| 1280x720 | 24.6 ms | 59.4 ms | 2.5 ms | 6.3 ms |
+| 1920x1080 | 55.4 ms | 134.4 ms | 5.3 ms | 13.0 ms |
+| 2560x1440 | 97.4 ms | 237.8 ms | 8.2 ms | 20.3 ms |
+
+Above the 40 ms frame period (25 fps) the leaky queue drops frames. Now the appsink takes I420 / NV12 / BGRA
+as they come and `retrieve()` converts with OpenCV, honouring the stream's colorimetry: BT.601 limited goes
+straight through `cvtColor`; BT.709 / BT.2020 / full range are first remapped (a 2x2 chroma mix at chroma
+size plus one chroma term added to luma) so the same fast decode gives their colours (≤ 2 levels off the
+exact equations).
+
+Bench, clean link, TCP, 30 s, GStreamer (hd1080 = 1920x1080 25 fps, 4 Mbit/s, new bench camera):
+
+| Camera | Decoder | before: p50 / p95 ms, fps shown | after: p50 / p95 ms, fps shown | FFmpeg / PyAV same stream |
+|---|---|---|---|---|
+| hd1080 | software (avdec) | 171 / 230, 9.6 | 72 / 130, 22.9 | 96 / 122, 23.9 / 100 / 131, 24.0 |
+| hd1080 | auto (d3d11) | 117 / 139, 24.6 | 120 / 169, 22.6 | |
+| bframes | software | 866 / 874, 25.0 | 857 / 866, 25.0 | |
+| bframes | auto (d3d11) | 861 / 892, 19.2 | 861 / 874, 18.4 | 897 / 904, 25.0 (FFmpeg) |
+
+Findings:
+- On the software decoder the 1080p stream went from 9.6 to 22.9 fps shown and p50 171 → 72 ms. The d3d11 path
+  converts on the GPU already and did not change.
+- d3d11 shows ~18–19 fps of a 25 fps stream with B-frames; a 3-buffer queue did not help (559 vs 516–554
+  frames). Not solved: with B-frames choose «програмний» decoder.
+- The ~0.9 s on the bframes camera is the same for FFmpeg, PyAV and GStreamer on a clean link: it is the
+  sender side, not the receiver. Likely the bench encoder (libx264 runs without `-tune zerolatency` when
+  B-frames are on: lookahead and frame threads); that cause is not verified. A real camera with B-frames
+  adds its own encoder delay; the receiver adds none.
+- Exposed as settings (NEW, guessed): `gst_drop_on_latency` (on), `gst_retransmission` (off; UDP only,
+  needs a server with RTX). Not measured on the bench: MediaMTX offers no RTX.
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing

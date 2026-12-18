@@ -289,6 +289,24 @@ _SPECS = (
         ui=False,
     ),
     _spec(
+        'gst_drop_on_latency', 'GStreamer: відкидати запізнілі пакети', 'bool', True, 0, 1, 1, '',
+        'rtspsrc drop-on-latency: пакет, що прийшов пізніше за jitter-буфер, відкидається, а не тримає '
+        'картинку. Вимкнено: GStreamer чекає на нього, і затримка росте на нерівній мережі',
+        'увімкнено: затримка не росте понад jitter-буфер; на поганому зв’язку частіше чекаємо ключовий кадр',
+        'вимкнено: менше втрат на мережі з великим джитером, але затримка може накопичуватись',
+        PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True, guessed=True, ui=False,
+    ),
+    _spec(
+        'gst_retransmission', 'GStreamer: повтор втрачених пакетів (RTX, UDP)', 'bool', False, 0, 1, 1, '',
+        'Лише UDP: просить сервер повторно надіслати втрачені RTP-пакети (RFC 4588). Діє, лише якщо сервер '
+        '(камера чи ретранслятор) підтримує RTX; на TCP не застосовується. Повтор встигає лише в межах '
+        'jitter-буфера (GStreamer: jitter-буфер)',
+        'увімкнено: менше втрат при поодиноких пропусках, але потрібен jitter-буфер ≥ RTT і більше трафіку '
+        'вгору',
+        'вимкнено: найменша затримка; кожна втрата — очікування ключового кадру',
+        PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True, guessed=True, ui=False,
+    ),
+    _spec(
         'gst_decoder', 'GStreamer: декодер', 'choice', 'auto', 0, 2, 1, '',
         'Який декодер H.264/H.265 використовує GStreamer: auto — апаратний, якщо є, '
         'інакше програмний (avdec); hardware — лише апаратний; software — лише avdec.',

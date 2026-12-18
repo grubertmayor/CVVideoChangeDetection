@@ -294,6 +294,10 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
         stats = getattr(getattr(worker, '_capture', None), 'stats', None)
         if callable(stats):
             result['capture'] = stats()          # PyAV: frames held back after a loss, waits for a key frame
+        pipeline = getattr(getattr(worker, '_capture', None), 'pipeline', '')
+        if pipeline:
+            result['pipeline'] = pipeline        # GStreamer: the exact running pipeline (S7 V5)
+            say('конвеєр GStreamer: ' + pipeline)
     finally:
         worker.request('stop')
         worker.wait(15000)

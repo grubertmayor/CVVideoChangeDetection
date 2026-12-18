@@ -17,6 +17,7 @@ The profiles, as cameras ship them:
 - typical720:  1280x720, 25 fps, H.264 High, 2 Mbit/s VBR, GOP 4 s
 - h265:        640x480, 25 fps, H.265, 1 Mbit/s VBR, GOP 2 s
 - bframes:     640x480, 25 fps, H.264 High with 2 B-frames, 1.5 Mbit/s VBR, GOP 2 s
+- hd1080:      1920x1080, 25 fps, H.264 High, 4 Mbit/s VBR, GOP 2 s (S7 V5: a main stream at full size)
 """
 import argparse
 import os
@@ -44,6 +45,8 @@ PROFILES = {
                  bframes=0),
     'bframes': dict(size=(640, 480), fps=25, codec='libx264', profile='high', kbps=1500, cbr=False, gop_s=2.0,
                     bframes=2),
+    'hd1080': dict(size=(1920, 1080), fps=25, codec='libx264', profile='high', kbps=4000, cbr=False, gop_s=2.0,
+                   bframes=0),
 }
 
 

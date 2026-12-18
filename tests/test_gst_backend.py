@@ -55,7 +55,8 @@ class BackendSelectionTests(WatchdogTestCase):
         self.assertIs(opened, capture)
         ffmpeg.assert_not_called()
         make.assert_called_once_with(URL, transport='udp', latency_ms=120, decoder='software',
-                                     open_timeout_ms=4000, stall_timeout_ms=1500)
+                                     open_timeout_ms=4000, stall_timeout_ms=1500,
+                                     drop_on_latency=True, retransmission=False)
 
     def test_gstreamer_failure_never_falls_back_to_ffmpeg_or_the_other_transport(self):
         from gst_capture import GstreamerOpenError
