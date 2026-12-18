@@ -125,6 +125,15 @@ class GatewayTest(WatchdogTestCase):
         self.assertIn('srt: false', text)
         self.assertEqual(local_url(8564, 'robot'), 'rtsp://127.0.0.1:8564/robot')
 
+    def test_an_ffmpeg_style_latency_is_taken_as_microseconds(self):
+        """S7 C6: docs/weak_link_setup.md writes latency=400000 (FFmpeg's microseconds); MediaMTX would read 400000 ms
+        (measured: 7 s behind). A value of 10000 and above is microseconds and becomes milliseconds; the rest of the
+        URL stays as typed."""
+        from tools.relay.srt_gateway import gateway_config
+        text = gateway_config(SRT + '&latency=400000&x=a%20b', latency_ms=600)
+        self.assertIn('source: ' + SRT + '&latency=400&x=a%20b', text)
+        self.assertIn('latency=250&', gateway_config(SRT + '&latency=250&x=1'))
+
     def test_board_files(self):
         board = (ROOT / 'tools' / 'relay' / 'mediamtx_board.yml').read_text(encoding='utf-8')
         self.assertIn('srt: true', board)

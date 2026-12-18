@@ -10,6 +10,7 @@ localhost hop: no loss, < 1 ms). MediaMTX: .bench/mediamtx/mediamtx.exe, or --me
 (github.com/bluenviron/mediamtx/releases).
 """
 import argparse
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,8 +31,11 @@ def gateway_config(srt_source, latency_ms=400, rtsp_port=8564, name='robot'):
     'latency' in milliseconds (measured: latency=400 -> ~0.6 s glass to glass, latency=400000 -> 7 s)."""
     _head, sep, query = srt_source.partition('?')
     has_latency = any(pair.split('=', 1)[0].lower() == 'latency' for pair in query.split('&')) if sep else False
-    # the URL as typed (streamid / passphrase untouched); MediaMTX takes latency in milliseconds
-    source = srt_source if has_latency else '{}{}latency={}'.format(srt_source, '&' if sep else '?', int(latency_ms))
+    # the URL as typed (streamid / passphrase untouched); MediaMTX takes latency in milliseconds, so an FFmpeg-style
+    # value (microseconds, 10000 and above: docs/weak_link_setup.md writes latency=400000) becomes milliseconds
+    source = re.sub(r'([?&]latency=)(\d{5,})(?=&|$)', lambda m: m.group(1) + str(int(m.group(2)) // 1000), srt_source,
+                    count=1, flags=re.IGNORECASE)
+    source = source if has_latency else '{}{}latency={}'.format(srt_source, '&' if sep else '?', int(latency_ms))
     return '\n'.join((
         'logLevel: info',
         'logDestinations: [stdout]',

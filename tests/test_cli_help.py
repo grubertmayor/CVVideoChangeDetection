@@ -70,6 +70,13 @@ class HelpTest(WatchdogTestCase):
             text = section.split(flag, 1)[1].split('\n  --')[0]
             self.assertRegex(text, '[а-яіїєґ]', flag)                   # a Ukrainian description
 
+    def test_record_help_points_to_the_ride_report(self):
+        # S7 C6: the short help says how to read a record afterwards
+        from tools import teleop
+        short = ' '.join(self.help_of(teleop, '--help').split())
+        self.assertIn('pixi run ride_report', short)
+        self.assertIn('docs/weak_link_video.md', short)
+
     def test_hidden_keys_keep_working(self):
         from tools import joy_probe, robot_audit, robot_setup, teleop
         args = teleop.parse_args(CONN + ['--arm', 'force', '--rate', '20', '--tcp-hold-silence', '0.5',

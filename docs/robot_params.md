@@ -271,7 +271,7 @@ IP-адреси та порти програма не показує і не з�
 
 | Програма | Розширені параметри (лише в `--help-advanced`) |
 |---|---|
-| teleop | `--arm`, `--force-arm`, `--control`, `--expo-max`, `--expo-levels`, `--throttle-slew`, `--steering-slew`, `--battery-hysteresis`, `--battery-hold`, `--tcp-stale-reconnect`, `--tcp-hold-silence`, `--observe-after-quit`, `--rate`, `--sysid`, `--no-tailscale` (= `--no-tunnel-check`), `--show-addresses`, `--mapping-dir` |
+| teleop | `--arm`, `--force-arm`, `--control`, `--expo-max`, `--expo-levels`, `--throttle-slew`, `--steering-slew`, `--battery-hysteresis`, `--battery-hold`, `--tcp-stale-reconnect`, `--tcp-hold-silence`, `--observe-after-quit`, `--rate`, `--sysid`, `--no-tailscale` (= `--no-tunnel-check`), `--show-addresses`, `--mapping-dir`, `--gcs-heartbeat-hz`, `--servo-rate-hz`, `--dscp-ef` (S7) |
 | robot_setup | `--sysid`, `--channels`, `--mapping-dir`, `--pulse`, `--pwm`, `--deadband`, `--allow-special`, `--amplitude`, `--arm`, `--with-identity`, `--show-addresses` |
 | mav_probe | `--sysid`, `--gcs-sysid`, `--gcs-compid`, `--show-addresses` |
 | joy_probe | `--with-deadman`, `--mapping-dir`, `--learn-seconds`, `--rest-seconds`, `--expo-levels` |
@@ -604,3 +604,16 @@ RC_CHANNELS_OVERRIDE, MANUAL_CONTROL і COMMAND_LONG ARM/DISARM, адресов�
 
 Що налаштувати вручну на камері, роутері робота, у тунелі (WireGuard, Tailscale, інший) і на Starlink/LTE, щоб відео
 і керування витримували поганий зв'язок, і перевірка перед виїздом: [weak_link_setup.md](weak_link_setup.md).
+
+Що програма робить сама (відео без розмазаних кадрів, наздоганяння на TCP, «слабкий зв'язок», SRT через шлюз,
+LOST лише після 3 с повної тиші, налаштування того самого робота після перепідключення, «затримка стік → вихід
+мотора», `pixi run ride_report`) і точні команди польової перевірки: [weak_link_video.md](weak_link_video.md).
+
+Нові ключі teleop (розширена довідка, `--help-advanced`): `--gcs-heartbeat-hz` (типово 2), `--servo-rate-hz` (типово 5),
+`--dscp-ef` (типово вимкнено). У блоці готовності — новий рядок «стік → мотор».
+
+Чому bucefal2 15.12.2026 сам роззброївся двічі: після короткого обриву програма не дочитала параметри, вирішила, що
+моторів «не знайдено», і перестала надсилати команди; через 0,5 + 1,5 с (FS_TIMEOUT) спрацював радіо-failsafe
+робота, а FS_ACTION 5 (Terminate) — це роззброєння. Тепер той самий робот лишає свої налаштування (S7 C3), а
+`pixi run robot_audit bucefal2` показує «DISARM через ≈ 2.0 с» і пропонує FS_ACTION 0 (зупинка без роззброєння) —
+записується лише після «так».

@@ -1301,6 +1301,54 @@ never arrives whole at 5-18 % loss), SRT 713 frames; on weak field-starlink froz
 stays the lowest delay on these profiles when the path has no long stalls. SRT does not depend on the camera's
 RTSP-over-UDP or on an MTU-safe path for TCP; it needs a board on the robot to run the relay.
 
+## Control on a very bad link (S7 C1-C5)
+
+### C1: LOST means silence, not an old HEARTBEAT
+
+The 2026-12-15 rides (bucefal_try2 / try3 records) had 6 LOST episodes; in each the robot's other messages kept
+coming (longest silence during LOST 1.02 s; anywhere 1.66 s / 1.11 s): only HEARTBEATs were lost. LOST now needs
+`lost_after_s` (3 s) with no message at all; an old HEARTBEAT with live telemetry is DEGRADED. Replay
+(`tests/data/ride_2026-12-15_link.csv`, `tests/test_link_silence_c1.py`): 6 LOST -> 0; a real 4 s silence -> LOST.
+
+### C2: why bucefal2 disarmed itself twice (ArduRover 4.6.2 source + SITL replica)
+
+bucefal2: FS_THR_ENABLE 1, FS_ACTION 5, FS_TIMEOUT 1.5, FS_GCS_ENABLE 0, RC_OVERRIDE_TIME 3, no RC receiver
+frames while driving (MANUAL_CONTROL only). In Rover 4.6.2 (`Rover/radio.cpp`, `failsafe.cpp`):
+
+1. no RC input and no new MANUAL_CONTROL / RC override for 0.5 s (fixed) -> the radio failsafe condition;
+2. after FS_TIMEOUT (1.5 s) more -> «Radio Failsafe», overrides cleared, FS_ACTION;
+3. FS_ACTION 5 = Terminate = disarm -> «Throttle disarmed» in the same millisecond.
+
+The GCS failsafe is off (FS_GCS_ENABLE 0), so our HEARTBEAT played no part. What stopped our commands: after a
+short LOST and reconnect the parameter re-read timed out, the config became «мотори: не знайдено» and teleop stopped
+sending while the robot was armed (try2 t=168.0 s, 2.7 s without commands, disarm 2.3 s after the config line;
+try3 3.4 s). C3 keeps the configuration of the same board, so sending goes on.
+
+SITL replica (`tools/sim/terminate_failsafe.parm` + `ardupilot_rover_no_receiver.parm`, SITL 4.7.3,
+`failsafe_probe`, driving at 1.3 m/s):
+
+| Case | Autopilot texts (s from the last command) | Result |
+|---|---|---|
+| FS_ACTION 5, teleop stops sending (unplug) | 2.569 Radio Failsafe, 2.570 Throttle disarmed | disarmed |
+| FS_ACTION 5, link cut 1.76 s | none | drives on 0.079 s after the link is back |
+| FS_ACTION 5, link cut 2.84 s | 2.569 Radio Failsafe, 2.570 Throttle disarmed | disarmed |
+| FS_ACTION 0, teleop stops sending (unplug) | 2.547 Radio Failsafe | outputs neutral 0.79 s after the unplug, armed, resume 0.074 s |
+
+So with FS_ACTION 5 any silence of our commands longer than ≈ 2-2.5 s disarms; with FS_ACTION 0 (or Hold) the
+robot stops (RC_OVERRIDE_TIME / our neutral) and stays armed. `robot_audit` says this for any robot's params
+(«DISARM через ≈ X с (FS_ACTION 5 Terminate …)», the 4.6 / 4.7 timing, GCS failsafe when enabled) and proposes
+FS_ACTION 0, written only after «так». Our GCS HEARTBEAT rate is `--gcs-heartbeat-hz` (2 Hz). The field-starlink
+bench for C2 was not run: the probe's relay has no profile replay; the cut / unplug cases above bound it.
+
+### C3-C5
+
+- C3: same board uid after a reconnect keeps the cached configuration and audit; the re-read retries in the
+  background; streams are re-requested only where the measured rate dropped (test: 0 SET_MESSAGE_INTERVAL commands instead of 4 when the rates held).
+- C4: SERVO_OUTPUT_RAW at `--servo-rate-hz` (5 Hz) -> `servo_out` / `servo_age_ms` in `--record`; «затримка стік
+  → вихід мотора» in the exit summary and the readiness block; `pixi run ride_report` reads record + journal.
+- C5: ARM / DISARM sent by us are «нашою командою» whether the HEARTBEAT or the ACK comes first (the 2026-12-15
+  journal had 3 of ours marked «змінено не нами»); `--dscp-ef` marks MAVLink packets DSCP EF.
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing

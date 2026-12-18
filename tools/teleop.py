@@ -1195,7 +1195,9 @@ def parse_args(argv=None):
                              + ')')
     parser.add_argument('--record', nargs='?', const='', default=None, metavar='FILE|DIR',
                         help='CSV-запис кожні 50 мс для вимірів; без назви або з текою — новий файл '
-                             '{дата}_{час}_{робот}.csv (типово в logs/robot), файл із назвою — як є, перезаписується (S6.10.9)')
+                             '{дата}_{час}_{робот}.csv (типово в logs/robot), файл із назвою — як є, перезаписується (S6.10.9). '
+                             'Що підвело в поїздці: pixi run ride_report ФАЙЛ.csv --journal ЖУРНАЛ.jsonl '
+                             '(docs/weak_link_video.md)')
     parser.add_advanced('--arm', dest='rc_arm', choices=RC_ARM_MODES, default=TeleopSettings.rc_arm,
                         help='ARM для роботів з RC override: auto (програмний ARM, якщо виходи без ARM не '
                              'блокуються), software, autopilot (з перевірками автопілота), force (21196, питає «так» '
