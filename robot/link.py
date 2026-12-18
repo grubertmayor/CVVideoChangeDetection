@@ -338,6 +338,20 @@ def _resolve(host, port, socktype):
     return info[0][4]
 
 
+DSCP_EF_TOS = 46 << 2              # S7 C5: DSCP EF in the IP TOS byte
+
+
+def mark_dscp(sock, settings):
+    """S7 C5: DSCP EF on the MAVLink socket when asked. Helps only on routers that honour DSCP; Windows may need a
+    QoS policy to let it through (the option is accepted but not applied): logged, never fatal."""
+    if not getattr(settings, 'dscp_ef', False):
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, DSCP_EF_TOS)
+    except OSError as exc:
+        log.warning('MAVLink link: DSCP EF not set: %s', exc)
+
+
 class _Udp:
     def __init__(self, settings, listen):
         self.listen = listen
@@ -348,6 +362,7 @@ class _Udp:
         if not listen:
             self.peer = _resolve(settings.host, settings.port, socket.SOCK_DGRAM)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        mark_dscp(sock, settings)
         try:
             sock.bind(bind)
             sock.setblocking(False)
@@ -389,6 +404,7 @@ class _TcpClient:
     def __init__(self, settings, stop, tick=None):
         addr = _resolve(settings.host, settings.port, socket.SOCK_STREAM)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        mark_dscp(sock, settings)
         try:                                      # S6.9.2: before connect, so the window is set from the start
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, TCP_SNDBUF)
         except OSError as exc:                    # not fatal: the hold (tcp_hold_silence_s) still bounds the backlog

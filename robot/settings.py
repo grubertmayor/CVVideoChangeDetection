@@ -41,6 +41,7 @@ class LinkSettings:
     # S6.9.2, TCP only (robot1 2026-12-12: an outage left a socket open and silent for 38 s; commands sent meanwhile
     # wait in the TCP buffers and arrive as a burst when it ends). NEW
     tcp_stale_reconnect_s: float = 5.0  # nothing from the vehicle on the open socket this long: close it, reconnect
+    dscp_ef: bool = False               # S7 C5: mark MAVLink packets DSCP EF (46): a router with QoS sends them first
     tcp_hold_silence_s: float = 1.0     # nothing from the vehicle this long: one neutral, then no stick commands
     timesync_interval_s: float = 2.0    # RTT probe (TIMESYNC request)
     stats_window_s: float = 10.0        # "last N s" figures in LinkStatus

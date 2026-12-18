@@ -63,6 +63,7 @@ REFUSAL_PREFIXES = ARMING_REFUSAL + ('Disarm', 'Arm', 'PreArm', 'Mode', 'Throttl
 PAIR_BEFORE_S = 1.0
 PAIR_AFTER_S = 1.0
 CHUNK_TIMEOUT_S = 2.0             # an unfinished chunked STATUSTEXT is flushed after this
+PENDING_MAX_S = 15.0              # S7 C5: an unanswered ARM / DISARM counts as ours this long at most
 EXPECT_MODE_S = 5.0               # expect_mode() / expect_armed(): how long our change is awaited
 REPEAT_FIRST = 3                  # reconnect attempts journaled one by one
 REPEAT_EVERY_S = 30.0             # ... then one entry per this long
@@ -141,7 +142,7 @@ class Journal:
         self._commands = collections.deque(maxlen=16)    # (t, entry) failed commands awaiting texts
         self._vehicle = None              # (armed, custom_mode) last seen
         self._expected_mode = None        # (custom_mode, until)
-        self._expected_armed = None       # (armed, until)
+        self._expected_armed = []         # S7 C5: [armed, until, pending, start, window] per ARM / DISARM we sent
         self._flaps = None                # (episode start, switches, max HB interval, last flap): S7 C1
         self._reconnects = (0, 0.0)       # (attempts journaled one by one, last entry t)
         self._file = None
@@ -218,6 +219,8 @@ class Journal:
             # the reason quoted: the newest refusal from the autopilot itself, never another component's text
             reason = next((e.text for e in reversed(window) if e.source == 'autopilot'
                            and e.text.startswith(REFUSAL_PREFIXES)), None)
+            if name in ('ARM', 'DISARM'):
+                self._armed_answer(name, result)
             if result == 'ACCEPTED':
                 words = '{} прийнято (нашою командою)'.format(name)
             elif failed:
@@ -245,9 +248,30 @@ class Journal:
             self._expected_mode = (custom_mode, self._monotonic() + within_s)
 
     def expect_armed(self, armed, within_s=EXPECT_MODE_S):
-        """Stage 4: we sent ARM / DISARM; the next change to it is "нашою командою"."""
+        """Stage 4: we sent ARM / DISARM; the next change to it is "нашою командою". S7 C5: each command is kept
+        (a later one does not cancel it); while it is unanswered it stays valid (up to PENDING_MAX_S), and its ACK
+        ACCEPTED starts the window again, so the HEARTBEAT and the ACK may come in either order."""
+        now = self._monotonic()
         with self._lock:
-            self._expected_armed = (bool(armed), self._monotonic() + within_s)
+            self._expected_armed = [e for e in self._expected_armed if self._expectation_alive(e, now)]
+            self._expected_armed.append([bool(armed), now + within_s, True, now, within_s])
+
+    @staticmethod
+    def _expectation_alive(e, now):
+        return now <= e[1] or (e[2] and now - e[3] <= PENDING_MAX_S)
+
+    def _armed_answer(self, name, result):
+        """S7 C5 (under the lock): the ACK of our ARM / DISARM: accepted restarts its window, else it is dropped."""
+        armed = name == 'ARM'
+        now = self._monotonic()
+        for e in reversed(self._expected_armed):
+            if e[0] == armed and e[2]:
+                if result in FAILED_RESULTS or result == 'UNSUPPORTED':     # a refusal: nothing will change
+                    self._expected_armed.remove(e)
+                elif result in ('ACCEPTED', 'TIMEOUT'):         # TIMEOUT: the ACK may be the lost one
+                    e[1], e[2] = now + e[4], False
+                # IN_PROGRESS / TEMPORARILY_REJECTED (retried): still pending
+                return
 
     def add(self, level, source, text):
         """Any other entry (tools)."""
@@ -439,10 +463,11 @@ class Journal:
             return
         mono = self._monotonic()
         if armed != previous[0]:
-            expected = self._expected_armed
-            ours = expected is not None and expected[0] == armed and mono <= expected[1]
+            match = next((e for e in self._expected_armed if e[0] == armed and self._expectation_alive(e, mono)),
+                         None)
+            ours = match is not None
             if ours:
-                self._expected_armed = None
+                self._expected_armed.remove(match)
             self._add(WARNING if armed else INFO, 'vehicle', '{}{}'.format(
                 'Озброєно' if armed else 'Роззброєно', OURS if ours else NOT_OURS), now)
         if mode != previous[1]:

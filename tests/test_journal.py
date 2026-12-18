@@ -121,6 +121,70 @@ class VehicleTest(JournalCase):
                                                               'Роззброєно (змінено не нами)'])
 
 
+class OurArmOrderTest(JournalCase):
+    """S7 C5: an ARM / DISARM we sent is «нашою командою» whatever comes first, the HEARTBEAT or the ACK, also when
+    the command took longer than the window (retries on a weak link) or the next command was sent before the
+    HEARTBEAT came (2026-12-15, bucefal2, 12:29:30 / 12:29:35 / 12:35:35)."""
+    def setUp(self):
+        super().setUp()
+        from robot.journal import Journal
+        self.now = [0.0]
+        self.link = FakeLink('ArduPilot')
+        self.j = Journal(self.link, monotonic=lambda: self.now[0])
+        self.addCleanup(self.j.close)
+        self.at(0.0, heartbeat(False))
+
+    def at(self, t, msg=None):
+        self.now[0] = t
+        if msg is not None:
+            self.link.feed(msg)
+
+    def vehicle(self):
+        return self.texts(self.j, 'vehicle')[1:]
+
+    def test_slow_ack_then_heartbeat(self):
+        self.j.expect_armed(True, within_s=2.0)             # 12:29:27.964 SF -> ARM
+        self.at(1.7)
+        self.j.command('ARM', 'ACCEPTED')                    # 12:29:29.629, after retries
+        self.at(2.4, heartbeat(True))                        # 12:29:30.336: 2.4 s after the request
+        self.assertEqual(self.vehicle(), ['Озброєно (нашою командою)'])
+
+    def test_heartbeat_before_a_slow_ack(self):
+        self.j.expect_armed(True, within_s=2.0)
+        self.at(3.0, heartbeat(True))                        # the HEARTBEAT first, the command still unanswered
+        self.at(3.2)
+        self.j.command('ARM', 'ACCEPTED')
+        self.assertEqual(self.vehicle(), ['Озброєно (нашою командою)'])
+
+    def test_next_command_before_the_heartbeat(self):
+        self.at(0.1, heartbeat(True))
+        self.j.expect_armed(False, within_s=2.0)             # 12:29:34.404 SF -> DISARM
+        self.at(0.2)
+        self.j.command('DISARM', 'ACCEPTED')
+        self.at(0.8)
+        self.j.expect_armed(True, within_s=2.0)              # 12:29:35.204 SF -> ARM, before the HEARTBEAT
+        self.at(0.96, heartbeat(False))                      # 12:29:35.365
+        self.at(1.0)
+        self.j.command('ARM', 'ACCEPTED')
+        self.at(1.9, heartbeat(True))
+        self.assertEqual(self.vehicle()[-2:], ['Роззброєно (нашою командою)', 'Озброєно (нашою командою)'])
+
+    def test_in_progress_is_not_a_refusal(self):
+        self.j.expect_armed(True, within_s=2.0)
+        self.at(0.2)
+        self.j.command('ARM', 'IN_PROGRESS')
+        self.at(0.5, heartbeat(True))
+        self.assertEqual(self.vehicle(), ['Озброєно (нашою командою)'])
+
+    def test_a_refused_command_or_a_late_change_stays_not_ours(self):
+        self.j.expect_armed(True, within_s=2.0)
+        self.at(0.5)
+        self.j.command('ARM', 'DENIED')
+        self.at(1.0, heartbeat(True))
+        self.at(1.5, heartbeat(False))                       # a failsafe, nothing of ours pending
+        self.assertEqual(self.vehicle(), ['Озброєно (змінено не нами)', 'Роззброєно (змінено не нами)'])
+
+
 class CommandTest(JournalCase):
     def test_denied_command_pairs_with_statustext_around_it(self):
         link, journal = self.journal()
