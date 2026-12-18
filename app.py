@@ -114,6 +114,7 @@ SOURCE_WIDGET_KEYS = frozenset({
     'rtsp_stall_timeout_ms',
     'rtsp_reconnect_backoff_max_s',
     'rtsp_latency_guard_ms',
+    'rtsp_catchup_timeout_s',
     'capture_backend',
     'rtsp_udp_buffer_kb',
     'gst_latency_ms',
@@ -462,6 +463,9 @@ def video_overlay_text(age_s, stall_s, capture_state_text=''):
     return stale_signal_text(age_s, stall_s)
 
 
+MTU_HINT_EMPTY_SESSIONS = 2    # S7 V4: TCP sessions in a row that opened but brought no frame
+MTU_HINT = ('підключалось, але відео не надходило ({} сесії поспіль): схоже на «чорну діру» MTU — '
+            'виміряйте: pixi run path_mtu_check <робот>, див. docs/weak_link_setup.md, розділ 2')
 NO_CLEAN_FRAME_FACTOR = 5      # PyAV: reopen after 5 x the stall timeout with packets but no clean frame
 PYAV_MISSING = ('PyAV (av) не встановлено в цьому Python: бекенд PyAV недоступний. Встановіть: pixi run '
                 'robot_deps, або виберіть інший бекенд захоплення у формі.')
@@ -492,7 +496,7 @@ def _rtsp_stalled(capture, frame_age_s, stall_s):
     packet_age = getattr(capture, 'packet_age_s', None)
     if reason is None or packet_age is None:
         return frame_age_s >= stall_s
-    if reason() == 'dead' or packet_age() >= stall_s:
+    if reason() in ('dead', 'catchup') or packet_age() >= stall_s:
         return True
     # packets come but no clean frame for this long: a fresh session (a new key frame) is the last resort
     return frame_age_s >= NO_CLEAN_FRAME_FACTOR * stall_s
@@ -1256,6 +1260,8 @@ class CaptureWorker(QThread):
                         open_timeout_ms=timeout_ms,
                         silence_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
                         udp_buffer_kb=int(settings.get('rtsp_udp_buffer_kb', 4096)),
+                        latency_guard_ms=int(settings.get('rtsp_latency_guard_ms', 600)),
+                        catchup_timeout_ms=int(1000 * float(settings.get('rtsp_catchup_timeout_s', 5.0))),
                     )
                 elif backend == 'gstreamer':
                     # strictly the chosen backend and transport: no fallback to FFmpeg or the other transport
@@ -1532,6 +1538,8 @@ class CaptureWorker(QThread):
         frames_since_good = 0
         recover_from = None
         lag_over_since = None
+        session_frames = 0           # S7 V4: frames of the current session; TCP sessions with none: MTU hint
+        self._empty_tcp_sessions = 0
         last_settings_version = -1
         stride = AnalysisStride(self._settings_snapshot().get(
             'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
@@ -1589,6 +1597,14 @@ class CaptureWorker(QThread):
                             # stays while the signal is down and is cleared once the
                             # new connection is open
                             recover_from = last_good_frame_time
+                            on_tcp = (self._active_rtsp_transport or self.rtsp_transport) == 'tcp'
+                            self._empty_tcp_sessions = (self._empty_tcp_sessions + 1
+                                                        if on_tcp and session_frames == 0 else 0)
+                            if self._empty_tcp_sessions >= MTU_HINT_EMPTY_SESSIONS:
+                                _log_rate_limited('mtu-hint', 'RTSP over TCP: %d sessions opened but brought no '
+                                                  'video; a path MTU black hole is likely',
+                                                  self._empty_tcp_sessions)
+                            session_frames = 0
                             reader = self._reconnect_rtsp(reader, 'stall')
                             if reader is None:
                                 break
@@ -1629,6 +1645,8 @@ class CaptureWorker(QThread):
 
                 frames_since_good = 0
                 last_good_frame_time = now
+                session_frames += 1
+                self._empty_tcp_sessions = 0
                 if recover_from is not None:
                     with self._metrics_lock:
                         self._metrics['last_recover_s'] = now - recover_from
@@ -1641,15 +1659,16 @@ class CaptureWorker(QThread):
                     # held), and a reopen there costs seconds of picture for nothing; on TCP the guard stays
                     on_udp = (self._active_rtsp_transport or self.rtsp_transport) == 'udp'
                     if not (is_rtsp and not on_udp
-                            and stream_lag_ms > float(settings.get('rtsp_latency_guard_ms', 1000))):
+                            and stream_lag_ms > float(settings.get('rtsp_latency_guard_ms', 600))):
                         lag_over_since = None
                     elif lag_over_since is None:
                         lag_over_since = now
-                    elif now - lag_over_since >= LATENCY_GUARD_HOLD_S:
+                    elif now - lag_over_since >= self._latency_guard_hold_s(settings):
                         # a backlog built up and stayed: reopen at the newest frame
                         LOG.warning('RTSP stream %.0f ms behind; reopening', stream_lag_ms)
                         lag_over_since = None
                         recover_from = now      # the last good frame, as for a stall
+                        session_frames = 0
                         reader = self._reconnect_rtsp(reader, 'latency')
                         if reader is None:
                             break
@@ -1834,6 +1853,13 @@ class CaptureWorker(QThread):
                 raise RuntimeError('Could not stop the live video reader thread.')
             self._reader = None
 
+    def _latency_guard_hold_s(self, settings):
+        """How long the stream may stay behind before a reopen: a capture that catches up itself (PyAV on TCP:
+        it skips to the newest key frame) gets rtsp_catchup_timeout_s; others the short hold."""
+        if getattr(self._capture, 'latency_guard_s', 0) > 0:
+            return float(settings.get('rtsp_catchup_timeout_s', PARAM_SPECS['rtsp_catchup_timeout_s'].default))
+        return LATENCY_GUARD_HOLD_S
+
     def _reconnect_rtsp(self, reader, reason):
         """Reopen the RTSP stream: first retry at once, then back off; never ends the worker.
 
@@ -1853,7 +1879,10 @@ class CaptureWorker(QThread):
             if self._stop_event.wait(reconnect_delay_s(attempt, cap_s)):
                 return None
             attempt += 1
-            self.statusChanged.emit(rtsp_status(transport, 'перепідключення · спроба {}'.format(attempt)))
+            status = rtsp_status(transport, 'перепідключення · спроба {}'.format(attempt))
+            if getattr(self, '_empty_tcp_sessions', 0) >= MTU_HINT_EMPTY_SESSIONS:
+                status += ' · ' + MTU_HINT.format(self._empty_tcp_sessions)    # shown for every attempt
+            self.statusChanged.emit(status)
             capture, error = self._open_rtsp_in_background()
             if self._stop_event.is_set():
                 return None
@@ -3534,6 +3563,16 @@ class MainWindow(QMainWindow):
         self.rtsp_latency_guard.valueChanged.connect(
             lambda value: self._setting_changed('rtsp_latency_guard_ms', value))
         self._add_source_row(rtsp_controls_layout, 'rtsp_latency_guard_ms', self.rtsp_latency_guard)
+        catchup_spec = PARAM_SPECS['rtsp_catchup_timeout_s']
+        self.rtsp_catchup = NoWheelDoubleSpinBox()
+        self.rtsp_catchup.setObjectName('sourceRtspCatchup')
+        self.rtsp_catchup.setRange(catchup_spec.min, catchup_spec.max)
+        self.rtsp_catchup.setSingleStep(catchup_spec.step)
+        self.rtsp_catchup.setKeyboardTracking(False)
+        self.rtsp_catchup.setValue(float(self.settings_values['rtsp_catchup_timeout_s']))
+        self.rtsp_catchup.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_catchup_timeout_s', value))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_catchup_timeout_s', self.rtsp_catchup)
         self.rtsp_udp_buffer = NoWheelSpinBox()
         self.rtsp_udp_buffer.setObjectName('sourceRtspUdpBuffer')
         buffer_spec = PARAM_SPECS['rtsp_udp_buffer_kb']
@@ -4333,6 +4372,7 @@ class MainWindow(QMainWindow):
         self._set_control_value(self.rtsp_latency_guard, self.settings_values['rtsp_latency_guard_ms'])
         self._set_control_value(self.gst_latency, self.settings_values['gst_latency_ms'])
         self._set_control_value(self.rtsp_udp_buffer, self.settings_values['rtsp_udp_buffer_kb'])
+        self._set_control_value(self.rtsp_catchup, self.settings_values['rtsp_catchup_timeout_s'])
         self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])

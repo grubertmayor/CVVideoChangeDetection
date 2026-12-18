@@ -126,7 +126,7 @@ class ResilienceSettingsTests(WatchdogTestCase):
     def test_backoff_cap_and_latency_guard_are_registered(self):
         backoff = PARAM_SPECS['rtsp_reconnect_backoff_max_s']
         guard = PARAM_SPECS['rtsp_latency_guard_ms']
-        self.assertEqual((backoff.default, guard.default), (4.0, 1000))
+        self.assertEqual((backoff.default, guard.default), (4.0, 600))      # S7 V4: the guard was 1000 ms
         for spec in (backoff, guard):
             self.assertTrue(spec.new and spec.guessed)
 

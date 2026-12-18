@@ -102,3 +102,16 @@ class ResolveCameraTest(WatchdogTestCase):
             resolve_camera('bucefal2/ліва', store)
         with self.assertRaises(ValueError):
             resolve_camera('nobody', store)
+
+
+class OverridesTest(WatchdogTestCase):
+    def test_set_takes_the_type_of_the_default(self):
+        from tools.video_link_check import apply_overrides
+        out = apply_overrides({'a': 1}, ['rtsp_latency_guard_ms=1000', 'rtsp_catchup_timeout_s=2.5'])
+        self.assertEqual(out, {'a': 1, 'rtsp_latency_guard_ms': 1000, 'rtsp_catchup_timeout_s': 2.5})
+        self.assertIsInstance(out['rtsp_latency_guard_ms'], int)
+
+    def test_an_unknown_key_stops(self):
+        from tools.video_link_check import apply_overrides
+        with self.assertRaises(SystemExit):
+            apply_overrides({}, ['no_such_key=1'])

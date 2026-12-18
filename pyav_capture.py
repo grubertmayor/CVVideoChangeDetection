@@ -31,7 +31,9 @@ from video_stats import FfmpegLogCounters, PacketStats
 
 LOG = logging.getLogger('app.pyav')
 RELEASE_JOIN_S = 2.0                  # release() waits this long for the reader (it never closes under it)
-NO_SIGNAL_S = 1.0                     # no packet for this long: state 'no_signal'
+NO_SIGNAL_S = 1.0
+PTS_JUMP_BACK_S = 1.0                 # a PTS step back this large: the camera clock restarted
+LAG_FLOOR_DRIFT_PER_S = 0.010         # the lag floor may creep up this fast (camera / PC clock drift)                     # no packet for this long: state 'no_signal'
 DEBUG_ENV = 'FRAMEGUARD_FFMPEG_LOG'   # =1: FFmpeg's messages also go to the 'ffmpeg' logger (DEBUG)
 
 STATE_OK = 'ok'
@@ -116,7 +118,8 @@ def ffmpeg_options(transport, udp_buffer_kb=4096, reorder_queue=64, max_delay_ms
 
 class PyAvRtspCapture:
     def __init__(self, url, transport='tcp', open_timeout_ms=5000, read_timeout_ms=200, silence_timeout_ms=10000,
-                 udp_buffer_kb=4096, reorder_queue=64, max_delay_ms=100, opener=None, clock=time.perf_counter):
+                 udp_buffer_kb=4096, reorder_queue=64, max_delay_ms=100, opener=None, clock=time.perf_counter,
+                 latency_guard_ms=0, catchup_timeout_ms=5000):
         self.url = url
         self.transport = transport
         self.read_timeout_s = max(0.01, read_timeout_ms / 1000.0)
@@ -138,7 +141,17 @@ class PyAvRtspCapture:
         self.counters = FfmpegLogCounters()
         self.packets = PacketStats(window_s=10.0)
         self._released = False
-        self._stats = {'decoded': 0, 'delivered': 0, 'held_back': 0, 'episodes': 0, 'wait_s': [],
+        # S7 V4, TCP only: a backlog (packets arriving more than latency_guard_ms behind their PTS) is skipped
+        # up to the newest key frame instead of being decoded and shown late; 0 = off
+        self.latency_guard_s = max(0.0, latency_guard_ms / 1000.0) if transport == 'tcp' else 0.0
+        self._lag_floor = None            # min(arrival - pts) of this session: the network + decode floor
+        self._lag_floor_at = None
+        self._catching_up = False
+        self._catchup_since = None
+        self.catchup_timeout_s = catchup_timeout_ms / 1000.0
+        self._last_pts = None
+        self.lag_s = None
+        self._stats = {'demuxed': 0, 'skipped': 0, 'catchups': 0, 'decoded': 0, 'delivered': 0, 'held_back': 0, 'episodes': 0, 'wait_s': [],
                        'decode_exceptions': 0}
         self.router = LogRouter.install()
         opener = opener or self._open_av
@@ -182,9 +195,14 @@ class PyAvRtspCapture:
                     break
                 now = self._clock()
                 self._last_packet_at = now
+                self._stats['demuxed'] += 1
+                pts_s = packet.pts * self._time_base if packet.pts is not None and self._time_base else None
                 if packet.size:
-                    pts_s = packet.pts * self._time_base if packet.pts is not None and self._time_base else None
                     self.packets.add(now, packet.size, packet.is_keyframe, pts_s)
+                if self._skip_for_catch_up(now, pts_s, packet.is_keyframe):
+                    self._stats['skipped'] += 1
+                    mark = self.counters.sequence
+                    continue
                 try:
                     frames = packet.decode()
                 except Exception as exc:    # an FFmpegError on a damaged packet: damage like a logged error
@@ -220,6 +238,62 @@ class PyAvRtspCapture:
                     container.close()       # on the reader thread, after demux returned
                 except Exception as exc:    # PyAV raises its own errors on a broken session: log, nothing to do
                     LOG.debug('pyav close: %s', exc)
+
+    def _skip_for_catch_up(self, now, pts_s, keyframe):
+        """TCP: True for a packet to drop unseen. Behind by more than the guard: drop everything up to a key
+        frame that is itself within the guard (a key frame needs no earlier frame, so nothing smears)."""
+        if pts_s is None:
+            return False
+        if self._last_pts is not None and pts_s < self._last_pts - PTS_JUMP_BACK_S:
+            self._lag_floor = None            # the camera restarted its clock: measure the floor afresh
+            if self._catching_up:
+                self._end_catch_up()
+        self._last_pts = pts_s
+        offset = now - pts_s
+        if self._lag_floor is None or offset < self._lag_floor:
+            self._lag_floor, self._lag_floor_at = offset, now
+        else:                                  # follow slow clock drift (10 ms/s) without hiding a backlog
+            self._lag_floor = min(offset, self._lag_floor + LAG_FLOOR_DRIFT_PER_S * (now - self._lag_floor_at))
+            self._lag_floor_at = now
+        self.lag_s = offset - self._lag_floor
+        if self.latency_guard_s <= 0:
+            return False
+        behind = self.lag_s > self.latency_guard_s
+        if not self._catching_up:
+            if not behind:
+                return False
+            self._catching_up = True
+            self._catchup_since = now
+            self._stats['catchups'] += 1
+            self._flush_decoder()           # frames it still holds are older than the backlog
+            with self._cond:
+                if self._state == STATE_OK:
+                    self._state = STATE_CATCHUP
+            LOG.debug('pyav: %.0f ms behind, skipping to the newest key frame', self.lag_s * 1000)
+        if keyframe and not behind:
+            # a key frame may be a recovery point, not an IDR: frames that reference skipped ones make the
+            # decoder log errors, and the damage path holds them back like after a loss
+            self._end_catch_up()
+            self._need_key = False
+            return False
+        return True
+
+    def _end_catch_up(self):
+        self._catching_up = False
+        self._catchup_since = None
+        with self._cond:
+            if self._state == STATE_CATCHUP:
+                self._state = STATE_OK
+
+    def _flush_decoder(self):
+        try:
+            self._stream.codec_context.flush_buffers()
+        except (AttributeError, ValueError, OSError) as exc:     # a fake stream or a closed codec
+            LOG.debug('pyav: decoder flush failed: %s', exc)
+
+    def catching_up_s(self, now=None):
+        since = self._catchup_since
+        return 0.0 if since is None else max(0.0, (self._clock() if now is None else now) - since)
 
     def _damage(self, now, why=None):
         if self._waiting_since is None:
@@ -265,10 +339,10 @@ class PyAvRtspCapture:
 
     def grab(self):
         """True when a new clean frame is there; waits at most read_timeout_ms for one."""
-        deadline = self._clock() + self.read_timeout_s
+        deadline = time.perf_counter() + self.read_timeout_s      # real time: the injected clock may stand still
         with self._cond:
             while self._sequence <= self._taken and self._state != STATE_DEAD and not self._stop.is_set():
-                left = deadline - self._clock()
+                left = deadline - time.perf_counter()
                 if left <= 0:
                     return False
                 self._cond.wait(left)
@@ -322,7 +396,11 @@ class PyAvRtspCapture:
         """'dead' when the session ended (the caller reopens), else None: silence alone is not a reason here,
         PyAV ends the session after silence_timeout_ms itself."""
         with self._cond:
-            return 'dead' if self._state == STATE_DEAD else None
+            if self._state == STATE_DEAD:
+                return 'dead'
+        if self.catching_up_s() >= self.catchup_timeout_s > 0:
+            return 'catchup'                 # S7 V4: could not catch up in time: a fresh session will
+        return None
 
     def stats(self):
         out = dict(self._stats)

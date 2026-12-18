@@ -84,6 +84,8 @@ def parse_args(argv=None):
     parser.add_argument('--out', default=str(ROOT / '.bench' / 'video_bench.json'))
     parser.add_argument('--rtsp-port', type=int, default=8554)
     parser.add_argument('--proxy-port', type=int, default=8654)
+    parser.add_argument('--set', action='append', default=[], metavar='KEY=VALUE',
+                        help='an app setting for every cell, passed to video_link_check --set')
     args = parser.parse_args(argv)
     for name in ('cameras', 'links', 'modes'):
         setattr(args, name, [v.strip() for v in getattr(args, name).split(',') if v.strip()])
@@ -124,6 +126,8 @@ def main(argv=None):
                                    '--transport', transport, '--seconds', str(args.seconds), '--analyze-s', '0',
                                    '--json', str(out), '--label', label, '--show-addresses',
                                    '--settings', 'defaults']
+                        for pair in args.set:
+                            command += ['--set', pair]
                         print('… ' + label, flush=True)
                         try:
                             completed = subprocess.run(command, cwd=str(ROOT), capture_output=True,

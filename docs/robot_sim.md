@@ -1114,6 +1114,51 @@ Findings (V2):
   («передня»), else as `rtsp://203.0.*.*:****/…`; host, port, path, credentials and query tokens are removed
   from the error text and the log lines.
 
+### V4: TCP latency guard (measured 2026-12-18, 45 s a cell, PyAV TCP)
+
+- PyAV on TCP measures how far packets arrive behind their PTS (against the session's minimum, which may
+  creep up 10 ms/s for clock drift). Behind by more than `rtsp_latency_guard_ms` (default now 600, was 1000):
+  it drops packets unseen up to the newest key frame that is within the guard, after flushing the decoder;
+  frames that still reference dropped ones go through the damage path (held until clean). A PTS step back
+  of more than 1 s restarts the measure.
+- Reopen only when catching up failed for `rtsp_catchup_timeout_s` (NEW, 5 s); other backends keep the
+  short hold.
+- Two TCP sessions in a row that opened but brought no frame: every reopen status carries «схоже на «чорну
+  діру» MTU — виміряйте: pixi run path_mtu_check …». Open attempts that fail are not counted (a camera that
+  is off would get the MTU hint too); on the bench the MTU-drop link lets the open succeed.
+- Buffers: the TCP path has no buffer of its own beyond FFmpeg's demuxer (`fflags nobuffer`, reorder queue
+  64); nothing to shrink further was found.
+
+| Camera | Link | p50 ms | p95 ms | max ms | frozen s | longest s | smeared | shown | reopens | V2 p95 / frozen / shown / reopens |
+|---|---|---|---|---|---|---|---|---|---|---|
+| weak | field-starlink | 209 | 396 | 481 | 6.6 | 1.3 | 0 | 349 | 0 | 406 / 2.8 / 393 / 0 |
+| weak | lte-bad | 257 | 373 | 781 | 7.8 | 2.4 | 0 | 402 | 0 | 447 / 15.1 / 317 / 2 |
+| weak | relay-tcp-like | 188 | 217 | 556 | 9.1 | 3.4 | 0 | 403 | 0 | 1041 / 11.4 / 383 / 2 |
+| typical480 | field-starlink | 253 | 424 | 687 | 13.7 | 4.5 | 0 | 411 | 0 | 1136 / 8.3 / 592 / 0 |
+| typical480 | lte-bad | 215 | 438 | 552 | 30.2 | 10.3 | 0 | 197 | 3 | 1405 / 29.9 / 323 / 2 |
+| typical480 | relay-tcp-like | 127 | 156 | 515 | 10.6 | 3.4 | 0 | 823 | 0 | 1286 / 12.2 / 786 / 2 |
+| typical720 | field-starlink | 280 | 418 | 661 | 23.0 | 4.3 | 0 | 260 | 0 | 1249 / 15.2 / 430 / 1 |
+| bframes | field-starlink | 1047 | 1202 | 1481 | 15.3 | 4.0 | 0 | 312 | 0 | 1950 / 19.9 / 447 / 1 |
+| weak | field-starlink, MTU 1280 drop | 222 | 1439 | 5457 | 6.4 | 1.5 | 0 | 330 | 0 | 694 / 0.5 / 306 / 1 |
+
+Findings: p95 delay fell to 0.16–0.44 s in every cell except B-frames (1.2 s, its ~1 s floor is still
+unexplained) and MTU drop. The price: frames dropped while catching up count as frozen time, so
+typical480/typical720 on field-starlink show fewer frames (411 vs 592, 260 vs 430) and more frozen seconds.
+In the MTU-drop cell p95 rose (694 → 1439 ms) and frozen time rose (0.5 → 6.4 s), with no reopen: the
+guard waits up to 5 s where V2 reopened; one run each, not repeated.
+
+The guard default 600 ms also applies to FFmpeg and GStreamer TCP (not requested for them). FFmpeg TCP,
+same cells, guard 600 vs 1000:
+
+| Camera | Link | p95 ms 600 / 1000 | frozen s 600 / 1000 | shown 600 / 1000 | smeared 600 / 1000 | reopens 600 / 1000 |
+|---|---|---|---|---|---|---|
+| weak | lte-bad | 1014 / 1153 | 7.6 / 7.4 | 436 / 437 | 0 / 0 | 0 / 0 |
+| weak | relay-tcp-like | 1199 / 1376 | 17.5 / 15.3 | 314 / 348 | 0 / 0 | 4 / 3 |
+| typical480 | lte-bad | 921 / 1172 | 27.8 / 26.6 | 202 / 330 | 0 / 6 | 5 / 3 |
+| typical480 | relay-tcp-like | 1008 / 1113 | 19.2 / 17.2 | 599 / 676 | 0 / 0 | 4 / 3 |
+
+With FFmpeg, 600 ms buys 105–250 ms of p95 for one or two extra reopens and 1–2 s more frozen time.
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing

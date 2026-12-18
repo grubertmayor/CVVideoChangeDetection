@@ -62,7 +62,28 @@ def build_parser():
     parser.add_argument('--label', default='', help='позначка рядка підсумку (для таблиць стенду)')
     parser.add_argument('--settings', choices=('saved', 'defaults'), default='saved',
                         help='налаштування застосунку: збережені (типово) або типові (стенд)')
+    parser.add_argument('--set', action='append', default=[], metavar='КЛЮЧ=ЗНАЧЕННЯ',
+                        help='змінити одне налаштування для цієї перевірки (можна кілька разів), '
+                             'напр. --set rtsp_latency_guard_ms=1000')
     return parser
+
+
+def apply_overrides(settings, pairs):
+    """--set key=value on top of the settings; the value takes the type of the parameter's default."""
+    from params import PARAM_SPECS
+    out = dict(settings)
+    for pair in pairs:
+        key, sep, raw = pair.partition('=')
+        if not sep or key not in PARAM_SPECS:
+            raise SystemExit('--set: невідомий параметр або немає «=»: {}'.format(pair))
+        default = PARAM_SPECS[key].default
+        if isinstance(default, bool):
+            out[key] = raw.strip().lower() in ('1', 'true', 'так', 'yes', 'on')
+        elif isinstance(default, (int, float)):
+            out[key] = type(default)(float(raw)) if isinstance(default, int) else float(raw)
+        else:
+            out[key] = raw
+    return out
 
 
 class Masker:
@@ -351,6 +372,8 @@ def main(argv=None):
         if args.settings == 'defaults':
             import app
             settings = dict(app.DEFAULT_SETTINGS)
+        if args.set:
+            settings = apply_overrides(settings if settings is not None else saved_settings(), args.set)
         app_result = run_app(args.url, args.transport, args.backend, args.seconds, say=say, settings=settings,
                              name=args.name)
         result.update({k: v for k, v in app_result.items() if k not in ('stream', 'packets')})

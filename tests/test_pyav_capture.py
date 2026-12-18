@@ -194,3 +194,51 @@ class SessionStartTest(WatchdogTestCase):
         self.assertEqual(got, [None, None, 3, 4])
         self.assertEqual(cap.state()[0], 'ok')
         self.assertEqual(cap.stats()['episodes'], 0)
+
+
+class CatchUpTest(WatchdogTestCase):
+    """S7 V4: on TCP a backlog (packets arriving far behind their PTS) is skipped up to the newest key frame."""
+
+    def run_packets(self, transport, guard_ms=600):
+        from pyav_capture import PyAvRtspCapture
+        now = [0.0]
+        # 10 fps stream: pts 0.1 s apart. Packets 1-10 arrive on time; then the link stalls 2 s and packets 11-40
+        # arrive in a burst (all at t=3.0), key frames every 10 packets.
+        arrivals = [i * 0.1 for i in range(1, 11)] + [3.0] * 30
+        packets = []
+        for i, t in enumerate(arrivals, start=1):
+            p = FakePacket(i, key=(i % 10 == 1))
+            p.pts = int(i * 0.1 * 90000)
+            packets.append((t, p))
+        container = FakeContainer([p for _t, p in packets])
+
+        def demux_with_time(_stream, _orig=container.demux):
+            for (t, _p), packet in zip(packets, _orig(_stream)):
+                now[0] = t
+                yield packet
+        container.demux = demux_with_time
+        cap = PyAvRtspCapture('rtsp://cam/1', transport, opener=lambda *a: container, read_timeout_ms=50,
+                              latency_guard_ms=guard_ms, clock=lambda: now[0])
+        self.addCleanup(lambda: (cap._stop.set(), setattr(container, 'closed', True), container.gate.release(),
+                                 cap.release()))
+        got = []
+        for i in range(1, len(packets) + 1):
+            container.gate.release()
+            deadline = time.perf_counter() + 2
+            while cap._stats['demuxed'] < i and time.perf_counter() < deadline:
+                time.sleep(0.001)
+            if cap.grab():
+                got.append(int(cap.retrieve()[1][0, 0, 0]))
+        return got, cap
+
+    def test_tcp_backlog_is_skipped_to_the_newest_key_frame(self):
+        got, cap = self.run_packets('tcp')
+        self.assertEqual(got[:10], list(range(1, 11)))
+        self.assertNotIn(12, got)                  # behind by > 600 ms: skipped
+        self.assertIn(31, got)                     # the newest key frame of the burst
+        self.assertGreater(cap.stats()['skipped'], 10)
+        self.assertEqual(cap.stats()['catchups'], 1)
+
+    def test_udp_never_skips(self):
+        got, cap = self.run_packets('udp')
+        self.assertEqual(cap.stats()['skipped'], 0)
