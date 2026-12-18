@@ -2,6 +2,7 @@
 
     pixi run video_link_check rtsp://user:pass@camera/stream --backend ffmpeg --transport udp
     pixi run video_link_check rtsp://127.0.0.1:8654/weak --backend pyav --transport udp --seconds 60 --json out.json
+    pixi run video_link_check robot1/передня --onvif --mtu        # a camera of a robot profile, by name (S7 V1)
 
 Prints every 10 s and at the end:
 - received / shown fps, bitrate, codec / profile / resolution, B-frames;
@@ -17,6 +18,11 @@ Backends:
   detector) with frames taken as the display takes them: what the operator sees, reopens included;
 - pyav: a direct PyAV read (packets and frames), the stream analysis. With ffmpeg / gstreamer,
   --analyze-s N first reads N s with PyAV for the stream numbers (default 10; 0 = off).
+
+S7 V1, what to change outside (video_advice: GOP, key frame size, bitrate against what the link carried,
+B-frames, H.265, resolution; each with its section of docs/weak_link_setup.md); --onvif reads the camera's
+encoder profiles (read only) and suggests the main / sub profile; --mtu measures the path MTU to the camera;
+the tunnel to the camera (Tailscale / WireGuard / none) is shown when it can be read.
 
 Addresses are masked (robot.privacy: the camera is shown by --name); --show-addresses shows them on this
 console only. Exit codes: 0 frames received, 1 no frame, 2 open failed, 3 bad arguments.
@@ -38,7 +44,11 @@ REPORT_EVERY_S = 10.0
 
 def build_parser():
     parser = argparse.ArgumentParser(description="Виміри відеопотоку на поганому зв'язку (S7).")
-    parser.add_argument('url', help='rtsp:// URL камери')
+    parser.add_argument('url', help='rtsp:// URL камери, або робот/камера чи назва робота з профілю (його '
+                                     'основна камера)')
+    parser.add_argument('--onvif', action='store_true', help='прочитати профілі кодування камери через ONVIF '
+                                                             '(лише читання)')
+    parser.add_argument('--mtu', action='store_true', help='виміряти MTU шляху до камери (ping з DF)')
     parser.add_argument('--backend', choices=('ffmpeg', 'gstreamer', 'pyav'), default='ffmpeg')
     parser.add_argument('--transport', choices=('udp', 'tcp'), default='udp')
     parser.add_argument('--seconds', type=float, default=60.0)
@@ -111,6 +121,45 @@ def pyav_options(transport, timeout_s=5.0):
     return {'rtsp_transport': transport, 'buffer_size': str(4 * 1024 * 1024), 'fflags': 'nobuffer',
             'flags': 'low_delay', 'max_delay': '500000', 'reorder_queue_size': '64',
             'timeout': str(int(timeout_s * 1_000_000)), 'probesize': '1000000', 'analyzeduration': '1000000'}
+
+
+def resolve_camera(word, store=None):
+    """(url, name): an rtsp:// URL as given (named by --name), or 'robot/camera' / 'robot' (its main camera) from
+    the robot profiles. Raises ValueError (Ukrainian) for a name it cannot find."""
+    if '://' in word:
+        return word, None
+    from robot.robot_profiles import ProfileStore
+    robot, _, camera = word.partition('/')
+    try:
+        profile = (store or ProfileStore()).get(robot)
+    except (KeyError, ValueError):
+        raise ValueError('немає профілю робота «{}» (pixi run robot_profile list)'.format(robot)) from None
+    cameras = list(profile.cameras)
+    if camera:
+        cameras = [c for c in cameras if c.name == camera]
+    else:
+        cameras = sorted(cameras, key=lambda c: c.role != 'main')
+    if not cameras:
+        raise ValueError('у профілі «{}» немає камери{}'.format(robot, ' «{}»'.format(camera) if camera else ''))
+    return cameras[0].url, '{}/{}'.format(profile.name, cameras[0].name)
+
+
+def advice_lines(result):
+    """What to change outside (video_advice), from the stream numbers and the RTP loss."""
+    import video_advice
+    packets, logs = result.get('packets') or {}, result.get('logs') or result.get('logs_analysis') or {}
+    loss = video_advice.rtp_loss_ratio(logs.get('rtp_missed', 0), packets.get('bytes', 0)) if packets else None
+    link = video_advice.link_estimate_kbps(packets.get('bitrate_kbps'), loss)
+    lines = []
+    if loss:
+        lines.append('втрати RTP ≈{:.1%}{}'.format(loss, '' if link is None else
+                                                    "; зв'язок доніс ≈{:.0f} кбіт/с відео".format(link)))
+    warnings = video_advice.stream_warnings(result.get('stream'), packets, link_kbps=link)
+    result['warnings'] = [w.code for w in warnings]
+    lines += ['! ' + w.text for w in warnings]
+    if packets and not warnings:
+        lines.append('потік підходить для слабкого зв\'язку (за docs/weak_link_setup.md, розділ 1)')
+    return lines
 
 
 def run_pyav(url, transport, seconds, decode=True, say=print, stop=None):
@@ -228,6 +277,36 @@ def run_app(url, transport, backend, seconds, say=print, settings=None):
     return result
 
 
+def extra_checks(args, result, say):
+    """S7 V1: the tunnel to the camera, ONVIF (--onvif) and the path MTU (--mtu); each optional, read only."""
+    from urllib.parse import urlsplit
+    host = urlsplit(args.url).hostname
+    if not host:
+        return
+    from robot.tunnel import TunnelWatch
+    watch = TunnelWatch(host)
+    if watch.available:
+        path = watch.check()
+        result['tunnel'] = path.short() or path.kind
+        say('тунель: ' + path.journal_text())
+    if args.mtu:
+        from tools.path_mtu_check import measure
+        measured = measure(host, args.name)
+        result['path_mtu'] = measured.mtu
+        say(measured.text())
+    if args.onvif:
+        from tools import onvif_read
+        user, password = onvif_read.credentials_from(args.url)
+        try:
+            profiles, mtu = onvif_read.OnvifReader(onvif_read.device_url_for(args.url), user, password).read_all()
+        except onvif_read.OnvifError as exc:
+            say('ONVIF недоступний: {} — лишається аналіз самого потоку.'.format(exc))
+            return
+        result['onvif'] = [vars(p) for p in profiles]
+        for line in onvif_read.report_lines(profiles, mtu):
+            say(line)
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if hasattr(sys.stdout, 'reconfigure'):
@@ -238,6 +317,12 @@ def main(argv=None):
     if args.backend == 'pyav' or args.analyze_s > 0:
         from tools.robot_deps import require_av
         require_av()
+    try:
+        args.url, profile_name = resolve_camera(args.url)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 3
+    args.name = profile_name or args.name
     mask = Masker(args.url, args.name, args.show_addresses)
 
     def say(text):
@@ -265,6 +350,13 @@ def main(argv=None):
     say('— підсумок —')
     for line in describe(result):
         say(line)
+    for line in advice_lines(result):
+        say(line)
+    try:
+        extra_checks(args, result, say)
+    except Exception as exc:          # an optional check must not lose the measurement and its JSON
+        result['extra_error'] = str(exc)
+        say('додаткова перевірка не вдалася: {}'.format(exc))
     if result.get('error'):
         say('помилка відкриття: {}'.format(result['error']))
     for text in result.get('errors') or ():

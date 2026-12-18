@@ -73,7 +73,8 @@ class PacketStats:
 
     def snapshot(self):
         packets = list(self._packets)
-        out = {'packets': self.total_packets, 'keyframes': self.keyframes, 'b_frames': self.reordered_pts > 0}
+        out = {'packets': self.total_packets, 'bytes': self.total_bytes, 'keyframes': self.keyframes,
+               'b_frames': self.reordered_pts > 0}
         if len(packets) >= 2:
             span = packets[-1][0] - packets[0][0]
             if span > 0:

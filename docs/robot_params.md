@@ -271,7 +271,7 @@ IP-адреси та порти програма не показує і не з�
 
 | Програма | Розширені параметри (лише в `--help-advanced`) |
 |---|---|
-| teleop | `--arm`, `--force-arm`, `--control`, `--expo-max`, `--expo-levels`, `--throttle-slew`, `--steering-slew`, `--battery-hysteresis`, `--battery-hold`, `--tcp-stale-reconnect`, `--tcp-hold-silence`, `--observe-after-quit`, `--rate`, `--sysid`, `--no-tailscale`, `--show-addresses`, `--mapping-dir` |
+| teleop | `--arm`, `--force-arm`, `--control`, `--expo-max`, `--expo-levels`, `--throttle-slew`, `--steering-slew`, `--battery-hysteresis`, `--battery-hold`, `--tcp-stale-reconnect`, `--tcp-hold-silence`, `--observe-after-quit`, `--rate`, `--sysid`, `--no-tailscale` (= `--no-tunnel-check`), `--show-addresses`, `--mapping-dir` |
 | robot_setup | `--sysid`, `--channels`, `--mapping-dir`, `--pulse`, `--pwm`, `--deadband`, `--allow-special`, `--amplitude`, `--arm`, `--with-identity`, `--show-addresses` |
 | mav_probe | `--sysid`, `--gcs-sysid`, `--gcs-compid`, `--show-addresses` |
 | joy_probe | `--with-deadman`, `--mapping-dir`, `--learn-seconds`, `--rest-seconds`, `--expo-levels` |
@@ -294,7 +294,7 @@ teleop показує блок «Готовність до поїздки» у �
       ✓ радіоприймач: немає (RC_CHANNELS: 0 каналів): після обриву діє failsafe (рядок «обрив зв’язку»)
       ✓ інша програма керування: не видно
       ⚠ пульт: Radiomaster TX12 Joystick; SF у положенні ARM: спершу DISARM, потім ARM
-      ✓ Tailscale: TS direct 35 ms
+      ✓ тунель: Tailscale, TS direct 35 ms
       ⚠ додаткові функції: 2 налаштовано, 1 не перевірено: pixi run robot_aux <робот> check НАЗВА
 
 | Рядок | ✓ | ⚠ | ✗ |
@@ -307,7 +307,7 @@ teleop показує блок «Готовність до поїздки» у �
 | радіоприймач | немає (RC_CHANNELS 0 каналів) | є: після обриву робот виконує стіки пульта; невідомо (RC_CHANNELS не надійшов за 5 с) | — |
 | інша програма керування | не видно (S6.9.3) | — | інша програма надсилала команди керування за останні 30 с |
 | пульт | підключено, SF DISARM, стіки в центрі | SF у положенні ARM / стіки не в центрі | не підключено |
-| Tailscale | напряму / не перевіряється | через ретранслятор DERP / шлях ще невідомий | робот не відповідає на tailscale ping |
+| тунель (S7) | Tailscale напряму; WireGuard: handshake свіжий; не визначено / не перевіряється (LAN, інший VPN, `--no-tailscale`) | Tailscale через ретранслятор DERP або шлях ще невідомий; WireGuard: handshake старший за 3 хв або ще не було — [weak_link_setup.md, розділ 3](weak_link_setup.md) | робот не відповідає на tailscale ping |
 | додаткові функції (S8.4) | не налаштовано; усі перевірені; ще не прочитано | є не перевірені на підставці (працюють) | — |
 
 ## Додаткові функції: лампа, сирена, сервопривід (S8)

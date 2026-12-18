@@ -25,6 +25,11 @@ def good_facts(**changes):
     return dataclasses.replace(facts, **changes)
 
 
+def wg(state, age):
+    from robot.tunnel import TunnelPath
+    return TunnelPath('wireguard', state, handshake_age_s=age)
+
+
 class ReadinessTest(WatchdogTestCase):
     def marks(self, facts):
         from robot.readiness import readiness
@@ -44,12 +49,12 @@ class ReadinessTest(WatchdogTestCase):
         lines = readiness(good_facts())
         self.assertEqual([x.name for x in lines], ['зв’язок', 'спосіб керування', 'мапінг RC', 'обрив зв’язку',
                                                    'батарея', 'радіоприймач', 'інша програма керування', 'пульт',
-                                                   'Tailscale', 'додаткові функції'])        # S8.4
+                                                   'тунель', 'додаткові функції'])        # S8.4, S7 V1
         self.assertEqual({x.mark for x in lines}, {OK}, [str(x) for x in lines])
         text = text_lines(lines)
         self.assertEqual(text[0], 'Готовність до поїздки (усе гаразд):')
         self.assertIn('  ✓ зв’язок: CONNECTED, RTT p95 35 мс, втрати 0.0 %', text)
-        self.assertIn('  ✓ Tailscale: TS direct 35 ms', text)
+        self.assertIn('  ✓ тунель: Tailscale, TS direct 35 ms', text)
 
     def test_each_problem_has_a_reason(self):
         from robot import link_loss_audit as loss_audit
@@ -83,9 +88,13 @@ class ReadinessTest(WatchdogTestCase):
             (dict(arm_switch=True), 'пульт', WARN, 'SF у положенні ARM'),
             (dict(arm_needs_reset=True), 'пульт', WARN, 'спершу DISARM'),
             (dict(sticks_centred=False), 'пульт', WARN, 'стіки не в центрі'),
-            (dict(tailscale=TailscalePath('relay', 120.0, region='fra')), 'Tailscale', WARN, 'ретранслятор'),
-            (dict(tailscale=TailscalePath('no_reply')), 'Tailscale', BAD, 'немає відповіді'),
-            (dict(tailscale=None), 'Tailscale', 'OK', 'не перевіряється'),
+            (dict(tailscale=TailscalePath('relay', 120.0, region='fra')), 'тунель', WARN, 'ретранслятор DERP'),
+            (dict(tailscale=TailscalePath('relay', 120.0, region='fra')), 'тунель', WARN, 'weak_link_setup.md'),
+            (dict(tailscale=TailscalePath('no_reply')), 'тунель', BAD, 'немає відповіді'),
+            (dict(tailscale=None), 'тунель', 'OK', 'не визначено / не перевіряється'),
+            # S7 V1: any tunnel, not only Tailscale
+            (dict(tailscale=None, tunnel=wg('ok', 35)), 'тунель', 'OK', 'WireGuard, handshake 35 с тому'),
+            (dict(tailscale=None, tunnel=wg('stale', 400)), 'тунель', WARN, 'тунель не оновлюється'),
         ]
         for changes, name, mark, reason in cases:
             got_mark, text = self.marks(good_facts(**changes))[name]
@@ -150,7 +159,7 @@ class TeleopReadinessTest(WatchdogTestCase):
         self.assertEqual(rig.text().count('Готовність до поїздки'), 1)     # the journal entry is not shown twice
         text = rig.text()
         for name in ('зв’язок: CONNECTED', 'спосіб керування', 'мапінг RC', 'обрив зв’язку: КРИТИЧНО', 'батарея',
-                     'радіоприймач', 'інша програма керування: не видно', 'пульт', 'Tailscale'):
+                     'радіоприймач', 'інша програма керування: не видно', 'пульт', 'тунель'):
             self.assertIn(name, text)
         self.assertIn('R = готовність', text)
         self.assertIn('✓ радіоприймач: немає (RC_CHANNELS: 0 каналів)', text)      # RC_CHANNELS awaited

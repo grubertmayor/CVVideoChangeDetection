@@ -64,3 +64,41 @@ class BenchTableTest(WatchdogTestCase):
         self.assertEqual(r, ['weak · none · ffmpeg-udp', '95', '120', '130', '0.0', '0.0', '0', '540', '0'])
         self.assertEqual(len(table([r]).splitlines()), 3)
         self.assertEqual(len(HEADER), len(r))
+
+
+class AdviceTest(WatchdogTestCase):
+    def test_the_field_stream_with_losses_gets_its_warnings(self):
+        from tools.video_link_check import advice_lines
+        result = {'stream': {'codec': 'h264', 'width': 640, 'height': 480},
+                  'packets': {'gop_s': 2.0, 'iframe_kb': 60.0, 'iframe_packets': 45, 'bitrate_kbps': 1400.0,
+                              'bytes': 1400 * 900},
+                  'logs': {'rtp_missed': 100}}
+        text = '\n'.join(advice_lines(result))
+        self.assertIn('втрати RTP ≈10.0%', text)
+        self.assertIn("зв'язок доніс ≈1400 кбіт/с відео", text)
+        self.assertIn('ключовий кадр 60 КБ ≈ 45 пакетів', text)
+        self.assertEqual(sorted(result['warnings']), ['bitrate', 'gop', 'iframe', 'resolution'])
+
+    def test_a_good_stream_says_so(self):
+        from tools.video_link_check import advice_lines
+        result = {'stream': {'codec': 'h264', 'width': 640, 'height': 360},
+                  'packets': {'gop_s': 1.0, 'iframe_packets': 9, 'bitrate_kbps': 300.0, 'bytes': 10 ** 6}, 'logs': {}}
+        self.assertEqual(advice_lines(result), ['потік підходить для слабкого зв\'язку (за docs/weak_link_setup.md, '
+                                                'розділ 1)'])
+
+
+class ResolveCameraTest(WatchdogTestCase):
+    def test_url_robot_and_robot_slash_camera(self):
+        import tempfile
+        from robot.robot_profiles import Camera, ProfileStore, RobotProfile
+        from tools.video_link_check import resolve_camera
+        store = ProfileStore(tempfile.mkdtemp())
+        store.add(RobotProfile('bucefal2', 'udp_client', '10.8.0.2', 14550, cameras=(
+            Camera('задня', 'rtsp://10.8.0.3/2', 'extra'), Camera('передня', 'rtsp://10.8.0.3/1', 'main'))))
+        self.assertEqual(resolve_camera('rtsp://x/1', store), ('rtsp://x/1', None))
+        self.assertEqual(resolve_camera('bucefal2', store), ('rtsp://10.8.0.3/1', 'bucefal2/передня'))
+        self.assertEqual(resolve_camera('bucefal2/задня', store), ('rtsp://10.8.0.3/2', 'bucefal2/задня'))
+        with self.assertRaises(ValueError):
+            resolve_camera('bucefal2/ліва', store)
+        with self.assertRaises(ValueError):
+            resolve_camera('nobody', store)

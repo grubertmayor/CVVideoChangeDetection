@@ -49,7 +49,7 @@ from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, RC_ARM_MODES,
                             JoystickSettings, LinkSettings, TelemetrySettings, TeleopSettings, parse_expo_levels)
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
 from robot.streams import Streams  # noqa: E402
-from robot.tailscale import TailscaleWatch  # noqa: E402
+from robot.tunnel import TunnelPath, TunnelWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
 from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, GUESS_ACK_PROMPT,  # noqa: E402
                                 MAPPING_ACK_PROMPT, ROBOT_PLACEHOLDER, WAIT_CONFIG, ControlPlan, MappingGuard,
@@ -244,7 +244,8 @@ def fmt_signed(value):
 
 
 class TeleopTool:
-    def __init__(self, args, write=None, keys=None, joystick_factory=None, in_place=None, tailscale_cli='auto'):
+    def __init__(self, args, write=None, keys=None, joystick_factory=None, in_place=None, tailscale_cli='auto',
+                 wg_cli='auto'):
         self.args = args
         raw = write or (lambda text: (sys.stdout.write(text), sys.stdout.flush()))
         show = bool(getattr(args, 'show_addresses', False))
@@ -316,10 +317,11 @@ class TeleopTool:
         self.vehicle.subscribe(self._on_vehicle_config)
         self.vehicle.on_same_robot(self._on_same_robot)
         self.link.subscribe('state', self._on_link_state)
-        # S6.6: the Tailscale path to a 100.x robot (direct / DERP relay), every 30 s on its own thread
+        # S6.6 / S7 V1: the tunnel to the robot (Tailscale direct / DERP relay by address or name, WireGuard
+        # handshake age, else not checked), every 30 s on its own thread. The attribute keeps its S6.6 name.
         self.tailscale = None
         if args.tailscale:
-            watch = TailscaleWatch(args.settings.host, on_change=self._on_tailscale, cli=tailscale_cli)
+            watch = TunnelWatch(args.settings.host, on_change=self._on_tailscale, ts_cli=tailscale_cli, wg_cli=wg_cli)
             self.tailscale = watch if watch.available else None
         self._lock = threading.Lock()
         self.was_connected = self.was_lost = False
@@ -670,8 +672,11 @@ class TeleopTool:
         self._replan()
 
     def _on_tailscale(self, old, new):
-        """S6.6: a path change (direct / relay / region / no reply) goes to the journal."""
-        level = INFO if new.kind in ('direct', 'local') else WARNING
+        """S6.6 / S7 V1: a tunnel change (Tailscale direct / relay / no reply, WireGuard handshake fresh / stale)
+        goes to the journal."""
+        if not isinstance(new, TunnelPath):
+            new = TunnelPath.from_tailscale(new)
+        level = INFO if new.readiness()[0] == '✓' else WARNING
         self.journal.add(level, 'link', new.journal_text())
 
     # -- status ---------------------------------------------------------------------------------
@@ -771,7 +776,7 @@ class TeleopTool:
             foreign=self.link.foreign_controllers(readiness.FOREIGN_RECENT_S),
             joystick=js.connected, joystick_name=js.device, arm_switch=js.arm_switch,
             arm_needs_reset=js.arm_switch_needs_reset, sticks_centred=js.throttle == 0 and js.steering == 0,
-            tailscale=watch.path() if watch is not None else None,
+            tunnel=watch.path() if watch is not None else None,
             aux=self.teleop.aux.summary() if config is not None else None)
 
     def _stop_ready_monitor(self):
@@ -1181,8 +1186,9 @@ def parse_args(argv=None):
     parser.add_advanced('--rate', type=float, default=TeleopSettings.control_rate_hz,
                         help='команд керування за секунду, 10..50 (типово 25)')
     parser.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
-    parser.add_advanced('--no-tailscale', dest='tailscale', action='store_false',
-                        help='не перевіряти шлях Tailscale до робота 100.x (tailscale ping кожні 30 с)')
+    parser.add_advanced('--no-tailscale', '--no-tunnel-check', dest='tailscale', action='store_false',
+                        help='не перевіряти тунель до робота (Tailscale: напряму / DERP; WireGuard: handshake; '
+                             'кожні 30 с)')
     parser.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
     parser.add_advanced('--mapping-dir', default='', help='тека мапінгів пульта й налаштувань робота (типово — тека '
                                                           'налаштувань робота)')

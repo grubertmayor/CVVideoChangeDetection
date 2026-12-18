@@ -36,7 +36,8 @@ class Facts:
     arm_switch: bool = False      # SF in the ARM position now
     arm_needs_reset: bool = False  # SF must go to DISARM first (a device just appeared)
     sticks_centred: bool = True
-    tailscale: object = None      # tailscale.TailscalePath, None = not checked (no Tailscale / not a 100.x robot)
+    tailscale: object = None      # tailscale.TailscalePath (S6.6; kept for callers that have only that)
+    tunnel: object = None         # tunnel.TunnelPath (S7 V1): Tailscale / WireGuard / none; None = not checked
     aux: tuple = None             # S8.4: (configured, unverified) user functions of this robot; None = not read
 
 
@@ -141,17 +142,16 @@ def _joystick(f):
     return Line(OK, 'пульт', '{}; SF DISARM; стіки в центрі'.format(name))
 
 
-def _tailscale(f):
-    p = f.tailscale
-    if p is None or p.kind == 'not_tailnet':
-        return Line(OK, 'Tailscale', 'не перевіряється (не адреса 100.x або --no-tailscale)')
-    if p.kind in ('direct', 'local'):
-        return Line(OK, 'Tailscale', p.short())
-    if p.kind == 'relay':
-        return Line(WARN, 'Tailscale', '{}: через ретранслятор, більша затримка'.format(p.short()))
-    if p.kind == 'no_reply':
-        return Line(BAD, 'Tailscale', p.short())
-    return Line(WARN, 'Tailscale', 'шлях ще невідомий')
+def _tunnel(f):
+    """S7 V1: whatever tunnel carries the robot's traffic (robot/tunnel.py), not only Tailscale."""
+    from robot.tunnel import TunnelPath
+    p = f.tunnel
+    if p is None and f.tailscale is not None and f.tailscale.kind != 'not_tailnet':
+        p = TunnelPath.from_tailscale(f.tailscale)
+    if p is None:
+        return Line(OK, 'тунель', 'не визначено / не перевіряється')
+    mark, text = p.readiness()
+    return Line(mark, 'тунель', text)
 
 
 def _aux(f):
@@ -166,12 +166,12 @@ def _aux(f):
     return Line(OK, 'додаткові функції', text)
 
 
-CHECKS = (_link, _method, _mapping, _audit, _battery, _receiver, _foreign, _joystick, _tailscale, _aux)
+CHECKS = (_link, _method, _mapping, _audit, _battery, _receiver, _foreign, _joystick, _tunnel, _aux)
 
 
 def readiness(facts):
     """[Line] in a fixed order: link, control method, mapping, link-loss audit, battery, receiver, another program,
-    joystick, Tailscale, user functions (S8.4)."""
+    joystick, tunnel (S7 V1), user functions (S8.4)."""
     return [check(facts) for check in CHECKS]
 
 

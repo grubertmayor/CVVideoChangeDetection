@@ -913,6 +913,12 @@ Teleop shows the path itself (S6.6, `robot/tailscale.py`): for a 100.x / fd7a:11
 threads). The status line gets `TS direct 35 ms` or `TS relay waw 120 ms`; a change of path (direct ↔ relay,
 another DERP region, no reply) goes to the journal (relay = WARNING). `--no-tailscale` turns it off.
 
+S7 V1 made it any tunnel (`robot/tunnel.py` TunnelWatch, read only, every 30 s): Tailscale by address, host name
+or MagicDNS name (`tailscale status --json`, then `tailscale ping`); else WireGuard (`wg show all dump`: the
+peer whose AllowedIPs cover the host, handshake age, stale above 180 s, byte counters; on Windows `wg` needs an
+administrator console, otherwise «не перевіряється (потрібні права адміністратора)»); else «тунель не визначено
+/ не перевіряється». The readiness line is «тунель»; `video_link_check` shows the same for a camera.
+
 ## Video on a very bad link (S7)
 
 A bench that reproduces the field symptoms (smeared frames on UDP, freezes and seconds of delay on TCP, false
