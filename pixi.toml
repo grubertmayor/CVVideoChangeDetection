@@ -37,6 +37,8 @@ rtsp_impair_proxy = "pixi run --as-is --manifest-path bgslibrary/pixi.toml pytho
 video_bench = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.video_bench"
 video_link_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.video_link_check"
 path_mtu_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.path_mtu_check"
+srt_gateway = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.relay.srt_gateway"
+udp_impair_proxy = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.udp_impair_proxy"
 onvif_read = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.onvif_read"
 # ArduPilot Rover SITL (Windows, Cygwin build from Mission Planner); no Python env needed
 sim_rover = "cmd /c tools\\sim\\run_ardupilot_rover.bat"

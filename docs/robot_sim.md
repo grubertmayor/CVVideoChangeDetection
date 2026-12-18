@@ -1235,6 +1235,71 @@ A sub stream that fits leaves MAVLink untouched; a main stream above the link's 
 (RTT 1 s) and drops 19 % of the robot's messages. Commands (the other direction) were not affected here:
 the dummy video is one-way. Not measured with a real rate-limited radio.
 
+### V7: SRT input and the board relay (measured 2026-12-18, 45 s a cell)
+
+libsrt is in none of our builds: PyAV 19.1.0 wheels (FFmpeg without `srt` in `-protocols`), OpenCV's FFmpeg,
+the pixi FFmpeg 9.1 (conda-forge `gpl` build: `ffmpeg -protocols` has no srt; conda-forge has no libsrt
+package: `pixi search` finds only libsrtp2 (SRTP, another thing) and `srt` (a subtitle library)), GStreamer
+1.28.9 (no `srtsrc`). Not checked: PyAV built from source against an FFmpeg with `--enable-libsrt`, other
+GStreamer installers. What works without them: MediaMTX (one Go binary, SRT built in, already used by the bench)
+as a local gateway: `pixi run srt_gateway "srt://ROBOT:8890?streamid=read:cam" --latency-ms 400` reads SRT and
+serves `rtsp://127.0.0.1:8564/robot` on this PC only; the app opens that (PyAV, TCP: loopback, no loss).
+An `srt://` URL typed in the app goes to PyAV strictly; without libsrt it says so and names the gateway (no
+fall back). Units: MediaMTX source `latency` is in **milliseconds** (measured: 400 → glass-to-glass ~600 ms,
+400000 → ~7 s); FFmpeg's `latency` is in microseconds; `srt_url()` turns a URL latency below 10000 into µs.
+
+Board relay (`tools/relay/`, for the user, we deploy nothing): `mediamtx_board.yml` (pulls the camera over
+RTSP TCP, serves RTSP 8554 and SRT 8890; read-only user `operator`, publish only from 127.0.0.1) and
+`install_board.sh` (arm64 / armv7 / armv6 / x86_64; the release checksum is verified; the yml installed 0600:
+it holds the camera password; systemd unit). The guide: docs/weak_link_video.md.
+
+Bench: `video_bench --modes srt` = bench camera → MediaMTX SRT 8890 → `udp_impair_proxy` (the link profile on
+the SRT UDP, both ways) → `srt_gateway` (latency 400 ms) → app (PyAV TCP). SRT has no RTP loss to see, and the
+gateway passes on frames that referenced a frame SRT gave up on: FFmpeg flags none of them (probe, typical480
+field-starlink: 516 smeared of 1329, `is_corrupt` 0, `decode_error_flags` 0). New rule in the PyAV reader (NEW
+setting `rtsp_gap_hold`, on): a non-key frame more than 1.5 usual frame steps after the previous one means a
+missing frame: hold the picture to the next key frame (the probe: all 516 caught, 10 clean frames held).
+
+| camera | link | mode | p50 ms | p95 ms | max ms | frozen s | longest s | smeared | shown | reopens |
+|---|---|---|---|---|---|---|---|---|---|---|
+| weak | none | srt | 601 | 624 | 644 | 0.0 | 0.0 | 0 | 523 | 0 |
+| weak | none | pyav-udp | 102 | 120 | 135 | 0.0 | 0.0 | 0 | 524 | 0 |
+| weak | none | pyav-tcp | 101 | 108 | 131 | 0.0 | 0.0 | 0 | 523 | 0 |
+| weak | field-starlink | srt | 665 | 688 | 987 | 7.5 | 2.8 | 0 | 420 | 0 |
+| weak | field-starlink | pyav-udp | 196 | 251 | 378 | 33.4 | 5.5 | 0 | 102 | 0 |
+| weak | field-starlink | pyav-tcp | 181 | 387 | 558 | 4.5 | 3.3 | 0 | 363 | 0 |
+| weak | lte-bad | srt | 775 | 799 | 1121 | 10.5 | 4.4 | 0 | 384 | 1 |
+| weak | lte-bad | pyav-udp | 241 | 305 | 797 | 10.6 | 2.1 | 0 | 378 | 0 |
+| weak | lte-bad | pyav-tcp | 222 | 295 | 757 | 15.7 | 7.4 | 0 | 304 | 2 |
+| weak | relay-tcp-like | srt | 657 | 904 | 1529 | 4.4 | 2.0 | 0 | 458 | 0 |
+| weak | relay-tcp-like | pyav-udp | 175 | 931 | 1673 | 4.3 | 1.6 | 0 | 470 | 0 |
+| weak | relay-tcp-like | pyav-tcp | 172 | 185 | 241 | 11.3 | 2.7 | 0 | 389 | 0 |
+| typical480 | none | srt | 507 | 515 | 529 | 0.0 | 0.0 | 0 | 1048 | 0 |
+| typical480 | none | pyav-udp | 61 | 70 | 107 | 0.0 | 0.0 | 0 | 1058 | 0 |
+| typical480 | none | pyav-tcp | 61 | 70 | 102 | 0.0 | 0.0 | 0 | 1070 | 0 |
+| typical480 | field-starlink | srt | 548 | 558 | 672 | 15.0 | 7.7 | 0 | 713 | 0 |
+| typical480 | field-starlink | pyav-udp | - | - | - | 0.0 | 0.0 | 0 | 0 | 3 |
+| typical480 | field-starlink | pyav-tcp | 198 | 385 | 673 | 22.9 | 7.7 | 0 | 289 | 1 |
+| typical480 | lte-bad | srt | 735 | 745 | 906 | 13.9 | 5.3 | 0 | 744 | 1 |
+| typical480 | lte-bad | pyav-udp | 192 | 262 | 288 | 32.3 | 8.8 | 0 | 125 | 0 |
+| typical480 | lte-bad | pyav-tcp | 214 | 461 | 584 | 32.8 | 16.1 | 0 | 154 | 3 |
+| typical480 | relay-tcp-like | srt | 581 | 946 | 1452 | 3.6 | 2.0 | 0 | 989 | 0 |
+| typical480 | relay-tcp-like | pyav-udp | 132 | 1289 | 1633 | 4.1 | 1.5 | 0 | 1009 | 0 |
+| typical480 | relay-tcp-like | pyav-tcp | 130 | 147 | 424 | 13.4 | 3.6 | 0 | 760 | 0 |
+
+SRT rows: with `rtsp_gap_hold`; RTSP rows: the same code without it (run before the rule). Before the rule the
+SRT rows showed smeared frames: weak 23-26 per lossy cell, typical480 386 (field-starlink) and 122 (lte-bad);
+frozen time then 1.8 / 12.1 s (typical480 field-starlink / lte-bad), now 15.0 / 13.9 s: the picture waits for
+the next key frame (GOP 2-4 s) instead of smearing. RTSP control cells with the rule on (weak and typical480 ×
+field-starlink and relay-tcp-like × UDP/TCP): frozen time within run-to-run noise (e.g. weak field-starlink TCP
+4.5 → 5.8 s, typical480 field-starlink TCP 22.9 → 14.6 s), smeared 0 throughout.
+
+Reading the table: SRT adds its latency window (≈ 400 ms here, p50 500-780 ms vs 60-240 ms for RTSP) and in
+return recovers what RTSP-UDP cannot: on field-starlink typical480 RTSP-UDP showed no frame at all (a 2-4 s GOP
+never arrives whole at 5-18 % loss), SRT 713 frames; on weak field-starlink frozen 7.5 s vs 33.4 s (UDP). TCP
+stays the lowest delay on these profiles when the path has no long stalls. SRT does not depend on the camera's
+RTSP-over-UDP or on an MTU-safe path for TCP; it needs a board on the robot to run the relay.
+
 ## PX4 rover SITL: pending
 
 PX4 SITL runs on Linux only (WSL2 or Docker). Neither is installed on this machine, and installing

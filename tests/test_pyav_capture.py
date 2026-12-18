@@ -11,9 +11,9 @@ from tests import WatchdogTestCase
 
 
 class FakePacket:
-    def __init__(self, n, key, log=None, raise_=None):
+    def __init__(self, n, key, log=None, raise_=None, corrupt=False):
         self.n, self.is_keyframe, self.size, self.pts = n, key, 1000 if key else 200, n * 3000
-        self.log, self.raise_ = log, raise_
+        self.log, self.raise_, self.corrupt = log, raise_, corrupt
 
     def decode(self):
         if self.log:
@@ -21,7 +21,8 @@ class FakePacket:
         if self.raise_:
             raise self.raise_
         frame = np.full((4, 4, 3), self.n % 256, np.uint8)
-        return [types.SimpleNamespace(pts=self.pts, to_ndarray=lambda format, f=frame: f)]
+        return [types.SimpleNamespace(pts=self.pts, to_ndarray=lambda format, f=frame: f, is_corrupt=self.corrupt,
+                                      decode_error_flags=0, key_frame=self.is_keyframe)]
 
 
 class FakeContainer:
@@ -81,6 +82,34 @@ class CaptureTest(WatchdogTestCase):
                          (4, 4, 1, 1))
         self.assertEqual(stats['ffmpeg']['rtp_missed'], 5)
         self.assertEqual(stats['ffmpeg']['decode_error'], 1)
+
+    def test_a_frame_the_decoder_marks_corrupt_is_damage(self):
+        # S7 V7: a relay (MediaMTX from SRT) repackages a damaged stream into intact RTP: no RTP loss and maybe no
+        # log line, but FFmpeg flags the concealed frame
+        packets = [FakePacket(1, True), FakePacket(2, False, corrupt=True), FakePacket(3, False),
+                   FakePacket(4, True), FakePacket(5, False)]
+        cap, container = self.open(packets)
+        got = [self.step(cap, container) for _ in packets]
+        self.assertEqual(got, [1, None, None, 4, 5])
+        self.assertEqual(cap.stats()['corrupt_frames'], 1)
+
+    def test_a_missing_frame_is_damage_until_a_key_frame(self):
+        # S7 V7: the SRT gateway drops whole frames that SRT gave up on; FFmpeg does not flag the frames that
+        # referenced them (bench: 516 of 1329 smeared, none flagged). A PTS gap of more than 1.5 frame intervals
+        # in a non-key frame holds the picture until the next key frame.
+        normal = [FakePacket(n, n == 1) for n in range(1, 13)]
+        gap = [FakePacket(14, False), FakePacket(15, False), FakePacket(16, True), FakePacket(17, False)]
+        cap, container = self.open(normal + gap)
+        got = [self.step(cap, container) for _ in normal + gap]
+        self.assertEqual(got[:12], list(range(1, 13)))
+        self.assertEqual(got[12:], [None, None, 16, 17])
+        self.assertEqual(cap.stats()['pts_gaps'], 1)
+
+    def test_the_gap_rule_can_be_off(self):
+        normal = [FakePacket(n, n == 1) for n in range(1, 13)]
+        cap, container = self.open(normal + [FakePacket(14, False)], gap_hold=False)
+        got = [self.step(cap, container) for _ in range(13)]
+        self.assertEqual(got[-1], 14)
 
     def test_state_text_while_waiting(self):
         cap, container = self.open([FakePacket(1, True), FakePacket(2, False, log='RTP: missed 1 packets')])

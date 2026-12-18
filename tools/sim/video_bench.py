@@ -7,7 +7,9 @@
 For each camera profile it starts tools/sim/bench_camera (MediaMTX + FFmpeg, burnt-in clock); for each link
 profile tools/sim/rtsp_impair_proxy in front of it ('none' = the camera directly); for each mode
 ('ffmpeg-udp', 'ffmpeg-tcp', 'gstreamer-udp', 'gstreamer-tcp', 'pyav-udp', ...) one
-`video_link_check --json` run in its own process (a clean app state per cell). A link name may carry
+`video_link_check --json` run in its own process (a clean app state per cell). Mode 'srt' (S7 V7): the camera's
+SRT output crosses tools/sim/udp_impair_proxy with the link profile (the board relay's SRT across the bad link),
+tools/relay/srt_gateway turns it into RTSP on 127.0.0.1, and the app reads that with PyAV over TCP. A link name may carry
 proxy options after a colon: 'field-starlink:--mtu-bytes=1280:--mtu-mode=drop'.
 
 Prints one table row per cell: delay p50 / p95 / max (burnt-in clock), frozen time and the longest freeze,
@@ -31,6 +33,30 @@ def _start(args, log_path):
     log = open(log_path, 'w', encoding='utf-8')
     return subprocess.Popen([sys.executable, '-m'] + args, cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT,
                             creationflags=CREATE_NO_WINDOW), log
+
+
+SRT_PORT = 8890                       # bench_camera's default SRT listener
+SRT_PROXY_PORT = 8790
+GATEWAY_PORT = 8564
+SRT_SETTLE_S = 8.0                    # MediaMTX pulls SRT with retries: the stream is online after a few seconds
+
+
+def _start_srt_path(camera, link, extra, args, run_dir):
+    """S7 V7: [udp_impair_proxy] + srt_gateway for one cell; returns (helpers, the local RTSP URL)."""
+    helpers = []
+    srt_port = SRT_PORT
+    if link != 'none':
+        proxy_args = ['tools.sim.udp_impair_proxy', '--upstream', '127.0.0.1:{}'.format(SRT_PORT), '--listen',
+                      str(SRT_PROXY_PORT), '--local', '--profile', link, '--seed', str(args.seed)]
+        for option in [o for o in extra.split(':') if o]:
+            proxy_args += option.split('=', 1)
+        helpers.append(_start(proxy_args, run_dir / 'udp-proxy-{}.log'.format(link)))
+        srt_port = SRT_PROXY_PORT
+    source = 'srt://127.0.0.1:{}?streamid=read:{}'.format(srt_port, camera)
+    helpers.append(_start(['tools.relay.srt_gateway', source, '--rtsp-port', str(GATEWAY_PORT), '--latency-ms',
+                           str(args.srt_latency_ms)], run_dir / 'srt-gateway.log'))
+    time.sleep(SRT_SETTLE_S)
+    return helpers, 'rtsp://127.0.0.1:{}/robot'.format(GATEWAY_PORT)
 
 
 def _stop(proc_log):
@@ -84,6 +110,7 @@ def parse_args(argv=None):
     parser.add_argument('--out', default=str(ROOT / '.bench' / 'video_bench.json'))
     parser.add_argument('--rtsp-port', type=int, default=8554)
     parser.add_argument('--proxy-port', type=int, default=8654)
+    parser.add_argument('--srt-latency-ms', type=int, default=400, help="mode 'srt': the gateway's SRT latency")
     parser.add_argument('--set', action='append', default=[], metavar='KEY=VALUE',
                         help='an app setting for every cell, passed to video_link_check --set')
     args = parser.parse_args(argv)
@@ -116,13 +143,19 @@ def main(argv=None):
                     time.sleep(1.0)
                 try:
                     for mode in args.modes:
-                        backend, transport = mode.rsplit('-', 1)
+                        helpers = []
+                        url = 'rtsp://127.0.0.1:{}/{}'.format(port, camera)
+                        if mode == 'srt':
+                            helpers, url = _start_srt_path(camera, name, extra, args, run_dir)
+                            backend, transport = 'pyav', 'tcp'
+                        else:
+                            backend, transport = mode.rsplit('-', 1)
                         label = '{} · {} · {}'.format(camera, link, mode)
                         out = run_dir / 'cell.json'
                         if out.exists():
                             out.unlink()
                         command = [sys.executable, '-m', 'tools.video_link_check',
-                                   'rtsp://127.0.0.1:{}/{}'.format(port, camera), '--backend', backend,
+                                   url, '--backend', backend,
                                    '--transport', transport, '--seconds', str(args.seconds), '--analyze-s', '0',
                                    '--json', str(out), '--label', label, '--show-addresses',
                                    '--settings', 'defaults']
@@ -136,6 +169,9 @@ def main(argv=None):
                                                        env=dict(__import__('os').environ, PYTHONIOENCODING='utf-8'))
                         except subprocess.TimeoutExpired:
                             completed = None             # a hung cell is a result, the matrix goes on
+                        finally:
+                            for helper in reversed(helpers):
+                                _stop(helper)
                         if completed is None:
                             result = {'label': label, 'error': 'timeout after {:.0f} s'.format(args.seconds + 120)}
                         elif out.exists():

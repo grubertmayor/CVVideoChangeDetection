@@ -98,7 +98,7 @@ import gst_support
 from rtsp_secrets import mask_rtsp_text, mask_rtsp_url  # noqa: F401  (re-exported)
 from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
 from gst_capture import GstreamerOpenError, GstRtspCapture
-from pyav_capture import PyAvOpenError, PyAvRtspCapture
+from pyav_capture import PyAvOpenError, PyAvRtspCapture, srt_url
 from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_names
 import alarm
 from stabilizer import FrameStabilizer
@@ -116,6 +116,7 @@ SOURCE_WIDGET_KEYS = frozenset({
     'rtsp_reconnect_backoff_max_s',
     'rtsp_latency_guard_ms',
     'rtsp_catchup_timeout_s',
+    'rtsp_gap_hold',
     'capture_backend',
     'rtsp_udp_buffer_kb',
     'gst_latency_ms',
@@ -123,6 +124,7 @@ SOURCE_WIDGET_KEYS = frozenset({
     'gst_drop_on_latency',
     'gst_retransmission',
     'weak_link_mode',
+    'srt_latency_ms',
 })
 
 LOG = logging.getLogger('app')
@@ -264,7 +266,18 @@ def is_valid_rtsp_url(value):
         parsed.port
     except ValueError:
         return False
-    return parsed.scheme.lower() in ('rtsp', 'rtsps') and bool(parsed.hostname)
+    return parsed.scheme.lower() in ('rtsp', 'rtsps', 'srt') and bool(parsed.hostname)    # srt: S7 V7
+
+
+def is_srt_url(value):
+    return isinstance(value, str) and value.strip().lower().startswith('srt://')
+
+
+SRT_NO_BACKEND = ('SRT ({}) у цій програмі читає лише PyAV, і лише якщо його FFmpeg має libsrt. Оберіть PyAV або '
+                  'візьміть SRT через локальний шлюз: pixi run srt_gateway <srt-URL> — і підключайтесь до '
+                  'rtsp://127.0.0.1:8564/robot (docs/weak_link_video.md)')
+SRT_NO_LIBSRT = ('у FFmpeg цього PyAV немає SRT (libsrt). Візьміть SRT через локальний шлюз: pixi run srt_gateway '
+                 '<srt-URL> — і підключайтесь до rtsp://127.0.0.1:8564/robot (docs/weak_link_video.md)')
 
 
 def normalize_rtsp_transport(value):
@@ -314,6 +327,8 @@ def track_label_rect(box, width, height, image):
 
 
 def rtsp_status(transport, state):
+    if str(transport).lower() == 'srt':
+        return 'SRT · {}'.format(RTSP_STATE_TEXT.get(state, state))
     return 'RTSP · {} · {}'.format(
         normalize_rtsp_transport(transport).upper(),
         RTSP_STATE_TEXT.get(state, state),
@@ -1291,6 +1306,8 @@ class CaptureWorker(QThread):
         # settings without the key (callers and tools from before S7) keep FFmpeg; the form's defaults and every
         # saved form carry the key (PyAV for new settings)
         backend = settings.get('capture_backend', 'ffmpeg')
+        if is_srt_url(self.source):
+            return self._open_srt_capture(backend, settings, timeout_ms, report)
         # A user-started open gets one more attempt on a new connection, same backend and
         # transport (no fallback): a relay ignored ~1 in 10 TCP connects for >10 s while the
         # next connect worked in ~2 s. A definite refusal (401, 461 ...) is not retried.
@@ -1314,6 +1331,7 @@ class CaptureWorker(QThread):
                         udp_buffer_kb=int(settings.get('rtsp_udp_buffer_kb', 4096)),
                         latency_guard_ms=int(settings.get('rtsp_latency_guard_ms', 600)),
                         catchup_timeout_ms=int(1000 * float(settings.get('rtsp_catchup_timeout_s', 5.0))),
+                        gap_hold=bool(settings.get('rtsp_gap_hold', True)),
                     )
                 elif backend == 'gstreamer':
                     # strictly the chosen backend and transport: no fallback to FFmpeg or the other transport
@@ -1711,7 +1729,8 @@ class CaptureWorker(QThread):
                         self._metrics['stream_lag_ms'] = float(stream_lag_ms)
                     # S7 V3: never on UDP. A UDP stream has no queue to drain (late packets are dropped, not
                     # held), and a reopen there costs seconds of picture for nothing; on TCP the guard stays
-                    on_udp = (self._active_rtsp_transport or self.rtsp_transport) == 'udp'
+                    # SRT drops late packets like UDP (its own latency window): no queue to drain either
+                    on_udp = (self._active_rtsp_transport or self.rtsp_transport) in ('udp', 'srt')
                     if not (is_rtsp and not on_udp
                             and stream_lag_ms > float(settings.get('rtsp_latency_guard_ms', 600))):
                         lag_over_since = None
@@ -1906,6 +1925,39 @@ class CaptureWorker(QThread):
             if reader is not None and not reader.stop():
                 raise RuntimeError('Could not stop the live video reader thread.')
             self._reader = None
+
+    def _open_srt_capture(self, backend, settings, timeout_ms, report):
+        """S7 V7: srt:// strictly through PyAV (its FFmpeg needs libsrt); no fallback to another backend."""
+        def fail(text):
+            if report:
+                self.statusChanged.emit('SRT · не вдалося підключитися')
+            _log_rate_limited('srt-open-failed', 'SRT open failed (%s): %s', backend,
+                              mask_camera_text(text, self.source, self.camera_name))
+            raise RuntimeError('{} Камера: {}'.format(text, camera_label(self.source, self.camera_name)))
+        if backend != 'pyav':
+            fail(SRT_NO_BACKEND.format(backend))
+        if not pyav_available():
+            fail(PYAV_MISSING)
+        self._active_rtsp_transport = 'srt'
+        if report:
+            self.statusChanged.emit('SRT · підключення')
+        latency_ms = int(settings.get('srt_latency_ms', PARAM_SPECS['srt_latency_ms'].default))
+        try:
+            capture = PyAvRtspCapture(
+                srt_url(self.source, latency_ms),
+                transport='srt',
+                open_timeout_ms=timeout_ms,
+                silence_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
+                gap_hold=bool(settings.get('rtsp_gap_hold', True)),
+            )
+        except (PyAvOpenError, OSError) as error:
+            text = str(error)
+            fail(SRT_NO_LIBSRT if 'protocol not found' in text.lower() else
+                 'SRT: не вдалося відкрити потік ({}) — перевірте адресу, порт, streamid і зв’язок'.format(
+                     mask_camera_text(text, self.source, self.camera_name)))
+        if report:
+            self.statusChanged.emit('SRT · підключено · PyAV')
+        return capture
 
     def _latency_guard_hold_s(self, settings):
         """How long the stream may stay behind before a reopen: a capture that catches up itself (PyAV on TCP:
@@ -3678,6 +3730,20 @@ class MainWindow(QMainWindow):
         self.rtsp_catchup.valueChanged.connect(
             lambda value: self._setting_changed('rtsp_catchup_timeout_s', value))
         self._add_source_row(rtsp_controls_layout, 'rtsp_catchup_timeout_s', self.rtsp_catchup)
+        self.rtsp_gap_hold = QCheckBox()
+        self.rtsp_gap_hold.setObjectName('sourceRtspGapHold')
+        self.rtsp_gap_hold.setChecked(bool(self.settings_values['rtsp_gap_hold']))
+        self.rtsp_gap_hold.toggled.connect(lambda value: self._setting_changed('rtsp_gap_hold', bool(value)))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_gap_hold', self.rtsp_gap_hold)
+        srt_spec = PARAM_SPECS['srt_latency_ms']
+        self.srt_latency = NoWheelSpinBox()
+        self.srt_latency.setObjectName('sourceSrtLatency')
+        self.srt_latency.setRange(int(srt_spec.min), int(srt_spec.max))
+        self.srt_latency.setSingleStep(int(srt_spec.step))
+        self.srt_latency.setKeyboardTracking(False)
+        self.srt_latency.setValue(int(self.settings_values['srt_latency_ms']))
+        self.srt_latency.valueChanged.connect(lambda value: self._setting_changed('srt_latency_ms', value))
+        self._add_source_row(rtsp_controls_layout, 'srt_latency_ms', self.srt_latency)
         self.rtsp_udp_buffer = NoWheelSpinBox()
         self.rtsp_udp_buffer.setObjectName('sourceRtspUdpBuffer')
         buffer_spec = PARAM_SPECS['rtsp_udp_buffer_kb']
@@ -4492,8 +4558,10 @@ class MainWindow(QMainWindow):
         self._set_control_value(self.rtsp_catchup, self.settings_values['rtsp_catchup_timeout_s'])
         self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
         self._set_control_value(self.gst_drop_on_latency, self.settings_values['gst_drop_on_latency'])
+        self._set_control_value(self.rtsp_gap_hold, self.settings_values['rtsp_gap_hold'])
         self._set_control_value(self.gst_retransmission, self.settings_values['gst_retransmission'])
         self._set_control_value(self.weak_link, self.settings_values['weak_link_mode'])
+        self._set_control_value(self.srt_latency, self.settings_values['srt_latency_ms'])
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])
 

@@ -49,7 +49,7 @@ class OpenTest(WatchdogTestCase):
         ffmpeg.assert_not_called()
         make.assert_called_once_with(URL, transport='udp', open_timeout_ms=4000, silence_timeout_ms=1500,
                                      udp_buffer_kb=2048, latency_guard_ms=600,
-                                     catchup_timeout_ms=5000)
+                                     catchup_timeout_ms=5000, gap_hold=True)
 
     def test_failure_never_falls_back(self):
         from pyav_capture import PyAvOpenError

@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# shell scripts and configs that run on a Linux board must keep LF (S7 V7)
+*.sh text eol=lf
+tools/relay/*.yml text eol=lf

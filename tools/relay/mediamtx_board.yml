@@ -1,0 +1,44 @@
+# MediaMTX on the robot's board (S7 V7): pulls the camera over the board's own LAN (RTSP over TCP: lossless)
+# and serves it to the operator as SRT (and RTSP). Install with tools/relay/install_board.sh; edit CAMERA below.
+# The operator opens srt://BOARD:8890?streamid=read:cam (through `pixi run srt_gateway`, docs/weak_link_video.md).
+logLevel: info
+logDestinations: [stdout]
+api: false
+metrics: false
+pprof: false
+playback: false
+rtmp: false
+hls: false
+webrtc: false
+rtsp: true
+rtspTransports: [tcp]
+rtspAddress: :8554
+srt: true
+srtAddress: :8890
+# SRT waits this long for a resent packet before it drops it; readers ask for more with ?latency= in their URL
+srtMinLatency: 200ms
+writeQueueSize: 512
+# Only the operator reads; nobody may publish from outside (MediaMTX's default lets anyone read and publish).
+# Change OPERATOR-PASSWORD; the operator's URLs then carry it: rtsp://operator:PASS@BOARD:8554/cam,
+# srt://BOARD:8890?streamid=read:cam:operator:PASS. 127.0.0.1 may do anything (the camera pull is internal).
+authMethod: internal
+authInternalUsers:
+  - user: operator
+    pass: OPERATOR-PASSWORD
+    ips: []
+    permissions:
+      - action: read
+        path: cam
+  - user: any
+    pass:
+    ips: ['127.0.0.1', '::1']
+    permissions:
+      - action: publish
+      - action: read
+      - action: api
+paths:
+  cam:
+    # the camera's main (or sub) stream as the camera's own page / ONVIF gives it
+    source: rtsp://USER:PASSWORD@CAMERA-IP:554/STREAM-PATH
+    rtspTransport: tcp
+    sourceOnDemand: no

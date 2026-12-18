@@ -20,8 +20,10 @@ Interface as cv2.VideoCapture where the app uses it: isOpened, grab, retrieve, g
 CAP_PROP_POS_MSEC / CAP_PROP_FRAME_WIDTH / CAP_PROP_FRAME_HEIGHT), set (no-op), release; plus state(),
 packet_age_s(), stall_reason(), stats() and the error text of a dead session.
 """
+import collections
 import logging
 import os
+import re
 import threading
 import time
 
@@ -98,10 +100,38 @@ class LogRouter(logging.Handler):
             logging.getLogger('ffmpeg').debug('%s: %s', record.name, record.getMessage().strip())
 
 
+def srt_url(url, latency_ms):
+    """S7 V7: an srt:// URL with FFmpeg's latency (microseconds) and caller mode, unless the URL sets them.
+
+    The URL's own text stays as typed (a streamid '#!::r=cam,m=request' or a passphrase must not be re-encoded);
+    only missing keys are appended. A URL latency below 10000 is taken as milliseconds (MediaMTX's and most
+    guides' unit; 10 ms in FFmpeg's microseconds would be useless) and converted."""
+    keys = {}
+    _head, sep, query = url.partition('?')
+    for pair in query.split('&') if sep else ():
+        key, _eq, value = pair.partition('=')
+        keys.setdefault(key.lower(), value)
+    if 'latency' in keys:
+        value = keys['latency']
+        if value.isdigit() and int(value) < 10000:
+            url = re.sub(r'([?&])latency={}(?=&|$)'.format(value), r'\g<1>latency={}'.format(int(value) * 1000),
+                         url, count=1, flags=re.IGNORECASE)
+    extra = []
+    if 'latency' not in keys:
+        extra.append('latency={}'.format(int(latency_ms) * 1000))
+    if 'mode' not in keys:
+        extra.append('mode=caller')
+    if not extra:
+        return url
+    return url + ('&' if sep else '?') + '&'.join(extra)
+
+
 def ffmpeg_options(transport, udp_buffer_kb=4096, reorder_queue=64, max_delay_ms=100):
     """The demuxer options: the transport strictly as chosen; a big UDP buffer (a key frame burst must not
     overflow the OS buffer: those losses are ours, not the network's); FFmpeg's RTP reorder queue and its
     longest wait for a missing packet (a late packet beyond it counts as lost); no input buffering."""
+    if transport == 'srt':                # S7 V7: SRT does its own loss recovery and latency
+        return {'fflags': 'nobuffer', 'flags': 'low_delay', 'probesize': '500000', 'analyzeduration': '1000000'}
     options = {
         'rtsp_transport': transport,
         'fflags': 'nobuffer',
@@ -116,10 +146,15 @@ def ffmpeg_options(transport, udp_buffer_kb=4096, reorder_queue=64, max_delay_ms
     return options
 
 
+GAP_FACTOR = 1.5                      # S7 V7: a frame step this many times the usual one means a missing frame
+GAP_WINDOW = 50                       # frame steps in the median
+GAP_MIN_STEPS = 10                    # no gap rule before this many steps (the usual step is not known yet)
+
+
 class PyAvRtspCapture:
     def __init__(self, url, transport='tcp', open_timeout_ms=5000, read_timeout_ms=200, silence_timeout_ms=10000,
                  udp_buffer_kb=4096, reorder_queue=64, max_delay_ms=100, opener=None, clock=time.perf_counter,
-                 latency_guard_ms=0, catchup_timeout_ms=5000):
+                 latency_guard_ms=0, catchup_timeout_ms=5000, gap_hold=True):
         self.url = url
         self.transport = transport
         self.read_timeout_s = max(0.01, read_timeout_ms / 1000.0)
@@ -151,7 +186,12 @@ class PyAvRtspCapture:
         self.catchup_timeout_s = catchup_timeout_ms / 1000.0
         self._last_pts = None
         self.lag_s = None
-        self._stats = {'demuxed': 0, 'skipped': 0, 'catchups': 0, 'decoded': 0, 'delivered': 0, 'held_back': 0, 'episodes': 0, 'wait_s': [],
+        # S7 V7: a missing frame (a relay such as the SRT gateway drops frames whole) is damage: hold until a key
+        self.gap_hold = bool(gap_hold)
+        self._frame_pts = None            # the previous decoded frame's PTS (display order)
+        self._frame_steps = collections.deque(maxlen=GAP_WINDOW)
+        self._stats = {'pts_gaps': 0, 'corrupt_frames': 0,
+                       'demuxed': 0, 'skipped': 0, 'catchups': 0, 'decoded': 0, 'delivered': 0, 'held_back': 0, 'episodes': 0, 'wait_s': [],
                        'decode_exceptions': 0}
         self.router = LogRouter.install()
         opener = opener or self._open_av
@@ -215,6 +255,17 @@ class PyAvRtspCapture:
                     self._damage(now)
                 for frame in frames:
                     self._stats['decoded'] += 1
+                    if getattr(frame, 'is_corrupt', False) or getattr(frame, 'decode_error_flags', 0):
+                        # S7 V7: FFmpeg concealed errors in this frame; a relay (MediaMTX from SRT) can hand on a
+                        # damaged stream in intact RTP, so neither RTP loss nor a log line shows it
+                        self._stats['corrupt_frames'] += 1
+                        self._damage(now, 'decoder marked the frame corrupt')
+                        damaged = True
+                    # the frame's own key flag: with B-frames the frame out is not the packet in
+                    if self._frame_gap(frame.pts, getattr(frame, 'key_frame', packet.is_keyframe)):
+                        self._stats['pts_gaps'] += 1
+                        self._damage(now, 'a frame is missing (PTS gap)')
+                        damaged = True
                     if self._waiting_since is not None or self._need_key:
                         if packet.is_keyframe and not damaged:
                             self._need_key = False
@@ -238,6 +289,24 @@ class PyAvRtspCapture:
                     container.close()       # on the reader thread, after demux returned
                 except Exception as exc:    # PyAV raises its own errors on a broken session: log, nothing to do
                     LOG.debug('pyav close: %s', exc)
+
+    def _frame_gap(self, pts, keyframe):
+        """S7 V7: True when a non-key frame comes more than GAP_FACTOR usual frame steps after the previous one:
+        a frame it may reference is missing. The usual step is the median of the last GAP_WINDOW steps."""
+        if not self.gap_hold or pts is None:
+            return False
+        previous, self._frame_pts = self._frame_pts, pts
+        if previous is None:
+            return False
+        step = pts - previous
+        if step <= 0:                         # a restarted clock or a repeated PTS: measure afresh
+            self._frame_steps.clear()
+            return False
+        usual = None
+        if len(self._frame_steps) >= GAP_MIN_STEPS:
+            usual = sorted(self._frame_steps)[len(self._frame_steps) // 2]
+        self._frame_steps.append(step)
+        return usual is not None and not keyframe and step > GAP_FACTOR * usual
 
     def _skip_for_catch_up(self, now, pts_s, keyframe):
         """TCP: True for a packet to drop unseen. Behind by more than the guard: drop everything up to a key
