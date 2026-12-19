@@ -157,7 +157,10 @@ class UnverifiedArmTest(WatchdogTestCase):
         time.sleep(0.3)
         rc = [m for m in link.manual() if m.get_type() == 'RC_CHANNELS_OVERRIDE']
         self.assertTrue(rc)
-        self.assertTrue(all((m.chan1_raw, m.chan3_raw, m.chan5_raw, m.chan6_raw) == (1500,) * 4 for m in rc))
+        # S9.3: the guess is now the parameters' best candidate (direct RC3 / RC1, was tank on all four): trim on its
+        # channels, RC5 / RC6 untouched (65535)
+        self.assertTrue(all((m.chan1_raw, m.chan3_raw, m.chan5_raw, m.chan6_raw) == (1500, 1500, 65535, 65535)
+                            for m in rc))
         self.assertFalse(any('керування дозволено' in t for t in journal.texts()))
         self.assertEqual(link.cmds(), [])
 
@@ -174,7 +177,7 @@ class MappingGuardTest(WatchdogTestCase):
         plan, change = guard.check('sysid1-tcp 100.64.1.204:15760', guess_plan)
         self.assertEqual(plan.mapping, verified)                    # trim on the channels in use, not the guess's
         self.assertEqual(plan.arm_refused, RECONNECT_BLOCK)
-        self.assertIn('tank', change)
+        self.assertIn('припущення (впевненість середня)', change)     # S9.3: the guess from the parameters
         # the identity is back: the mapping in use again, no confirmation needed
         plan, change = guard.check('sysid1-uid', choose_plan('auto', _config(sets.passthrough4()), verified))
         self.assertEqual((plan.mapping, plan.arm_refused, change), (verified, None, None))

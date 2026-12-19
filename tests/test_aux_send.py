@@ -220,11 +220,18 @@ class GuessExcludesAuxTest(WatchdogTestCase):
     def test_guess_leaves_out_aux_channels(self):
         from robot import vehicle_config as vc
         from robot.rc_override import choose_plan
+        from robot.rc_override import guess_mapping
         params = {'SERVO1_FUNCTION': 51, 'SERVO3_FUNCTION': 53, 'SERVO9_FUNCTION': 59}
         config = vc.VehicleConfig('k', 'ArduPilot', params, (), vc.classify(params))
-        self.assertEqual([c.rc for c in choose_plan('auto', config).mapping.channels], [1, 3, 9])
+        # the outputs-only guess (no parameters candidate)
+        self.assertEqual([c.rc for c in guess_mapping(config.outputs, params).channels], [1, 3, 9])
+        self.assertEqual([c.rc for c in guess_mapping(config.outputs, params, {9}).channels], [1, 3])
+        # S9.3: the guess is the parameters' best candidate; an aux channel never drives a wheel there either
+        params = {'SERVO1_FUNCTION': 51, 'SERVO3_FUNCTION': 59, 'SERVO9_FUNCTION': 53, 'RCMAP_THROTTLE': 9}
+        config = vc.VehicleConfig('k', 'ArduPilot', params, (), vc.classify(params))
+        self.assertEqual([c.rc for c in choose_plan('auto', config).mapping.channels], [9, 1])
         plan = choose_plan('auto', config, aux_rc={9})
-        self.assertEqual([c.rc for c in plan.mapping.channels], [1, 3])
+        self.assertNotIn(9, [c.rc for c in plan.mapping.channels])
 
 
 class ToolAuxTest(WatchdogTestCase):

@@ -5,6 +5,7 @@
     pixi run robot_setup udp_client 100.64.0.218 14550 --manual direct --throttle 3 --steering 1 [--reverse 1]
     pixi run robot_setup udp_client 100.64.0.218 14550 --manual tank --left 1,3 --right 5,6 [--reverse 3,6]
     pixi run robot_setup udp_client 100.64.0.218 14550 --show | --forget
+    pixi run robot_setup robot1 --from-params                                   # S9.3: no wheel moves; then --check
     pixi run robot_setup robot2 --copy-from robot1                              # S6.10.4, then --check
     pixi run robot_setup robot1 --export robot1_mapping.json                    # S6.10.5, no robot needed
     pixi run robot_setup robot2 --import robot1_mapping.json                    # as --copy-from, then --check
@@ -19,6 +20,9 @@ ARM switch, ...) or the MODE_CH channel is refused unless --allow-special. --dea
 --export) saved for this robot as copied, not verified: it drives at once with warnings, --check is recommended (S8.0). Differences between the
 robots (control method, pass-through channels, raw / scaled) are printed as warnings; a verified mapping of this
 robot is replaced only after «так». The joystick mapping is not touched.
+--from-params (S9.3) reads the robot's parameters (robot.mapping_from_params: SERVOn_FUNCTION, RCMAP_*, RCn_OPTION,
+MODE_CH, ...) and shows up to 3 candidates with their confidence and reasons, without moving a wheel; «так» saves the
+first, a number another one, as source params, not verified (it drives at once with warnings; --check recommended).
 --check (S6.8.2, also right after --manual / --copy-from) drives the stored mapping in four steps (throttle forward / back, steering
 right / left) and marks it verified when the wheels did what they should; otherwise it says which channel to reverse
 or which roles to swap. --amplitude: the pulse as a percent of the channel's half-range (default 30, 5..60); when no
@@ -37,6 +41,7 @@ if __name__ == '__main__':      # before pymavlink is imported: one clear line i
     from tools.robot_deps import require_pymavlink
     require_pymavlink()
 
+import dataclasses  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
 import sys  # noqa: E402
@@ -127,6 +132,9 @@ def parse_args(argv=None):
     p.add_argument('--reverse', default='', help='канали з реверсом, наприклад 3 або 3,6')
     p.add_argument('--check', action='store_true',
                    help='перевірити збережений (або щойно заданий) мапінг у чотири кроки')
+    p.add_argument('--from-params', action='store_true',
+                   help='NEW. схема з параметрів робота, без руху коліс (S9.3): до 3 варіантів із впевненістю й '
+                        'причинами; «так» зберігає перший, номер — інший (не перевірено; рекомендовано --check)')
     p.add_argument('--show', action='store_true', help='показати збережений мапінг цього робота')
     p.add_argument('--forget', action='store_true', help='видалити збережений мапінг цього робота (питає «так»)')
     p.add_argument('--copy-from', default='', metavar='SOURCE',
@@ -293,6 +301,10 @@ def _main(args, ask, say):
             code = _manual(args, store, config, say)
             if code != EXIT_OK or not args.check:
                 return code
+        if args.from_params:
+            code = _from_params(args, store, config, ask, say)
+            if code != EXIT_OK or not args.check:
+                return code
         if args.check:
             stored = store.load(config.key)
             if stored is None:
@@ -332,6 +344,42 @@ def _main(args, ask, say):
         if connect_watch is not None:          # S9.2 review: no redetect hint after the run
             connect_watch.close()
         link.close()
+
+
+def _from_params(args, store, config, ask, say):
+    """S9.3: the candidates from the parameters; «так» saves the first, a number another (source params, unverified)."""
+    from robot.aux_outputs import AuxOutputStore
+    from robot.mapping_from_params import from_params
+    aux_rc = {o.number for o in AuxOutputStore(args.mapping_dir or None).load(config.key).values() if o.type == 'rc'}
+    result = from_params(config.params, aux_rc)
+    say('Схема з параметрів робота (колеса не рухаються):')
+    for line in result.lines():
+        say('  ' + line)
+    if result.no_mapping_needed:
+        return EXIT_OK
+    if not result.candidates:
+        say('Схему з параметрів не визначено: перевірка на підставці (без --from-params) або --manual')
+        return EXIT_NOT_DONE
+    old = store.load(config.key)
+    if old is not None:
+        say('Зараз збережено: {} ({}) — буде замінено'.format(old.describe(), old.origin()))
+    n = len(result.candidates)
+    answer = ask('Введіть «так», щоб зберегти варіант 1{}, або будь-що інше — нічого не зберігати: '.format(
+        ', номер 2..{} — інший'.format(n) if n > 1 else '')).strip()
+    if loss_audit.confirmed(answer):
+        choice = result.candidates[0]
+    elif answer.isdigit() and 1 <= int(answer) <= n:
+        choice = result.candidates[int(answer) - 1]
+    else:
+        say('Не збережено')
+        return EXIT_NOT_DONE
+    mapping = dataclasses.replace(choice.mapping, confidence=choice.confidence, verified=False)
+    store.save(config.key, mapping)
+    say('Збережено для {}: {} ({}) — teleop їде з нею одразу, з попередженнями'.format(
+        config.key, mapping.describe(), mapping.origin()))
+    say('Дуже рекомендовано перевірку на підставці: pixi run robot_setup {} --check'.format(
+        args.profile or '<робот>'))
+    return EXIT_OK
 
 
 def _show(store, key, say):

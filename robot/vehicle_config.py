@@ -72,7 +72,9 @@ DETAIL_PARAMS = (tuple('SERVO{}_{}'.format(i, s) for i in range(1, N_SERVO + 1)
                        for s in ('REVERSED', 'MIN', 'TRIM', 'MAX'))
                  + tuple('RC{}_{}'.format(i, s) for i in range(1, N_RC + 1)
                          for s in ('MIN', 'TRIM', 'MAX', 'REVERSED', 'OPTION', 'DZ')))
-PARAM_NAMES = tuple(dict.fromkeys(PROBE_PARAMS + KEY_PARAMS + DETAIL_PARAMS))
+# S9.3 robot.mapping_from_params: the other stick channels and the frame (no wheel movement needed)
+MAPPING_PARAMS = ('RCMAP_YAW', 'FRAME_CLASS', 'MOT_STR_THR_MIX')
+PARAM_NAMES = tuple(dict.fromkeys(PROBE_PARAMS + KEY_PARAMS + DETAIL_PARAMS + MAPPING_PARAMS))
 
 WINDOW = 6                         # requests in flight (ArduPilot queues 20, drops the rest)
 REPLY_TIMEOUT_S = 1.5

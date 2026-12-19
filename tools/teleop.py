@@ -52,6 +52,7 @@ from robot.autodetect import watch_profile  # noqa: E402
 from robot.streams import Streams  # noqa: E402
 from robot.tunnel import TunnelPath, TunnelWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
+from robot.rc_override import guess_prompt  # noqa: E402
 from robot.rc_override import (FORCE_ACK_NEEDED, FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, GUESS_ACK_PROMPT,  # noqa: E402
                                 MAPPING_ACK_PROMPT, ROBOT_PLACEHOLDER, WAIT_CONFIG, ControlPlan, MappingGuard,
                                 RcMappingStore, accept_guess, choose_plan, is_guess)
@@ -454,7 +455,7 @@ class TeleopTool:
             wanted = (FORCE_ACK_PROMPT, self._on_force_ack)
         elif plan.guess and plan.method == 'rc_override':
             # S8.0: the program's guess drives only after the stand check (S) or the operator's «так»
-            wanted = (GUESS_ACK_PROMPT.format(plan.mapping.describe()),
+            wanted = (guess_prompt(plan.mapping, plan.params_choice),           # S9.3: confidence and reasons
                       lambda answer, guess=plan.mapping, key=config.key: self._on_guess_ack(answer, key, guess))
         with self._lock:                 # S6.10.3: a risk question no longer needed (the audit became safe) closes
             if (self._line is not None and (self._line[0] in (loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)

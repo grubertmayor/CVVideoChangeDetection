@@ -44,7 +44,8 @@ CONTROL_CHOICES = CONTROL_METHODS
 
 GUESS_NOTE = 'потрібна перевірка на підставці'
 SOURCE_TEXT = {'guess': 'припущення', 'stand_test': 'перевірка на підставці', 'user': 'задано вручну',
-               'copied': 'скопійовано', 'accepted': 'припущення програми, прийняте оператором'}
+               'copied': 'скопійовано', 'accepted': 'припущення програми, прийняте оператором',
+               'params': 'з параметрів'}       # S9.3: from the robot's parameters, chosen by the operator («так»)
 GUESS = 'guess'                   # the only source the program made up; every other one the operator chose (S8.0)
 ROLE_TEXT = {'left': 'ліві', 'right': 'праві', 'throttle': 'газ', 'steering': 'кермо'}
 
@@ -81,7 +82,9 @@ class RcMapping:
     channels: tuple               # ChannelMap
     verified: bool = False        # True after the stand test (S6.7.5)
     source: str = 'guess'         # guess / stand_test / user / copied (S6.10.4) / accepted (S8.0: a guess + «так»)
+                                  # / params (S9.3: robot.mapping_from_params, chosen with «так»)
     copied_from: str = ''         # S6.10.4: «robot1» / a file name, for source 'copied'
+    confidence: str = ''          # S9.3: висока / середня / низька for a mapping from the parameters ('' = none)
 
     @property
     def yaw_flips_backing(self):
@@ -118,6 +121,8 @@ class RcMapping:
                 'channels': [dataclasses.asdict(c) for c in self.channels]}
         if self.copied_from:
             data['copied_from'] = self.copied_from
+        if self.confidence:
+            data['confidence'] = self.confidence
         return data
 
     @classmethod
@@ -128,7 +133,8 @@ class RcMapping:
                                     float(c.get('deadband', 0.0) or 0.0))
                          for c in data['channels'])
         return cls(str(data['mixing']), channels, bool(data.get('verified', False)),
-                   str(data.get('source', 'user')), str(data.get('copied_from') or '')).validate()
+                   str(data.get('source', 'user')), str(data.get('copied_from') or ''),
+                   str(data.get('confidence') or '')).validate()
 
     def describe(self):
         """«tank: ліві RC1, RC3; праві RC5, RC6» for the journal."""
@@ -144,6 +150,8 @@ class RcMapping:
         source = SOURCE_TEXT.get(self.source, self.source)
         if self.copied_from:
             source += ' з ' + self.copied_from
+        if self.confidence:
+            source += ' (впевненість {})'.format(self.confidence)
         return '{}, {}'.format(source, 'перевірено на підставці' if self.verified else 'не перевірено')
 
     def details(self):
@@ -369,8 +377,19 @@ def is_guess(mapping):
 
 
 def accept_guess(mapping):
-    """S8.0: the program's guess the operator accepted with «так»: saved as the operator's, unverified."""
+    """S8.0: the program's guess the operator accepted with «так»: saved as the operator's, unverified (S9.3: a guess
+    from the parameters keeps its confidence, shown in the readiness block)."""
     return dataclasses.replace(mapping, source='accepted', verified=False, copied_from='')
+
+
+def guess_prompt(mapping, choice=None):
+    """S8.0 / S9.3: the console question for the program's guess; with a parameters candidate its confidence and
+    reasons (the prompt still starts as GUESS_ACK_PROMPT: teleop recognises it by that)."""
+    text = GUESS_ACK_PROMPT.format(mapping.describe())
+    if choice is not None:
+        text = text.replace(': {}.'.format(mapping.describe()), ': {} (з параметрів, впевненість {}: {}).'.format(
+            mapping.describe(), choice.confidence, '; '.join(choice.reasons)), 1)
+    return text
 
 
 @dataclasses.dataclass(frozen=True)
@@ -385,6 +404,7 @@ class ControlPlan:
     arm_refused: str = None       # S6.9.1: ARM is refused and the outputs held at trim, with this reason
     unverified: str = None        # S8.0: the operator's mapping is not stand-checked: the warning (ARM allowed)
     guess: bool = False           # S8.0: the program's guess: the operator checks it or accepts it with «так»
+    params_choice: object = None  # S9.3: the mapping_from_params Candidate the guess came from (confidence, reasons)
 
 
 WAIT_CONFIG = ControlPlan('wait', why='читаю конфігурацію робота')
@@ -476,12 +496,22 @@ def choose_plan(control, config, stored=None, rc_arm='auto', robot=None, aux_rc=
         return ControlPlan('rc_override', stored, note='мапінг каналів RC ({}): {}{}{}'.format(
             stored.origin(), stored.describe(), '; ' + extra if extra else '',
             ' — ' + warning if warning else ''), arm=arm, unverified=warning)
-    mapping = stored if stored is not None else guess_mapping(outputs, config.params, aux_rc)
+    choice = None
+    if stored is None:            # S9.3: the best candidate from the parameters first, the outputs-only guess else
+        from robot.mapping_from_params import from_params
+        choice = from_params(config.params, aux_rc).best
+    if stored is not None:
+        mapping = stored
+    elif choice is not None:
+        mapping = dataclasses.replace(choice.mapping, source=GUESS, confidence=choice.confidence)
+    else:
+        mapping = guess_mapping(outputs, config.params, aux_rc)
     if mapping is None:
         return ControlPlan('blocked', why='немає прохідних каналів RC для керування: пройдіть перевірку на '
                                           'підставці (pixi run robot_setup)')
-    return ControlPlan('rc_override', mapping, note='мапінг каналів RC (припущення): {} — {}'.format(
-        mapping.describe(), GUESS_NOTE), arm=arm, arm_refused=GUESS_ARM, guess=True)
+    how = 'з параметрів, впевненість {}'.format(choice.confidence) if choice is not None else 'припущення'
+    return ControlPlan('rc_override', mapping, note='мапінг каналів RC ({}): {} — {}'.format(
+        how, mapping.describe(), GUESS_NOTE), arm=arm, arm_refused=GUESS_ARM, guess=True, params_choice=choice)
 
 
 def _plan_text(key, plan):

@@ -63,7 +63,9 @@ class PlanTest(WatchdogTestCase):
         accepted = accept_guess(guess)
         self.assertEqual((accepted.source, accepted.verified, accepted.channels), ('accepted', False,
                                                                                    guess.channels))
-        self.assertEqual(accepted.origin(), 'припущення програми, прийняте оператором, не перевірено')
+        # S9.3: the guess comes from the parameters now and keeps its confidence
+        self.assertEqual(accepted.origin(), 'припущення програми, прийняте оператором (впевненість середня), не '
+                                            'перевірено')
 
     def test_guard_keeps_an_unverified_user_mapping(self):
         from robot.rc_override import MAPPING_CHANGED_BLOCK, ChannelMap, MappingGuard, RcMapping, choose_plan
