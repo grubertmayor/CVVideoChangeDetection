@@ -161,6 +161,13 @@ HIDDEN_BY_DESIGN = {
     'paramSubsection:Simple': 'F: only the selected tracker subsection is shown.',
     'paramSubsection:OC-SORT': 'F: only the selected tracker subsection is shown.',
     'mutedLabel': 'Placeholder labels are hidden once their state is set.',
+    # S10 U2: the IP-camera window shows one tab at a time; the robot chips come with the robot (U4/U7)
+    'tab:robot': 'S10 U2: only the current tab of the IP-camera window is shown.',
+    'tab:detector': 'S10 U2: only the current tab of the IP-camera window is shown.',
+    'tab:settings': 'S10 U2: only the current tab of the IP-camera window is shown.',
+    'tab:journal': 'S10 U2: only the current tab of the IP-camera window is shown.',
+    'topBattery': 'S10 U2: the battery chip appears once a robot reports its battery.',
+    'topRecord': 'S10 U2: the record chip appears while a ride is recorded.',
 }
 for _key in LEGACY_ROW_KEYS:
     HIDDEN_BY_DESIGN['legacyRow:' + _key] = (

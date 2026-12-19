@@ -131,6 +131,8 @@ FEATURES = {
     'processing_mode_combo': ('start form: processing_max_dimension (320 / 640 / full)',
                               DETECTOR + ' → розмір обробки'),
     'choose_setup_button': ('start form: open the configuration page', 'Стартове вікно → «Почати»'),
+    'ip_profile_combo': ('S10 U2 start form: the robot profile of the IP mode (or cameras only)',
+                         'Стартове вікно → «Робот»'),
     'change_setup_button': ('back to the start form (source / algorithm)',
                             'Стартове вікно; у IP-режимі — профіль у верхній панелі'),
     'camera_index': ('webcam device index', 'Класичне вікно (веб-камера), без змін'),
@@ -211,6 +213,10 @@ def inventory_rows(window):
     interactive = (QAbstractButton, QComboBox, QAbstractSpinBox, QLineEdit)
     widgets = [w for w in window.findChildren(QWidget)
                if isinstance(w, interactive) and not isinstance(w.parentWidget(), (QAbstractSpinBox, QComboBox))]
+    ip_page = getattr(window, 'ip_page', None)      # the S10 IP-camera page is the new UI, not today's: skipped
+    if ip_page is not None:
+        widgets = [w for w in widgets if w is not ip_page and not ip_page.isAncestorOf(w)
+                   or attributes.get(id(w))]        # moved panels keep their window attribute: still listed
     widgets.append(window.canvas)
     for widget in widgets:
         attr = attributes.get(id(widget), '')

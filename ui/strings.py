@@ -156,3 +156,9 @@ SAVING_SCREENSHOTS = 'Знімки подій ще зберігаються.'
 CHANGE_ACKNOWLEDGED = 'Зміну підтверджено · тривогу вимкнено'
 SCREENSHOTS_SAVED = 'Збережено JPEG-файлів: {} для події {:03d} · {}'
 SESSION_DIR_FAILED = 'Не вдалося створити теку сеансу знімків: {}'
+
+# S10 U2: start window and IP mode
+SOURCE_IP = 'IP-камери і робот'
+ROBOT = 'Робот'
+NO_ROBOT = 'без робота, лише камери'
+LAST_CHOICE = 'Останній: {}'

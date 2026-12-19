@@ -104,7 +104,15 @@ from pyav_capture import PyAvOpenError, PyAvRtspCapture, srt_url
 from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_names
 import alarm
 from stabilizer import FrameStabilizer
+from robot.journal import WARNING as JOURNAL_WARNING
+from robot.robot_profiles import ProfileStore
 from ui import strings as S
+from ui.actions import Actions, STOP_PAUSE
+from ui.global_hotkey import GlobalHotkey
+from ui.journal_model import SOURCE_SCREEN, UiJournal
+from ui.main_window import TAB_ROBOT, IpPage
+from ui.panels import PanelMover
+from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
@@ -314,6 +322,23 @@ def _with_ids(boxes, ids):
 
 def track_label_text(track_id):
     return S.NEW_OBJECT_LABEL if track_id is None else '{} #{}'.format(S.NEW_OBJECT_LABEL, track_id)
+
+
+LAST_SOURCE_KEY = 'ui/last_source'        # S10 U2: the start window's last choice
+LAST_PROFILE_KEY = 'ui/last_profile'
+
+
+def last_choice_text(source, profile, names):
+    """«Останній: IP-камери і робот · robot2» (a profile that is gone says so)."""
+    words = {'camera': S.SOURCE_WEBCAM, 'video': S.SOURCE_VIDEO, 'rtsp': S.SOURCE_IP}.get(source, source)
+    if source == 'rtsp':
+        if not profile:
+            words += ' · ' + S.NO_ROBOT
+        elif profile in names:
+            words += ' · ' + profile
+        else:
+            words += ' · {} (профілю вже немає)'.format(profile)
+    return S.LAST_CHOICE.format(words)
 
 
 def new_object_alert_text(track_id):
@@ -2869,6 +2894,13 @@ class MainWindow(QMainWindow):
         self._last_display_refresh = None
         self._last_display_sequence = 0
         self._last_info_sequence = 0
+        # S10 U2: the window's journal, STOP and its global key (Pause)
+        self.journal = UiJournal()
+        self.actions = Actions(self.journal, self)
+        self.global_hotkey = GlobalHotkey(lambda: self.actions.stop(*STOP_PAUSE))
+        # FRAMEGUARD_GLOBAL_HOTKEY=0 (the tests): never take the system-wide Pause key
+        self._global_hotkey_enabled = os.environ.get('FRAMEGUARD_GLOBAL_HOTKEY', '1') != '0'
+        self.ip_profile = ''
         self._build_ui()
         self._start_gstreamer_probe()
         self._refresh_roi_controls()
@@ -2884,6 +2916,9 @@ class MainWindow(QMainWindow):
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self._refresh_frame)
         self.refresh_timer.start(16)
+        self.top_bar_timer = QTimer(self)
+        self.top_bar_timer.timeout.connect(self._update_top_bar)
+        self.top_bar_timer.start(500)
         # Debounced 'restarts_model' changes: key -> latest value not yet sent.
         self._pending_model_settings = {}
         self._worker_settings = {}
@@ -3138,10 +3173,11 @@ class MainWindow(QMainWindow):
         self.source_type_combo = QComboBox()
         self.source_type_combo.addItem(S.SOURCE_WEBCAM, 'camera')
         self.source_type_combo.addItem(S.SOURCE_VIDEO, 'video')
-        self.source_type_combo.addItem(S.SOURCE_RTSP, 'rtsp')
+        self.source_type_combo.addItem(S.SOURCE_IP, 'rtsp')
         self.source_type_combo.setCurrentIndex(2)
         self.source_type_combo.setToolTip(
-            'Джерело для цього сеансу. Його елементи підключення з’являться на наступному екрані.'
+            'Джерело для цього сеансу. Веб-камера і відеофайл відкривають звичне вікно; «{}» — вікно '
+            'з вкладками для IP-камер і робота.'.format(S.SOURCE_IP)
         )
         source_row.addWidget(self.source_type_combo, 1)
         card_layout.addWidget(source_row_widget)
@@ -3150,6 +3186,26 @@ class MainWindow(QMainWindow):
             source_label,
             lambda field=self.source_type_combo: field.currentText(),
         )
+        # S10 U2: IP mode: which robot (its cameras, link, parameters), or cameras only
+        self.ip_profile_row = QWidget()
+        self.ip_profile_row.setObjectName('ipProfileRow')
+        ip_row = QHBoxLayout(self.ip_profile_row)
+        ip_label = QLabel(S.ROBOT)
+        ip_row.addWidget(ip_label)
+        self.ip_profile_combo = QComboBox()
+        self.ip_profile_combo.setObjectName('ipProfileCombo')
+        self.ip_profile_combo.setToolTip(
+            'Профіль робота: його камери, зв’язок і параметри керування. «{}» — лише камери, зі своїм '
+            'списком камер. Профілі створює «pixi run robot_profile add» (у вкладці Робот — згодом).'.format(
+                S.NO_ROBOT))
+        ip_row.addWidget(self.ip_profile_combo, 1)
+        card_layout.addWidget(self.ip_profile_row)
+        self.last_choice_label = QLabel('')
+        self.last_choice_label.setObjectName('hintLabel')
+        card_layout.addWidget(self.last_choice_label)
+        self._fill_start_choices()
+        self.source_type_combo.currentIndexChanged.connect(self._update_start_choices)
+        self._update_start_choices()
 
         algorithm_row_widget = QWidget()
         algorithm_row = QHBoxLayout(algorithm_row_widget)
@@ -3253,7 +3309,119 @@ class MainWindow(QMainWindow):
         self.alert_banner.style().unpolish(self.alert_banner)
         self.alert_banner.style().polish(self.alert_banner)
         self.canvas.clear_frame()
+        if self.selected_source_type == 'rtsp':
+            profile = self.ip_profile_combo.currentData() or ''
+            self._remember_start_choice('rtsp', profile)
+            self._enter_ip_mode(profile)
+        else:
+            self._remember_start_choice(self.selected_source_type, '')
+            self._enter_classic_mode()
+
+    # -- S10 U2: start choices and the two windows ------------------------------------------------------------
+    def _fill_start_choices(self):
+        """The robot list of the start window and the last choice («Останній: …»)."""
+        store = ProfileStore()
+        names = store.names()
+        if store.warning:
+            LOG.warning('%s', store.warning)
+        self.ip_profile_combo.clear()
+        self.ip_profile_combo.addItem(S.NO_ROBOT, '')
+        for name in names:
+            self.ip_profile_combo.addItem(name, name)
+        source = str(self.settings_store.value(LAST_SOURCE_KEY, '') or '')
+        profile = str(self.settings_store.value(LAST_PROFILE_KEY, '') or '')
+        if source and self.selected_source_type is None:
+            index = self.source_type_combo.findData(source)
+            if index >= 0:
+                self.source_type_combo.setCurrentIndex(index)
+        index = self.ip_profile_combo.findData(profile)
+        if index >= 0:
+            self.ip_profile_combo.setCurrentIndex(index)
+        self.last_choice_label.setText(last_choice_text(source, profile, names) if source else '')
+
+    def _update_start_choices(self, *_args):
+        self.ip_profile_row.setVisible(self.source_type_combo.currentData() == 'rtsp')
+
+    def _remember_start_choice(self, source, profile):
+        self.settings_store.setValue(LAST_SOURCE_KEY, source)
+        self.settings_store.setValue(LAST_PROFILE_KEY, profile)
+
+    def _enter_ip_mode(self, profile):
+        """The tabbed IP-camera / robot window; the shared panels move into its tabs."""
+        page = self.ip_page
+        panels = self._panels
+        panels.move('status', page.detector_header)
+        panels.move('metrics', page.detector_header, 1)
+        for name in ('detection', 'parameter_buttons', 'screenshots'):
+            panels.move(name, page.detector_left)
+        panels.move('parameters', page.detector_right)
+        panels.move('video', page.camera_area, 1)
+        self.connect_rtsp_button.hide()        # Керування's «Підключити відео» does it
+        self.rtsp_controls.show()
+        self.ip_profile = profile
+        page.top_bar.set_profiles(self.ip_profile_combo_names(), profile)
+        self.page_stack.setCurrentWidget(page)
+        self._register_global_hotkey()
+
+    def _enter_classic_mode(self):
+        self._panels.restore_all()
+        self.connect_rtsp_button.show()
+        self._unregister_global_hotkey()
         self.page_stack.setCurrentWidget(self.configuration_page)
+
+    def ip_profile_combo_names(self):
+        return [self.ip_profile_combo.itemData(i) for i in range(1, self.ip_profile_combo.count())]
+
+    def _ip_profile_chosen(self, profile):
+        self.ip_profile = profile
+        self._remember_start_choice('rtsp', profile)
+        self.journal.operator(SOURCE_SCREEN, 'профіль: {}'.format(profile or S.NO_ROBOT))
+
+    def _manage_profiles(self):
+        self.ip_page.tabs.setCurrentIndex(TAB_ROBOT)
+
+    def _register_global_hotkey(self):
+        if self.global_hotkey.registered or not self._global_hotkey_enabled:
+            return
+        if not self.global_hotkey.register(int(self.winId())):
+            self.journal.add(JOURNAL_WARNING, 'програма', self.global_hotkey.error)
+
+    def _unregister_global_hotkey(self):
+        self.global_hotkey.unregister()
+
+    def _update_top_bar(self):
+        """Video, detection and alarm indicators (2 Hz); the robot ones come with the robot (U4)."""
+        page = getattr(self, 'ip_page', None)
+        if page is None or not page.isVisible():
+            return
+        bar = page.top_bar
+        worker = self.worker
+        running = worker is not None and worker.isRunning() and self.worker_source_type == 'rtsp'
+        if not running:
+            set_chip(bar.video_chip, '● Відео: немає', CHIP_OFF)
+        else:
+            metrics = worker.take_metrics()
+            stale = (time.perf_counter() - getattr(self, '_last_new_frame_at', 0.0)
+                     > float(self.settings_values.get('rtsp_stall_timeout_ms', 2000)) / 1000.0)
+            lag = float(metrics.get('stream_lag_ms', 0.0) or 0.0)
+            set_chip(bar.video_chip, '● Відео: {}/1 · {:.0f} мс'.format(0 if stale else 1, lag),
+                     CHIP_BAD if stale else CHIP_OK)
+        # the detection button follows the detector's own state; the status chip also shows link states
+        chip_text = {S.DETECTION_ACTIVE: S.CHIP_DETECTING, S.WARMING_UP: S.CHIP_WARMING_UP}.get(
+            self.start_detection_button.text(), '') if running else ''
+        if chip_text == S.CHIP_DETECTING:
+            set_chip(bar.detection_chip, 'Детекція: увімк', CHIP_OK)
+        elif chip_text == S.CHIP_WARMING_UP:
+            set_chip(bar.detection_chip, 'Детекція: прогрів', CHIP_WARN)
+        else:
+            set_chip(bar.detection_chip, 'Детекція: вимк', CHIP_OFF)
+        if self.alert_banner.property('alert'):
+            ids = self.alert_banner.text().rpartition('·')[2].strip()
+            set_chip(bar.alarm_chip, 'Тривога: {}'.format(ids), CHIP_BAD)
+        elif self._alarm_active:
+            set_chip(bar.alarm_chip, 'Тривога: не підтверджено', CHIP_WARN)
+        else:
+            set_chip(bar.alarm_chip, 'Тривога: немає', CHIP_OFF)
 
     def _update_source_controls(self):
         source_labels = S.CARD_SOURCE
@@ -3309,6 +3477,8 @@ class MainWindow(QMainWindow):
 
     def _show_selection_page(self):
         if self._ensure_stopped():
+            self._unregister_global_hotkey()
+            self._fill_start_choices()
             self.page_stack.setCurrentWidget(self.selection_page)
 
     def _metric_caption(self, text, tooltip, width):
@@ -3352,6 +3522,7 @@ class MainWindow(QMainWindow):
         )
 
     def _build_ui(self):
+        self._panels = PanelMover()          # S10 U2: panels shared by the classic and the IP-camera window
         self.page_stack = QStackedWidget()
         self.selection_page = self._build_selection_page()
         self.selection_page.setObjectName('page:selection')
@@ -3376,7 +3547,10 @@ class MainWindow(QMainWindow):
         header.addStretch(1)
         self.status_chip = QLabel(S.CHIP_READY)
         self.status_chip.setObjectName('statusChip')
-        header.addWidget(self.status_chip)
+        status_box = QWidget()
+        status_layout = QHBoxLayout(status_box)
+        status_layout.setContentsMargins(0, 0, 0, 0)
+        status_layout.addWidget(self.status_chip)
         self.processing_size_label = self._metric_value(
             S.PROCESSING_SIZE_NONE,
             'processingSizeLabel',
@@ -3388,7 +3562,8 @@ class MainWindow(QMainWindow):
                 S.PROCESSING_SIZE.format(1920, 1080),
             ),
         )
-        header.addWidget(self.processing_size_label)
+        status_layout.addWidget(self.processing_size_label)
+        header.addWidget(self._panels.slot('status', status_box))
 
         self._metric_caption_labels = []
         metrics = QGridLayout()
@@ -3475,12 +3650,13 @@ class MainWindow(QMainWindow):
             metrics.addWidget(value, 1, column)
         root.addLayout(header)
 
-        metrics_row = QHBoxLayout()
+        metrics_box = QWidget()
+        metrics_row = QHBoxLayout(metrics_box)
         metrics_row.setContentsMargins(0, 0, 0, 0)
         metrics_row.addStretch(1)
         metrics_row.addLayout(metrics)
         metrics_row.addStretch(1)
-        root.addLayout(metrics_row)
+        root.addWidget(self._panels.slot('metrics', metrics_box))
 
         body = QHBoxLayout()
         body.setSpacing(16)
@@ -3871,7 +4047,7 @@ class MainWindow(QMainWindow):
         self.stop_source_button.setObjectName('dangerButton')
         self.stop_source_button.clicked.connect(self._stop_source)
         action_layout.addWidget(self.stop_source_button)
-        sidebar_layout.addWidget(action_card)
+        sidebar_layout.addWidget(self._panels.slot('detection', action_card))
 
         self.reset_parameters_button = QPushButton(S.RESET_PARAMETERS)
         self.reset_parameters_button.setToolTip(
@@ -3879,21 +4055,26 @@ class MainWindow(QMainWindow):
             'файл результату і розмір обробки не змінюються.'
         )
         self.reset_parameters_button.clicked.connect(self._reset_parameters)
-        sidebar_layout.addWidget(self.reset_parameters_button)
+        parameter_buttons = QWidget()
+        parameter_buttons_layout = QVBoxLayout(parameter_buttons)
+        parameter_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        parameter_buttons_layout.setSpacing(14)
+        parameter_buttons_layout.addWidget(self.reset_parameters_button)
 
         self.save_parameters_button = QPushButton(S.SAVE_PARAMETERS)
         self.save_parameters_button.setToolTip(
             'Зберегти всі поточні параметри у файл JSON, який можна завантажити пізніше.'
         )
         self.save_parameters_button.clicked.connect(self._save_parameters)
-        sidebar_layout.addWidget(self.save_parameters_button)
+        parameter_buttons_layout.addWidget(self.save_parameters_button)
 
         self.load_parameters_button = QPushButton(S.LOAD_PARAMETERS)
         self.load_parameters_button.setToolTip(
             'Завантажити параметри з файлу JSON, раніше збереженого цією програмою.'
         )
         self.load_parameters_button.clicked.connect(self._load_parameters)
-        sidebar_layout.addWidget(self.load_parameters_button)
+        parameter_buttons_layout.addWidget(self.load_parameters_button)
+        sidebar_layout.addWidget(self._panels.slot('parameter_buttons', parameter_buttons))
 
         self.output_card, output_layout = self._make_card(S.CARD_VIDEO_OUTPUT)
         self.output_card.setObjectName('card:videoOutput')
@@ -3948,14 +4129,17 @@ class MainWindow(QMainWindow):
         self.screenshot_dropped_label.hide()
         screenshot_layout.addWidget(self.screenshot_dropped_label)
         sidebar_layout.addWidget(self.output_card)
-        sidebar_layout.addWidget(self.screenshot_card)
+        sidebar_layout.addWidget(self._panels.slot('screenshots', self.screenshot_card))
 
         self._build_parameter_panel(sidebar_layout)
         sidebar_layout.addStretch(1)
         sidebar_scroll.setWidget(sidebar)
         body.addWidget(sidebar_scroll)
 
-        content = QVBoxLayout()
+        video_box = QWidget()
+        video_box.setObjectName('videoPanel')
+        content = QVBoxLayout(video_box)
+        content.setContentsMargins(0, 0, 0, 0)
         content.setSpacing(12)
         status_row = QHBoxLayout()
         self.live_status = QLabel(S.WAITING_FOR_INPUT)
@@ -4010,11 +4194,21 @@ class MainWindow(QMainWindow):
         self.statusBar().setSizeGripEnabled(False)
         self.statusBar().addPermanentWidget(self.alarm_muted_label)
         self.alarm_muted_label.setVisible(bool(self.settings_values.get('alarm_muted', False)))
-        body.addLayout(content, 1)
+        body.addWidget(self._panels.slot('video', video_box), 1)
 
         self.configuration_page = central
         self.page_stack.addWidget(self.selection_page)
         self.page_stack.addWidget(self.configuration_page)
+        # S10 U2: the IP-camera / robot window; RTSP settings live in its Налаштування → Відео for good
+        self.ip_page = IpPage(self, self.journal, self.actions)
+        self.ip_page.settings_video.addWidget(self.rtsp_controls)
+        self.ip_page.settings_video.addStretch(1)
+        self.ip_page.connect_video_button.clicked.connect(lambda: self._start_rtsp())
+        self.ip_page.disconnect_video_button.clicked.connect(lambda: self._stop_source())
+        self.ip_page.top_bar.startScreen.connect(self._show_selection_page)
+        self.ip_page.top_bar.profileChosen.connect(self._ip_profile_chosen)
+        self.ip_page.top_bar.manageProfiles.connect(self._manage_profiles)
+        self.page_stack.addWidget(self.ip_page)
         self.setCentralWidget(self.page_stack)
         if self.selected_source_type is None:
             self.page_stack.setCurrentWidget(self.selection_page)
@@ -4023,7 +4217,10 @@ class MainWindow(QMainWindow):
             if source_index >= 0:
                 self.source_type_combo.setCurrentIndex(source_index)
             self._update_source_controls()
-            self.page_stack.setCurrentWidget(self.configuration_page)
+            if self.selected_source_type == 'rtsp':
+                self._enter_ip_mode('')          # app.py --rtsp: cameras only, the camera of this session
+            else:
+                self.page_stack.setCurrentWidget(self.configuration_page)
         self._update_algorithm_controls()
         self._set_running_controls(False)
 
@@ -4201,7 +4398,7 @@ class MainWindow(QMainWindow):
                     setting, value
                 )
             )
-        sidebar_layout.addWidget(card)
+        sidebar_layout.addWidget(self._panels.slot('parameters', card))
 
     def _bind_legacy_parameter_attributes(self):
         for key, control in self._param_controls.items():
@@ -5757,6 +5954,9 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         self._stop_alarm()                      # only once the window really closes
+        # keyboard STOP (Space, Pause) stays until the window really closes: a cancelled close keeps it
+        self._unregister_global_hotkey()
+        self.ip_page.close_filters()
         event.accept()
 
 

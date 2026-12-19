@@ -94,7 +94,10 @@ _PLAN = (
     ('srt_gateway', '*', 'Запускається програмою для SRT-камер; Налаштування → Відео', 'U3'),
 )
 
-DONE = set()            # (tool, key) whose place exists; filled as the steps land
+DONE = {                 # (tool, key) whose place exists; filled as the steps land
+    ('app', 'run'), ('app', '--input'), ('app', '--webcam'), ('app', '--rtsp'),   # U2: start window
+    ('teleop', 'key:Space'),                                                      # U2: Space / Pause / СТОП
+}
 
 PLACES = {(tool, key): Place(where, step, (tool, key) in DONE) for tool, key, where, step in _PLAN}
 

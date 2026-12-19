@@ -40,9 +40,10 @@ class SourceSelectionTests(WatchdogTestCase):
                 )
                 self.window._confirm_selection()
 
+                # S10 U2: IP cameras open the tabbed IP-camera page (RTSP settings in Налаштування → Відео)
                 self.assertIs(
                     self.window.page_stack.currentWidget(),
-                    self.window.configuration_page,
+                    self.window.ip_page if source_type == 'rtsp' else self.window.configuration_page,
                 )
                 self.assertFalse(active_controls.isHidden())
                 self.assertEqual(

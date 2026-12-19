@@ -17,6 +17,8 @@ _SETTINGS_DIR = tempfile.mkdtemp(prefix='frameguard_test_settings_')
 os.environ['FRAMEGUARD_SETTINGS_FILE'] = os.path.join(_SETTINGS_DIR, 'settings.ini')
 # ... and robot settings (joystick mappings) go to a throw-away folder too: robot.settings.default_robot_settings_dir
 os.environ['FRAMEGUARD_ROBOT_SETTINGS_DIR'] = os.path.join(_SETTINGS_DIR, 'robot')
+# ... and the IP-camera window never takes the system-wide Pause key (S10 U2) unless a test asks for it
+os.environ['FRAMEGUARD_GLOBAL_HOTKEY'] = '0'
 atexit.register(shutil.rmtree, _SETTINGS_DIR, True)
 
 

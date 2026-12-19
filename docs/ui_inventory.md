@@ -4,28 +4,28 @@
 
 | Сторінка | Тип | Атрибут | Ключ налаштування | Текст | Що робить | Нове місце |
 | --- | --- | --- | --- | --- | --- | --- |
+| ip | QLineEdit | rtsp_url | rtsp_url | rtsp://адреса-камери:554/потік | RTSP URL for this session (not saved) | Робот → Профіль → камери (HD URL); U3 |
+| ip | QCheckBox | weak_link | weak_link_mode |  | weak_link_mode: open the sub stream, detector at its native size (<= 640 px) | прибрати; HD/SD на камеру + «пауза додаткових камер» + кбіт/с у HUD (U3) |
+| ip | QLineEdit | rtsp_sub_url |  | rtsp://адреса-камери:554/під-потік | sub-stream URL for «слабкий зв'язок» (not saved) | Робот → Профіль → камери (SD URL); U3 |
+| ip | QComboBox | rtsp_transport | rtsp_transport | TCP / UDP | rtsp_transport TCP / UDP (strict) | Налаштування → Відео; транспорт камери в профілі (U3) |
+| ip | QComboBox | capture_backend | capture_backend | PyAV · NEW / FFmpeg / GStreamer · NEW | capture_backend PyAV / FFmpeg / GStreamer | Налаштування → Відео |
+| ip | NoWheelDoubleSpinBox | rtsp_open_timeout | rtsp_open_timeout_s |  | rtsp_open_timeout_s: Таймаут відкриття RTSP (с) | Налаштування → Відео |
+| ip | NoWheelSpinBox | rtsp_stall_timeout | rtsp_stall_timeout_ms |  | rtsp_stall_timeout_ms: RTSP: таймаут зависання (мс) | Налаштування → Відео |
+| ip | NoWheelDoubleSpinBox | rtsp_backoff | rtsp_reconnect_backoff_max_s |  | rtsp_reconnect_backoff_max_s: RTSP: макс. пауза між спробами (с) | Налаштування → Відео |
+| ip | NoWheelSpinBox | rtsp_latency_guard | rtsp_latency_guard_ms |  | rtsp_latency_guard_ms: RTSP: поріг відставання потоку (мс) | Налаштування → Відео |
+| ip | NoWheelDoubleSpinBox | rtsp_catchup | rtsp_catchup_timeout_s |  | rtsp_catchup_timeout_s: RTSP: час на наздоганяння (с) | Налаштування → Відео |
+| ip | QCheckBox | rtsp_gap_hold | rtsp_gap_hold |  | rtsp_gap_hold: PyAV: пропущений кадр = чекати ключовий | Налаштування → Відео |
+| ip | NoWheelSpinBox | srt_latency | srt_latency_ms |  | srt_latency_ms: SRT: затримка буфера (мс) | Налаштування → Відео |
+| ip | NoWheelSpinBox | rtsp_udp_buffer | rtsp_udp_buffer_kb |  | rtsp_udp_buffer_kb: RTSP: буфер прийому UDP (КБ) | Налаштування → Відео |
+| ip | NoWheelSpinBox | gst_latency | gst_latency_ms |  | gst_latency_ms: GStreamer: джитер-буфер (мс) | Налаштування → Відео |
+| ip | QComboBox | gst_decoder | gst_decoder | авто / апаратний / програмний | gst_decoder: GStreamer: декодер | Налаштування → Відео |
+| ip | QCheckBox | gst_drop_on_latency | gst_drop_on_latency |  | gst_drop_on_latency: GStreamer: відкидати запізнілі пакети | Налаштування → Відео |
+| ip | QCheckBox | gst_retransmission | gst_retransmission |  | gst_retransmission: GStreamer: повтор втрачених пакетів (RTX, UDP) | Налаштування → Відео |
+| ip | QPushButton | connect_rtsp_button |  | Підключити IP-камеру | open the RTSP stream | Керування → «Підключити відео» (U3/U4) |
 | configuration | QPushButton | change_setup_button |  | Змінити джерело / алгоритм | back to the start form (source / algorithm) | Стартове вікно; у IP-режимі — профіль у верхній панелі |
 | configuration | NoWheelSpinBox | camera_index |  |  | webcam device index | Класичне вікно (веб-камера), без змін |
 | configuration | QPushButton | connect_camera_button |  | Підключити веб-камеру | open the webcam | Класичне вікно (веб-камера), без змін |
 | configuration | QPushButton | open_video_button |  | Відкрити відеофайл | choose and open a video file | Класичне вікно (відеофайл), без змін |
-| configuration | QLineEdit | rtsp_url | rtsp_url | rtsp://адреса-камери:554/потік | RTSP URL for this session (not saved) | Робот → Профіль → камери (HD URL); U3 |
-| configuration | QCheckBox | weak_link | weak_link_mode |  | weak_link_mode: open the sub stream, detector at its native size (<= 640 px) | прибрати; HD/SD на камеру + «пауза додаткових камер» + кбіт/с у HUD (U3) |
-| configuration | QLineEdit | rtsp_sub_url |  | rtsp://адреса-камери:554/під-потік | sub-stream URL for «слабкий зв'язок» (not saved) | Робот → Профіль → камери (SD URL); U3 |
-| configuration | QComboBox | rtsp_transport | rtsp_transport | TCP / UDP | rtsp_transport TCP / UDP (strict) | Налаштування → Відео; транспорт камери в профілі (U3) |
-| configuration | QComboBox | capture_backend | capture_backend | PyAV · NEW / FFmpeg / GStreamer · NEW | capture_backend PyAV / FFmpeg / GStreamer | Налаштування → Відео |
-| configuration | NoWheelDoubleSpinBox | rtsp_open_timeout | rtsp_open_timeout_s |  | rtsp_open_timeout_s: Таймаут відкриття RTSP (с) | Налаштування → Відео |
-| configuration | NoWheelSpinBox | rtsp_stall_timeout | rtsp_stall_timeout_ms |  | rtsp_stall_timeout_ms: RTSP: таймаут зависання (мс) | Налаштування → Відео |
-| configuration | NoWheelDoubleSpinBox | rtsp_backoff | rtsp_reconnect_backoff_max_s |  | rtsp_reconnect_backoff_max_s: RTSP: макс. пауза між спробами (с) | Налаштування → Відео |
-| configuration | NoWheelSpinBox | rtsp_latency_guard | rtsp_latency_guard_ms |  | rtsp_latency_guard_ms: RTSP: поріг відставання потоку (мс) | Налаштування → Відео |
-| configuration | NoWheelDoubleSpinBox | rtsp_catchup | rtsp_catchup_timeout_s |  | rtsp_catchup_timeout_s: RTSP: час на наздоганяння (с) | Налаштування → Відео |
-| configuration | QCheckBox | rtsp_gap_hold | rtsp_gap_hold |  | rtsp_gap_hold: PyAV: пропущений кадр = чекати ключовий | Налаштування → Відео |
-| configuration | NoWheelSpinBox | srt_latency | srt_latency_ms |  | srt_latency_ms: SRT: затримка буфера (мс) | Налаштування → Відео |
-| configuration | NoWheelSpinBox | rtsp_udp_buffer | rtsp_udp_buffer_kb |  | rtsp_udp_buffer_kb: RTSP: буфер прийому UDP (КБ) | Налаштування → Відео |
-| configuration | NoWheelSpinBox | gst_latency | gst_latency_ms |  | gst_latency_ms: GStreamer: джитер-буфер (мс) | Налаштування → Відео |
-| configuration | QComboBox | gst_decoder | gst_decoder | авто / апаратний / програмний | gst_decoder: GStreamer: декодер | Налаштування → Відео |
-| configuration | QCheckBox | gst_drop_on_latency | gst_drop_on_latency |  | gst_drop_on_latency: GStreamer: відкидати запізнілі пакети | Налаштування → Відео |
-| configuration | QCheckBox | gst_retransmission | gst_retransmission |  | gst_retransmission: GStreamer: повтор втрачених пакетів (RTX, UDP) | Налаштування → Відео |
-| configuration | QPushButton | connect_rtsp_button |  | Підключити IP-камеру | open the RTSP stream | Керування → «Підключити відео» (U3/U4) |
 | configuration | QPushButton | start_detection_button |  | Увімкнути детекцію | enable detection (warm-up, then detecting) | Детектор → увімкнути; верхня панель «Детекція» |
 | configuration | QPushButton | stop_detection_button |  | Вимкнути детекцію | disable detection | Детектор → вимкнути |
 | configuration | QPushButton | pause_button |  | Пауза обробки відео | pause / resume a video file | Класичне вікно (відеофайл); Детектор → пауза |
@@ -144,7 +144,8 @@
 | configuration | QPushButton | alarm_test_button |  | Тест звуку | play the alarm sound for 2 s | Детектор → тривога → «Тест звуку» |
 | configuration | QPushButton |  |  | Скинути розділ | reset one parameter section to defaults | Детектор → «Скинути розділ» |
 | configuration | NoWheelSpinBox | analysis_max_stride | analysis_max_stride |  | analysis_max_stride: Пропуск кадрів аналізу: найбільший крок | Детектор → Продуктивність і діагностика |
-| selection | QComboBox | source_type_combo |  | Веб-камера / Відеофайл / IP-камера (RTSP) | start form: input source (webcam / video file / RTSP) | Стартове вікно: «Веб-камера» / «Відеофайл» / «IP-камери і робот» |
+| selection | QComboBox | source_type_combo |  | Веб-камера / Відеофайл / IP-камери і робот | start form: input source (webcam / video file / RTSP) | Стартове вікно: «Веб-камера» / «Відеофайл» / «IP-камери і робот» |
+| selection | QComboBox | ip_profile_combo |  | без робота, лише камери / bucefal / bucefal2 / robot_sim_rover | S10 U2 start form: the robot profile of the IP mode (or cameras only) | Стартове вікно → «Робот» |
 | selection | QComboBox | algorithm_combo |  | MOG2 / GSOC / SuBSENSE | start form: background-subtraction algorithm | Детектор → алгоритм |
 | selection | QComboBox | processing_mode_combo | processing_max_dimension | Швидко · до 320 px / Збалансовано · до 640 px / Повна роздільність джерела | start form: processing_max_dimension (320 / 640 / full) | Детектор → розмір обробки |
 | selection | QPushButton | choose_setup_button |  | Почати | start form: open the configuration page | Стартове вікно → «Почати» |
