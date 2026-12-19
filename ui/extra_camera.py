@@ -4,8 +4,12 @@ The classes of app.py come in as factories, so this module needs no import of ap
 
     extra = ExtraCamera(camera, url, transport, make_worker, make_canvas, make_scaler)
     extra.start(); extra.switch(url, 'hd'); extra.stop()
+
+S10 U3 review: a capture repeats its error on every reopen; the journal gets one line per state change (a new kind
+of error, or the video back) with how many times the previous error came (numbers in it ignored: «спроба 3»).
 """
 import logging
+import re
 import time
 
 from PySide6.QtCore import QTimer
@@ -40,6 +44,9 @@ class ExtraCamera:
         self.timer = QTimer()
         self.timer.timeout.connect(self.refresh)
         self.errors = []
+        self._error_kind = None             # the error of the open episode (digits blanked), None = video fine
+        self._error_text = None
+        self._error_count = 0
 
     @property
     def name(self):
@@ -62,7 +69,25 @@ class ExtraCamera:
 
     def _error(self, text):
         self.errors.append(text)
+        kind = re.sub(r'\d+', '#', str(text))
+        if kind == self._error_kind:
+            self._error_count += 1
+            return
+        self._close_episode()
+        self._error_kind, self._error_text, self._error_count = kind, text, 1
         self._on_error(text)
+
+    def _close_episode(self, recovered=False):
+        if self._error_kind is None:
+            return
+        if self._error_count > 1 or recovered:
+            self._on_error('{}«{}» — разів: {}'.format('відео відновилось; ' if recovered else '',
+                                                       self._error_text, self._error_count))
+        self._error_kind, self._error_text, self._error_count = None, None, 0
+
+    def _recovered(self):
+        """Frames again after an error: the episode closes with its count."""
+        self._close_episode(recovered=True)
 
     def switch(self, url, stream):
         """The other stream of this camera: the same worker reopens (one stream at a time)."""
@@ -87,6 +112,8 @@ class ExtraCamera:
         if display is not None and display['sequence'] != self._last_sequence:
             self._last_sequence = display['sequence']
             self._last_frame_at = now
+            if self._error_kind is not None:
+                self._recovered()
             self.canvas.set_frame(display['frame'], source_size=display.get('source_size'))
         state = self._state_text(worker)
         if not state and self._last_frame_at is not None and now - self._last_frame_at >= STALL_S:

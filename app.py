@@ -104,6 +104,7 @@ from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
 from gst_capture import GstreamerOpenError, GstRtspCapture
 from pyav_capture import PyAvOpenError, PyAvRtspCapture, srt_url
 from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_names
+from robot.secret_arg import by_env
 import alarm
 from stabilizer import FrameStabilizer
 from robot.journal import WARNING as JOURNAL_WARNING
@@ -324,6 +325,9 @@ def _with_ids(boxes, ids):
     if len(ids) != len(boxes):
         ids = [None] * len(boxes)
     return [tuple(box[:4]) + (track_id,) for box, track_id in zip(boxes, ids)]
+
+
+CHECK_URL_VARIABLE = 'FRAMEGUARD_CAMERA_URL'     # «Перевірити потік…»: the URL goes to the child by the environment
 
 
 def track_label_text(track_id):
@@ -3652,6 +3656,9 @@ class MainWindow(QMainWindow):
         process.setWorkingDirectory(str(Path(__file__).resolve().parent))
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert('PYTHONIOENCODING', 'utf-8')      # the child's Ukrainian lines, not the ANSI page
+        target, secret = by_env(target, CHECK_URL_VARIABLE)     # the password never on the command line
+        for key, value in secret.items():
+            environment.insert(key, value)
         process.setProcessEnvironment(environment)
         pending = bytearray()
         source = 'перевірка {}'.format(name)

@@ -71,6 +71,8 @@ class CameraWindowTests(WatchdogTestCase):
         self.assertEqual(list(view.tiles), ['front', 'rear', 'side'])
         editor = self.window.ip_page.camera_editor
         self.assertEqual(editor.table.rowCount(), 3)
+        self.assertEqual(editor.table.item(0, 2).text(), 'rtsp://***@10.0.*.*/102')     # masked (U3 review)
+        editor.show_button.setChecked(True)
         self.assertEqual(editor.table.item(0, 2).text(), 'rtsp://admin@10.0.0.5/102')   # no password shown
         self.assertIn('SD', view.tiles['front'].title.text())
 
@@ -141,6 +143,7 @@ class CameraWindowTests(WatchdogTestCase):
     def test_the_camera_list_keeps_passwords_out_of_the_profile(self):
         self.open_profile()
         editor = self.window.ip_page.camera_editor
+        editor.show_button.setChecked(True)
         editor.table.item(1, 1).setText('rtsp://viewer:pa55@10.0.0.6/1')
         editor.save_button.click()
         with open(ProfileStore().path, encoding='utf-8') as f:
@@ -158,7 +161,8 @@ class CameraWindowTests(WatchdogTestCase):
             self.open_profile('')
             self.window.ip_page.connect_video_button.click()
         command = popen.call_args.args[0]
-        self.assertEqual(command[1:4], ['-m', 'tools.relay.srt_gateway', 'srt://10.0.0.9:8890?streamid=read:cam'])
+        self.assertEqual(command[1:4], ['-m', 'tools.relay.srt_gateway', 'env:FRAMEGUARD_SRT_SOURCE'])
+        self.assertEqual(popen.call_args.kwargs['env']['FRAMEGUARD_SRT_SOURCE'], 'srt://10.0.0.9:8890?streamid=read:cam')
         args, _kwargs = self.started[0]
         self.assertEqual(args[1], 'rtsp://127.0.0.1:8564/cam0')
         self.assertEqual(args[4], 'tcp')

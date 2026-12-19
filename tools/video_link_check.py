@@ -36,6 +36,7 @@ import time
 
 import mkl_compat  # noqa: F401  (before numpy)
 
+from robot.secret_arg import from_env
 from tools import video_clock
 from video_stats import FrameStats, PacketStats, install_ffmpeg_log_counters
 
@@ -45,7 +46,8 @@ REPORT_EVERY_S = 10.0
 def build_parser():
     parser = argparse.ArgumentParser(description="Виміри відеопотоку на поганому зв'язку (S7).")
     parser.add_argument('url', help='rtsp:// URL камери, або робот/камера чи назва робота з профілю (його '
-                                     'основна камера)')
+                                     'основна камера), або env:НАЗВА — URL у цій змінній оточення '
+                                     '(пароль не в командному рядку)')
     parser.add_argument('--onvif', action='store_true', help='прочитати профілі кодування камери через ONVIF '
                                                              '(лише читання)')
     parser.add_argument('--mtu', action='store_true', help='виміряти MTU шляху до камери (ping з DF)')
@@ -365,7 +367,7 @@ def main(argv=None):
         from tools.robot_deps import require_av
         require_av()
     try:
-        args.url, profile_name = resolve_camera(args.url, weak_link=args.weak_link)
+        args.url, profile_name = resolve_camera(from_env(args.url), weak_link=args.weak_link)
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 3

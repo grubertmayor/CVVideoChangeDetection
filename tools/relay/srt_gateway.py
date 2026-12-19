@@ -17,6 +17,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from robot.secret_arg import from_env
+
 ROOT = Path(__file__).resolve().parents[2]
 MEDIAMTX = ROOT / '.bench' / 'mediamtx' / 'mediamtx.exe'
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -55,13 +57,19 @@ def gateway_config(srt_source, latency_ms=400, rtsp_port=8564, name='robot'):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog='pixi run srt_gateway', description=__doc__.split('\n\n')[0])
-    parser.add_argument('source', help='srt://HOST:PORT?streamid=... of the robot (its board relay)')
+    parser.add_argument('source', help='srt://HOST:PORT?streamid=... of the robot (its board relay), or env:NAME: '
+                                       'the URL in that environment variable (a passphrase off the command line)')
     parser.add_argument('--latency-ms', type=int, default=400, help='SRT latency, ms (default 400: 3-4 RTT)')
     parser.add_argument('--rtsp-port', type=int, default=8564, help='local RTSP port (default 8564)')
     parser.add_argument('--name', default='robot', help='local path: rtsp://127.0.0.1:PORT/NAME')
     parser.add_argument('--mediamtx', default=str(MEDIAMTX))
     parser.add_argument('--seconds', type=float, default=0.0, help='stop after this long (0 = until Ctrl+C)')
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    try:
+        args.source = from_env(args.source)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
 
 
 def main(argv=None):

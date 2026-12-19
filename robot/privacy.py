@@ -39,7 +39,11 @@ IPV6 = re.compile(r'(?<![\w:.])([0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%\w
 HOSTNAME = re.compile(r'(?<![\w.@/\\*-])([A-Za-z0-9][A-Za-z0-9-]*)(?:\.[A-Za-z0-9-]+)*\.(?:' + '|'.join(TLDS) +
                       r')(?![\w.-])' + _PORT, re.IGNORECASE)
 CREDENTIALS = re.compile(r'(?<![\w.-])[^\s@/:\'"(]+(?::[^\s@/]*)?@(?=[\w\[])')
-SECRETS = (re.compile(r'tskey-[\w-]+'), re.compile(r'(?i)((?:token|key|password|secret)=)[^\s&]+'))
+SECRETS = (re.compile(r'tskey-[\w-]+'),
+           re.compile(r'(?i)((?:token|key|password|passphrase|passwd|pwd|secret)=)[^\s&]+'))
+# S10 U3 review: the host of any URL (rtsp://cam.local, rtsp://mycam/1: no common TLD, single label); IPv6 in []
+# is left to IPV6_BRACKET
+URL_HOST = re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)((?:[^\s@/]*@)?)([^\s/:?#@\[\]*]+)(?::(\d{1,5}))?(?![\w.*-])')
 TUPLE_PORT = re.compile(r"(\(['\"][^'\"\s]*\*[^'\"\s]*['\"],\s*)(\d{1,5})(?=\s*[,)])")
 PORT_WORD = re.compile(r'(?i)(\b(?:port|порт|порту|порті)\s+)(\d{1,5})(?!\d)')
 
@@ -168,6 +172,10 @@ def mask(text, show=False):
     for host in sorted(hosts - set(by_host), key=len, reverse=True):
         text = re.sub(r'(?<![\w.])' + re.escape(host) + _PORT + r'(?![\w-]|\.\w)',
                       lambda m: mask_host(host) + _port_suffix(m.group(1)), text, flags=re.IGNORECASE)
+    names = set(named.values())
+    text = URL_HOST.sub(lambda m: m.group(0) if m.group(3) in names else '{}{}{}{}'.format(
+        m.group(1), m.group(2), mask_host(m.group(3)) if _is_ip(m.group(3)) or '.' in m.group(3) else '***',
+        _port_suffix(m.group(4))), text)
     text = IPV6_BRACKET.sub(lambda m: _ipv6(m, True), text)
     text = IPV4.sub(_ipv4, text)
     text = IPV6.sub(lambda m: _ipv6(m, False), text)

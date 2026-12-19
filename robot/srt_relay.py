@@ -5,7 +5,8 @@
     relay.poll()                  # None while it runs, else a Ukrainian line for the journal (once)
     relay.stop()
 
-The SRT URL (it may hold a passphrase) goes to the gateway on its command line only; the gateway writes it into a
+The SRT URL (it may hold a passphrase) goes to the gateway in its environment (robot.secret_arg: the command line
+says env:FRAMEGUARD_SRT_SOURCE, which other programs of this user could read); the gateway writes it into a
 temporary MediaMTX config that it removes on exit.
 """
 import logging
@@ -17,12 +18,14 @@ import time
 from collections import deque
 
 from robot import privacy
+from robot.secret_arg import by_env
 
 log = logging.getLogger(__name__)
 FIRST_PORT = 8564
 START_WAIT_S = 1.0               # the gateway exits at once on a bad URL or a missing MediaMTX
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == 'win32' else 0
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SOURCE_VARIABLE = 'FRAMEGUARD_SRT_SOURCE'
 
 
 class RelayError(RuntimeError):
@@ -56,9 +59,10 @@ class SrtRelay:
         try:
             self._close_log()
             self._log = tempfile.TemporaryFile()
-            self.process = self._popen(gateway_command(self.source, self.port, self.name, self.latency_ms),
+            argument, secret = by_env(self.source, SOURCE_VARIABLE)
+            self.process = self._popen(gateway_command(argument, self.port, self.name, self.latency_ms),
                                        cwd=ROOT, stdout=self._log, stderr=subprocess.STDOUT,
-                                       creationflags=CREATE_NO_WINDOW)
+                                       creationflags=CREATE_NO_WINDOW, env={**os.environ, **secret})
         except OSError as error:
             raise RelayError('SRT-шлюз не запустився: {}'.format(error)) from error
         deadline = time.monotonic() + wait_s
