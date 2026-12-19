@@ -98,7 +98,10 @@ def mask_port(_port):
 
 
 def connection_text(transport, host, port, show=False):
-    """'tcp_client 100.64.*.* ****' (show=True: the real address, for the console of one run only)."""
+    """'tcp_client 100.64.*.* ****' (show=True: the real address, for the console of one run only). S9.1: a serial
+    port and its baud are not secret: 'serial COM5 57600' (baud 0: 'serial COM5', the baud is detected)."""
+    if transport == 'serial':
+        return 'serial {}{}'.format(host, ' {}'.format(port) if port else '')
     if show:
         return '{} {} {}'.format(transport, host, port)
     return '{} {} {}'.format(transport, mask_host(host), mask_port(port))

@@ -9,7 +9,10 @@ import os
 #   udp_client - we send to HOST:PORT, the robot replies to our address (the "enter the IP" mode)
 #   udp_listen - we listen on HOST:PORT (HOST = local address, 0.0.0.0 = all), the robot pushes to us
 #   tcp_client - we connect to HOST:PORT (ArduPilot SITL, mavlink-router TCP server)
-TRANSPORTS = ('udp_client', 'udp_listen', 'tcp_client')
+#   serial     - S9.1: a serial port: HOST = the device (COM5, /dev/ttyACM0), PORT = the baud (0 = not known yet:
+#                detected first, robot.autodetect); USB to the autopilot, SiK / RFD telemetry radios
+TRANSPORTS = ('udp_client', 'udp_listen', 'tcp_client', 'serial')
+SERIAL_BAUD_RANGE = (1200, 4000000)
 CONTROL_METHODS = ('auto', 'manual_control', 'rc_override')      # S6.7.2
 RC_ARM_MODES = ('auto', 'software', 'autopilot', 'force')         # S6.8.5
 
@@ -58,8 +61,14 @@ class LinkSettings:
         if self.transport not in TRANSPORTS:
             raise ValueError('transport must be one of {}, got {!r}'.format(', '.join(TRANSPORTS), self.transport))
         if not self.host and self.transport != 'udp_listen':
-            raise ValueError('host is empty')
+            raise ValueError('host is empty' if self.transport != 'serial' else 'serial: the port name is empty')
+        if self.transport == 'serial' and self.host.isdigit():
+            raise ValueError('serial: the port name first (COM5, /dev/ttyACM0), then the baud; got {!r}'.format(self.host))
+        if self.transport == 'serial' and self.port and not SERIAL_BAUD_RANGE[0] <= self.port <= SERIAL_BAUD_RANGE[1]:
+            raise ValueError('serial baud must be {}..{} (0 = detect), got {}'.format(*SERIAL_BAUD_RANGE, self.port))
         for name in ('port', 'local_port'):
+            if name == 'port' and self.transport == 'serial':
+                continue                    # the baud, checked above
             value = getattr(self, name)
             if not 0 <= value <= 65535 or (name == 'port' and value == 0 and self.transport != 'udp_listen'):
                 raise ValueError('{} must be 1..65535, got {}'.format(name, value))
@@ -90,6 +99,16 @@ class LinkSettings:
     @property
     def address(self):
         return '{}:{}'.format(self.host, self.port)
+
+    @property
+    def device(self):
+        """S9.1 serial: the port name (COM5, /dev/ttyACM0); None for network transports."""
+        return self.host if self.transport == 'serial' else None
+
+    @property
+    def baud(self):
+        """S9.1 serial: the baud (0 = not known yet); None for network transports."""
+        return self.port if self.transport == 'serial' else None
 
 
 @dataclasses.dataclass
@@ -448,9 +467,12 @@ def parse_connection(spec, **overrides):
     """LinkSettings from 'TRANSPORT HOST PORT' or a pymavlink string.
 
     'udp_client 10.0.0.5 14550', 'tcp:127.0.0.1:5762', 'udpout:HOST:PORT', 'udpin:[HOST:]PORT',
-    'udp:[HOST:]PORT' (= udpin). `overrides` set other LinkSettings fields. Raises ValueError.
+    'udp:[HOST:]PORT' (= udpin); S9.1: 'serial COM5 57600', 'serial /dev/ttyACM0' (baud 0: detect).
+    `overrides` set other LinkSettings fields. Raises ValueError.
     """
     parts = spec.split()
+    if len(parts) == 2 and parts[0] == 'serial':
+        return settings_for('serial', parts[1], 0, **overrides)
     if len(parts) == 3:
         transport, host, port_text = parts
     elif len(parts) == 1 and ':' in spec:

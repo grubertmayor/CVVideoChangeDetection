@@ -11,6 +11,7 @@ PYMAVLINK_VERSION = '2.4.50'          # as pinned in requirements.txt and the ro
 PYSDL2_VERSION = '0.9.17'
 PYSDL2_DLL_VERSION = '2.32.10'
 AV_VERSION = '19.1.0'                 # PyAV: S7 video stream analysis (tools/video_link_check.py)
+PYSERIAL_VERSION = '3.5'              # S9.1: the serial transport (robot.link._Serial, robot.autodetect)
 EXIT_NO_PYMAVLINK = 6
 EXIT_MISSING = EXIT_NO_PYMAVLINK
 

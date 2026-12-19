@@ -200,9 +200,14 @@ class ProfileStore:
 
 
 def profile_from_words(name, words, sysid=0, notes=''):
-    """RobotProfile from `add NAME TRANSPORT HOST PORT` or `add NAME tcp:HOST:PORT`."""
+    """RobotProfile from `add NAME TRANSPORT HOST PORT`, `add NAME tcp:HOST:PORT` or (S9.1) `add NAME serial COM5
+    57600`."""
     check_name(name)
-    if len(words) == 3:
+    if len(words) == 3 and words[0] == 'serial':
+        settings = settings_for(*words)
+        if not settings.baud:
+            raise ValueError('serial: потрібна швидкість (бод), наприклад serial {} 57600'.format(words[1]))
+    elif len(words) == 3:
         if words[0] not in TRANSPORTS:
             raise ValueError('транспорт має бути одним із {}, а не {!r}'.format(', '.join(TRANSPORTS), words[0]))
         settings = settings_for(*words)
@@ -222,6 +227,8 @@ class Resolved:
 
 def _register_words(words):
     parts = words[0].split() if len(words) == 1 and len(words[0].split()) == 3 else words
+    if parts and parts[0] == 'serial':
+        return                        # S9.1: a COM port name is not secret
     if len(parts) == 3:
         privacy.register(parts[1])
     elif len(parts) == 1 and ':' in parts[0]:
@@ -238,9 +245,12 @@ def resolve(words, store=None, **overrides):
     if len(words) == 1 and len(words[0].split()) == 1 and ':' not in words[0] and words[0] not in TRANSPORTS:
         store = store if store is not None else ProfileStore()
         profile = store.get(words[0])
-        privacy.register(profile.host, profile.port, profile.name)        # S6.10.2: shown as «robot1»
+        if profile.transport != 'serial':
+            privacy.register(profile.host, profile.port, profile.name)    # S6.10.2: shown as «robot1»
         return Resolved(profile.settings(**overrides), profile.name)
-    if len(words) == 3:
+    if len(words) == 2 and words[0] == 'serial':
+        settings = settings_for('serial', words[1], 0, **overrides)       # S9.1: the baud is detected
+    elif len(words) == 3:
         if words[0] not in TRANSPORTS:
             raise ValueError('transport must be one of {}, got {!r}'.format(', '.join(TRANSPORTS), words[0]))
         settings = settings_for(*words, **overrides)
@@ -250,7 +260,8 @@ def resolve(words, store=None, **overrides):
         raise ValueError('expected a profile name, TRANSPORT HOST PORT or one pymavlink string')
     store = store if store is not None else ProfileStore()
     names = store.find(settings.transport, settings.host, settings.port)
-    privacy.register(settings.host, settings.port, names[0] if names else None)
+    if settings.transport != 'serial':
+        privacy.register(settings.host, settings.port, names[0] if names else None)
     if names:                         # the same connection as a saved profile: shown under its name
         return Resolved(settings, names[0])
     hint = 'збережіть профіль: {} <назва> {}  (потім: pixi run teleop <назва>)'.format(

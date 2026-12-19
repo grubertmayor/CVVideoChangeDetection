@@ -35,6 +35,12 @@ Events (subscribe(event, fn)) are called from the link thread, without the link'
 consumer marshals them (Qt later). 'state' (old, new, status), 'target' (Identity), 'statustext'
 (severity, text, src), 'hint' (code, text), 'message' (msg, t), 'reconnect' (attempt, error: a failed
 attempt to reopen a closed TCP socket). Times are time.perf_counter().
+
+S9.1 serial (USB to the autopilot, SiK / RFD radios): `serial DEVICE BAUD` (LinkSettings host = device, port = baud).
+A reader thread feeds a socketpair, so the link thread selects on it as on a socket (pyserial has no select() on
+Windows). The port vanishing (USB unplugged) closes it like a TCP reset: DEGRADED, LOST after lost_after_s, and it is
+reopened with the same backoff until the port returns; the S6.9 identity rules decide whether it is the same robot.
+No TCP-only logic (hold, stale reconnect) runs on serial.
 """
 import collections
 import dataclasses
@@ -72,6 +78,9 @@ TCP_SNDBUF = 4096            # S6.9.2: the kernel's send buffer for our TCP sock
                              # 15 s of commands); full -> MANUAL_CONTROL / RC override dropped, the newest goes next
 DROPPABLE = frozenset({'MANUAL_CONTROL', 'RC_CHANNELS_OVERRIDE'})   # only the newest matters: dropped (S6.2, S6.7.2)
 RATE_WINDOW_S = 1.0          # rx/tx rates: the last second, ending now
+SERIAL_READ_TIMEOUT_S = 0.05  # S9.1: the reader thread checks for close() at least this often
+SERIAL_WRITE_TIMEOUT_S = 0.2
+SERIAL_OUTBOX_MAX = 512      # S9.1: bytes waiting in the port's output; more -> a droppable message is dropped (S6.2)
 
 # HEARTBEAT types that are never the vehicle we drive, even with an autopilot field set
 NON_VEHICLE_TYPES = frozenset(
@@ -316,6 +325,17 @@ HINTS = {
     'only_other_sources': 'Чути лише {who} ({ids}), але не робота: перевірте, що автопілот увімкнено і '
                           'під\'єднано до цього каналу.',
     'heartbeat_lost': 'Від робота {s:.1f} с не надходить жодного повідомлення. Перевірте живлення робота і мережу.',
+    # S9.1 serial: the port name is not secret (shown as is)
+    'serial_open': 'Порт {device} не відкривається ({error}): перевірте, що кабель USB / радіомодем під’єднано, порт '
+                   'правильний (pixi run mav_probe serial — список портів) і його не тримає інша програма '
+                   '(Mission Planner, QGroundControl). Повтор кожні до {backoff:.0f} с.',
+    'serial_lost': 'Порт {device} зник ({error}): кабель або радіомодем від’єднано; підключусь, щойно порт '
+                   'повернеться.',
+    'serial_no_baud': 'Для порту {device} не задано швидкість (бод): pixi run mav_probe serial {device} визначить її, '
+                      'або вкажіть явно: serial {device} 57600.',
+    'serial_no_pyserial': 'pyserial не встановлено ({error}): pixi run robot_deps.',
+    'serial_no_heartbeat': 'Порт {device} відкрито ({baud} бод), але немає HEARTBEAT {s:.0f} с: можливо, не та '
+                           'швидкість, на цьому порту не MAVLink або автопілот ще завантажується.',
 }
 
 
@@ -505,11 +525,104 @@ class _TcpClient:
         self.sock.close()
 
 
+def open_serial_port(device, baud):
+    """S9.1: a pyserial port (module level: the tests replace it with a port bridged to fake_robot)."""
+    import serial
+    return serial.Serial(device, baud, timeout=SERIAL_READ_TIMEOUT_S, write_timeout=SERIAL_WRITE_TIMEOUT_S)
+
+
+class _Serial:
+    """S9.1: a serial port. The link thread selects on `sock`, the read end of a socketpair a reader thread fills
+    with what the port gives; the port failing (unplugged) closes the pair: receive() raises _Closed."""
+    closed_code = 'serial_lost'
+
+    def __init__(self, settings):
+        self.device = settings.device
+        if not settings.baud:
+            raise _OpenError('serial_no_baud', device=self.device)
+        try:
+            import serial
+        except ImportError as exc:
+            raise _OpenError('serial_no_pyserial', error=exc) from None
+        try:
+            self.port = open_serial_port(self.device, settings.baud)
+        except (serial.SerialException, OSError, ValueError) as exc:
+            raise _OpenError('serial_open', device=self.device, error=exc) from None
+        self.sock, self._feed = socket.socketpair()
+        self.sock.setblocking(False)
+        self.listen = False
+        self.last_from = None
+        self.rx_packets = 0
+        self.blocked = 0
+        self.error = None
+        self._stop = threading.Event()
+        self._reader = threading.Thread(target=self._read, name='mavlink-serial', daemon=True)
+        self._reader.start()
+
+    def _read(self):
+        while not self._stop.is_set():
+            try:
+                data = self.port.read(1)                  # waits up to SERIAL_READ_TIMEOUT_S for a byte
+                waiting = getattr(self.port, 'in_waiting', 0) if data else 0
+                if waiting:
+                    data += self.port.read(waiting)
+            except (OSError, ValueError, TypeError, AttributeError) as exc:   # SerialException is an OSError
+                if not self._stop.is_set():
+                    self.error = str(exc) or type(exc).__name__
+                break
+            if data:
+                try:
+                    self._feed.sendall(data)
+                except OSError:                           # the link closed the pair
+                    break
+        try:
+            self._feed.close()                            # EOF on sock: the link thread sees the port gone
+        except OSError as exc:
+            log.debug('serial feed close: %s', exc)
+
+    def receive(self):
+        chunks = []
+        while True:
+            try:
+                data = self.sock.recv(65535)
+            except (BlockingIOError, InterruptedError):
+                return chunks
+            except OSError as exc:
+                raise _Closed(self.error or exc) from None
+            if not data:
+                if chunks:
+                    return chunks + [None]
+                raise _Closed(self.error or 'порт закрито')
+            self.rx_packets += 1
+            chunks.append(data)
+
+    def send(self, data, droppable=False):
+        """A droppable message (sticks: only the newest matters) is dropped while the port's output is backed up."""
+        if droppable and getattr(self.port, 'out_waiting', 0) > SERIAL_OUTBOX_MAX:
+            self.blocked += 1
+            return False
+        self.port.write(data)                             # SerialException / SerialTimeoutException are OSError
+        return True
+
+    def flush(self):
+        return False
+
+    def close(self, abort=False):
+        self._stop.set()
+        try:
+            self.port.close()
+        except (OSError, ValueError, AttributeError) as exc:
+            log.debug('serial close: %s', exc)
+        self._reader.join(1.0)
+        self.sock.close()
+
+
 # --- the link --------------------------------------------------------------------------------------
 class MavLink:
     def __init__(self, settings=None):
         self.settings = (settings or LinkSettings()).validate()
-        privacy.register(self.settings.host, self.settings.port)     # S6.10.2: never shown in full
+        if self.settings.transport != 'serial':      # S9.1: a COM port and its baud are not secret
+            privacy.register(self.settings.host, self.settings.port)     # S6.10.2: never shown in full
         self.heartbeat_enabled = True         # tests turn our HEARTBEAT off (a GCS-lost check on the robot)
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()
@@ -858,6 +971,8 @@ class MavLink:
         transport = self.settings.transport
         if transport == 'tcp_client':
             return _TcpClient(self.settings, self._stop, tick=self._tick)
+        if transport == 'serial':
+            return _Serial(self.settings)
         return _Udp(self.settings, listen=transport == 'udp_listen')
 
     def _close_transport(self, abort=False):
@@ -920,7 +1035,7 @@ class MavLink:
                 self._update_hint(now, transport)
             self._deliver()
             if closed is not None:
-                return 'tcp_reset', closed
+                return getattr(transport, 'closed_code', 'tcp_reset'), closed
             stale = self._stale_s(now)
             if stale is not None:
                 return 'tcp_stale', 'немає даних від робота {:.1f} с'.format(stale)
@@ -1139,7 +1254,7 @@ class MavLink:
             return
         waited = now - self._connected_at
         others = [k for k in self._sources]
-        fmt = dict(addr=s.address, host=s.host, s=waited)
+        fmt = dict(addr=s.address, host=s.host, s=waited, device=s.host, baud=s.port)
         if others:
             gcs = [k for k in others if self._sources[k].mav_type in (None, mavlink.MAV_TYPE_GCS)]
             who = 'іншу наземну станцію' if len(gcs) == len(others) else 'інші компоненти, не автопілот'
@@ -1150,6 +1265,8 @@ class MavLink:
         elif s.transport == 'udp_listen':
             if not transport.rx_packets:
                 self._set_hint('udp_listen_silent', HINTS['udp_listen_silent'].format(**fmt))
+        elif s.transport == 'serial':
+            self._set_hint('serial_no_heartbeat', HINTS['serial_no_heartbeat'].format(**fmt))
         else:
             self._set_hint('tcp_no_heartbeat', HINTS['tcp_no_heartbeat'].format(**fmt))
 
@@ -1165,7 +1282,7 @@ class MavLink:
     def _set_hint_from(self, code, fmt, backoff):
         s = self.settings
         values = dict(addr=s.address, host=s.host, backoff=s.reconnect_max_s, timeout=s.tcp_connect_timeout_s,
-                      error=fmt.get('error', ''))
+                      error=fmt.get('error', ''), device=s.host, baud=s.port)
         with self._lock:
             self._set_hint(code, HINTS[code].format(**values))
         self._deliver()

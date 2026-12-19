@@ -85,7 +85,7 @@ class ProbeTest(WatchdogTestCase):
         self.assertIn('Result: connected, but the link was lost at some point', text)
 
     def test_bad_arguments(self):
-        for argv in ([], ['serial', 'COM3', '57600'], ['udp_client', 'h'], ['tcp:host:port']):
+        for argv in ([], ['serial', 'COM3', '12'], ['udp_client', 'h'], ['tcp:host:port']):     # S9.1: serial is a transport
             with self.subTest(argv=argv):
                 code, _text = self.run_probe(*argv)
                 self.assertEqual(code, 6)
