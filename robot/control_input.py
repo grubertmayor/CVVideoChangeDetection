@@ -544,6 +544,8 @@ class ControlMapper:
         self._aux_values = {}             # S8.1: levels / analog functions -> last share (kept while unreadable)
         self._aux_settle = {}             # S8.1: analog function -> Settle (journal once per settle)
         self._aux_primed = set()          # S8.1: analog functions whose first settled value was taken (not journaled)
+        self._screen = {}                 # S10 U6: REVERSE / SMOOTHING_SWITCH chosen by a window action
+        self._physical = {}               # ... the remote's own value at the last read (a change ends the choice)
 
     def attach(self, poller):
         poller.subscribe('connected', self.on_connected)
@@ -695,7 +697,9 @@ class ControlMapper:
         steering = analog(m.steering, s.steering_scale,
                           None if expo is None else expo * s.expo_steering_factor) or 0.0
         # not mapped (a device / mapping without it): kept as it is, never changed behind the operator's back
-        self._update_reverse(m, aux.get(REVERSE, self._reverse), not throttle and not steering, state.t)
+        wanted = self._with_screen(REVERSE, aux.get(REVERSE), self._reverse,
+                                   toggle=REVERSE in m.aux and m.button_mode(REVERSE) == 'toggle')
+        self._update_reverse(m, wanted, not throttle and not steering, state.t)
         deadman = self._switch_on(m.deadman, state)
         blocked = None
         if throttle is None:
@@ -771,7 +775,7 @@ class ControlMapper:
         """S4.6.7: the SB level, applied at once and journaled when it differs from the last journaled one;
         without a readable switch the last level (None once a slider was read). Lock held."""
         lm = m.smoothing_switch
-        level = None if lm is None else lm.level(state)
+        level = self._with_screen(SMOOTHING_SWITCH, None if lm is None else lm.level(state), None)
         if level is None:
             if m.smoothing is not None and m.smoothing.source.value(state) is not None:
                 self._level = self._level_noted = None   # a slider is read: it is in charge from now on
@@ -821,7 +825,49 @@ class ControlMapper:
             self._labels_cache = (m, m.labels())
         return self._labels_cache[1]
 
+    def _with_screen(self, key, physical, default, toggle=False):
+        """S10 U6: the window's choice while the remote's own control stays where it was; moving it ends the choice
+        (the remote wins). A toggle button's press inverts what is in effect. An unreadable reading (None) changes
+        nothing. Lock held."""
+        if physical is None:
+            return self._screen.get(key, default)
+        before = self._physical.get(key, physical)
+        self._physical[key] = physical
+        if key in self._screen:
+            if physical == before:
+                return self._screen[key]
+            if toggle:                        # a press of the toggle: the opposite of the window's choice
+                self._screen[key] = not self._screen[key]
+                return self._screen[key]
+            self._screen.pop(key)
+        return physical
+
     # -- any thread --------------------------------------------------------------------------------
+    def screen_reverse(self, wanted, source):
+        """S10 U6: reverse on / off from a window action; applied by the next read as the SD switch would be
+        (only with both sticks in the dead zone, S4.6.4). Holds until the remote's reverse control moves."""
+        with self._lock:
+            self._screen[REVERSE] = bool(wanted)
+            self._requests.append(Request(NOTE_OPERATOR, time.perf_counter(), source,
+                                          'реверс: {} (з вікна)'.format('увімкнути' if wanted else 'вимкнути')))
+            return self._reverse
+
+    def screen_smoothing(self, level, source):
+        """S10 U6: the smoothing level 0 off / 1 medium / 2 strong from a window action, as the SB switch; holds
+        until the SB switch moves. Refused (False) when a slider without the SB switch is in charge."""
+        level = int(level)
+        if not 0 <= level < len(self.settings.expo_levels):
+            raise ValueError('рівень згладжування 0..{}'.format(len(self.settings.expo_levels) - 1))
+        with self._lock:
+            m = self._mapping
+            if m is not None and m.smoothing_switch is None and m.smoothing is not None:
+                return False
+            self._screen[SMOOTHING_SWITCH] = level
+            self._level = self._level_noted = level
+            self._requests.append(Request(SMOOTHING, time.perf_counter(), source, LEVEL_NOTE.format(
+                smoothing_level_text(level, self.settings.expo_levels[level]))))
+            return True
+
     def software_stop(self, source=KEYBOARD):
         """The software stop (S4.6.3: the console's Space key, the UI STOP button later), at once, also while the
         joystick is unplugged: a 'stop' request (teleop: neutral + DISARM) and both sticks blocked. Not latched:

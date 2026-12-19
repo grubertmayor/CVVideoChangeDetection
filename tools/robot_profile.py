@@ -149,7 +149,7 @@ def _detect(args, store, say, ask):
                          'robot_profile add {} АДРЕСА ПОРТ --force'.format(old.name, old.name))
     detection = _detect_words(words, old.sysid, say, ask)
     new = rp.profile_from_detection(old.name, detection, words, sysid=old.sysid, notes=old.notes)
-    new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control)
+    new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control, macros=old.macros)
     if (new.transport, new.host, new.port) == (old.transport, old.host, old.port):
         store.add(new, overwrite=True)
         say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection()))

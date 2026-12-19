@@ -11,7 +11,7 @@ A profile is only the human name: the RC mapping, the vehicle-config cache and t
 robot's identity (sysid + board uid, robot.vehicle_config), so two profiles that reach the same robot share them.
 `cameras` (robot.cameras.Camera: name, HD / SD URL without the password, role main | extra, transport, the shown
 stream), `layout`, `detector_camera` and `control` (S10 U5: the teleop options of this robot, saved per profile; a
-console key still overrides them for one run) are the S10 UI's: `profile.camera_setup` / `profile.with_camera_setup(setup)`.
+console key still overrides them for one run) and `macros` (S10 U6, ui.bindings) are the S10 UI's: `profile.camera_setup` / `profile.with_camera_setup(setup)`.
 Old files load (a camera's "url" is its HD URL, a "sub" camera the main one's SD URL); the keys are written only when
 set, so an older program still reads the file.
 
@@ -61,6 +61,7 @@ class RobotProfile:
     detector_camera: str = ''         # S10 U3: the camera the detector runs on ('' = the main one)
     extra_paused: bool = False        # S10 U3: «пауза додаткових камер»
     control: tuple = ()               # S10 U5: teleop options of this robot ((dest, value), ...), the console keys
+    macros: tuple = ()                # S10 U6: the window's macros for this robot (raw JSON dicts; ui.bindings reads)
 
     @property
     def camera_setup(self):
@@ -92,6 +93,8 @@ class RobotProfile:
             data['extra_paused'] = True
         if self.control:                  # S10 U5 key only when used
             data['control'] = dict(self.control)
+        if self.macros:                   # S10 U6 key only when used
+            data['macros'] = [dict(m) for m in self.macros]
         if self.detected:                 # S9.2 keys only when used: older programs read the file as before
             data.update(detected=True, detected_at=self.detected_at, typed=self.typed)
         return data
@@ -109,7 +112,8 @@ class RobotProfile:
                       str(data.get('notes', '') or ''), cameras, bool(data.get('detected', False)),
                       str(data.get('detected_at', '') or ''), str(data.get('typed', '') or ''),
                       Layout.from_json(data.get('layout')), str(data.get('detector_camera', '') or ''),
-                      bool(data.get('extra_paused', False)), _control_from_json(data.get('control')))
+                      bool(data.get('extra_paused', False)), _control_from_json(data.get('control')),
+                      _macros_from_json(data.get('macros')))
         profile.settings()                # validates transport / host / port / sysid
         return profile
 
@@ -127,6 +131,16 @@ def _control_from_json(data):
         else:
             log.warning('profile control option %r ignored', key)
     return tuple(pairs)
+
+
+def _macros_from_json(data):
+    """S10 U6: the macros as stored (dicts with name and steps); not a list = none, with a warning."""
+    if data is None:
+        return ()
+    if not isinstance(data, list):
+        log.warning('profile macros ignored: not a list')
+        return ()
+    return tuple(item for item in data if isinstance(item, dict))
 
 
 def check_name(name):

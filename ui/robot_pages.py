@@ -520,6 +520,7 @@ class RobotPages(QObject):
         self.window = window
         self.journal = window.journal
         self.profile = ''
+        self.bindings_section = None
         page = window.ip_page
         self.profile_page = ProfilePage(self)
         self.pages = {view.STEP_PROFILE: self.profile_page, view.STEP_LINK: LinkPage(self),
@@ -539,6 +540,11 @@ class RobotPages(QObject):
         hint.addWidget(go, 0, Qt.AlignmentFlag.AlignLeft)
         hint.addStretch(1)
         self.camera_hint.setObjectName('robotCamerasHint')
+
+    def attach_bindings(self, section):
+        """S10 U6: «Дії програми» and «Макроси» under the robot's functions."""
+        self.bindings_section = section
+        self.pages[view.STEP_FUNCTIONS].bindings_slot.addWidget(section)
 
     # -- shared ------------------------------------------------------------------------------------------------
     def robot_connected(self):
@@ -573,6 +579,8 @@ class RobotPages(QObject):
         self.profile_page.refresh()
         self.pages[view.STEP_PARAMS].load()
         self.place_cameras()
+        if self.bindings_section is not None:
+            self.bindings_section.refresh()
 
     def place_cameras(self):
         """The camera list: Робот → Профіль for a robot, Налаштування → Камери for «без робота»."""

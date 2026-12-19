@@ -29,7 +29,7 @@ import threading
 import time
 
 from robot import privacy, readiness
-from robot.control_input import smoothing_level_text
+from robot.control_input import MAIN_FUNCTIONS, smoothing_level_text
 
 log = logging.getLogger(__name__)
 CHANNEL = None                      # the protocol stream (set by main)
@@ -52,6 +52,30 @@ def why_not_moving(status, link_state, joystick_connected):
     if status.get('armed') is False:
         return 'не озброєно: перемикач ARM (SF) → ARM'
     return ''
+
+
+HAT_DIRECTIONS = (('up', 1), ('right', 2), ('down', 4), ('left', 8))
+
+
+def joy_pressed(state):
+    """{'B0', 'H0 up', ...}: the buttons and hat directions held (names as robot.control_input.Source.short)."""
+    pressed = {'B{}'.format(i) for i, down in enumerate(state.buttons) if down}
+    for i, bits in enumerate(state.hats):
+        pressed.update('H{} {}'.format(i, name) for name, bit in HAT_DIRECTIONS if bits & bit)
+    return pressed
+
+
+def joy_used(mapping):
+    """{'B5': 'arm', 'A3': 'throttle', ...}: the remote's controls the joystick mapping gives a function (S10 U6:
+    an action binding warns on them; the arm control is refused)."""
+    if mapping is None:
+        return {}
+    out = {}
+    for key in (*MAIN_FUNCTIONS, *mapping.aux_names()):
+        entry = mapping.entry(key)
+        if entry is not None:
+            out[entry.source.short()] = key
+    return out
 
 
 def _masked(value):
@@ -121,6 +145,27 @@ def _tool_class():
             self._record_thread = None
             self._readiness_reason = 'asked'
             self._started = time.perf_counter()
+            self._pressed = None                         # S10 U6: the buttons / hat directions held, for 'joy'
+            self.poller.subscribe('state', self._joy_state)
+            self.poller.subscribe('disconnected', lambda *_a: self._joy_released())
+
+        # -- S10 U6: the remote's buttons for the window's action bindings ------------------------------------------
+        def _joy_state(self, state):
+            """Poll thread: each press / release of a button or a hat direction as {'ev': 'joy', 'control': 'B5',
+            'down': True}. The first read after a connect only records (a button held then is no press)."""
+            pressed = joy_pressed(state)
+            before, self._pressed = self._pressed, pressed
+            if before is None:
+                return
+            for control in sorted(pressed - before):
+                self.emit({'ev': 'joy', 'control': control, 'down': True})
+            for control in sorted(before - pressed):
+                self.emit({'ev': 'joy', 'control': control, 'down': False})
+
+        def _joy_released(self):
+            before, self._pressed = self._pressed, None
+            for control in sorted(before or ()):
+                self.emit({'ev': 'joy', 'control': control, 'down': False})
 
         # -- the journal and the questions as events ----------------------------------------------------------
         def _on_entry(self, entry):
@@ -182,6 +227,11 @@ def _tool_class():
                 self._stand_key()
             elif kind == 'aux':
                 self.teleop.aux.set(cmd['name'], float(cmd.get('share', 0.0)), source=cmd.get('source') or 'Екран')
+            elif kind == 'reverse':                     # S10 U6: an action of the window
+                self.mapper.screen_reverse(bool(cmd.get('on')), cmd.get('source') or 'Екран')
+            elif kind == 'smoothing':
+                if not self.mapper.screen_smoothing(int(cmd.get('level', 0)), cmd.get('source') or 'Екран'):
+                    self.console.line('згладжування задає повзунок пульта: рівень з вікна не застосовано')
             elif kind == 'record':
                 self.set_record(bool(cmd.get('on')), cmd.get('target') or '')
             elif kind == 'quit':
@@ -266,6 +316,7 @@ def _tool_class():
                 'mapping_verified': bool(mapping.verified) if mapping is not None else None,
                 'plan_why': plan.why if plan is not None else None,
                 'robot_key': config.key if config is not None else None,
+                'joy_used': joy_used(self.mapper.mapping),
                 'question': self._line[0] if self._line is not None else None,
                 'stand': self._stand is not None,
             }

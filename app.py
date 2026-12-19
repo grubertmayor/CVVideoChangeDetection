@@ -121,6 +121,7 @@ from ui.main_window import TAB_ROBOT, IpPage
 from ui.panels import PanelMover
 from ui.robot_control import RobotControl
 from ui.robot_pages import RobotPages
+from ui.action_bindings import ActionBindings, BindingsSection
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 
 
@@ -4597,6 +4598,8 @@ class MainWindow(QMainWindow):
         self.readiness_shortcut = self.robot_ui.shortcut     # R in the IP window (ROI's R is off there)
         self.robot_pages = RobotPages(self)         # S10 U5: the seven steps of the Робот tab
         self.robot_ui.attach_pages(self.robot_pages)
+        self.action_bindings = ActionBindings(self)  # S10 U6: catalog actions on keys / remote buttons, macros
+        self.robot_pages.attach_bindings(BindingsSection(self.action_bindings, self.robot_pages))
         self.ip_page.connect_video_button.clicked.connect(lambda: self._connect_cameras())
         self.ip_page.disconnect_video_button.clicked.connect(lambda: self._disconnect_cameras())
         view = self.ip_page.cameras_view

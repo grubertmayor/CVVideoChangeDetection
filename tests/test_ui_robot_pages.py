@@ -277,7 +277,8 @@ class ReviewFixTests(WatchdogTestCase):
     def test_detect_again_keeps_control_options_and_macros(self):
         from tools import robot_profile
         store = ProfileStore()
-        store.add(RobotProfile('detbot', 'tcp_client', '10.0.0.1', 5760, control=(('rate', '30'),)), overwrite=True)
+        store.add(RobotProfile('detbot', 'tcp_client', '10.0.0.1', 5760, control=(('rate', '30'),),
+                               macros=({'name': 'm', 'steps': []},)), overwrite=True)
         self.addCleanup(lambda: 'detbot' in store.names() and store.remove('detbot'))
         found = RobotProfile('detbot', 'tcp_client', '10.0.0.2', 5760)
         with patch.object(robot_profile, '_detect_words'), \
@@ -285,7 +286,8 @@ class ReviewFixTests(WatchdogTestCase):
             code = robot_profile.main(['detect', 'detbot'], say=lambda _t: None, ask=lambda _p: 'так')
         self.assertEqual(code, 0)
         saved = ProfileStore().get('detbot')
-        self.assertEqual((saved.host, saved.control), ('10.0.0.2', (('rate', '30'),)))
+        self.assertEqual((saved.host, saved.control, saved.macros),
+                         ('10.0.0.2', (('rate', '30'),), ({'name': 'm', 'steps': []},)))
 
 
 class ToolRunnerProcessTests(WatchdogTestCase):
