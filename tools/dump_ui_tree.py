@@ -16,10 +16,20 @@ import sys
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
+from PySide6.QtGui import QShortcut
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractSpinBox,
+    QApplication,
+    QComboBox,
+    QLabel,
+    QLineEdit,
+    QWidget,
+)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from app import MainWindow  # noqa: E402
+from app import MainWindow, SOURCE_WIDGET_KEYS  # noqa: E402
+from params import PARAM_SPECS  # noqa: E402
 
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -110,15 +120,179 @@ def collect_lines(window):
     return lines
 
 
+# S10 U0: what each hand-written widget of today's window drives, and its place in the S10 plan.
+# (feature, new place). Generated parameter rows take both from PARAM_SPECS.
+DETECTOR = 'Детектор'
+VIDEO = 'Налаштування → Відео'
+FEATURES = {
+    'source_type_combo': ('start form: input source (webcam / video file / RTSP)',
+                          'Стартове вікно: «Веб-камера» / «Відеофайл» / «IP-камери і робот»'),
+    'algorithm_combo': ('start form: background-subtraction algorithm', DETECTOR + ' → алгоритм'),
+    'processing_mode_combo': ('start form: processing_max_dimension (320 / 640 / full)',
+                              DETECTOR + ' → розмір обробки'),
+    'choose_setup_button': ('start form: open the configuration page', 'Стартове вікно → «Почати»'),
+    'change_setup_button': ('back to the start form (source / algorithm)',
+                            'Стартове вікно; у IP-режимі — профіль у верхній панелі'),
+    'camera_index': ('webcam device index', 'Класичне вікно (веб-камера), без змін'),
+    'connect_camera_button': ('open the webcam', 'Класичне вікно (веб-камера), без змін'),
+    'open_video_button': ('choose and open a video file', 'Класичне вікно (відеофайл), без змін'),
+    'rtsp_url': ('RTSP URL for this session (not saved)', 'Робот → Профіль → камери (HD URL); U3'),
+    'rtsp_sub_url': ("sub-stream URL for «слабкий зв'язок» (not saved)", 'Робот → Профіль → камери (SD URL); U3'),
+    'weak_link': ("weak_link_mode: open the sub stream, detector at its native size (<= 640 px)",
+                  'прибрати; HD/SD на камеру + «пауза додаткових камер» + кбіт/с у HUD (U3)'),
+    'rtsp_transport': ('rtsp_transport TCP / UDP (strict)', VIDEO + '; транспорт камери в профілі (U3)'),
+    'capture_backend': ('capture_backend PyAV / FFmpeg / GStreamer', VIDEO),
+    'connect_rtsp_button': ('open the RTSP stream', 'Керування → «Підключити відео» (U3/U4)'),
+    'start_detection_button': ('enable detection (warm-up, then detecting)',
+                               DETECTOR + ' → увімкнути; верхня панель «Детекція»'),
+    'stop_detection_button': ('disable detection', DETECTOR + ' → вимкнути'),
+    'pause_button': ('pause / resume a video file', 'Класичне вікно (відеофайл); ' + DETECTOR + ' → пауза'),
+    'ignore_mask_button': ('show / hide ROI ignore zones', DETECTOR + ' → ROI'),
+    'clear_masks_button': ('clear all ROI ignore zones', DETECTOR + ' → ROI'),
+    'apply_roi_button': ('apply the drawn ROI zones to detection', DETECTOR + ' → ROI'),
+    'confirm_change_button': ('confirm the change: silence the alarm', DETECTOR + ' → тривога; верхня панель'),
+    'stop_source_button': ('stop the source (capture + detection)', 'Керування → «Відключити відео»'),
+    'reset_parameters_button': ('reset all parameters to defaults', DETECTOR + ' → «Скинути все»'),
+    'save_parameters_button': ('save parameters to a JSON file', DETECTOR + ' → «Зберегти у файл»'),
+    'load_parameters_button': ('load parameters from a JSON file', DETECTOR + ' → «Завантажити з файлу»'),
+    'output_path': ('annotated AVI output path (video files)', 'Налаштування → Вивід (відеофайл)'),
+    'output_browse_button': ('choose the AVI output path', 'Налаштування → Вивід (відеофайл)'),
+    'preset_combo': ('optimal preset for the algorithm (day / night ...)', DETECTOR + ' → пресет'),
+    'reset_optimal_button': ('reset to the optimal preset', DETECTOR + ' → «Скинути до оптимальних»'),
+    'alarm_test_button': ('play the alarm sound for 2 s', DETECTOR + ' → тривога → «Тест звуку»'),
+    'roi_shortcut': ('key R: ROI edit mode on / off',
+                     DETECTOR + ' → ROI (у IP-режимі R = «Готовність», див. docs/ui_inventory.md)'),
+    'canvas': ('video: ROI drawing (double-click, drag, right-click), boxes, HUD',
+               'Керування → камери (подвійний клік лишається для ROI)'),
+}
+# widgets sharing a row with another setting's widget: their own key
+ATTR_KEYS = {'capture_backend': 'capture_backend', 'processing_mode_combo': 'processing_max_dimension'}
+SECTION_RESET = ('reset one parameter section to defaults', DETECTOR + ' → «Скинути розділ»')
+
+
+def _setting_key(widget):
+    current = widget
+    while current is not None:
+        prefix, _sep, key = current.objectName().partition(':')
+        if prefix in ('paramControl', 'sourceWidget', 'paramRow', 'legacyRow') and key:
+            return key
+        current = current.parentWidget()
+    return ''
+
+
+def _widget_text(widget):
+    if isinstance(widget, QAbstractButton):
+        return widget.text()
+    if isinstance(widget, QComboBox):
+        return ' / '.join(widget.itemText(i) for i in range(widget.count()))
+    if isinstance(widget, QLineEdit):
+        return widget.placeholderText() or widget.text()
+    return ''
+
+
+def _page_of(window, widget):
+    current = widget
+    while current is not None:
+        name = current.objectName()
+        if name.startswith('page:'):
+            return name.split(':', 1)[1]
+        current = current.parentWidget()
+    return 'window'
+
+
+def inventory_rows(window):
+    """Every interactive widget and shortcut of the window: page, kind, attribute, setting key, text, what it drives
+    and its new place in the S10 plan."""
+    attributes = {}
+    for name, value in vars(window).items():
+        if isinstance(value, (QWidget, QShortcut)):
+            attributes.setdefault(id(value), name)
+    rows = []
+    interactive = (QAbstractButton, QComboBox, QAbstractSpinBox, QLineEdit)
+    widgets = [w for w in window.findChildren(QWidget)
+               if isinstance(w, interactive) and not isinstance(w.parentWidget(), (QAbstractSpinBox, QComboBox))]
+    widgets.append(window.canvas)
+    for widget in widgets:
+        attr = attributes.get(id(widget), '')
+        key = ATTR_KEYS.get(attr) or _setting_key(widget)
+        if attr in FEATURES:
+            drives, target = FEATURES[attr]
+        elif widget.objectName() == 'paramSectionReset':
+            drives, target = SECTION_RESET
+        elif key in PARAM_SPECS:
+            spec = PARAM_SPECS[key]
+            drives = '{}: {}'.format(key, spec.label)
+            target = VIDEO if key in SOURCE_WIDGET_KEYS else '{} → {}'.format(DETECTOR, spec.section)
+        else:
+            drives, target = '', ''
+        rows.append({'page': _page_of(window, widget), 'kind': type(widget).__name__, 'attr': attr, 'key': key,
+                     'text': _widget_text(widget), 'drives': drives, 'target': target})
+    for shortcut in window.findChildren(QShortcut):
+        attr = attributes.get(id(shortcut), '')
+        drives, target = FEATURES.get(attr, ('', ''))
+        rows.append({'page': 'window', 'kind': 'QShortcut ' + shortcut.key().toString(), 'attr': attr, 'key': '',
+                     'text': '', 'drives': drives, 'target': target})
+    return rows
+
+
+def _cell(text):
+    return str(text).replace('|', '\\|').replace('\n', ' ')
+
+
+PLAN_GAPS = """
+## Що план S10 не згадує (знайдено в U0)
+
+1. **Копіювання полів перетягуванням** від підпису до підпису (Ctrl+C) — є в сьогоднішній боковій панелі; лишається
+   в Детекторі й Налаштуваннях (той самий механізм).
+2. **Клавіша R**: сьогодні R = режим редагування ROI, а за планом (U4) R = «Готовність». Пропозиція: у IP-режимі
+   R = «Готовність», ROI — подвійним кліком і кнопкою в Детекторі; у класичному вікні R лишається для ROI.
+3. **Алгоритм і розмір обробки** вибираються на стартовому екрані. План: «стартове вікно вибирає лише джерело».
+   Рішення U2: для веб-камери й відеофайлу вони лишаються на старті (потоки без змін); у IP-режимі вони в Детекторі.
+4. **Рядок метрик у заголовку** (кадри/с захоплення, показу, обробки; затримка показу й тривоги; пропуски; биті кадри;
+   етапи; «мін. рух») — у плані лише «зрозумілі метрики» Детектора (U8). До U8 рядок переходить у вкладку Детектор
+   без змін.
+5. **Чип стану** (ГОТОВО / НАЖИВО / ...), рядок стану, лічильник кадрів, кількість регіонів, лічильник подій — у
+   плані немає; переходять у Детектор, стан детекції — у верхню панель.
+6. **Банер тривоги** з номерами треків — верхня панель «Тривога» + банер над камерою детектора (Керування).
+7. **Позначка «ЗВУК ТРИВОГИ ВИМКНЕНО»** у рядку стану — верхня панель «Тривога».
+8. **Попередження про викинуті знімки подій** і шлях до папки сесії — Детектор → події (U8).
+9. **Мережевий рядок RTSP** (відставання, перепідключення) — HUD камери та верхня панель «Відео».
+10. **Перевірка GStreamer** (вибір недоступний, поки триває) — Налаштування → Відео.
+11. **`--weak-link` / `--sub-url`** у app.py — у додатку B їх немає; за рішенням користувача `--rtsp` відкриває
+    IP-режим із камерою на сеанс (HD = --rtsp, SD = --sub-url, показ SD при --weak-link).
+12. **Тест звуку тривоги**, гучність, вимкнення звуку — Детектор → тривога (U8); у плані лише «alarm».
+13. **`-nl / --no-loop`** у app.py розбирається, але ніде не використовується (відеофайл і так проходить один раз).
+    Місце в UI не потрібне, поки ключ нічого не робить; у реєстрі покриття — Налаштування → Вивід.
+"""
+
+
+def inventory_markdown(window):
+    rows = inventory_rows(window)
+    lines = ['# Інвентар інтерфейсу app.py (S10 U0)', '',
+             'Згенеровано: `python tools/dump_ui_tree.py --inventory --output docs/ui_inventory.md`. '
+             'Кожен інтерактивний елемент сьогоднішнього вікна: що він робить і куди переходить за планом S10.', '',
+             '| Сторінка | Тип | Атрибут | Ключ налаштування | Текст | Що робить | Нове місце |',
+             '| --- | --- | --- | --- | --- | --- | --- |']
+    for row in rows:
+        lines.append('| {} |'.format(' | '.join(_cell(row[k]) for k in (
+            'page', 'kind', 'attr', 'key', 'text', 'drives', 'target'))))
+    return '\n'.join(lines) + '\n' + PLAN_GAPS
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', help='write UTF-8 dump to this file')
+    parser.add_argument('--inventory', action='store_true',
+                        help='S10 U0: every widget of the window and what it drives, as Markdown')
     args = parser.parse_args(argv)
 
     application = QApplication.instance() or QApplication([])
     window = MainWindow(None, None)
     try:
-        payload = '\n'.join(collect_lines(window)) + '\n'
+        if args.inventory:
+            payload = inventory_markdown(window)
+        else:
+            payload = '\n'.join(collect_lines(window)) + '\n'
     finally:
         window.close()
         application.processEvents()
