@@ -521,8 +521,33 @@ def _is_local_ip(ip):
         return False
 
 
-def detect_network(host, port, settings=None, on_progress=None, listen_ports=None):
-    """Probe tcp_client / udp_client HOST PORT and udp_listen on 14550, 14551, PORT at once."""
+def tunnel_notes(host, watch_factory=None):
+    """S9.6: the tunnel the robot was found through (robot.tunnel, S7: Tailscale / WireGuard; read only) and, for a
+    tunnel, the path MTU warning of S7 (tools/path_mtu_check). [] for this PC / no CLI / nothing found."""
+    if not host:
+        return []
+    try:
+        if watch_factory is None:
+            from robot.tunnel import TunnelWatch
+            watch = TunnelWatch(host, timeout_s=2.0)
+        else:
+            watch = watch_factory(host)
+        if not watch.available:
+            return []
+        path = watch.check()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _errors('tunnel', 'tunnel check failed: %s', exc)
+        return []
+    if path is None or path.kind == 'none':
+        return ['Тунель: не визначено (LAN, публічна адреса або VPN, який програма не читає)']
+    return ['Тунель: {}'.format(path.short() or path.journal_text()),
+            'Через тунель ({}) великі пакети (відео, параметри) можуть не проходити, якщо MTU шляху замале: перевірте '
+            'pixi run path_mtu_check {} (S7)'.format(path.kind, host)]
+
+
+def detect_network(host, port, settings=None, on_progress=None, listen_ports=None, tunnel_watch=None):
+    """Probe tcp_client / udp_client HOST PORT and udp_listen on 14550, 14551, PORT at once; S9.6: then the tunnel
+    of the address the robot answered from (tunnel_watch: a TunnelWatch factory, for tests)."""
     s = (settings or AutodetectSettings()).validate()
     run = _Run(s.timeout_s, s.settle_s, on_progress)
     ip = _resolve_ip(host)
@@ -548,6 +573,9 @@ def detect_network(host, port, settings=None, on_progress=None, listen_ports=Non
         run.progress(probe)
     _run_jobs(run, jobs)
     det = _decide('{} {}'.format(host, port), probes, run, notes)
+    if det.chosen is not None:
+        source = det.chosen.source[0] if det.chosen.source else host
+        det.notes.extend(tunnel_notes(source, tunnel_watch))
     return det
 
 

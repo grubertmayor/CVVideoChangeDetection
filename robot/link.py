@@ -326,6 +326,9 @@ HINTS = {
                           'під\'єднано до цього каналу.',
     'heartbeat_lost': 'Від робота {s:.1f} с не надходить жодного повідомлення. Перевірте живлення робота і мережу.',
     # S9.1 serial: the port name is not secret (shown as is)
+    # S9.6: udp_listen bind errors in words (robot.autodetect texts); the backoff retries as for any open error
+    'listen_not_local': 'udp_listen: {text}.',
+    'listen_busy': 'udp_listen: {text}; закрийте її або виберіть інший порт.',
     'serial_open': 'Порт {device} не відкривається ({error}): перевірте, що кабель USB / радіомодем під’єднано, порт '
                    'правильний (pixi run mav_probe serial — список портів) і його не тримає інша програма '
                    '(Mission Planner, QGroundControl). Повтор кожні до {backoff:.0f} с.',
@@ -389,6 +392,11 @@ class _Udp:
             disable_udp_connreset(sock)
         except OSError as exc:
             sock.close()
+            from robot import autodetect             # S9.6: plain words for the two usual bind errors (lazy: no cycle)
+            if listen and autodetect.not_local_address(exc):
+                raise _OpenError('listen_not_local', text=autodetect.not_local_text(bind[0], bind[1])) from None
+            if listen and autodetect.port_in_use(exc):
+                raise _OpenError('listen_busy', text=autodetect.busy_text(bind[1])) from None
             raise _OpenError('socket_error', error=exc) from None
         self.sock = sock
 
@@ -902,7 +910,7 @@ class MavLink:
                     break
                 self._set_hint_from(exc.code, exc.fmt, backoff)
                 self._errors(exc.code, 'cannot open %s %s: %s', self.settings.transport, self.settings.address,
-                             exc.fmt.get('error', exc.code))
+                             exc.fmt.get('error') or exc.fmt.get('text') or exc.code)
                 with self._lock:
                     if self._reconnecting:
                         self._events.append(('reconnect', (self._reconnect_attempts,
@@ -1282,7 +1290,7 @@ class MavLink:
     def _set_hint_from(self, code, fmt, backoff):
         s = self.settings
         values = dict(addr=s.address, host=s.host, backoff=s.reconnect_max_s, timeout=s.tcp_connect_timeout_s,
-                      error=fmt.get('error', ''), device=s.host, baud=s.port)
+                      error=fmt.get('error', ''), device=s.host, baud=s.port, text=fmt.get('text', ''))
         with self._lock:
             self._set_hint(code, HINTS[code].format(**values))
         self._deliver()

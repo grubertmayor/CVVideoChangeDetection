@@ -386,6 +386,53 @@ class ConnectWatchTest(WatchdogTestCase):
         self.assertEqual(said, [])
 
 
+class SmallerS96Test(WatchdogTestCase):
+    def test_udp_listen_with_an_address_not_on_this_pc_explained_in_every_tool(self):
+        from robot.link import MavLink
+        from robot.settings import parse_connection
+        link = MavLink(parse_connection('udp_listen 203.0.113.7 14550')).start()
+        self.addCleanup(link.close)
+        self.assertTrue(wait_for(lambda: link.status().hint_code == 'listen_not_local', 3), link.status())
+        self.assertIn('ЛОКАЛЬНУ адресу (0.0.0.0', link.status().hint)
+
+    def test_udp_listen_on_a_busy_port_says_so(self):
+        from robot.link import MavLink
+        from robot.settings import parse_connection
+        lp = _free_udp_port()
+        holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        holder.bind(('0.0.0.0', lp))
+        self.addCleanup(holder.close)
+        link = MavLink(parse_connection('udp_listen 0.0.0.0 {}'.format(lp))).start()
+        self.addCleanup(link.close)
+        self.assertTrue(wait_for(lambda: link.status().hint_code == 'listen_busy', 3), link.status())
+        self.assertIn('зайнятий', link.status().hint)
+
+    def test_tunnel_shown_with_the_mtu_warning(self):
+        from robot import autodetect
+        from robot.tunnel import TunnelPath
+
+        class Watch:
+            available = True
+
+            def __init__(self, host):
+                self.host = host
+
+            def check(self):
+                return TunnelPath('wireguard', 'ok', handshake_age_s=35)
+        notes = autodetect.tunnel_notes('10.8.0.2', Watch)
+        self.assertEqual(notes[0], 'Тунель: WG 35 с')
+        self.assertIn('pixi run path_mtu_check 10.8.0.2', notes[1])
+        Watch.available = False
+        self.assertEqual(autodetect.tunnel_notes('10.8.0.2', Watch), [])
+
+    def test_a_reconnect_never_detects_again(self):
+        """S9.6 / S7 C3: detection runs only when a tool resolves what was typed; MavLink reconnects on the same
+        transport (no autodetect import in its reconnect path)."""
+        import inspect
+        from robot import link
+        self.assertNotIn('autodetect.detect', inspect.getsource(link.MavLink))
+
+
 class OwnFramesTest(WatchdogTestCase):
     def test_our_own_heartbeat_is_not_mavlink_from_the_robot(self):
         """SITL run (S9.4): the listen probe on the typed port heard the udp_client probe's own HEARTBEAT and said
