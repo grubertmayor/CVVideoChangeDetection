@@ -92,8 +92,21 @@ class Parser(argparse.ArgumentParser):
 
 
 # shared texts
-CONNECTION_HELP = ('назва профілю робота (pixi run robot_profile add ...) або ТРАНСПОРТ АДРЕСА ПОРТ ({}), або рядок '
-                   'pymavlink tcp:АДРЕСА:ПОРТ, udpout:АДРЕСА:ПОРТ, udpin:[АДРЕСА:]ПОРТ')
+CONNECTION_HELP = ('назва профілю робота (pixi run robot_profile add ...); АДРЕСА ПОРТ — програма сама визначить '
+                   'tcp / udp клієнт чи прослуховування (S9.2); serial [COM5] — пошук робота на COM-портах; або явно '
+                   'ТРАНСПОРТ АДРЕСА ПОРТ ({}), serial COM5 57600, рядок pymavlink tcp:АДРЕСА:ПОРТ, '
+                   'udpout:АДРЕСА:ПОРТ, udpin:[АДРЕСА:]ПОРТ')
+REDETECT_HELP = ('NEW. Профіль, визначений автоматично, не підключився за стільки секунд: один раз підказати «pixi run '
+                 'robot_profile detect НАЗВА» (транспорт програма сама не змінює). Більше — менше хибних підказок на '
+                 'повільному зв’язку; 0 — не підказувати. Діапазон 0..120 с, типово 10 с. [ПРИПУЩЕННЯ]')
+
+
+def redetect_seconds(text):
+    """--redetect-hint-s: 0..120 s."""
+    value = float(text)
+    if not 0 <= value <= 120:
+        raise ValueError('--redetect-hint-s: 0..120 с')
+    return value
 SHOW_ADDRESSES_HELP = 'показати справжні адресу й порт робота в консолі на цей запуск (журнал і запис лишаються приховані)'
 SYSID_HELP = 'sysid робота, якщо відповідає кілька (типово 0 — перший, що відповість)'
 MAPPING_DIR_HELP = 'тека налаштувань робота (типово — тека користувача; для тестів і другої копії)'

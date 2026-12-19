@@ -112,6 +112,51 @@ class LinkSettings:
 
 
 @dataclasses.dataclass
+class AutodetectSettings:
+    """S9.2: robot.autodetect (HOST PORT / serial typed: the program finds tcp / udp client / listen / serial)."""
+    timeout_s: float = 6.0              # all network probes together
+    settle_s: float = 1.5               # after the first answer: how long the other probes may still answer
+    serial_listen_s: float = 1.5        # per baud, listening only
+    listen_ports: tuple = (14550, 14551)    # udp_listen probes (plus the typed port)
+    redetect_hint_s: float = 10.0       # a detected profile that cannot connect this long: «robot_profile detect»
+
+    def validate(self):
+        if not 2 <= self.timeout_s <= 30:
+            raise ValueError('timeout_s must be 2..30 s, got {}'.format(self.timeout_s))
+        if not 0 <= self.settle_s <= 5:
+            raise ValueError('settle_s must be 0..5 s, got {}'.format(self.settle_s))
+        if not 0.5 <= self.serial_listen_s <= 5:
+            raise ValueError('serial_listen_s must be 0.5..5 s, got {}'.format(self.serial_listen_s))
+        if not all(isinstance(p, int) and 1 <= p <= 65535 for p in self.listen_ports):
+            raise ValueError('listen_ports must be ports 1..65535, got {!r}'.format(self.listen_ports))
+        if not 0 <= self.redetect_hint_s <= 120:
+            raise ValueError('redetect_hint_s must be 0..120 s (0 = off), got {}'.format(self.redetect_hint_s))
+        return self
+
+
+AUTODETECT_TOOLTIPS = {
+    'timeout_s': 'NEW. Скільки секунд разом триває перевірка мережевих варіантів (tcp / udp клієнт, прослуховування '
+                 'портів), усі одночасно. Більше — знайде робота на дуже повільному зв’язку, але довше чекати, коли '
+                 'його немає; менше — швидше, але повільний робот може не встигнути. Діапазон 2..30 с, типово 6 с. '
+                 '[ПРИПУЩЕННЯ]',
+    'settle_s': 'NEW. Після першої відповіді робота стільки секунд чекаємо інші варіанти, щоб вибрати за правилом '
+                '(serial > udp_client > udp_listen > tcp_client) і показати решту. Більше — повніша таблиця, але '
+                'довше; 0 — береться перший, хто відповів. Діапазон 0..5 с, типово 1.5 с. [ПРИПУЩЕННЯ]',
+    'serial_listen_s': 'NEW. Скільки секунд слухати COM-порт на кожній швидкості (бод), нічого не надсилаючи. HEARTBEAT '
+                       'приходить раз на секунду: менше 1 с може його пропустити; більше — повільніше перебір '
+                       'швидкостей (6 швидкостей × це значення). Діапазон 0.5..5 с, типово 1.5 с.',
+    'listen_ports': 'NEW. На яких UDP-портах цього комп’ютера слухати, чи не надсилає робот дані сам (плюс введений '
+                    'порт). 14550 — стандартний порт наземної станції, 14551 — другий типовий. Більше портів — більше '
+                    'шансів знайти робота, що «штовхає» дані; кожен зайнятий порт показується в таблиці. Типово '
+                    '14550, 14551 (порти 1..65535).',
+    'redetect_hint_s': 'NEW. Якщо профіль, визначений автоматично, не підключився за стільки секунд, програма один '
+                       'раз підкаже «можливо, змінилась мережа: pixi run robot_profile detect НАЗВА». Транспорт сама не '
+                       'змінює. Більше — менше хибних підказок на повільному зв’язку; 0 — не підказувати. Діапазон '
+                       '0..120 с, типово 10 с. [ПРИПУЩЕННЯ]',
+}
+
+
+@dataclasses.dataclass
 class TelemetrySettings:
     """robot.telemetry / robot.streams: what we ask the vehicle for and how old a value may be."""
     rate_sys_status_hz: float = 1.0     # requested rates (robot/streams.py); also the expected periods

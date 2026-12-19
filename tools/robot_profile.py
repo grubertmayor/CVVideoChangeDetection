@@ -1,6 +1,9 @@
 """Robot profiles (S6.10.1): a name instead of an address for teleop, mav_probe, robot_setup and robot_audit.
 
     pixi run robot_profile add robot1 tcp_client 100.64.1.204 15760 [--sysid 1] [--notes "..."] [--force]
+    pixi run robot_profile add robot1 100.64.1.204 14550      # S9.2: the program finds tcp / udp / listen itself
+    pixi run robot_profile add fc serial                      # S9.2: scans the COM ports (listening only)
+    pixi run robot_profile detect robot1                      # S9.2: detect again; «так» replaces the saved one
     pixi run robot_profile list
     pixi run robot_profile show robot1
     pixi run robot_profile rename robot1 rover-a
@@ -23,6 +26,7 @@ import os
 import sys
 
 from robot import link_loss_audit as loss_audit
+from robot import autodetect
 from robot import privacy
 from robot import robot_profiles as rp
 from robot.rc_override import RcMappingStore
@@ -43,12 +47,17 @@ def parse_args(argv=None):
     p.add_advanced('--show-addresses', action='store_true', help='показати справжні адреси й порти (лише на екрані)')
     sub = p.add_subparsers(dest='command', required=True, title='команди', metavar='КОМАНДА',
                            parser_class=lambda **kw: Parser(advanced_flag=False, **kw))
-    add = sub.add_parser('add', help='додати профіль: НАЗВА ТРАНСПОРТ АДРЕСА ПОРТ (або НАЗВА tcp:АДРЕСА:ПОРТ)')
+    add = sub.add_parser('add', help='додати профіль: НАЗВА АДРЕСА ПОРТ (решту програма визначить сама), НАЗВА serial '
+                                     '[COM5], або явно НАЗВА ТРАНСПОРТ АДРЕСА ПОРТ / НАЗВА tcp:АДРЕСА:ПОРТ')
     add.add_argument('name', help='назва профілю, наприклад robot1 (літери, цифри, _ . -)')
-    add.add_argument('connection', nargs='+', help='ТРАНСПОРТ АДРЕСА ПОРТ або tcp:АДРЕСА:ПОРТ')
+    add.add_argument('connection', nargs='+', help='АДРЕСА ПОРТ (визначити), serial [ПОРТ] (визначити), ТРАНСПОРТ '
+                                                   'АДРЕСА ПОРТ або tcp:АДРЕСА:ПОРТ (як є)')
     add.add_argument('--sysid', type=int, default=0, help='sysid робота (типово 0 — перший, що відповість)')
     add.add_argument('--notes', default='', help='примітка')
     add.add_argument('--force', action='store_true', help='замінити профіль з такою назвою')
+    detect = sub.add_parser('detect', help='визначити підключення профілю ще раз (після зміни мережі); замінює '
+                                           'збережене лише після «так»')
+    detect.add_argument('name')
     sub.add_parser('list', help='назви профілів і (приховані) адреси')
     show = sub.add_parser('show', help='профіль і що програма знає про його робота')
     show.add_argument('name')
@@ -89,12 +98,68 @@ def main(argv=None, say=print, ask=input):
             say('Увага: ' + store.warning)
 
 
-def _add(args, store, say, _ask):
-    profile = rp.profile_from_words(args.name, args.connection, sysid=args.sysid, notes=args.notes)
+def _detect_words(words, sysid, say, ask):
+    """S9.2: run the detection (the table to `say`); several robots: ask which sysid. Returns the Detection."""
+    kind = autodetect.detection_words(words)
+    if kind is not None and kind[0] == 'network':
+        privacy.register(kind[1], kind[2])
+    say('Визначаю підключення «{}» (до ~{:.0f} с)...'.format(' '.join(w for w in words if w != 'auto'),
+                                                             autodetect.AutodetectSettings().timeout_s))
+    detection = autodetect.detect(words, sysid=sysid)
+    if detection.chosen is not None and detection.needs_sysid:
+        for line in detection.table():
+            say(line)
+        answer = ask('Відповідає кілька роботів ({}). Введіть sysid потрібного: '.format(
+            ', '.join(str(v.sysid) for v in detection.vehicles))).strip()
+        if not answer.isdigit() or int(answer) not in {v.sysid for v in detection.vehicles}:
+            raise ValueError('sysid не вибрано (можна вказати --sysid N)')
+        detection = autodetect.choose(detection, int(answer))
+    for line in detection.table():
+        say(line)
+    return detection
+
+
+def _add(args, store, say, ask):
+    if autodetect.detection_words(args.connection) is not None:          # S9.2: HOST PORT / serial
+        rp.check_name(args.name)
+        if not args.force and args.name in store.all():
+            raise ValueError('профіль «{}» уже є; щоб замінити: --force (або robot_profile detect {})'.format(
+                args.name, args.name))
+        detection = _detect_words(args.connection, args.sysid, say, ask)
+        profile = rp.profile_from_detection(args.name, detection, [w for w in args.connection if w != 'auto'],
+                                            sysid=args.sysid, notes=args.notes)
+    else:
+        profile = rp.profile_from_words(args.name, args.connection, sysid=args.sysid, notes=args.notes)
     store.add(profile, overwrite=args.force)
-    say('Профіль «{}» збережено: {}{}'.format(profile.name, profile.connection(),
-                                             ', sysid {}'.format(profile.sysid) if profile.sysid else ''))
+    say('Профіль «{}» збережено: {}{}{}'.format(profile.name, profile.connection(),
+                                               ', sysid {}'.format(profile.sysid) if profile.sysid else '',
+                                               ' ({})'.format(profile.detected_text()) if profile.detected else ''))
     say('Тепер: pixi run teleop {0}  (або mav_probe / robot_setup / robot_audit {0})'.format(profile.name))
+    return EXIT_OK
+
+
+def _detect(args, store, say, ask):
+    """S9.2: detect the profile's connection again; the saved one is replaced only after «так»."""
+    old = store.get(args.name)
+    words = old.typed.split() if old.typed else (
+        ['serial', old.host] if old.transport == 'serial' else [old.host, str(old.port)])
+    if old.transport == 'udp_listen' and not old.typed:
+        raise ValueError('профіль «{}» слухає порт (udp_listen) і не має введеної адреси: додайте його знову як '
+                         'robot_profile add {} АДРЕСА ПОРТ --force'.format(old.name, old.name))
+    detection = _detect_words(words, old.sysid, say, ask)
+    new = rp.profile_from_detection(old.name, detection, words, sysid=old.sysid, notes=old.notes)
+    new = rp.RobotProfile(**{**new.__dict__, 'cameras': old.cameras})
+    if (new.transport, new.host, new.port) == (old.transport, old.host, old.port):
+        store.add(new, overwrite=True)
+        say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection()))
+        return EXIT_OK
+    say('Було: {}{}'.format(old.connection(show=_SHOW[0]), ' ({})'.format(old.detected_text()) if old.detected else ''))
+    say('Стане: {}'.format(new.connection(show=_SHOW[0])))
+    if not loss_audit.confirmed(ask('Замінити збережене підключення? Введіть «так»: ')):
+        say('Не замінено: профіль лишився як був')
+        return EXIT_NOT_DONE
+    store.add(new, overwrite=True)
+    say('Профіль «{}» оновлено: {}'.format(old.name, new.connection()))
     return EXIT_OK
 
 
@@ -121,6 +186,8 @@ def _show(args, store, say, _ask):
     p = store.get(args.name)
     say('Профіль «{}»: {}'.format(p.name, p.connection(show=_SHOW[0])))
     say('  sysid: {}'.format(p.sysid or 'перший, що відповість'))
+    if p.detected:
+        say('  ' + p.detected_text())                       # S9.2
     if p.notes:
         say('  примітка: ' + p.notes)
     say('  камери: {}'.format(', '.join('{} ({})'.format(c.name, c.role) for c in p.cameras) or 'немає'))
@@ -224,7 +291,7 @@ def _import(args, store, say, _ask):
     return code
 
 
-COMMANDS = {'add': _add, 'list': _list, 'show': _show, 'rename': _rename, 'remove': _remove, 'export': _export,
+COMMANDS = {'add': _add, 'detect': _detect, 'list': _list, 'show': _show, 'rename': _rename, 'remove': _remove, 'export': _export,
             'import': _import}
 
 

@@ -11,8 +11,12 @@ A profile is only the human name: the RC mapping, the vehicle-config cache and t
 robot's identity (sysid + board uid, robot.vehicle_config), so two profiles that reach the same robot share them.
 `cameras` (name, url, role main | extra) is stored for the UI stage and not used yet.
 
+S9.2: `add robot1 HOST PORT` / `add robot1 serial` detect the connection (robot.autodetect) and save the concrete result
+with "detected": true, "detected_at" (local time) and "typed" (what was typed, for `robot_profile detect`); the tools
+use the saved connection (no detection on every start). A raw `HOST PORT` on a tool's command line is detected each run.
+
 File: {"version": 1, "profiles": {"robot1": {"transport": ..., "host": ..., "port": ..., "sysid": 0, "notes": "",
-"cameras": []}}}. A missing file is an empty store; an unreadable one too, with a warning (and it is copied to
+"cameras": [], ["detected": true, "detected_at": "2026-12-19 14:02", "typed": "100.64.1.204 14550"]}}}. A missing file is an empty store; an unreadable one too, with a warning (and it is copied to
 robot_profiles.json.bad-<time> before the next save, never silently overwritten).
 """
 import dataclasses
@@ -52,6 +56,9 @@ class RobotProfile:
     sysid: int = 0                    # 0 = the first vehicle that answers
     notes: str = ''
     cameras: tuple = ()               # Camera, reserved for the UI stage
+    detected: bool = False            # S9.2: found by robot.autodetect (not typed as a transport)
+    detected_at: str = ''             # S9.2: when ('2026-12-19 14:02', local time)
+    typed: str = ''                   # S9.2: what the user typed ('HOST PORT', 'serial'): robot_profile detect reuses it
 
     def settings(self, **overrides):
         """LinkSettings for this profile; a target_sysid override of 0 keeps the profile's sysid."""
@@ -65,8 +72,17 @@ class RobotProfile:
         return connection_text(self.transport, self.host, self.port, show=show)
 
     def to_json(self):
-        return {'transport': self.transport, 'host': self.host, 'port': self.port, 'sysid': self.sysid,
+        data = {'transport': self.transport, 'host': self.host, 'port': self.port, 'sysid': self.sysid,
                 'notes': self.notes, 'cameras': [dataclasses.asdict(c) for c in self.cameras]}
+        if self.detected:                 # S9.2 keys only when used: older programs read the file as before
+            data.update(detected=True, detected_at=self.detected_at, typed=self.typed)
+        return data
+
+    def detected_text(self):
+        """«визначено автоматично 2026-12-19 14:02 з «100.64.1.204 14550»» (the caller masks it), else ''."""
+        if not self.detected:
+            return ''
+        return 'визначено автоматично {} з «{}»'.format(self.detected_at or '(час невідомий)', self.typed or '?')
 
     @classmethod
     def from_json(cls, name, data):
@@ -76,7 +92,8 @@ class RobotProfile:
             if camera.role not in CAMERA_ROLES:
                 raise ValueError('camera {!r}: role must be main or extra'.format(camera.name))
         profile = cls(name, str(data['transport']), str(data['host']), int(data['port']), int(data.get('sysid', 0)),
-                      str(data.get('notes', '') or ''), cameras)
+                      str(data.get('notes', '') or ''), cameras, bool(data.get('detected', False)),
+                      str(data.get('detected_at', '') or ''), str(data.get('typed', '') or ''))
         profile.settings()                # validates transport / host / port / sysid
         return profile
 
@@ -218,11 +235,31 @@ def profile_from_words(name, words, sysid=0, notes=''):
     return RobotProfile(name, settings.transport, settings.host, settings.port, sysid, notes)
 
 
+def profile_from_detection(name, detection, typed, sysid=0, notes=''):
+    """S9.2: the RobotProfile of a detection that found the robot (ValueError with the table if it did not)."""
+    check_name(name)
+    if not detection.found:
+        raise DetectionFailed(detection)
+    settings = detection.settings(target_sysid=sysid)
+    return RobotProfile(name, settings.transport, settings.host, settings.port, sysid or detection.sysid, notes,
+                        detected=True, detected_at=time.strftime('%Y-%m-%d %H:%M'), typed=' '.join(typed))
+
+
+class DetectionFailed(ValueError):
+    """S9.2: nothing found (or several robots): the message is the reason and the detection table."""
+
+    def __init__(self, detection):
+        self.detection = detection
+        super().__init__('{}\n{}'.format(detection.failure_text(), '\n'.join(detection.table())))
+
+
 @dataclasses.dataclass(frozen=True)
 class Resolved:
     settings: object                  # LinkSettings
     name: str = None                  # the profile name, None for a raw connection
     hint: str = None                  # raw connection that no profile has: how to save one
+    detection: object = None          # S9.2: robot.autodetect.Detection when the words asked for one
+    detected: bool = False            # S9.2: a profile whose connection was detected (ConnectWatch hint)
 
 
 def _register_words(words):
@@ -237,17 +274,25 @@ def _register_words(words):
             privacy.register(host)
 
 
-def resolve(words, store=None, **overrides):
-    """The connection from a command line: a profile name, TRANSPORT HOST PORT, or a pymavlink string. Raises
-    ValueError (a profile name the store does not know: the known names listed)."""
+def resolve(words, store=None, detector=None, **overrides):
+    """The connection from a command line: a profile name, TRANSPORT HOST PORT, or a pymavlink string; S9.2: HOST PORT,
+    auto HOST PORT, serial, serial COM5 are detected (detector: robot.autodetect.detect). Raises ValueError (a profile
+    name the store does not know: the known names listed; DetectionFailed: the detection table)."""
     words = list(words)
+    from robot import autodetect
+    kind = autodetect.detection_words(words)
+    if kind is not None:
+        return _resolve_detected(words, kind, store, detector or autodetect.detect, overrides)
     _register_words(words)                # before parsing: an error message never shows the host (S6.10.2)
     if len(words) == 1 and len(words[0].split()) == 1 and ':' not in words[0] and words[0] not in TRANSPORTS:
         store = store if store is not None else ProfileStore()
         profile = store.get(words[0])
         if profile.transport != 'serial':
             privacy.register(profile.host, profile.port, profile.name)    # S6.10.2: shown as «robot1»
-        return Resolved(profile.settings(**overrides), profile.name)
+        typed = profile.typed.split()
+        if profile.detected and len(typed) >= 2 and typed[-1].isdigit() and typed[-2] != 'serial':
+            privacy.register(typed[-2], typed[-1])       # S9.2: the typed server address is masked too
+        return Resolved(profile.settings(**overrides), profile.name, detected=profile.detected)
     if len(words) == 2 and words[0] == 'serial':
         settings = settings_for('serial', words[1], 0, **overrides)       # S9.1: the baud is detected
     elif len(words) == 3:
@@ -267,3 +312,24 @@ def resolve(words, store=None, **overrides):
     hint = 'збережіть профіль: {} <назва> {}  (потім: pixi run teleop <назва>)'.format(
         ADD_HINT, connection_text(settings.transport, settings.host, settings.port))
     return Resolved(settings, None, hint)
+
+
+def _resolve_detected(words, kind, store, detector, overrides):
+    """S9.2: detect, then as a raw connection (a saved profile with that connection is shown by its name)."""
+    if kind[0] == 'network':
+        privacy.register(kind[1], kind[2])
+    detection = detector(words, sysid=overrides.get('target_sysid', 0))
+    if not detection.found:
+        raise DetectionFailed(detection)
+    settings = detection.settings(**overrides)
+    if settings.transport != 'serial':
+        privacy.register(settings.host, settings.port)
+    store = store if store is not None else ProfileStore()
+    names = store.find(settings.transport, settings.host, settings.port)
+    typed = ' '.join(w for w in words if w != 'auto')
+    lines = ['Визначення підключення «{}»:'.format(typed)] + detection.table()
+    if names:
+        lines.append('Це підключення профілю «{}»'.format(names[0]))
+    else:
+        lines.append('збережіть профіль: {} <назва> {}  (потім: pixi run teleop <назва>)'.format(ADD_HINT, typed))
+    return Resolved(settings, names[0] if names else None, '\n'.join(lines), detection)

@@ -358,7 +358,7 @@ class FakeRobot:
         self.args = args
         self.transport = open_transport(args)
         self.port = self.transport.port
-        self._mav = mavlink.MAVLink(None, srcSystem=1, srcComponent=1)
+        self._mav = mavlink.MAVLink(None, srcSystem=args.sysid, srcComponent=1)
         self._parser = mavlink.MAVLink(None)
         self._parser.robust_parsing = True
         self.uplink, self.downlink = impairment_pair(args)
@@ -531,7 +531,7 @@ class FakeRobot:
         if mtype == 'HEARTBEAT':
             return                                     # a lost GCS changes nothing (no GCS failsafe)
         target = getattr(msg, 'target_system', None)
-        if target not in (None, 0, 1):
+        if target not in (None, 0, self.args.sysid):
             return
         if mtype == 'TIMESYNC':
             # a GCS measures the round trip with it: answer a request (tc1 == 0) with our clock,
@@ -1028,6 +1028,8 @@ def parse_args(argv=None):
     parser.add_argument('--reject-message-interval', dest='message_interval', action='store_false',
                         help='answer SET_MESSAGE_INTERVAL with UNSUPPORTED (REQUEST_DATA_STREAM still works)')
     parser.add_argument('--quiet', action='store_true', help='no status line')
+    parser.add_argument('--sysid', type=int, default=1, help='S9.2: the robot\'s MAVLink sysid (two robots on one '
+                        'line in a test)')
     parser.add_argument('--no-receiver', dest='receiver', action='store_false',
                         help='RC_CHANNELS chancount 0, as ArduPilot without an RC receiver (robot1)')
     parser.add_argument('--outputs', choices=('passthrough', 'rover'), default=None,

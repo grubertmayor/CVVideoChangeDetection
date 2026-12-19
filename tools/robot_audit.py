@@ -30,8 +30,10 @@ from robot.link import MavLink  # noqa: E402
 from robot.rc_monitor import RcMonitor, receiver_text  # noqa: E402
 from robot.rc_override import RcMappingStore  # noqa: E402
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
+from robot.autodetect import watch_profile  # noqa: E402
 from robot.settings import TRANSPORTS  # noqa: E402
-from tools.cli_help import CONNECTION_HELP, MAPPING_DIR_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP, Parser  # noqa: E402
+from tools.cli_help import (CONNECTION_HELP, MAPPING_DIR_HELP, Parser, REDETECT_HELP, SHOW_ADDRESSES_HELP,  # noqa: E402
+                            SYSID_HELP, redetect_seconds)
 from tools.robot_setup import CONFIG_TIMEOUT_S, masked_log_handler, wait_config  # noqa: E402
 
 EXIT_OK, EXIT_RISK, EXIT_NO_ROBOT, EXIT_SETUP = 0, 1, 2, 6
@@ -49,10 +51,12 @@ def parse_args(argv=None):
     p.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
     p.add_advanced('--mapping-dir', default='', help=MAPPING_DIR_HELP)
     p.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
+    p.add_advanced('--redetect-hint-s', type=redetect_seconds, default=10.0, metavar='С', help=REDETECT_HELP)
     args = p.parse_args(argv)
     try:
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), target_sysid=args.sysid)
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
+        args.detected = resolved.detected                              # S9.2
     except ValueError as exc:
         p.error(privacy.mask(exc))
     return args
@@ -94,6 +98,7 @@ def _main(args, ask, say):
     got = []
     watch.subscribe(got.append)
     monitor = None
+    connect_watch = watch_profile(args, link, say)        # S9.2: detected profile, no connection
     link.start()
     watch.start()
     try:
@@ -161,6 +166,8 @@ def _main(args, ask, say):
             except Exception as exc:           # only the streams' rate: never hide the result
                 say('RC_CHANNELS / SERVO_OUTPUT_RAW не вимкнено: {}'.format(exc))
         watch.close()
+        if connect_watch is not None:          # S9.2 review: no redetect hint after the run
+            connect_watch.close()
         link.close()
 
 

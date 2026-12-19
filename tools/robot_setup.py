@@ -51,9 +51,11 @@ from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot.rc_override import (FORCE_ACK_PROMPT, FORCE_ACK_SUFFIX, MAX_DEADBAND, ROLE_TEXT, ROLES, RcMappingStore,  # noqa: E402
                                manual_mapping)
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
+from robot.autodetect import watch_profile  # noqa: E402
 from robot.settings import RC_ARM_MODES, TRANSPORTS  # noqa: E402
 from robot.stand_wizard import AMPLITUDE_RANGE, STEP_SHARE, StandTest  # noqa: E402
-from tools.cli_help import CONNECTION_HELP, MAPPING_DIR_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP, Parser  # noqa: E402
+from tools.cli_help import (CONNECTION_HELP, MAPPING_DIR_HELP, Parser, REDETECT_HELP, SHOW_ADDRESSES_HELP,  # noqa: E402
+                            SYSID_HELP, redetect_seconds)
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_NO_ROBOT, EXIT_SETUP = 0, 1, 2, 6
 CONFIG_TIMEOUT_S = 30.0
@@ -153,10 +155,12 @@ def parse_args(argv=None):
                         'один раз на робота; S6.8.5)')
     p.add_advanced('--with-identity', action='store_true', help='--export: також uid плати (ніколи не адресу)')
     p.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
+    p.add_advanced('--redetect-hint-s', type=redetect_seconds, default=10.0, metavar='С', help=REDETECT_HELP)
     args = p.parse_args(argv)
     try:
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), target_sysid=args.sysid)
-        args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint   # S6.10.1
+        args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
+        args.detected = resolved.detected                              # S9.2   # S6.10.1
         args.channel_list = [int(x) for x in args.channels.split(',') if x.strip()] or None
         if args.channel_list and not all(1 <= c <= 18 for c in args.channel_list):
             raise ValueError('channels must be 1..18')
@@ -265,6 +269,7 @@ def _main(args, ask, say):
                                   identity=vc.IdentityStore(args.mapping_dir or None))
     got = []
     watch.subscribe(got.append)
+    connect_watch = watch_profile(args, link, say)        # S9.2: detected profile, no connection
     link.start()
     watch.start()
     try:
@@ -324,6 +329,8 @@ def _main(args, ask, say):
         return EXIT_OK
     finally:
         watch.close()
+        if connect_watch is not None:          # S9.2 review: no redetect hint after the run
+            connect_watch.close()
         link.close()
 
 

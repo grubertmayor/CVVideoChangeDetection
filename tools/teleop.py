@@ -48,6 +48,7 @@ from robot.link import LinkState, MavLink  # noqa: E402
 from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, RC_ARM_MODES, TRANSPORTS, JournalSettings,  # noqa: E402
                             JoystickSettings, LinkSettings, TelemetrySettings, TeleopSettings, parse_expo_levels)
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
+from robot.autodetect import watch_profile  # noqa: E402
 from robot.streams import Streams  # noqa: E402
 from robot.tunnel import TunnelPath, TunnelWatch  # noqa: E402
 from robot.telemetry import Telemetry  # noqa: E402
@@ -63,7 +64,8 @@ from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from robot.vehicle_config import ConfigCache, IdentityStore, VehicleConfigWatch  # noqa: E402
 from robot import privacy, run_files  # noqa: E402
-from tools.cli_help import CONNECTION_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP, Parser  # noqa: E402
+from tools.cli_help import (CONNECTION_HELP, Parser, REDETECT_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP,  # noqa: E402
+                            redetect_seconds)
 from tools.mav_probe import fmt_field  # noqa: E402
 
 EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
@@ -1065,6 +1067,8 @@ class TeleopTool:
                                              a.device or 'перший знайдений'))
         if getattr(a, 'profile_hint', None):
             self.console.line('{} {}'.format(stamp(), a.profile_hint))          # S6.10.1, once per run
+        # S9.2: a detected profile that does not connect: one hint to detect again (no transport switch)
+        self._connect_watch = watch_profile(a, self.link, lambda text: self.console.line('{} {}'.format(stamp(), text)))
         if self.keys is None:
             self.console.line('{} клавіатура консолі недоступна: Space / q не працюють (Ctrl+C = вихід)'.format(
                 stamp()))
@@ -1125,6 +1129,8 @@ class TeleopTool:
                     self._watch_thread.join(2)
                 for part in (self.streams, self.telemetry):
                     part.close()
+                if self._connect_watch is not None:       # S9.2 review: no redetect hint after the run
+                    self._connect_watch.close()
                 self.link.close()
                 self._journal_path = self.journal.file_path      # close() forgets it
                 self.journal.close()
@@ -1252,6 +1258,7 @@ def parse_args(argv=None):
                         help='не перевіряти тунель до робота (Tailscale: напряму / DERP; WireGuard: handshake; '
                              'кожні 30 с)')
     parser.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
+    parser.add_advanced('--redetect-hint-s', type=redetect_seconds, default=10.0, metavar='С', help=REDETECT_HELP)
     parser.add_advanced('--mapping-dir', default='', help='тека мапінгів пульта й налаштувань робота (типово — тека '
                                                           'налаштувань робота)')
     args = parser.parse_args(argv)
@@ -1268,6 +1275,7 @@ def parse_args(argv=None):
                      'dscp_ef': args.dscp_ef}
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), **overrides)   # S6.10.1
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
+        args.detected = resolved.detected                              # S9.2
     except ValueError as exc:
         parser.error(privacy.mask(exc))
     return args
