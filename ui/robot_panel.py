@@ -145,6 +145,13 @@ class RobotHud(QWidget):
         self.scale = HUD_SIZES['medium']
         self.opacity = HUD_DEFAULTS['opacity']
         self._host = None
+        self.wanted = True                   # the operator's choice; shown only while over a camera
+
+    def setVisible(self, visible):
+        """Never a window of its own: without a camera to sit on it stays hidden (a parentless visible HUD was a
+        top-level window over everything, taking the mouse of whatever was below)."""
+        self.wanted = bool(visible)
+        super().setVisible(self.wanted and self._host is not None)
 
     def set_status(self, status, video_text=''):
         self.status, self.video_text = status, video_text
@@ -165,13 +172,13 @@ class RobotHud(QWidget):
             self._host.removeEventFilter(self)
         self._host = host
         if host is None:
+            QWidget.setVisible(self, False)
             self.setParent(None)
             return
-        self.setParent(host)
+        self.setParent(host)                 # setParent hides it: shown again below if wanted
         host.installEventFilter(self)
         self._fit()
-        if not self.isHidden():
-            self.show()
+        QWidget.setVisible(self, self.wanted)
         self.raise_()
 
     def eventFilter(self, watched, event):
@@ -246,6 +253,7 @@ def hud_menu_button(on_change, settings):
                       'Показувати: так / ні (типово так); розмір: малий / середній / великий (типово середній); '
                       'прозорість фону: 40 / 60 / 80 % (типово 60 % [ПРИПУЩЕННЯ]).')
     menu = QMenu(button)
+    menu.setObjectName('hudMenu')
     visible = menu.addAction('Показувати HUD')
     visible.setCheckable(True)
     visible.setChecked(bool(settings['visible']))

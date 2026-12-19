@@ -4,8 +4,12 @@ import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 import atexit  # noqa: E402
+import ctypes  # noqa: E402
 import faulthandler  # noqa: E402
+import logging  # noqa: E402
 import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
 
@@ -20,6 +24,109 @@ os.environ['FRAMEGUARD_ROBOT_SETTINGS_DIR'] = os.path.join(_SETTINGS_DIR, 'robot
 # ... and the IP-camera window never takes the system-wide Pause key (S10 U2) unless a test asks for it
 os.environ['FRAMEGUARD_GLOBAL_HOTKEY'] = '0'
 atexit.register(shutil.rmtree, _SETTINGS_DIR, True)
+
+
+log = logging.getLogger('tests')
+
+# -- the watchdog ------------------------------------------------------------------------------------------
+# A hung test must end the run. faulthandler prints the stacks and calls _exit(), but on Windows _exit() can hang
+# in DLL detach code, so a second watchdog in its own process (tests/_watchdog.py) terminates the run
+# WATCHDOG_GRACE_S later with TerminateProcess. Every child process a test starts is in a kill-on-close job, so
+# it dies with the run instead of outliving it.
+WATCHDOG_GRACE_S = 20
+_WATCHDOG_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_watchdog.py')
+_watchdog_process = None
+_watchdog_broken = False
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+
+
+def _kill_children_with_this_process():
+    """Put this process (and so every child it starts later) in a job that is killed when this process ends.
+    Returns the job handle (kept open for the whole run) or None."""
+    if sys.platform != 'win32':
+        return None
+
+    class Basic(ctypes.Structure):
+        _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                    ('LimitFlags', ctypes.c_uint32), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                    ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', ctypes.c_uint32),
+                    ('Affinity', ctypes.c_size_t), ('PriorityClass', ctypes.c_uint32),
+                    ('SchedulingClass', ctypes.c_uint32)]
+
+    class Io(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in ('ReadOperationCount', 'WriteOperationCount',
+                                                          'OtherOperationCount', 'ReadTransferCount',
+                                                          'WriteTransferCount', 'OtherTransferCount')]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [('BasicLimitInformation', Basic), ('IoInfo', Io), ('ProcessMemoryLimit', ctypes.c_size_t),
+                    ('JobMemoryLimit', ctypes.c_size_t), ('PeakProcessMemoryUsed', ctypes.c_size_t),
+                    ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        log.warning('test watchdog: no job object (error %s): child processes may outlive a killed run',
+                    ctypes.get_last_error())
+        return None
+    info = Extended()
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (kernel32.SetInformationJobObject(ctypes.c_void_p(job), JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                                             ctypes.byref(info), ctypes.sizeof(info))
+            and kernel32.AssignProcessToJobObject(ctypes.c_void_p(job),
+                                                  ctypes.c_void_p(kernel32.GetCurrentProcess()))):
+        log.warning('test watchdog: the run is not in a kill-on-close job (error %s): child processes may outlive '
+                    'a killed run', ctypes.get_last_error())
+        kernel32.CloseHandle(ctypes.c_void_p(job))
+        return None
+    return job
+
+
+_JOB = _kill_children_with_this_process()
+
+
+def _watchdog_send(command):
+    global _watchdog_process, _watchdog_broken
+    if _watchdog_broken:
+        return
+    try:
+        if _watchdog_process is None:
+            _watchdog_process = subprocess.Popen([sys.executable, '-I', _WATCHDOG_SCRIPT, str(os.getpid())],
+                                         stdin=subprocess.PIPE,
+                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        _watchdog_process.stdin.write((command + '\n').encode('ascii'))
+        _watchdog_process.stdin.flush()
+    except OSError as error:
+        _watchdog_broken = True                  # faulthandler alone from here on; said once
+        log.warning('test watchdog process unavailable: %s', error)
+
+
+def _end_watchdog_process():
+    """At a normal end of the run: EOF tells the watchdog process to end."""
+    process = _watchdog_process
+    if process is None:
+        return
+    try:
+        process.stdin.close()
+        process.wait(5)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log.warning('test watchdog process did not end: %s', error)
+
+
+atexit.register(_end_watchdog_process)
+
+
+def arm_watchdog(seconds):
+    faulthandler.dump_traceback_later(seconds, exit=True)
+    _watchdog_send('arm {}'.format(seconds + WATCHDOG_GRACE_S))
+
+
+def disarm_watchdog():
+    faulthandler.cancel_dump_traceback_later()
+    _watchdog_send('off')
 
 
 def open_real_store():
@@ -41,10 +148,11 @@ class WatchdogTestCase(unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        faulthandler.dump_traceback_later(self.WATCHDOG_SECONDS, exit=True)
+        arm_watchdog(self.WATCHDOG_SECONDS)
 
     def tearDown(self):
-        faulthandler.cancel_dump_traceback_later()
+        # a fresh deadline for tearDown and the cleanups (closing windows, stopping processes): they hang too
+        arm_watchdog(self.WATCHDOG_SECONDS)
         super().tearDown()
 
     def run(self, result=None):
@@ -55,11 +163,11 @@ class WatchdogTestCase(unittest.TestCase):
         # (A user editing settings in a running app at the same moment fails it as well.)
         before = real_store_fingerprint()
         self.addCleanup(self._assert_real_store_unchanged, before)
-        faulthandler.dump_traceback_later(self.WATCHDOG_SECONDS, exit=True)
+        arm_watchdog(self.WATCHDOG_SECONDS)
         try:
             return super().run(result)
         finally:
-            faulthandler.cancel_dump_traceback_later()
+            disarm_watchdog()
 
     def _assert_real_store_unchanged(self, before):
         after = real_store_fingerprint()

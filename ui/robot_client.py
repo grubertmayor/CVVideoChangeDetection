@@ -24,7 +24,24 @@ from robot import privacy
 log = logging.getLogger(__name__)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == 'win32' else 0
+KILL_WAIT_S = 1.0              # after terminate, then after kill: never an unbounded wait
 QUIT_WAIT_S = 3.0              # Teleop.close() takes 0.5 s; the summary and the journal file a little more
+
+
+def end_process(process, wait_s=KILL_WAIT_S):
+    """terminate, wait at most ``wait_s``, kill, wait at most ``wait_s`` again. True when it ended."""
+    for end in (process.terminate, process.kill):
+        try:
+            end()
+        except OSError as error:                 # already gone
+            log.warning('process %s not ended: %s', process.pid, error)
+        try:
+            process.wait(wait_s)
+            return True
+        except subprocess.TimeoutExpired:
+            continue
+    log.warning('process %s still running after kill', process.pid)
+    return False
 
 
 class RobotClient:
@@ -133,11 +150,7 @@ class RobotClient:
                 process.wait(wait_s)
             except subprocess.TimeoutExpired:
                 log.warning('robot process did not quit in %.0f s: terminated', wait_s)
-                process.terminate()
-                try:
-                    process.wait(wait_s)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+                end_process(process, KILL_WAIT_S)
         self._close_stderr()
 
     def _close_stderr(self):

@@ -199,4 +199,4 @@ class RobotControl(QObject):
         if host is not None and host.isAncestorOf(self.window.canvas):
             host = self.window.canvas          # the detector camera: over its picture, not its hint lines
         self.hud.attach(host)
-        self.hud.setVisible(bool(self.hud_settings['visible']) and tile is not None)
+        self.hud.setVisible(bool(self.hud_settings['visible']))   # shown only while over a tile (RobotHud)

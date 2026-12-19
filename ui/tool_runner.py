@@ -8,6 +8,7 @@ own argparse options as controls (every key, the advanced ones behind «Пока
 """
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -29,8 +30,11 @@ from PySide6.QtWidgets import (
 from robot import privacy
 from robot.link_loss_audit import confirmed
 
+log = logging.getLogger(__name__)
+
 ROOT = Path(__file__).resolve().parent.parent
 KILL_AFTER_MS = 3000
+SHUTDOWN_WAIT_MS = 1500          # the window closes: the tool gets this long for Ctrl+C
 
 
 def yes_no(prompt):
@@ -177,6 +181,22 @@ class ToolRunner(QFrame):
         process = self.process
         QTimer.singleShot(KILL_AFTER_MS, lambda: self._kill(process))
         return True
+
+    def shutdown(self, wait_ms=SHUTDOWN_WAIT_MS, stopped=False):
+        """The window closes: Ctrl+C, at most ``wait_ms`` for the tool to end, then kill and at most 1 s more.
+        Bounded, so a QProcess is never destroyed while running (its destructor waits up to 30 s)."""
+        process = self.process
+        if process is None or process.state() == QProcess.ProcessState.NotRunning:
+            return True
+        if not stopped:
+            self.stop()
+        if process.waitForFinished(wait_ms):
+            return True
+        self._kill(process)
+        ended = process.waitForFinished(1000)
+        if not ended:
+            log.warning('tool %s still running after kill', self.tool)
+        return ended
 
     def _kill(self, process):
         if process.state() != QProcess.ProcessState.NotRunning:

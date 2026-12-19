@@ -152,6 +152,26 @@ LOG = logging.getLogger('app')
 _LOG_INTERVAL_S = 10.0
 _last_logged = {}
 _last_logged_lock = threading.Lock()
+_hud_problems = {}
+
+
+def worker_hud_state(worker, key):
+    """``worker.hud_state()`` as (state, detail), or None when the worker gives none (an empty or broken
+    state: a stand-in or a worker being replaced). The problem is logged once per change for ``key``,
+    never every frame; a good state clears it, so the next problem is logged again."""
+    try:
+        state, detail = worker.hud_state()
+    except (TypeError, ValueError) as error:
+        problem = '{}: {}'.format(type(error).__name__, error)
+        if _hud_problems.get(key) != problem:
+            _hud_problems[key] = problem
+            LOG.warning('Video HUD (%s): no state from the worker: %s', key, problem)
+        return None
+    if _hud_problems.pop(key, None) is not None:
+        LOG.info('Video HUD (%s): the worker state is back', key)
+    return state, detail
+
+
 # Latency guard: the lag must stay above the setting this long (a catch-up burst
 # after a short hiccup is cleared by the reader's newest-frame drop on its own).
 LATENCY_GUARD_HOLD_S = 0.5
@@ -3540,9 +3560,10 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _extra_state_text(worker):
         """An extra camera's state ('' when fine): the same words as the detector camera's HUD."""
-        state, detail = worker.hud_state()
-        if state == 'ok':
+        pair = worker_hud_state(worker, 'камера')
+        if pair is None or pair[0] == 'ok':
             return ''
+        state, detail = pair
         return video_hud_text(state, None, None, '', attempt=detail).replace('відео: ', '')
 
     def _load_cameras(self, profile):
@@ -6036,11 +6057,10 @@ class MainWindow(QMainWindow):
     def _hud_text(self, worker, now, last, stall_s):
         if worker is None or self.worker_source_type != 'rtsp':
             return ''
-        try:
-            state, attempt = worker.hud_state()
-        except (TypeError, ValueError) as error:        # a worker without a HUD state (stand-ins)
-            _log_rate_limited('hud-state', 'Video HUD: no state from the worker: %s', error)
+        pair = worker_hud_state(worker, 'детектор')
+        if pair is None:                                # no state (stand-ins, a worker being replaced)
             return ''
+        state, attempt = pair
         if state == 'ok' and last is not None and now - last >= stall_s:
             state = 'no_signal'                        # OpenCV / GStreamer: no state of their own
         metrics = worker.take_metrics()
@@ -6368,12 +6388,17 @@ class MainWindow(QMainWindow):
                 return
         self._stop_alarm()                      # only once the window really closes
         # keyboard STOP (Space, Pause) stays until the window really closes: a cancelled close keeps it
+        # every child process and thread below ends in a bounded time: closing never hangs
         self.robot_ui.disconnect()
-        self.robot_pages.stop_tools()
+        self.robot_pages.shutdown()
         self.cameras.stop_all()
         self.ip_page.cameras_view.close_windows()
         self._unregister_global_hotkey()
         self.ip_page.close_filters()
+        self.action_bindings.shutdown()
+        # a closed window does no more work: its timers stop (they kept running in every closed test window)
+        for timer in (self.refresh_timer, self.top_bar_timer, self._model_apply_timer, self._alarm_test_timer):
+            timer.stop()
         event.accept()
 
 

@@ -168,6 +168,9 @@ HIDDEN_BY_DESIGN = {
     'tab:journal': 'S10 U2: only the current tab of the IP-camera window is shown.',
     'topBattery': 'S10 U2: the battery chip appears once a robot reports its battery.',
     'topRecord': 'S10 U2: the record chip appears while a ride is recorded.',
+    'hudMenu': 'S10 U4: the «HUD ▾» popup menu opens on its button.',
+    'readinessPanel': 'S10 U4: the readiness side panel opens with «Готовність» / R or a readiness problem.',
+    'redetectButton': 'S10 U4: «Визначити знову» appears after 10 s without the robot.',
 }
 for _key in LEGACY_ROW_KEYS:
     HIDDEN_BY_DESIGN['legacyRow:' + _key] = (

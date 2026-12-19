@@ -618,3 +618,10 @@ class RobotPages(QObject):
         if stopped and origin is not None:
             self.journal.operator(origin, '{} → СТОП ({}: Ctrl+C)'.format(control, ', '.join(stopped)))
         return bool(stopped)
+
+    def shutdown(self):
+        """The window closes: every tool gets Ctrl+C at once, then each is waited for (bounded) or killed."""
+        runners = [page.runner for page in self.pages.values() if page.runner.running]
+        for runner in runners:
+            runner.stop()
+        return all([runner.shutdown(stopped=True) for runner in runners])

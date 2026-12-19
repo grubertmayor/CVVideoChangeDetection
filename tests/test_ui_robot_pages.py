@@ -299,6 +299,7 @@ class ToolRunnerProcessTests(WatchdogTestCase):
         ProfileStore().add(RobotProfile('procbot', 'tcp_client', '10.9.8.7', 5760), overwrite=True)
         self.addCleanup(lambda: 'procbot' in ProfileStore().names() and ProfileStore().remove('procbot'))
         runner = ToolRunner()
+        self.addCleanup(runner.shutdown)              # the child process never outlives the test
         codes = []
         runner.finished.connect(codes.append)
         runner.run('robot_profile', ['remove', 'procbot'])

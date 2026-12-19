@@ -85,6 +85,15 @@ class ActionBindings(QObject):
         window.actions.stop_handlers.append(self.catalog.cancel_macro)
         window.robot_ui.controller.status.connect(lambda status: status is None and self.release_all('joy:'))
 
+    def shutdown(self):
+        """The window closes: the app-wide filter and the tick go (a filter left behind sees every event of the
+        application from then on), held controls are released."""
+        self.release_all('')
+        self.timer.stop()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+
     # -- the list ---------------------------------------------------------------------------------------------
     def joy_used(self):
         return (self.window.robot_ui.status or {}).get('joy_used') or {}

@@ -112,5 +112,8 @@ class SrtRelay:
         except subprocess.TimeoutExpired:
             log.warning('SRT gateway %s did not stop in %.0f s: killed', self.name, timeout)
             process.kill()
-            process.wait(timeout)
+            try:
+                process.wait(timeout)
+            except subprocess.TimeoutExpired:
+                log.warning('SRT gateway %s still running after kill', self.name)
         self._close_log()
