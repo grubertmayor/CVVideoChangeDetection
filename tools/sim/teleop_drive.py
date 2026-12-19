@@ -3,6 +3,7 @@
     python -m tools.sim.teleop_drive --out .sim/drive/classic.json                       # SITL running
     python -m tools.sim.teleop_drive --stand --left 1 --right 3 --out .sim/drive/p2.json
     python -m tools.sim.teleop_drive --stand --fix --left 1,2 --right 3,4 --out .sim/drive/r1.json
+    python -m tools.sim.teleop_drive --rc-mapping-from DIR --out .sim/drive/s94.json  # S9.4: robot_setup --from-params
 
 TeleopTool runs as in the console, with a fake TX12 (FakeJoystickSource) and keys typed by this script; the
 observer (255/190 on --observer, as rc_override_probe) reads SERVO_OUTPUT_RAW, VFR_HUD and HEARTBEAT at 25 Hz.
@@ -59,6 +60,9 @@ class Drive:
         self.result = {'args': vars(a)}
         folder = tempfile.mkdtemp()
         MappingStore(folder).save(mapping())
+        if a.rc_mapping_from:                      # S9.4: the RC mapping saved by robot_setup --from-params
+            import shutil
+            shutil.copy(os.path.join(a.rc_mapping_from, 'rc_mapping.json'), folder)
         self.fake = FakeJoystickSource()
         self.fake.plug(**TX12)
         for index, value in ((ARM, -1.0), (THR, 0.0), (STR, 0.0)):
@@ -268,6 +272,8 @@ def parse_args(argv=None):
     p.add_argument('--throttle', type=float, default=0.5, help='stick throttle while driving (default 0.5)')
     p.add_argument('--cut-s', type=float, default=8.0, help='link cut duration (default 8 s)')
     p.add_argument('--out', default='', help='JSON result file')
+    p.add_argument('--rc-mapping-from', default='', metavar='DIR',
+                   help='S9.4: copy rc_mapping.json from this robot settings folder (e.g. robot_setup --from-params)')
     return p.parse_args(argv)
 
 
