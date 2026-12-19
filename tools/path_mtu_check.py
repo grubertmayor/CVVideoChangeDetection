@@ -119,10 +119,11 @@ def targets(words, store=None):
         privacy.register(profile.host, profile.port, profile.name)
         out.append((profile.host, 'робот {}'.format(profile.name)))
         for camera in profile.cameras:
-            host = urlsplit(camera.url).hostname
-            if host:
-                privacy.register(host, urlsplit(camera.url).port or 554, '{}/{}'.format(profile.name, camera.name))
-                out.append((host, 'камера {}/{}'.format(profile.name, camera.name)))
+            for url in dict.fromkeys(u for u in (camera.hd_url, camera.sd_url) if u):   # S10 U3: HD and SD
+                host = urlsplit(url).hostname
+                if host and (host, 'камера {}/{}'.format(profile.name, camera.name)) not in out:
+                    privacy.register(host, urlsplit(url).port or 554, '{}/{}'.format(profile.name, camera.name))
+                    out.append((host, 'камера {}/{}'.format(profile.name, camera.name)))
     return out
 
 

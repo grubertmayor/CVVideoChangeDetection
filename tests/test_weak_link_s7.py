@@ -122,16 +122,17 @@ class CliTest(WatchdogTestCase):
         with self.assertRaises(SystemExit):
             app.check_arguments(app.parse_arguments(['--rtsp', MAIN, '--weak-link']))
 
-    def test_the_check_tool_takes_the_sub_camera_of_a_profile(self):
+    def test_the_check_tool_takes_the_sd_stream_of_the_main_camera(self):
+        # S10 U3: the S7 "sub" camera is now the main camera's SD URL (an old file's sub camera migrates to it)
         from robot.robot_profiles import CAMERA_ROLES, Camera
         from tools.video_link_check import resolve_camera
-        self.assertIn('sub', CAMERA_ROLES)
-        profile = Mock(cameras=(Camera('front', MAIN, 'main'), Camera('front-sub', SUB, 'sub')))
+        self.assertIn('sub', CAMERA_ROLES)                     # still read from old files
+        profile = Mock(cameras=(Camera('front', MAIN, 'main', sd_url=SUB),))
         profile.name = 'r1'
         store = Mock()
         store.get.return_value = profile
         self.assertEqual(resolve_camera('r1', store), (MAIN, 'r1/front'))
-        self.assertEqual(resolve_camera('r1', store, weak_link=True), (SUB, 'r1/front-sub'))
+        self.assertEqual(resolve_camera('r1', store, weak_link=True), (SUB, 'r1/front SD'))
         with self.assertRaises(ValueError):
             resolve_camera('r1/front', store, weak_link=True)
         with self.assertRaises(ValueError):

@@ -9,7 +9,10 @@
 
 A profile is only the human name: the RC mapping, the vehicle-config cache and the link-loss «так» stay keyed by the
 robot's identity (sysid + board uid, robot.vehicle_config), so two profiles that reach the same robot share them.
-`cameras` (name, url, role main | extra) is stored for the UI stage and not used yet.
+`cameras` (robot.cameras.Camera: name, HD / SD URL without the password, role main | extra, transport, the shown
+stream), `layout` and `detector_camera` are the S10 UI's: `profile.camera_setup` / `profile.with_camera_setup(setup)`.
+Old files load (a camera's "url" is its HD URL, a "sub" camera the main one's SD URL); the keys are written only when
+set, so an older program still reads the file.
 
 S9.2: `add robot1 HOST PORT` / `add robot1 serial` detect the connection (robot.autodetect) and save the concrete result
 with "detected": true, "detected_at" (local time) and "typed" (what was typed, for `robot_profile detect`); the tools
@@ -28,6 +31,7 @@ import threading
 import time
 
 from robot import privacy
+from robot.cameras import LEGACY_ROLES, Camera, CameraSetup, Layout, cameras_from_json  # noqa: F401 (Camera re-exported)
 from robot.privacy import connection_text
 from robot.settings import PYMAVLINK_PREFIXES, TRANSPORTS, default_robot_settings_dir, parse_connection, settings_for
 
@@ -36,15 +40,8 @@ log = logging.getLogger(__name__)
 PROFILES_FILE = 'robot_profiles.json'
 FORMAT_VERSION = 1
 NAME_RE = re.compile(r'^[\w.-]{1,40}$')
-CAMERA_ROLES = ('main', 'extra', 'sub')      # sub: the main camera's sub stream (S7 V6 «слабкий зв'язок»)
+CAMERA_ROLES = LEGACY_ROLES                  # sub (S7 V6) is read and merged into the main camera's SD URL
 ADD_HINT = 'pixi run robot_profile add'
-
-
-@dataclasses.dataclass(frozen=True)
-class Camera:
-    name: str
-    url: str
-    role: str = 'main'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,10 +52,21 @@ class RobotProfile:
     port: int
     sysid: int = 0                    # 0 = the first vehicle that answers
     notes: str = ''
-    cameras: tuple = ()               # Camera, reserved for the UI stage
+    cameras: tuple = ()               # robot.cameras.Camera (S10 U3)
     detected: bool = False            # S9.2: found by robot.autodetect (not typed as a transport)
     detected_at: str = ''             # S9.2: when ('2026-12-19 14:02', local time)
     typed: str = ''                   # S9.2: what the user typed ('HOST PORT', 'serial'): robot_profile detect reuses it
+    layout: Layout = Layout()         # S10 U3: the camera layout saved for this robot
+    detector_camera: str = ''         # S10 U3: the camera the detector runs on ('' = the main one)
+    extra_paused: bool = False        # S10 U3: «пауза додаткових камер»
+
+    @property
+    def camera_setup(self):
+        return CameraSetup(tuple(self.cameras), self.layout, self.detector_camera, self.extra_paused)
+
+    def with_camera_setup(self, setup):
+        return dataclasses.replace(self, cameras=tuple(setup.cameras), layout=setup.layout,
+                                   detector_camera=setup.detector_camera, extra_paused=setup.extra_paused)
 
     def settings(self, **overrides):
         """LinkSettings for this profile; a target_sysid override of 0 keeps the profile's sysid."""
@@ -73,7 +81,13 @@ class RobotProfile:
 
     def to_json(self):
         data = {'transport': self.transport, 'host': self.host, 'port': self.port, 'sysid': self.sysid,
-                'notes': self.notes, 'cameras': [dataclasses.asdict(c) for c in self.cameras]}
+                'notes': self.notes, 'cameras': [c.to_json() for c in self.cameras]}
+        if self.layout != Layout():       # S10 U3 keys only when used
+            data['layout'] = self.layout.to_json()
+        if self.detector_camera:
+            data['detector_camera'] = self.detector_camera
+        if self.extra_paused:
+            data['extra_paused'] = True
         if self.detected:                 # S9.2 keys only when used: older programs read the file as before
             data.update(detected=True, detected_at=self.detected_at, typed=self.typed)
         return data
@@ -86,14 +100,12 @@ class RobotProfile:
 
     @classmethod
     def from_json(cls, name, data):
-        cameras = tuple(Camera(str(c['name']), str(c['url']), str(c.get('role', 'main')))
-                        for c in data.get('cameras') or ())
-        for camera in cameras:
-            if camera.role not in CAMERA_ROLES:
-                raise ValueError('camera {!r}: role must be main or extra'.format(camera.name))
+        cameras = cameras_from_json(data.get('cameras'))
         profile = cls(name, str(data['transport']), str(data['host']), int(data['port']), int(data.get('sysid', 0)),
                       str(data.get('notes', '') or ''), cameras, bool(data.get('detected', False)),
-                      str(data.get('detected_at', '') or ''), str(data.get('typed', '') or ''))
+                      str(data.get('detected_at', '') or ''), str(data.get('typed', '') or ''),
+                      Layout.from_json(data.get('layout')), str(data.get('detector_camera', '') or ''),
+                      bool(data.get('extra_paused', False)))
         profile.settings()                # validates transport / host / port / sysid
         return profile
 

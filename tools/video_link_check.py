@@ -153,7 +153,7 @@ def resolve_camera(word, store=None, weak_link=False):
     the robot profiles. Raises ValueError (Ukrainian) for a name it cannot find."""
     if '://' in word:
         if weak_link:
-            raise ValueError("--weak-link бере камеру з роллю sub із профілю робота; для URL під-потоку "
+            raise ValueError("--weak-link бере SD-потік основної камери з профілю робота; для URL під-потоку "
                              'дайте його самого без --weak-link')
         return word, None
     from robot.robot_profiles import ProfileStore
@@ -164,20 +164,22 @@ def resolve_camera(word, store=None, weak_link=False):
         raise ValueError('немає профілю робота «{}» (pixi run robot_profile list)'.format(robot)) from None
     cameras = list(profile.cameras)
     if camera and weak_link:
-        raise ValueError('--weak-link з іменем камери: дайте лише робота («{}»), під-потік знайдеться за роллю sub'
+        raise ValueError('--weak-link з іменем камери: дайте лише робота («{}»), під-потік — SD основної камери'
                          .format(robot))
     if camera:
         cameras = [c for c in cameras if c.name == camera]
-    elif weak_link:                          # S7 V6: the sub stream, strictly
-        cameras = [c for c in cameras if c.role == 'sub']
-        if not cameras:
-            raise ValueError("у профілі «{}» немає камери з роллю sub (під-потік) для «слабкого зв'язку»"
-                             .format(robot))
     else:
         cameras = sorted(cameras, key=lambda c: c.role != 'main')
     if not cameras:
         raise ValueError('у профілі «{}» немає камери{}'.format(robot, ' «{}»'.format(camera) if camera else ''))
-    return cameras[0].url, '{}/{}'.format(profile.name, cameras[0].name)
+    chosen = cameras[0]
+    from robot.camera_secrets import CameraSecrets
+    secrets = CameraSecrets()                # S10 U3: the profile keeps the URL, the password is in DPAPI
+    if weak_link:                            # S7 V6 / S10 U3: the main camera's SD stream, strictly
+        if not chosen.sd_url:
+            raise ValueError("у профілі «{}» в основної камери немає SD-потоку для «слабкого зв'язку»".format(robot))
+        return secrets.full_url(chosen.sd_url), '{}/{} SD'.format(profile.name, chosen.name)
+    return secrets.full_url(chosen.hd_url or chosen.sd_url), '{}/{}'.format(profile.name, chosen.name)
 
 
 def advice_lines(result):

@@ -148,7 +148,7 @@ def _detect(args, store, say, ask):
                          'robot_profile add {} АДРЕСА ПОРТ --force'.format(old.name, old.name))
     detection = _detect_words(words, old.sysid, say, ask)
     new = rp.profile_from_detection(old.name, detection, words, sysid=old.sysid, notes=old.notes)
-    new = rp.RobotProfile(**{**new.__dict__, 'cameras': old.cameras})
+    new = new.with_camera_setup(old.camera_setup)
     if (new.transport, new.host, new.port) == (old.transport, old.host, old.port):
         store.add(new, overwrite=True)
         say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection()))
@@ -236,7 +236,7 @@ def _export(args, store, say, ask):
         if not args.with_addresses:
             data.pop('host')
             data.pop('port')
-            data['cameras'] = [{'name': c['name'], 'role': c['role'], 'url': ''} for c in data['cameras']]
+            data['cameras'] = [dict(c, url='', hd_url='', sd_url='') for c in data['cameras']]
         entries[name] = data
     if os.path.exists(args.file) and not loss_audit.confirmed(
             ask('Файл {} уже є. Перезаписати? Введіть «так»: '.format(args.file))):
