@@ -145,7 +145,7 @@ class SourceSelectionTests(WatchdogTestCase):
             self.window.params_panel.findChild(QWidget, 'paramSubsection:GSOC').isHidden()
         )
         self.assertFalse(self.window.min_area.isHidden())
-        self.assertIn('Lucas-Kanade', self.window.gsoc_motion_compensation.toolTip())
+        self.assertIn('Лукас–Канаде', self.window.gsoc_motion_compensation.toolTip())
         self.assertEqual(self.window.gsoc_noise_removal_background.value(), 0.0004)
 
         parameters = (

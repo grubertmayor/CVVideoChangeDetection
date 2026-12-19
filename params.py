@@ -48,6 +48,31 @@ def _clause(text):
     return '{}'.format(text).rstrip(' .')
 
 
+# S10 U1: what a choice shows on screen (the saved value stays as it is)
+OPTION_LABELS = {
+    'tracker_type': {'simple': 'простий', 'ocsort': 'OC-SORT'},
+    'gsoc_motion_compensation': {0: 'немає', 1: 'Лукас–Канаде'},
+    'gst_decoder': {'auto': 'авто', 'hardware': 'апаратний', 'software': 'програмний'},
+    'capture_backend': {'pyav': 'PyAV', 'ffmpeg': 'FFmpeg', 'gstreamer': 'GStreamer'},
+    'rtsp_transport': {'tcp': 'TCP', 'udp': 'UDP'},
+}
+# subsection headings on screen (the internal names stay)
+SUBSECTION_LABELS = {'Simple': 'Простий трекер'}
+
+
+def option_label(key, value):
+    return OPTION_LABELS.get(key, {}).get(value, str(value))
+
+
+def value_text(spec, value):
+    """A value as the operator reads it: так / ні for a switch, a choice's label."""
+    if spec.type == 'bool':
+        return 'так' if value else 'ні'
+    if spec.type == 'choice':
+        return option_label(spec.key, value)
+    return str(value)
+
+
 def _sentence(text):
     return _clause(text) + '.'
 
@@ -89,7 +114,7 @@ class ParamSpec:
             max=self.max,
             step=self.step,
             unit=self.unit,
-            default=self.default,
+            default=value_text(self, self.default),
         )
 
     @property
@@ -110,7 +135,7 @@ class ParamSpec:
         parts.append(self.range_text)
         if self.options:
             parts.append(
-                'Варіанти: {}.'.format(', '.join(str(item) for item in self.options))
+                'Варіанти: {}.'.format(', '.join(option_label(self.key, item) for item in self.options))
             )
         note = APPLY_NOTES.get(self.apply_mode, '')
         if note:
@@ -214,7 +239,7 @@ _SPECS = (
     _spec(
         'rtsp_stall_timeout_ms', 'RTSP: таймаут зависання (мс)', 'int', 2000, 500, 10000, 100, 'мс',
         'Скільки чекати новий кадр, перш ніж читання вважається зависшим: таймаут сокета FFmpeg '
-        '(timeout) і читання OpenCV; він також обмежує кожне TCP-з’єднання при відкритті. '
+        'і читання OpenCV; він також обмежує кожне TCP-з’єднання при відкритті. '
         'Далі — перепідключення. На UDP камера, що на статичній сцені шле кадри рідше, '
         'ніж цей таймаут, буде перепідключатися.',
         'Більше: рідше зайві перепідключення на повільній мережі, але довше показується застиглий кадр.',
@@ -274,7 +299,7 @@ _SPECS = (
         'FFmpeg з OpenCV битих кадрів не розрізняє. Вибраний бекенд використовується строго, без '
         'автоматичного переходу на інший',
         'PyAV: жодного розмазаного кадру, але після втрати картинка стоїть до наступного ключового '
-        'кадру (GOP камери). GStreamer: власний jitter-буфер і вибір апаратного декодера; потребує '
+        'кадру (GOP камери). GStreamer: власний джитер-буфер і вибір апаратного декодера; потребує '
         'встановлення (docs/gstreamer_setup.md)',
         'FFmpeg (OpenCV): картинка не зупиняється, але на втратах показує розмазані кадри',
         PIPELINE_ORDER[0], impact='both', apply_mode='restarts_source', new=True,
@@ -292,7 +317,7 @@ _SPECS = (
         PIPELINE_ORDER[0], impact='both', apply_mode='restarts_source', new=True, guessed=True, ui=False,
     ),
     _spec(
-        'gst_latency_ms', 'GStreamer: jitter-буфер (мс)', 'int', 0, 0, 2000, 10, 'мс',
+        'gst_latency_ms', 'GStreamer: джитер-буфер (мс)', 'int', 0, 0, 2000, 10, 'мс',
         'Скільки GStreamer (rtspsrc) тримає RTP-пакети, щоб вирівняти нерівну мережу; '
         'запізнілі пакети відкидаються (drop-on-latency).',
         'Більше: менше битих кадрів на мережі з джитером, але на стільки ж мс більша затримка.',
@@ -320,9 +345,9 @@ _SPECS = (
     ),
     _spec(
         'gst_drop_on_latency', 'GStreamer: відкидати запізнілі пакети', 'bool', True, 0, 1, 1, '',
-        'rtspsrc drop-on-latency: пакет, що прийшов пізніше за jitter-буфер, відкидається, а не тримає '
+        'rtspsrc drop-on-latency: пакет, що прийшов пізніше за джитер-буфер, відкидається, а не тримає '
         'картинку. Вимкнено: GStreamer чекає на нього, і затримка росте на нерівній мережі',
-        'увімкнено: затримка не росте понад jitter-буфер; на поганому зв’язку частіше чекаємо ключовий кадр',
+        'увімкнено: затримка не росте понад джитер-буфер; на поганому зв’язку частіше чекаємо ключовий кадр',
         'вимкнено: менше втрат на мережі з великим джитером, але затримка може накопичуватись',
         PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True, guessed=True, ui=False,
     ),
@@ -330,16 +355,16 @@ _SPECS = (
         'gst_retransmission', 'GStreamer: повтор втрачених пакетів (RTX, UDP)', 'bool', False, 0, 1, 1, '',
         'Лише UDP: просить сервер повторно надіслати втрачені RTP-пакети (RFC 4588). Діє, лише якщо сервер '
         '(камера чи ретранслятор) підтримує RTX; на TCP не застосовується. Повтор встигає лише в межах '
-        'jitter-буфера (GStreamer: jitter-буфер)',
-        'увімкнено: менше втрат при поодиноких пропусках, але потрібен jitter-буфер ≥ RTT і більше трафіку '
+        'джитер-буфера (GStreamer: джитер-буфер)',
+        'увімкнено: менше втрат при поодиноких пропусках, але потрібен джитер-буфер ≥ RTT і більше трафіку '
         'вгору',
         'вимкнено: найменша затримка; кожна втрата — очікування ключового кадру',
         PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True, guessed=True, ui=False,
     ),
     _spec(
         'gst_decoder', 'GStreamer: декодер', 'choice', 'auto', 0, 2, 1, '',
-        'Який декодер H.264/H.265 використовує GStreamer: auto — апаратний, якщо є, '
-        'інакше програмний (avdec); hardware — лише апаратний; software — лише avdec.',
+        'Який декодер H.264/H.265 використовує GStreamer: «авто» — апаратний, якщо є, '
+        'інакше програмний (avdec); «апаратний» — лише апаратний; «програмний» — лише avdec.',
         'Апаратний: менше навантаження CPU, але на слабкому iGPU може додавати затримку.',
         'Програмний: найменша затримка на цьому ПК, але більше навантаження CPU на 4K.',
         PIPELINE_ORDER[0], impact='latency', apply_mode='restarts_source', new=True, guessed=True,
@@ -666,7 +691,7 @@ _SPECS = (
         'Швидше на статичній камері, але рух камери дає хибні тривоги.',
         PIPELINE_ORDER[6], group='Advanced', impact='both',
         apply_mode='restarts_model', subsection='GSOC', algorithm='gsoc',
-        options=(0, 1), note='Варіанти: None, Lucas-Kanade.',
+        options=(0, 1),
     ),
     _spec(
         'gsoc_samples', 'GSOC: зразки', 'int', 20, 1, 1000, 1, 'зразків',
@@ -899,8 +924,7 @@ _SPECS = (
         'Більший поріг пропускає великі області, але менше відсікає хибні.',
         PIPELINE_ORDER[8], impact='accuracy', guessed=True,
         note=(
-            'Площа маски в пікселях обробного кадру (processing pixels) '
-            'порівнюється з відсотком площі кадру (% of the frame); '
+            'Площа маски в пікселях обробного кадру порівнюється з відсотком площі кадру; '
             '0 вимикає фільтр.'
         ),
     ),
@@ -912,7 +936,7 @@ _SPECS = (
         PIPELINE_ORDER[8], impact='accuracy', guessed=True,
         note=(
             'Співвідношення = площа маски в обробних пікселях '
-            '(mask pixels / bbox area); не залежить від масштабу кадру.'
+            '(пікселі маски / площа рамки); не залежить від масштабу кадру.'
         ),
     ),
     # 10. Придушення хибних тривог
@@ -1005,8 +1029,9 @@ _SPECS = (
         ui=False,
     ),
     _spec(
-        'tracker_min_displacement_bodies', 'Трекер: мін. зсув (довжини тіла)', 'float', 0.25, 0.0, 5.0, 0.05, 'body',
-        'Мінімальне відношення net/body: чистий зсув центру, поділений на середню довжину тіла (max(w,h)).',
+        'tracker_min_displacement_bodies', 'Трекер: мін. зсув (довжини тіла)', 'float', 0.25, 0.0, 5.0, 0.05, 'довжин тіла',
+        'Мінімальне відношення «зсув / тіло»: чистий зсув центру, поділений на середню довжину тіла '
+        '(більша зі сторін рамки).',
         'Більший поріг: менше хибних тривог, можна пропустити дуже повільний рух.',
         'Менший поріг: чутливіший рух, більше ризику шумових підтверджень.',
         PIPELINE_ORDER[10], group='Advanced', impact='accuracy', new=True, guessed=True,
@@ -1104,16 +1129,16 @@ _SPECS = (
         tracker_reason='Shared smoothness gate for monotonic size growth.',
     ),
     _spec(
-        'tracker_stillness_bodies', 'Трекер: нерухомість центру', 'float', 0.2, 0.0, 2.0, 0.01, 'body',
+        'tracker_stillness_bodies', 'Трекер: нерухомість центру', 'float', 0.2, 0.0, 2.0, 0.01, 'довжин тіла',
         'Максимальний чистий зсув центру, при якому монотонний ріст розміру може підтвердити наближення.',
         'Більший поріг: легше підтверджує наближення з дрейфом центру.',
-        'Менший поріг: вимагає майже нерухомого центру для growth-only підтвердження.',
+        'Менший поріг: вимагає майже нерухомого центру для підтвердження лише за ростом.',
         PIPELINE_ORDER[10], group='Advanced', impact='accuracy', new=True, guessed=True,
         tracker_class=TRACKER_COMMON,
         tracker_reason='Shared center-stillness limit for growth-only confirmation.',
     ),
     _spec(
-        'tracker_max_step_bodies', 'Трекер: макс. крок (тіла)', 'float', 0.6, 0.3, 2.0, 0.05, 'body',
+        'tracker_max_step_bodies', 'Трекер: макс. крок (тіла)', 'float', 0.6, 0.3, 2.0, 0.05, 'довжин тіла',
         'Максимальний зсув центру між сусідніми спостереженнями, у довжинах тіла за кадр.',
         'Більше: швидші об’єкти зберігають підтвердження, але легше злити окремі блоби в один трек.',
         'Менше: менше хибних злиттів, але швидкі об’єкти можуть не підтвердитися.',
@@ -1183,7 +1208,7 @@ _SPECS = (
         tracker_reason='Parameter belongs to the OC-SORT implementation.',
     ),
     _spec(
-        'ocsort_center_gate_bodies', 'OC-SORT: центр-гейт (тіла)', 'float', 2.5, 0.0, 10.0, 0.1, 'body',
+        'ocsort_center_gate_bodies', 'OC-SORT: центр-гейт (тіла)', 'float', 2.5, 0.0, 10.0, 0.1, 'довжин тіла',
         'Запасний гейт асоціації: допустима відстань між центрами детекції та треку '
         'у довжинах тіла, якщо IoU нижчий за поріг. 0 вимикає запасний гейт.',
         'Більший гейт: краще утримує вузькі й швидкі об’єкти, вищий ризик переплутування.',
@@ -1307,7 +1332,7 @@ _SPECS = (
     _spec(
         'alarm_muted', 'Вимкнути звук тривоги', 'bool', False, 0, 1, 1, '',
         'Повністю вимикає звук тривоги; банер, лічильник подій і скриншоти працюють як завжди. '
-        'Поки звук вимкнено, це видно в рядку стану. Окремо від «Confirm change (silence alarm)», '
+        'Поки звук вимкнено, це видно в рядку стану. Окремо від «Підтвердити зміну (вимкнути тривогу)», '
         'яка лише підтверджує поточну тривогу. Типово вимкнено (звук є).',
         'Увімкнено: тиша при нових об’єктах (ризик не помітити тривогу).',
         'Вимкнено: звук грає до підтвердження, новий об’єкт перезапускає його.',

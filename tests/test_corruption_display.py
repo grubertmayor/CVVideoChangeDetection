@@ -124,9 +124,9 @@ class MetricsPanelTests(WatchdogTestCase):
         window = MainWindow(None, None)
         try:
             for message, chip in (
-                ('Биті кадри · пропускаю (uniform frame)', 'RUNNING'),
-                ('Сигнал відновлено', 'RUNNING'),
-                ('Сигнал погіршено · прийнято як нову норму', 'SIGNAL DEGRADED'),
+                ('Биті кадри · пропускаю (uniform frame)', 'ПРАЦЮЄ'),
+                ('Сигнал відновлено', 'ПРАЦЮЄ'),
+                ('Сигнал погіршено · прийнято як нову норму', 'СИГНАЛ ПОГІРШЕНО'),
             ):
                 window._set_status(message)
                 self.assertEqual(window.status_chip.text(), chip, message)

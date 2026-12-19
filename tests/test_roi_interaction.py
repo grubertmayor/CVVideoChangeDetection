@@ -236,9 +236,9 @@ class MainWindowRoiControlTests(WatchdogTestCase):
 
     def test_hint_and_tooltips_are_present(self):
         self.assertEqual(self.window.roi_hint.text(), HINT)
-        self.assertIn('Apply', self.window.apply_roi_button.toolTip())
-        self.assertIn('ignore', self.window.ignore_mask_button.toolTip().lower())
-        self.assertIn('remove', self.window.clear_masks_button.toolTip().lower())
+        self.assertIn('Застосувати', self.window.apply_roi_button.toolTip())
+        self.assertIn('ігнорування', self.window.ignore_mask_button.toolTip().lower())
+        self.assertIn('прибрати', self.window.clear_masks_button.toolTip().lower())
 
     def test_r_shortcut_toggles_edit_mode_but_ignores_text_inputs(self):
         self.assertEqual(

@@ -132,8 +132,8 @@ class BlobMergeTests(WatchdogTestCase):
         fill_spec = params.PARAM_SPECS['fill_ratio']
         self.assertIn('пікселі кадру обробки', min_spec.tooltip)
         self.assertNotIn('source pixels', min_spec.tooltip)
-        self.assertIn('% of the frame', max_spec.tooltip)
-        self.assertIn('mask pixels / bbox area', fill_spec.tooltip)
+        self.assertIn('відсотком площі кадру', max_spec.tooltip)
+        self.assertIn('пікселі маски / площа рамки', fill_spec.tooltip)
 
         settings = {'min_area_px': 20, 'processing_max_dimension': 320}
         for width, height in ((1280, 720), (640, 360)):

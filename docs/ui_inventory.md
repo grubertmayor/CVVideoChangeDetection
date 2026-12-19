@@ -4,13 +4,13 @@
 
 | Сторінка | Тип | Атрибут | Ключ налаштування | Текст | Що робить | Нове місце |
 | --- | --- | --- | --- | --- | --- | --- |
-| configuration | QPushButton | change_setup_button |  | Change source / algorithm | back to the start form (source / algorithm) | Стартове вікно; у IP-режимі — профіль у верхній панелі |
+| configuration | QPushButton | change_setup_button |  | Змінити джерело / алгоритм | back to the start form (source / algorithm) | Стартове вікно; у IP-режимі — профіль у верхній панелі |
 | configuration | NoWheelSpinBox | camera_index |  |  | webcam device index | Класичне вікно (веб-камера), без змін |
-| configuration | QPushButton | connect_camera_button |  | Connect webcam | open the webcam | Класичне вікно (веб-камера), без змін |
-| configuration | QPushButton | open_video_button |  | Open video file | choose and open a video file | Класичне вікно (відеофайл), без змін |
-| configuration | QLineEdit | rtsp_url | rtsp_url | rtsp://camera-address:554/stream | RTSP URL for this session (not saved) | Робот → Профіль → камери (HD URL); U3 |
+| configuration | QPushButton | connect_camera_button |  | Підключити веб-камеру | open the webcam | Класичне вікно (веб-камера), без змін |
+| configuration | QPushButton | open_video_button |  | Відкрити відеофайл | choose and open a video file | Класичне вікно (відеофайл), без змін |
+| configuration | QLineEdit | rtsp_url | rtsp_url | rtsp://адреса-камери:554/потік | RTSP URL for this session (not saved) | Робот → Профіль → камери (HD URL); U3 |
 | configuration | QCheckBox | weak_link | weak_link_mode |  | weak_link_mode: open the sub stream, detector at its native size (<= 640 px) | прибрати; HD/SD на камеру + «пауза додаткових камер» + кбіт/с у HUD (U3) |
-| configuration | QLineEdit | rtsp_sub_url |  | rtsp://camera-address:554/sub-stream | sub-stream URL for «слабкий зв'язок» (not saved) | Робот → Профіль → камери (SD URL); U3 |
+| configuration | QLineEdit | rtsp_sub_url |  | rtsp://адреса-камери:554/під-потік | sub-stream URL for «слабкий зв'язок» (not saved) | Робот → Профіль → камери (SD URL); U3 |
 | configuration | QComboBox | rtsp_transport | rtsp_transport | TCP / UDP | rtsp_transport TCP / UDP (strict) | Налаштування → Відео; транспорт камери в профілі (U3) |
 | configuration | QComboBox | capture_backend | capture_backend | PyAV · NEW / FFmpeg / GStreamer · NEW | capture_backend PyAV / FFmpeg / GStreamer | Налаштування → Відео |
 | configuration | NoWheelDoubleSpinBox | rtsp_open_timeout | rtsp_open_timeout_s |  | rtsp_open_timeout_s: Таймаут відкриття RTSP (с) | Налаштування → Відео |
@@ -21,24 +21,24 @@
 | configuration | QCheckBox | rtsp_gap_hold | rtsp_gap_hold |  | rtsp_gap_hold: PyAV: пропущений кадр = чекати ключовий | Налаштування → Відео |
 | configuration | NoWheelSpinBox | srt_latency | srt_latency_ms |  | srt_latency_ms: SRT: затримка буфера (мс) | Налаштування → Відео |
 | configuration | NoWheelSpinBox | rtsp_udp_buffer | rtsp_udp_buffer_kb |  | rtsp_udp_buffer_kb: RTSP: буфер прийому UDP (КБ) | Налаштування → Відео |
-| configuration | NoWheelSpinBox | gst_latency | gst_latency_ms |  | gst_latency_ms: GStreamer: jitter-буфер (мс) | Налаштування → Відео |
+| configuration | NoWheelSpinBox | gst_latency | gst_latency_ms |  | gst_latency_ms: GStreamer: джитер-буфер (мс) | Налаштування → Відео |
 | configuration | QComboBox | gst_decoder | gst_decoder | авто / апаратний / програмний | gst_decoder: GStreamer: декодер | Налаштування → Відео |
 | configuration | QCheckBox | gst_drop_on_latency | gst_drop_on_latency |  | gst_drop_on_latency: GStreamer: відкидати запізнілі пакети | Налаштування → Відео |
 | configuration | QCheckBox | gst_retransmission | gst_retransmission |  | gst_retransmission: GStreamer: повтор втрачених пакетів (RTX, UDP) | Налаштування → Відео |
-| configuration | QPushButton | connect_rtsp_button |  | Connect IP camera | open the RTSP stream | Керування → «Підключити відео» (U3/U4) |
-| configuration | QPushButton | start_detection_button |  | Enable detection | enable detection (warm-up, then detecting) | Детектор → увімкнути; верхня панель «Детекція» |
-| configuration | QPushButton | stop_detection_button |  | Disable detection | disable detection | Детектор → вимкнути |
-| configuration | QPushButton | pause_button |  | Pause video processing | pause / resume a video file | Класичне вікно (відеофайл); Детектор → пауза |
-| configuration | QPushButton | ignore_mask_button |  | Show/Hide masks | show / hide ROI ignore zones | Детектор → ROI |
-| configuration | QPushButton | clear_masks_button |  | Clear masks | clear all ROI ignore zones | Детектор → ROI |
+| configuration | QPushButton | connect_rtsp_button |  | Підключити IP-камеру | open the RTSP stream | Керування → «Підключити відео» (U3/U4) |
+| configuration | QPushButton | start_detection_button |  | Увімкнути детекцію | enable detection (warm-up, then detecting) | Детектор → увімкнути; верхня панель «Детекція» |
+| configuration | QPushButton | stop_detection_button |  | Вимкнути детекцію | disable detection | Детектор → вимкнути |
+| configuration | QPushButton | pause_button |  | Пауза обробки відео | pause / resume a video file | Класичне вікно (відеофайл); Детектор → пауза |
+| configuration | QPushButton | ignore_mask_button |  | Показати / сховати зони | show / hide ROI ignore zones | Детектор → ROI |
+| configuration | QPushButton | clear_masks_button |  | Очистити зони | clear all ROI ignore zones | Детектор → ROI |
 | configuration | QPushButton | apply_roi_button |  | Ігнорувати вибрані зони | apply the drawn ROI zones to detection | Детектор → ROI |
-| configuration | QPushButton | confirm_change_button |  | Confirm change (silence alarm) | confirm the change: silence the alarm | Детектор → тривога; верхня панель |
-| configuration | QPushButton | stop_source_button |  | Stop source | stop the source (capture + detection) | Керування → «Відключити відео» |
-| configuration | QPushButton | reset_parameters_button |  | Reset parameters to defaults | reset all parameters to defaults | Детектор → «Скинути все» |
-| configuration | QPushButton | save_parameters_button |  | Save parameters to file | save parameters to a JSON file | Детектор → «Зберегти у файл» |
-| configuration | QPushButton | load_parameters_button |  | Load parameters from file | load parameters from a JSON file | Детектор → «Завантажити з файлу» |
+| configuration | QPushButton | confirm_change_button |  | Підтвердити зміну (вимкнути тривогу) | confirm the change: silence the alarm | Детектор → тривога; верхня панель |
+| configuration | QPushButton | stop_source_button |  | Зупинити джерело | stop the source (capture + detection) | Керування → «Відключити відео» |
+| configuration | QPushButton | reset_parameters_button |  | Скинути параметри до типових | reset all parameters to defaults | Детектор → «Скинути все» |
+| configuration | QPushButton | save_parameters_button |  | Зберегти параметри у файл | save parameters to a JSON file | Детектор → «Зберегти у файл» |
+| configuration | QPushButton | load_parameters_button |  | Завантажити параметри з файлу | load parameters from a JSON file | Детектор → «Завантажити з файлу» |
 | configuration | QLineEdit | output_path |  | output.avi | annotated AVI output path (video files) | Налаштування → Вивід (відеофайл) |
-| configuration | QPushButton | output_browse_button |  | Browse | choose the AVI output path | Налаштування → Вивід (відеофайл) |
+| configuration | QPushButton | output_browse_button |  | Огляд… | choose the AVI output path | Налаштування → Вивід (відеофайл) |
 | configuration | QComboBox | preset_combo |  | SuBSENSE — день / SuBSENSE — ніч / GSOC — день / GSOC — ніч | optimal preset for the algorithm (day / night ...) | Детектор → пресет |
 | configuration | QPushButton | reset_optimal_button |  | Скинути до оптимальних | reset to the optimal preset | Детектор → «Скинути до оптимальних» |
 | configuration | QPushButton |  |  | Скинути розділ | reset one parameter section to defaults | Детектор → «Скинути розділ» |
@@ -77,7 +77,7 @@
 | configuration | NoWheelSpinBox | mog2_shadow_value | mog2_shadow_value |  | mog2_shadow_value: MOG2: значення тіні | Детектор → Алгоритм фону |
 | configuration | NoWheelDoubleSpinBox | mog2_shadow_threshold | mog2_shadow_threshold |  | mog2_shadow_threshold: MOG2: поріг тіні | Детектор → Алгоритм фону |
 | configuration | NoWheelDoubleSpinBox | mog2_learning_rate | mog2_learning_rate |  | mog2_learning_rate: MOG2: швидкість навчання | Детектор → Алгоритм фону |
-| configuration | QComboBox | gsoc_motion_compensation | gsoc_motion_compensation | 0 / 1 | gsoc_motion_compensation: GSOC: компенсація руху | Детектор → Алгоритм фону |
+| configuration | QComboBox | gsoc_motion_compensation | gsoc_motion_compensation | немає / Лукас–Канаде | gsoc_motion_compensation: GSOC: компенсація руху | Детектор → Алгоритм фону |
 | configuration | NoWheelSpinBox | gsoc_samples | gsoc_samples |  | gsoc_samples: GSOC: зразки | Детектор → Алгоритм фону |
 | configuration | NoWheelDoubleSpinBox | gsoc_replace_rate | gsoc_replace_rate |  | gsoc_replace_rate: GSOC: частота заміни | Детектор → Алгоритм фону |
 | configuration | NoWheelDoubleSpinBox | gsoc_propagation_rate | gsoc_propagation_rate |  | gsoc_propagation_rate: GSOC: швидкість поширення | Детектор → Алгоритм фону |
@@ -105,7 +105,7 @@
 | configuration | NoWheelSpinBox | max_area | max_area |  | max_area: Максимальна площа | Детектор → Фільтри блобів |
 | configuration | NoWheelDoubleSpinBox | fill_ratio | fill_ratio |  | fill_ratio: Коефіцієнт заповнення | Детектор → Фільтри блобів |
 | configuration | QPushButton |  |  | Скинути розділ | reset one parameter section to defaults | Детектор → «Скинути розділ» |
-| configuration | QComboBox | tracker_type | tracker_type | simple / ocsort | tracker_type: Тип трекера | Детектор → Трекінг |
+| configuration | QComboBox | tracker_type | tracker_type | простий / OC-SORT | tracker_type: Тип трекера | Детектор → Трекінг |
 | configuration | NoWheelDoubleSpinBox | tracker_iou_threshold | tracker_iou_threshold |  | tracker_iou_threshold: Трекер: IoU | Детектор → Трекінг |
 | configuration | NoWheelDoubleSpinBox | tracker_ioumin_threshold | tracker_ioumin_threshold |  | tracker_ioumin_threshold: Трекер: мінімальний IoU | Детектор → Трекінг |
 | configuration | NoWheelSpinBox | tracker_confirm_n | tracker_confirm_n |  | tracker_confirm_n: Трекер: підтвердження N | Детектор → Трекінг |
@@ -144,10 +144,10 @@
 | configuration | QPushButton | alarm_test_button |  | Тест звуку | play the alarm sound for 2 s | Детектор → тривога → «Тест звуку» |
 | configuration | QPushButton |  |  | Скинути розділ | reset one parameter section to defaults | Детектор → «Скинути розділ» |
 | configuration | NoWheelSpinBox | analysis_max_stride | analysis_max_stride |  | analysis_max_stride: Пропуск кадрів аналізу: найбільший крок | Детектор → Продуктивність і діагностика |
-| selection | QComboBox | source_type_combo |  | Webcam / Video file / IP camera (RTSP) | start form: input source (webcam / video file / RTSP) | Стартове вікно: «Веб-камера» / «Відеофайл» / «IP-камери і робот» |
+| selection | QComboBox | source_type_combo |  | Веб-камера / Відеофайл / IP-камера (RTSP) | start form: input source (webcam / video file / RTSP) | Стартове вікно: «Веб-камера» / «Відеофайл» / «IP-камери і робот» |
 | selection | QComboBox | algorithm_combo |  | MOG2 / GSOC / SuBSENSE | start form: background-subtraction algorithm | Детектор → алгоритм |
-| selection | QComboBox | processing_mode_combo | processing_max_dimension | Fast · max 320 px / Balanced · max 640 px / Full source resolution | start form: processing_max_dimension (320 / 640 / full) | Детектор → розмір обробки |
-| selection | QPushButton | choose_setup_button |  | Choose | start form: open the configuration page | Стартове вікно → «Почати» |
+| selection | QComboBox | processing_mode_combo | processing_max_dimension | Швидко · до 320 px / Збалансовано · до 640 px / Повна роздільність джерела | start form: processing_max_dimension (320 / 640 / full) | Детектор → розмір обробки |
+| selection | QPushButton | choose_setup_button |  | Почати | start form: open the configuration page | Стартове вікно → «Почати» |
 | configuration | VideoCanvas | canvas |  |  | video: ROI drawing (double-click, drag, right-click), boxes, HUD | Керування → камери (подвійний клік лишається для ROI) |
 | window | QShortcut R | roi_shortcut |  |  | key R: ROI edit mode on / off | Детектор → ROI (у IP-режимі R = «Готовність», див. docs/ui_inventory.md) |
 

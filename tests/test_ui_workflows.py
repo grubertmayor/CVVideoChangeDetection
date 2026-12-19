@@ -213,21 +213,21 @@ class UiWorkflowTests(WatchdogTestCase):
         self.window._refresh_frame()
         self.assertEqual(
             self.window.alert_banner.text(),
-            'New moving object detected · #1, #3',
+            'Новий рухомий об’єкт · #1, #3',
         )
         self.assertTrue(self.window.alert_banner.property('alert'))
 
         self.window._refresh_frame()
         self.assertEqual(
             self.window.alert_banner.text(),
-            'New moving object detected · #1',
+            'Новий рухомий об’єкт · #1',
         )
         self.assertTrue(self.window.alert_banner.property('alert'))
 
         self.window._refresh_frame()
         self.assertEqual(
             self.window.alert_banner.text(),
-            'Monitoring · no confirmed change',
+            'Спостереження · підтвердженої зміни немає',
         )
         self.assertFalse(self.window.alert_banner.property('alert'))
 
@@ -444,7 +444,7 @@ class UiWorkflowTests(WatchdogTestCase):
                 'processing_size': (640, 360),
             }
         )
-        self.assertEqual(label.text(), 'Processing: 640x360')
+        self.assertEqual(label.text(), 'Обробка: 640x360')
 
     def test_all_form_labels_allow_mouse_selection(self):
         labels = [
@@ -467,7 +467,7 @@ class UiWorkflowTests(WatchdogTestCase):
         # Pin a stable source label that remains available after selection.
         self.assertTrue(
             any(
-                label.text() == 'Camera index'
+                label.text() == 'Номер камери'
                 for label in self.window.findChildren(QLabel)
             )
         )
@@ -553,7 +553,7 @@ class UiWorkflowTests(WatchdogTestCase):
             self.assertIsNotNone(latest)
             self.assertEqual(latest['info']['state'], 'ДЕТЕКЦІЯ АКТИВНА')
             self.assertTrue(capture.released)
-            self.wait_for_status('STOPPED')
+            self.wait_for_status('ЗУПИНЕНО')
         finally:
             self.window._setting_changed('warmup_frames', original_value)
 
@@ -599,7 +599,7 @@ class UiWorkflowTests(WatchdogTestCase):
                 self.assertIsNotNone(latest)
                 self.assertEqual(latest['info']['state'], 'ДЕТЕКЦІЯ АКТИВНА')
                 self.assertTrue(capture.released)
-                self.wait_for_status('STOPPED')
+                self.wait_for_status('ЗУПИНЕНО')
 
     def test_gsoc_runs_with_webcam_and_rtsp_sources(self):
         self.window.algorithm_combo.setCurrentIndex(
@@ -643,7 +643,7 @@ class UiWorkflowTests(WatchdogTestCase):
                 self.assertIsNotNone(latest)
                 self.assertEqual(latest['info']['state'], 'ДЕТЕКЦІЯ АКТИВНА')
                 self.assertTrue(capture.released)
-                self.wait_for_status('STOPPED')
+                self.wait_for_status('ЗУПИНЕНО')
 
     def test_invalid_rtsp_url_is_rejected_and_valid_url_is_retained_after_start(self):
         self.choose_source('rtsp')
@@ -731,9 +731,9 @@ class UiWorkflowTests(WatchdogTestCase):
             worker = self.window.worker
             self.wait_for_worker(worker)
 
-        self.assertEqual(self.window.status_chip.text(), 'ERROR')
+        self.assertEqual(self.window.status_chip.text(), 'ПОМИЛКА')
         self.assertNotIn('secret', self.window.event_label.text())
-        self.assertEqual(self.window.source_label.text(), 'IP camera (RTSP)')
+        self.assertEqual(self.window.source_label.text(), 'IP-камера (RTSP)')
         self.assertTrue(capture.released)
 
     def test_video_uses_default_sibling_output_and_rejects_overwriting_input(self):
@@ -814,7 +814,7 @@ class UiWorkflowTests(WatchdogTestCase):
             output = Path(self.window.output_path.text())
             self.assertFalse(worker.isRunning())
             self.assertTrue(output.is_file())
-            self.assertEqual(self.window.status_chip.text(), 'COMPLETE')
+            self.assertEqual(self.window.status_chip.text(), 'ЗАВЕРШЕНО')
 
             capture = cv2.VideoCapture(str(output))
             self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), len(frames))
@@ -868,7 +868,7 @@ class UiWorkflowTests(WatchdogTestCase):
             self.assertIsNotNone(latest)
             self.assertEqual(worker.algorithm, 'mog2')
             self.assertTrue(output.is_file())
-            self.assertEqual(self.window.status_chip.text(), 'COMPLETE')
+            self.assertEqual(self.window.status_chip.text(), 'ЗАВЕРШЕНО')
 
             capture = cv2.VideoCapture(str(output))
             self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), len(frames))
@@ -919,7 +919,7 @@ class UiWorkflowTests(WatchdogTestCase):
             self.assertIsNotNone(latest)
             self.assertEqual(worker.algorithm, 'gsoc')
             self.assertTrue(output.is_file())
-            self.assertEqual(self.window.status_chip.text(), 'COMPLETE')
+            self.assertEqual(self.window.status_chip.text(), 'ЗАВЕРШЕНО')
 
             capture = cv2.VideoCapture(str(output))
             self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), len(frames))
@@ -961,14 +961,14 @@ class UiWorkflowTests(WatchdogTestCase):
         worker.request.assert_called_once_with('start_detection')
         self.assertEqual(
             self.window.start_detection_button.text(),
-            'Detection active',
+            'Детекція активна',
         )
         self.assertFalse(self.window.start_detection_button.isEnabled())
         self.window._disable_detection()
         self.assertEqual(worker.request.call_args.args, ('disable_detection',))
         self.assertEqual(
             self.window.start_detection_button.text(),
-            'Enable detection',
+            'Увімкнути детекцію',
         )
 
         self.window.worker_source_type = 'video'
@@ -976,12 +976,12 @@ class UiWorkflowTests(WatchdogTestCase):
         self.assertEqual(worker.request.call_args.args, ('pause',))
         self.assertEqual(
             self.window.pause_button.text(),
-            'Resume video processing',
+            'Продовжити обробку відео',
         )
         self.window._toggle_pause()
         self.assertEqual(
             self.window.pause_button.text(),
-            'Pause video processing',
+            'Пауза обробки відео',
         )
 
     def test_spinbox_wheel_is_ignored(self):
@@ -1040,28 +1040,28 @@ class UiWorkflowTests(WatchdogTestCase):
 
         self.window._worker_finished(worker)
 
-        self.assertEqual(self.window.status_chip.text(), 'ERROR')
+        self.assertEqual(self.window.status_chip.text(), 'ПОМИЛКА')
         self.assertEqual(
             self.window.start_detection_button.text(),
-            'Enable detection',
+            'Увімкнути детекцію',
         )
 
         self.window._last_error = None
         self.window.event_label.setText('Зупинено')
         self.window._worker_finished(worker)
-        self.assertEqual(self.window.status_chip.text(), 'STOPPED')
+        self.assertEqual(self.window.status_chip.text(), 'ЗУПИНЕНО')
 
     def test_stale_worker_finish_does_not_change_current_source_state(self):
         current_worker = Mock()
         current_worker.isRunning.return_value = True
         self.window.worker = current_worker
         self.window.worker_source_type = 'camera'
-        self.window.status_chip.setText('CONNECTING')
+        self.window.status_chip.setText('ПІДКЛЮЧЕННЯ')
 
         self.window._worker_finished(object())
 
         self.assertEqual(self.window.worker_source_type, 'camera')
-        self.assertEqual(self.window.status_chip.text(), 'CONNECTING')
+        self.assertEqual(self.window.status_chip.text(), 'ПІДКЛЮЧЕННЯ')
 
     def test_close_requests_stop_and_keeps_window_open_until_worker_exits(self):
         worker = Mock()

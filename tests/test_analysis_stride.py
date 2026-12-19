@@ -158,6 +158,6 @@ class StrideMetricUiTests(WatchdogTestCase):
                 self.assertIn('7.5', tip)
                 self.assertIn('2.0 с', tip)
                 window._set_latency_labels({'captured_at': 0.0}, dict(metrics, analysis_stride=1))
-                self.assertEqual(window.processing_fps_label.text(), '7.4 FPS')
+                self.assertEqual(window.processing_fps_label.text(), '7.4 к/с')
             finally:
                 window.close()

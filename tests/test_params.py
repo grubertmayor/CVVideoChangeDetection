@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 import app
 from app import DEFAULT_SETTINGS, MainWindow
-from params import INTERNAL_KEYS, PARAM_SPECS, PIPELINE_ORDER, sanitize_settings
+from params import INTERNAL_KEYS, PARAM_SPECS, PIPELINE_ORDER, sanitize_settings, value_text
 
 
 VISIBLE_SPECS = {
@@ -176,7 +176,7 @@ class ParamRegistryTests(WatchdogTestCase):
                 tooltip = spec.tooltip
                 self.assertIn(
                     'Діапазон: {}-{} (крок {}, {}). За замовчуванням: {}.'.format(
-                        spec.min, spec.max, spec.step, spec.unit, spec.default
+                        spec.min, spec.max, spec.step, spec.unit, value_text(spec, spec.default)
                     ),
                     tooltip,
                 )

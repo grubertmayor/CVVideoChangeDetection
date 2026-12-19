@@ -522,7 +522,7 @@ class RegistryAndLegacyTests(WatchdogTestCase):
                 self.assertEqual(spec.default, default)
                 self.assertEqual(DEFAULT_SETTINGS[key], default)
                 self.assertEqual(spec.tracker_class, params.TRACKER_COMMON)
-        self.assertIn('net/body', params.PARAM_SPECS[
+        self.assertIn('зсув / тіло', params.PARAM_SPECS[
             'tracker_min_displacement_bodies'
         ].what.lower())
 

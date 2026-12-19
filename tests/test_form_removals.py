@@ -127,7 +127,7 @@ class FormRemovalTests(WatchdogTestCase):
             label.text()
             for label in self.window.selection_page.findChildren(QLabel)
         ]
-        self.assertIn('Processing detail', selection_labels)
+        self.assertIn('Розмір обробки', selection_labels)
 
     def test_old_saved_keys_still_load_without_creating_controls(self):
         # the SuBSENSE morphology copies are migrated into the shared keys: test_params covers them

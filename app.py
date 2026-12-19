@@ -90,7 +90,9 @@ from params import (
     migrate_algorithm,
     migrate_warmup_settings,
     model_restart_keys,
+    option_label,
     sanitize_settings,
+    SUBSECTION_LABELS,
 )
 from roi import RoiState, normalize_rects, _clamp
 from exposure_guard import WARMUP_REASON_EXPOSURE
@@ -102,6 +104,7 @@ from pyav_capture import PyAvOpenError, PyAvRtspCapture, srt_url
 from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_names
 import alarm
 from stabilizer import FrameStabilizer
+from ui import strings as S
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
@@ -310,7 +313,24 @@ def _with_ids(boxes, ids):
 
 
 def track_label_text(track_id):
-    return 'NEW OBJECT' if track_id is None else 'NEW OBJECT #{}'.format(track_id)
+    return S.NEW_OBJECT_LABEL if track_id is None else '{} #{}'.format(S.NEW_OBJECT_LABEL, track_id)
+
+
+def new_object_alert_text(track_id):
+    """The alert line of a new confirmed track (event line, journal)."""
+    return S.NEW_OBJECT_ALERT.format(track_id)
+
+
+def regions_text(count):
+    """«1 регіон», «3 регіони», «5 регіонів» (Ukrainian plural)."""
+    count = int(count)
+    if count % 10 == 1 and count % 100 != 11:
+        form = S.REGIONS[1]
+    elif 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        form = S.REGIONS[2]
+    else:
+        form = S.REGIONS[5]
+    return form.format(count)
 
 
 def track_label_rect(box, width, height, image):
@@ -694,11 +714,11 @@ class ScreenshotWriter(QThread):
                 ok = cv2.imwrite(str(path), image, quality)
             except (cv2.error, OSError, ValueError) as error:
                 _log_rate_limited('screenshot-write', 'Could not save event screenshot %s: %s', path, error)
-                self.errorOccurred.emit('Could not save event screenshot {}: {}'.format(path, error))
+                self.errorOccurred.emit('Не вдалося зберегти знімок події {}: {}'.format(path, error))
                 continue
             if not ok:
                 _log_rate_limited('screenshot-write', 'OpenCV could not save event screenshot %s', path)
-                self.errorOccurred.emit('OpenCV could not save event screenshot: {}'.format(path))
+                self.errorOccurred.emit('OpenCV не зміг зберегти знімок події: {}'.format(path))
                 continue
             written += 1
         if written:
@@ -1587,10 +1607,10 @@ class CaptureWorker(QThread):
         if not self._capture.isOpened():
             if is_rtsp:
                 raise RuntimeError(
-                    'Could not open RTSP stream. Check the URL, camera credentials, '
-                    'network connection, and OpenCV FFmpeg support.'
+                    'Не вдалося відкрити RTSP-потік. Перевірте URL, логін і пароль камери, '
+                    'мережу та підтримку FFmpeg в OpenCV.'
                 )
-            raise RuntimeError('Could not open webcam {}.'.format(self.source))
+            raise RuntimeError('Не вдалося відкрити веб-камеру {}.'.format(self.source))
 
         processor = self._create_processor(self._settings_snapshot())
         self.statusChanged.emit(
@@ -1658,7 +1678,7 @@ class CaptureWorker(QThread):
                     # signal is down. State is cleared only on reconnect.
                     if read_error is not None and not is_rtsp:
                         raise RuntimeError(
-                            'Could not read from webcam {}: {}'.format(
+                            'Не вдалося прочитати кадр із веб-камери {}: {}'.format(
                                 self.source,
                                 read_error,
                             )
@@ -1703,7 +1723,7 @@ class CaptureWorker(QThread):
                         else:
                             self._capture = cv2.VideoCapture(self.source)
                         if not self._capture.isOpened():
-                            raise RuntimeError('Could not reopen video source.')
+                            raise RuntimeError('Не вдалося знову відкрити джерело відео.')
                         reader = LatestFrameReader(self._capture)
                         self._reader = reader
                         self._last_display_sequence = 0
@@ -1915,9 +1935,7 @@ class CaptureWorker(QThread):
                     frame_details.get('sequence', frame_index), frame_details.get('captured_at', 0.0), settings,
                 )
                 for track_id in result.get('new_tracks', []):
-                    self.alertRaised.emit(
-                        'New moving object detected (#{})'.format(track_id)
-                    )
+                    self.alertRaised.emit(new_object_alert_text(track_id))
                 # whole pipeline: model, morphology, blobs, tracker, publishing, alerts
                 stride.record((time.perf_counter() - pipeline_started) * 1000.0)
         finally:
@@ -2053,7 +2071,7 @@ class CaptureWorker(QThread):
         self._reader = None
         self._capture = cv2.VideoCapture(str(self.source))
         if not self._capture.isOpened():
-            raise RuntimeError('Could not open video file: {}'.format(self.source))
+            raise RuntimeError('Не вдалося відкрити відеофайл: {}'.format(self.source))
 
         settings = self._settings_snapshot()
         processor = self._create_processor(settings)
@@ -2063,7 +2081,7 @@ class CaptureWorker(QThread):
         source_fps = self._capture.get(cv2.CAP_PROP_FPS)
         video_fps = self.output_fps or (source_fps if source_fps > 0 else 30.0)
         if video_fps <= 0:
-            raise ValueError('Output frame rate must be greater than zero.')
+            raise ValueError('Частота кадрів результату має бути більшою за нуль.')
         output_path = Path(self.output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         fourcc = cv2.VideoWriter_fourcc(*'MJPG')
@@ -2076,7 +2094,7 @@ class CaptureWorker(QThread):
             (width, height),
         )
         if not self._writer.isOpened():
-            raise RuntimeError('Could not create output video: {}'.format(output_path))
+            raise RuntimeError('Не вдалося створити відео результату: {}'.format(output_path))
 
         self.statusChanged.emit('Обробка відео')
         frame_index = 0
@@ -2222,12 +2240,10 @@ class CaptureWorker(QThread):
             self._record_event_frame(result, frame, stabilized_frame, stabilization_shift, frame_index,
                                      frame_index / max(self._capture_fps(), 1e-6), settings)
             for track_id in result.get('new_tracks', []):
-                self.alertRaised.emit(
-                    'New moving object detected (#{})'.format(track_id)
-                )
+                self.alertRaised.emit(new_object_alert_text(track_id))
 
         if frame_index == 0 and not self._stop_event.is_set():
-            raise RuntimeError('The selected video contains no readable frames.')
+            raise RuntimeError('У вибраному відео немає жодного кадру, який можна прочитати.')
         if not self._stop_event.is_set():
             self.statusChanged.emit('Завершено · збережено {}'.format(output_path))
 
@@ -2240,7 +2256,7 @@ class CaptureWorker(QThread):
             or frame.shape[2] != 3
             or frame.size == 0
         ):
-            raise ValueError('The source returned a frame with an invalid format.')
+            raise ValueError('Джерело повернуло кадр неправильного формату.')
 
     @staticmethod
     def _frame_info(
@@ -2395,7 +2411,7 @@ class VideoCanvas(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         self._empty_label = QLabel(
-            'Choose a webcam, RTSP stream, or video file to begin',
+            S.EMPTY_CANVAS,
             self,
         )
         self._empty_label.setObjectName('mutedLabel')
@@ -2556,7 +2572,7 @@ class VideoCanvas(QWidget):
         return int(min(28, max(13, round(height * 0.03))))
 
     def _paint_overlay_boxes(self, painter, target):
-        """Confirmed boxes with 'NEW OBJECT #<id>' on a dark plate, in the box colour."""
+        """Confirmed boxes with 'НОВИЙ ОБ’ЄКТ #<id>' on a dark plate, in the box colour."""
         labels = []
         plates = []
         if self._overlay_boxes:
@@ -2583,7 +2599,7 @@ class VideoCanvas(QWidget):
 
                 text = track_label_text(box_px[4] if len(box_px) > 4 else None)
                 # the age marker: only when the box comes from an older processed frame
-                age = '{}f'.format(self._overlay_age) if self._overlay_age > 0 else ''
+                age = '{}к'.format(self._overlay_age) if self._overlay_age > 0 else ''   # кадрів тому
                 text_w = metrics.horizontalAdvance(text)
                 age_w = age_metrics.horizontalAdvance(' ' + age) if age else 0
                 plate = track_label_rect(rect, text_w + age_w + 2 * pad, metrics.height() + pad, target)
@@ -2806,7 +2822,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._gstreamer_status = None
         self.gstreamerProbed.connect(self._apply_gstreamer_status)
-        self.setWindowTitle('Frameguard · Change Detection')
+        self.setWindowTitle(S.APP_TITLE)
         self.setMinimumSize(QSize(1100, 720))
         self.resize(1500, 920)
         self.selected_source_type = None
@@ -3104,29 +3120,28 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(40, 32, 40, 32)
         layout.addStretch(1)
 
-        title = QLabel('FRAMEGUARD')
+        title = QLabel(S.BRAND)
         title.setObjectName('brandTitle')
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        subtitle = QLabel('CHOOSE INPUT SOURCE AND DETECTION ALGORITHM')
+        subtitle = QLabel(S.BRAND_SUBTITLE_START)
         subtitle.setObjectName('brandSubtitle')
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
         layout.addWidget(subtitle)
         layout.addSpacing(24)
 
-        card, card_layout = self._make_card('NEW DETECTION SESSION')
+        card, card_layout = self._make_card(S.CARD_NEW_SESSION)
         source_row_widget = QWidget()
         source_row = QHBoxLayout(source_row_widget)
-        source_label = QLabel('Input source')
+        source_label = QLabel(S.INPUT_SOURCE)
         source_row.addWidget(source_label)
         self.source_type_combo = QComboBox()
-        self.source_type_combo.addItem('Webcam', 'camera')
-        self.source_type_combo.addItem('Video file', 'video')
-        self.source_type_combo.addItem('IP camera (RTSP)', 'rtsp')
+        self.source_type_combo.addItem(S.SOURCE_WEBCAM, 'camera')
+        self.source_type_combo.addItem(S.SOURCE_VIDEO, 'video')
+        self.source_type_combo.addItem(S.SOURCE_RTSP, 'rtsp')
         self.source_type_combo.setCurrentIndex(2)
         self.source_type_combo.setToolTip(
-            'Choose the input source for this session. Its matching connection controls '
-            'will appear on the next screen.'
+            'Джерело для цього сеансу. Його елементи підключення з’являться на наступному екрані.'
         )
         source_row.addWidget(self.source_type_combo, 1)
         card_layout.addWidget(source_row_widget)
@@ -3138,7 +3153,7 @@ class MainWindow(QMainWindow):
 
         algorithm_row_widget = QWidget()
         algorithm_row = QHBoxLayout(algorithm_row_widget)
-        algorithm_label = QLabel('Detection algorithm')
+        algorithm_label = QLabel(S.DETECTION_ALGORITHM)
         algorithm_row.addWidget(algorithm_label)
         self.algorithm_combo = QComboBox()
         self.algorithm_combo.addItem('MOG2', 'mog2')
@@ -3147,8 +3162,7 @@ class MainWindow(QMainWindow):
         # P2.1: SuBSENSE is the default (CLAUDE.md priority); before, GSOC was preselected
         self.algorithm_combo.setCurrentIndex(self.algorithm_combo.findData(DEFAULT_ALGORITHM))
         self.algorithm_combo.setToolTip(
-            'Select the background-subtraction algorithm. MOG2, GSOC, and '
-            'SuBSENSE are available.'
+            'Алгоритм віднімання фону: MOG2, GSOC або SuBSENSE.'
         )
         algorithm_row.addWidget(self.algorithm_combo, 1)
         card_layout.addWidget(algorithm_row_widget)
@@ -3160,27 +3174,26 @@ class MainWindow(QMainWindow):
 
         self.processing_mode_combo = self._add_combo(
             card_layout,
-            'Processing detail',
+            S.PROCESSING_DETAIL,
             'processing_max_dimension',
             (
-                ('Fast · max 320 px', 320),
-                ('Balanced · max 640 px', 640),
-                ('Full source resolution', 0),
+                (S.PROCESSING_FAST, 320),
+                (S.PROCESSING_BALANCED, 640),
+                (S.PROCESSING_FULL, 0),
             ),
-            'Limit the longest processed-frame dimension for better speed. Preview '
-            'and video output keep the source dimensions; small details may be lost '
-            'at lower processing resolutions.',
+            'Обмежує найбільшу сторону кадру, який обробляє детектор: менше — швидше. Показ і вихідне '
+            'відео лишаються в розмірі джерела; на меншому розмірі дрібні деталі можуть губитися.',
         )
 
         algorithm_hint = QLabel(
-            'More detection algorithms can be added here later.'
+            S.MORE_ALGORITHMS
         )
         algorithm_hint.setObjectName('hintLabel')
         algorithm_hint.setWordWrap(True)
         card_layout.addWidget(algorithm_hint)
         layout.addWidget(card, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        self.choose_setup_button = QPushButton('Choose')
+        self.choose_setup_button = QPushButton(S.CHOOSE)
         self.choose_setup_button.setObjectName('primaryButton')
         self.choose_setup_button.clicked.connect(self._confirm_selection)
         layout.addWidget(
@@ -3216,26 +3229,26 @@ class MainWindow(QMainWindow):
         self._update_source_controls()
         self.current_source = None
         self._last_error = None
-        self.source_label.setText('No source selected')
-        self.live_status.setText('Waiting for input')
-        self.region_count.setText('0 regions')
-        self.frame_label.setText('Frame —')
-        self._set_metric_text(self.fps_chip, '-- FPS')
-        self._set_metric_text(self.display_fps_chip, '-- FPS')
-        self._set_metric_text(self.processing_fps_label, '-- FPS')
-        self._set_metric_text(self.latency_label, '-- ms')
+        self.source_label.setText(S.NO_SOURCE)
+        self.live_status.setText(S.WAITING_FOR_INPUT)
+        self.region_count.setText(regions_text(0))
+        self.frame_label.setText(S.FRAME_NONE)
+        self._set_metric_text(self.fps_chip, S.FPS_NONE)
+        self._set_metric_text(self.display_fps_chip, S.FPS_NONE)
+        self._set_metric_text(self.processing_fps_label, S.FPS_NONE)
+        self._set_metric_text(self.latency_label, S.MS_NONE)
         self._set_metric_text(self.dropped_frames_label, '--')
         self._set_metric_text(self.corrupted_frames_label, '--')
-        self._set_metric_text(self.display_latency_label, '-- ms')
+        self._set_metric_text(self.display_latency_label, S.MS_NONE)
         self._set_metric_text(self.stage_timing_label, '—')
         self._display_fps = 0.0
         self._last_display_refresh = None
         self._last_display_sequence = 0
         self._last_info_sequence = 0
-        self.event_label.setText('Ready')
-        self.status_chip.setText('READY')
-        self.start_detection_button.setText('Enable detection')
-        self.alert_banner.setText('No active alerts')
+        self.event_label.setText(S.READY)
+        self.status_chip.setText(S.CHIP_READY)
+        self.start_detection_button.setText(S.ENABLE_DETECTION)
+        self.alert_banner.setText(S.NO_ACTIVE_ALERTS)
         self.alert_banner.setProperty('alert', False)
         self.alert_banner.style().unpolish(self.alert_banner)
         self.alert_banner.style().polish(self.alert_banner)
@@ -3243,20 +3256,16 @@ class MainWindow(QMainWindow):
         self.page_stack.setCurrentWidget(self.configuration_page)
 
     def _update_source_controls(self):
-        source_labels = {
-            'camera': 'WEBCAM INPUT',
-            'video': 'VIDEO FILE INPUT',
-            'rtsp': 'IP CAMERA INPUT',
-        }
+        source_labels = S.CARD_SOURCE
         source_type = self.selected_source_type
         self.camera_controls.setVisible(source_type == 'camera')
         self.video_controls.setVisible(source_type == 'video')
         self.rtsp_controls.setVisible(source_type == 'rtsp')
         self.output_card.setVisible(source_type == 'video')
         self._update_algorithm_controls()
-        self.source_card_heading.setText(source_labels.get(source_type, 'INPUT SOURCE'))
+        self.source_card_heading.setText(source_labels.get(source_type, S.CARD_INPUT_SOURCE))
         self.algorithm_summary.setText(
-            'Algorithm: {}'.format(self.algorithm_combo.currentText())
+            S.ALGORITHM_SUMMARY.format(self.algorithm_combo.currentText())
         )
 
     def _update_algorithm_controls(self):
@@ -3354,29 +3363,29 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         brand = QVBoxLayout()
-        title = QLabel('FRAMEGUARD')
+        title = QLabel(S.BRAND)
         title.setObjectName('brandTitle')
-        subtitle = QLabel('REAL-TIME CHANGE DETECTION')
+        subtitle = QLabel(S.BRAND_SUBTITLE)
         subtitle.setObjectName('brandSubtitle')
         brand.addWidget(title)
         brand.addWidget(subtitle)
         header.addLayout(brand)
-        self.change_setup_button = QPushButton('Change source / algorithm')
+        self.change_setup_button = QPushButton(S.CHANGE_SETUP)
         self.change_setup_button.clicked.connect(self._show_selection_page)
         header.addWidget(self.change_setup_button)
         header.addStretch(1)
-        self.status_chip = QLabel('READY')
+        self.status_chip = QLabel(S.CHIP_READY)
         self.status_chip.setObjectName('statusChip')
         header.addWidget(self.status_chip)
         self.processing_size_label = self._metric_value(
-            'Processing: --',
+            S.PROCESSING_SIZE_NONE,
             'processingSizeLabel',
-            'Active processing resolution after the start-form size limit.',
+            'Розмір кадру, який зараз обробляє детектор (після обмеження «Розмір обробки»).',
             (
-                'Processing: --',
-                'Processing: 320x180',
-                'Processing: 640x360',
-                'Processing: 1920x1080',
+                S.PROCESSING_SIZE_NONE,
+                S.PROCESSING_SIZE.format(320, 180),
+                S.PROCESSING_SIZE.format(640, 360),
+                S.PROCESSING_SIZE.format(1920, 1080),
             ),
         )
         header.addWidget(self.processing_size_label)
@@ -3388,39 +3397,39 @@ class MainWindow(QMainWindow):
         metrics.setVerticalSpacing(2)
 
         self.fps_chip = self._metric_value(
-            '-- FPS',
+            S.FPS_NONE,
             'fpsChip',
-            'Frames per second read from the source.',
-            ('-- FPS', '0.0 FPS', '999.9 FPS'),
+            'Кадрів за секунду, прочитаних із джерела.',
+            (S.FPS_NONE, S.FPS.format(0), S.FPS.format(999.9)),
         )
         self.display_fps_chip = self._metric_value(
-            '-- FPS',
+            S.FPS_NONE,
             'metricLabel',
-            'Frames shown in the preview per second.',
-            ('-- FPS', '0.0 FPS', '999.9 FPS'),
+            'Кадрів за секунду, показаних на екрані.',
+            (S.FPS_NONE, S.FPS.format(0), S.FPS.format(999.9)),
         )
         self.processing_fps_label = self._metric_value(
-            '-- FPS',
+            S.FPS_NONE,
             'metricLabel',
-            'Frames processed by the detector per second.',
-            ('-- FPS', '999.9 FPS', '1/4 · 29.9'),
+            'Кадрів за секунду, оброблених детектором.',
+            (S.FPS_NONE, S.FPS.format(999.9), S.FPS_STRIDE.format(4, 29.9)),
         )
         self.display_latency_label = self._metric_value(
-            '-- ms',
+            S.MS_NONE,
             'mutedLabel',
-            'Time from camera capture to preview refresh.',
-            ('-- ms', '99999 ms'),
+            'Час від захоплення кадру камерою до його показу на екрані.',
+            (S.MS_NONE, S.MS.format(99999)),
         )
         self.latency_label = self._metric_value(
-            '-- ms',
+            S.MS_NONE,
             'metricLabel',
-            'Time from camera capture to the alert notification.',
-            ('-- ms', '99999 ms'),
+            'Час від захоплення кадру камерою до сповіщення про тривогу.',
+            (S.MS_NONE, S.MS.format(99999)),
         )
         self.dropped_frames_label = self._metric_value(
             '--',
             'metricLabel',
-            'Preview frames skipped to keep the display current.',
+            'Кадри показу, пропущені, щоб екран не відставав.',
             ('--', '>9999'),
         )
         self.corrupted_frames_label = self._metric_value(
@@ -3432,30 +3441,30 @@ class MainWindow(QMainWindow):
         self.stage_timing_label = self._metric_value(
             '—',
             'mutedLabel',
-            'Average processing time per detector stage, in milliseconds.',
+            'Середній час кожного етапу детектора, мс.',
             (
                 '—',
                 'track=999.99, blur=999.99, morph=999.99 +99',
             ),
         )
         self.min_move_label = self._metric_value(
-            '-- body/s',
+            S.BODY_SPEED_NONE,
             'motionMinSpeedLabel',
-            'Read-only diagnostic: slowest centre translation that can confirm '
-            'a moving object, in body lengths per second at the source FPS.',
-            ('-- body/s', '0.999 body/s'),
+            'Лише для перегляду: найповільніший рух центру, який ще підтверджує рухомий об’єкт, '
+            'у довжинах тіла за секунду при частоті кадрів джерела.',
+            (S.BODY_SPEED_NONE, S.BODY_SPEED.format(0.999)),
         )
 
         metric_pairs = (
-            ('capture', self.fps_chip, 'Source frame rate.'),
-            ('display', self.display_fps_chip, 'Preview frame rate.'),
-            ('throughput', self.processing_fps_label, 'Processing frame rate.'),
-            ('display lag', self.display_latency_label, 'Capture to preview latency.'),
-            ('alert lag', self.latency_label, 'Capture to alert latency.'),
-            ('drops', self.dropped_frames_label, 'Dropped preview frames.'),
-            ('биті', self.corrupted_frames_label, 'Пропущені биті кадри.'),
-            ('stages', self.stage_timing_label, 'Per-stage timings.'),
-            ('min move', self.min_move_label, 'Slowest confirmable translation.'),
+            (S.METRIC_CAPTURE, self.fps_chip, 'Частота кадрів джерела.'),
+            (S.METRIC_DISPLAY, self.display_fps_chip, 'Частота кадрів показу.'),
+            (S.METRIC_THROUGHPUT, self.processing_fps_label, 'Частота кадрів обробки.'),
+            (S.METRIC_DISPLAY_LAG, self.display_latency_label, 'Затримка від захоплення до показу.'),
+            (S.METRIC_ALERT_LAG, self.latency_label, 'Затримка від захоплення до тривоги.'),
+            (S.METRIC_DROPS, self.dropped_frames_label, 'Пропущені кадри показу.'),
+            (S.METRIC_CORRUPTED, self.corrupted_frames_label, 'Пропущені биті кадри.'),
+            (S.METRIC_STAGES, self.stage_timing_label, 'Час етапів детектора.'),
+            (S.METRIC_MIN_MOVE, self.min_move_label, 'Найповільніший рух, який ще підтверджується.'),
         )
         for column, (caption, value, tooltip) in enumerate(metric_pairs):
             caption_label = self._metric_caption(
@@ -3486,7 +3495,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.setContentsMargins(0, 0, 4, 0)
         sidebar_layout.setSpacing(14)
 
-        source_card, source_layout = self._make_card('INPUT SOURCE')
+        source_card, source_layout = self._make_card(S.CARD_INPUT_SOURCE)
         self.source_card_heading = source_layout.itemAt(0).widget()
 
         self.camera_controls = QWidget()
@@ -3502,10 +3511,10 @@ class MainWindow(QMainWindow):
         self.camera_index.setValue(0)
         self.camera_index.setKeyboardTracking(False)
         self.camera_index.setToolTip(
-            'Select the webcam device number. Usually 0 is the first connected camera.\n'
+            'Номер пристрою веб-камери. Зазвичай 0 — перша підключена камера.\n'
             'Діапазон: 0-32'
         )
-        camera_index_label = QLabel('Camera index')
+        camera_index_label = QLabel(S.CAMERA_INDEX)
         camera_index_label.setToolTip(self.camera_index.toolTip())
         camera_row.addWidget(camera_index_label)
         camera_row.addWidget(self.camera_index)
@@ -3515,10 +3524,10 @@ class MainWindow(QMainWindow):
             camera_index_label,
             lambda field=self.camera_index: field.value(),
         )
-        self.connect_camera_button = QPushButton('Connect webcam')
+        self.connect_camera_button = QPushButton(S.CONNECT_WEBCAM)
         self.connect_camera_button.setObjectName('primaryButton')
         self.connect_camera_button.setToolTip(
-            'Open the selected webcam. Detection remains off until you enable it.'
+            'Відкрити вибрану веб-камеру. Детекція лишається вимкненою, доки ви її не ввімкнете.'
         )
         self.connect_camera_button.clicked.connect(
             lambda: self._start_camera(self.camera_index.value())
@@ -3529,9 +3538,9 @@ class MainWindow(QMainWindow):
         self.video_controls.setObjectName('sourceControls:video')
         video_controls_layout = QVBoxLayout(self.video_controls)
         video_controls_layout.setContentsMargins(0, 0, 0, 0)
-        self.open_video_button = QPushButton('Open video file')
+        self.open_video_button = QPushButton(S.OPEN_VIDEO)
         self.open_video_button.setToolTip(
-            'Choose a supported video file. Processing starts after the file is opened.'
+            'Виберіть відеофайл. Обробка починається, щойно файл відкрито.'
         )
         self.open_video_button.clicked.connect(self._choose_video)
         video_controls_layout.addWidget(self.open_video_button)
@@ -3546,13 +3555,13 @@ class MainWindow(QMainWindow):
         rtsp_url_row_layout.setContentsMargins(0, 0, 0, 0)
         self.rtsp_url = QLineEdit()
         self.rtsp_url.setObjectName('sourceRtspUrl')
-        self.rtsp_url.setPlaceholderText('rtsp://camera-address:554/stream')
+        self.rtsp_url.setPlaceholderText(S.RTSP_URL_PLACEHOLDER)
         self.rtsp_url.setToolTip(
             'Введіть повну адресу RTSP/RTSPS у форматі '
             'rtsp://user:password@host:554/path. Поле визначає потік камери, '
             'до якого підключається програма. Облікові дані не зберігаються.'
         )
-        rtsp_url_label = QLabel('IP camera stream URL')
+        rtsp_url_label = QLabel(S.RTSP_URL)
         rtsp_url_label.setObjectName('sourceRtspUrlLabel')
         rtsp_url_label.setToolTip(self.rtsp_url.toolTip())
         rtsp_url_row_layout.addWidget(rtsp_url_label)
@@ -3564,7 +3573,7 @@ class MainWindow(QMainWindow):
             lambda field=self.rtsp_url: field.text(),
         )
         rtsp_hint = QLabel(
-            'RTSP/RTSPS supported. The URL is used for this connection only, not saved.'
+            S.RTSP_HINT
         )
         rtsp_hint.setObjectName('hintLabel')
         rtsp_hint.setWordWrap(True)
@@ -3577,7 +3586,7 @@ class MainWindow(QMainWindow):
         self._add_source_row(rtsp_controls_layout, 'weak_link_mode', self.weak_link)
         self.rtsp_sub_url = QLineEdit()
         self.rtsp_sub_url.setObjectName('sourceRtspSubUrl')
-        self.rtsp_sub_url.setPlaceholderText('rtsp://camera-address:554/sub-stream')
+        self.rtsp_sub_url.setPlaceholderText(S.RTSP_SUB_URL_PLACEHOLDER)
         self.rtsp_sub_url.setToolTip(
             "URL під-потоку тієї ж камери (менша роздільність і бітрейт) для режиму «слабкий зв'язок». "
             'Як і основний URL, не зберігається.')
@@ -3590,12 +3599,11 @@ class MainWindow(QMainWindow):
         rtsp_transport_row_widget.setObjectName('sourceWidget:rtsp_transport')
         rtsp_transport_row_layout = QHBoxLayout(rtsp_transport_row_widget)
         rtsp_transport_row_layout.setContentsMargins(0, 0, 0, 0)
-        rtsp_transport_label = QLabel('RTSP transport')
+        rtsp_transport_label = QLabel(S.RTSP_TRANSPORT)
         rtsp_transport_label.setObjectName('sourceRtspTransportLabel')
         rtsp_transport_label.setToolTip(
-            'TCP is more reliable on unstable networks; UDP has lower latency but '
-            'may drop frames. The selected transport is used strictly; the app '
-            'never switches automatically.'
+            'TCP надійніший у нестабільній мережі; UDP має меншу затримку, але може губити кадри. '
+            'Вибраний транспорт використовується строго: програма ніколи не перемикає його сама.'
         )
         self.rtsp_transport = QComboBox()
         self.rtsp_transport.setObjectName('sourceRtspTransport')
@@ -3645,7 +3653,7 @@ class MainWindow(QMainWindow):
         timeout_row_widget.setObjectName('sourceWidget:rtsp_open_timeout_s')
         timeout_row_layout = QHBoxLayout(timeout_row_widget)
         timeout_row_layout.setContentsMargins(0, 0, 0, 0)
-        timeout_label = QLabel('RTSP open timeout (s) · NEW')
+        timeout_label = QLabel(S.RTSP_OPEN_TIMEOUT + ' · NEW')
         timeout_label.setObjectName('sourceRtspTimeoutLabel')
         self.rtsp_open_timeout = NoWheelDoubleSpinBox()
         self.rtsp_open_timeout.setObjectName('sourceRtspOpenTimeout')
@@ -3656,8 +3664,8 @@ class MainWindow(QMainWindow):
             self.settings_values['rtsp_open_timeout_s']
         )
         timeout_tooltip = (
-            'Timeout for one RTSP connection attempt. The selected transport is '
-            'never changed automatically.\nДіапазон: 1.0-30.0'
+            'Час на одну спробу відкрити RTSP. Вибраний транспорт ніколи не змінюється '
+            'автоматично.\nДіапазон: 1.0-30.0'
         )
         self.rtsp_open_timeout.setToolTip(timeout_tooltip)
         timeout_label.setToolTip(timeout_tooltip)
@@ -3784,9 +3792,9 @@ class MainWindow(QMainWindow):
         self.gst_retransmission.toggled.connect(
             lambda value: self._setting_changed('gst_retransmission', bool(value)))
         self._add_source_row(rtsp_controls_layout, 'gst_retransmission', self.gst_retransmission)
-        self.connect_rtsp_button = QPushButton('Connect IP camera')
+        self.connect_rtsp_button = QPushButton(S.CONNECT_RTSP)
         self.connect_rtsp_button.setToolTip(
-            'Connect to the RTSP stream. Detection remains off until you enable it.'
+            'Підключитися до RTSP-потоку. Детекція лишається вимкненою, доки ви її не ввімкнете.'
         )
         self.connect_rtsp_button.clicked.connect(self._start_rtsp)
         rtsp_controls_layout.addWidget(self.connect_rtsp_button)
@@ -3794,7 +3802,7 @@ class MainWindow(QMainWindow):
         source_layout.addWidget(self.camera_controls)
         source_layout.addWidget(self.video_controls)
         source_layout.addWidget(self.rtsp_controls)
-        self.source_label = QLabel('No source selected')
+        self.source_label = QLabel(S.NO_SOURCE)
         self.source_label.setObjectName('mutedLabel')
         self.source_label.setWordWrap(True)
         source_layout.addWidget(self.source_label)
@@ -3809,44 +3817,42 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(source_card)
 
         copy_selection_hint = QLabel(
-            'Drag from one field label to another to copy the fields between them.'
+            S.COPY_HINT
         )
         copy_selection_hint.setObjectName('hintLabel')
         copy_selection_hint.setWordWrap(True)
         sidebar_layout.addWidget(copy_selection_hint)
 
-        action_card, action_layout = self._make_card('DETECTION')
-        self.start_detection_button = QPushButton('Enable detection')
+        action_card, action_layout = self._make_card(S.CARD_DETECTION)
+        self.start_detection_button = QPushButton(S.ENABLE_DETECTION)
         self.start_detection_button.setObjectName('primaryButton')
         self.start_detection_button.clicked.connect(self._start_detection)
         action_layout.addWidget(self.start_detection_button)
-        self.stop_detection_button = QPushButton('Disable detection')
+        self.stop_detection_button = QPushButton(S.DISABLE_DETECTION)
         self.stop_detection_button.clicked.connect(self._disable_detection)
         action_layout.addWidget(self.stop_detection_button)
-        self.pause_button = QPushButton('Pause video processing')
+        self.pause_button = QPushButton(S.PAUSE_VIDEO)
         self.pause_button.clicked.connect(self._toggle_pause)
         action_layout.addWidget(self.pause_button)
-        self.ignore_mask_button = QPushButton('Show/Hide masks')
+        self.ignore_mask_button = QPushButton(S.TOGGLE_MASKS)
         self.ignore_mask_button.setToolTip(
-            'Toggle visibility of ignore regions on the video. '
-            'Regions remain active for detection even when hidden.'
+            'Показати або сховати зони ігнорування на відео. Сховані зони й далі діють на детекцію.'
         )
         self.ignore_mask_button.clicked.connect(self._toggle_show_masks)
         action_layout.addWidget(self.ignore_mask_button)
-        self.clear_masks_button = QPushButton('Clear masks')
+        self.clear_masks_button = QPushButton(S.CLEAR_MASKS)
         self.clear_masks_button.setToolTip(
-            'Immediately remove all working and applied ignore zones. '
-            'Detection ignores stop applying at once.'
+            'Одразу прибрати всі зони ігнорування — і намальовані, і застосовані. Детекція перестає '
+            'їх враховувати відразу.'
         )
         self.clear_masks_button.clicked.connect(self._clear_ignore_masks)
         action_layout.addWidget(self.clear_masks_button)
         self.apply_roi_button = QPushButton('Ігнорувати вибрані зони')
         self.apply_roi_button.setObjectName('applyRoiButton')
         self.apply_roi_button.setToolTip(
-            'Apply the drawn ignore zones to detection. '
-            'Zones take effect only after this button is pressed. '
-            'Confirmed tracks whose box center lies inside an applied zone are '
-            'neither drawn nor treated as new alerts.'
+            'Застосувати намальовані зони ігнорування до детекції. Зони діють лише після натискання '
+            'цієї кнопки. Підтверджені треки, центр рамки яких лежить у застосованій зоні, не '
+            'малюються і не дають тривог.'
         )
         self.apply_roi_button.setEnabled(False)
         self.apply_roi_button.clicked.connect(self._apply_roi_zones)
@@ -3854,57 +3860,57 @@ class MainWindow(QMainWindow):
         self.roi_status_label = QLabel('ROI: активних зон 0')
         self.roi_status_label.setObjectName('roiStatusLabel')
         action_layout.addWidget(self.roi_status_label)
-        self.confirm_change_button = QPushButton('Confirm change (silence alarm)')
+        self.confirm_change_button = QPushButton(S.CONFIRM_CHANGE)
         self.confirm_change_button.setToolTip(
-            'Stop the alarm sound and acknowledge the current scene change. '
-            'The alarm can trigger again on the next confirmed change.'
+            'Вимкнути звук тривоги і підтвердити поточну зміну сцени. Наступна підтверджена зміна '
+            'знову ввімкне тривогу.'
         )
         self.confirm_change_button.clicked.connect(self._confirm_change)
         action_layout.addWidget(self.confirm_change_button)
-        self.stop_source_button = QPushButton('Stop source')
+        self.stop_source_button = QPushButton(S.STOP_SOURCE)
         self.stop_source_button.setObjectName('dangerButton')
         self.stop_source_button.clicked.connect(self._stop_source)
         action_layout.addWidget(self.stop_source_button)
         sidebar_layout.addWidget(action_card)
 
-        self.reset_parameters_button = QPushButton('Reset parameters to defaults')
+        self.reset_parameters_button = QPushButton(S.RESET_PARAMETERS)
         self.reset_parameters_button.setToolTip(
-            'Restore shared and algorithm parameters. The input source, RTSP URL, '
-            'video output path, and processing detail are not changed.'
+            'Повернути типові значення спільних параметрів і параметрів алгоритму. Джерело, URL RTSP, '
+            'файл результату і розмір обробки не змінюються.'
         )
         self.reset_parameters_button.clicked.connect(self._reset_parameters)
         sidebar_layout.addWidget(self.reset_parameters_button)
 
-        self.save_parameters_button = QPushButton('Save parameters to file')
+        self.save_parameters_button = QPushButton(S.SAVE_PARAMETERS)
         self.save_parameters_button.setToolTip(
-            'Save all current parameters to a JSON file that can be loaded later.'
+            'Зберегти всі поточні параметри у файл JSON, який можна завантажити пізніше.'
         )
         self.save_parameters_button.clicked.connect(self._save_parameters)
         sidebar_layout.addWidget(self.save_parameters_button)
 
-        self.load_parameters_button = QPushButton('Load parameters from file')
+        self.load_parameters_button = QPushButton(S.LOAD_PARAMETERS)
         self.load_parameters_button.setToolTip(
-            'Load parameters from a JSON file previously saved by this app.'
+            'Завантажити параметри з файлу JSON, раніше збереженого цією програмою.'
         )
         self.load_parameters_button.clicked.connect(self._load_parameters)
         sidebar_layout.addWidget(self.load_parameters_button)
 
-        self.output_card, output_layout = self._make_card('VIDEO OUTPUT')
+        self.output_card, output_layout = self._make_card(S.CARD_VIDEO_OUTPUT)
         self.output_card.setObjectName('card:videoOutput')
         output_row_widget = QWidget()
         output_row = QHBoxLayout(output_row_widget)
         output_row.setContentsMargins(0, 0, 0, 0)
-        output_label = QLabel('Output path')
+        output_label = QLabel(S.OUTPUT_PATH)
         self.output_path = QLineEdit('output.avi')
         self.output_path.setPlaceholderText('output.avi')
         self.output_path.setToolTip(
-            'Choose the destination path for the annotated video. Output is saved as AVI.'
+            'Куди зберегти відео з позначками. Результат зберігається у форматі AVI.'
         )
         output_row.addWidget(output_label)
         output_row.addWidget(self.output_path, 1)
-        self.output_browse_button = QPushButton('Browse')
+        self.output_browse_button = QPushButton(S.BROWSE)
         self.output_browse_button.setToolTip(
-            'Choose where to save the annotated AVI file.'
+            'Вибрати, куди зберегти файл AVI з позначками.'
         )
         self.output_browse_button.clicked.connect(self._choose_output)
         output_row.addWidget(self.output_browse_button)
@@ -3916,17 +3922,17 @@ class MainWindow(QMainWindow):
             lambda field=self.output_path: field.text(),
         )
         output_hint = QLabel(
-            'Processed video is saved as an annotated AVI.'
+            S.OUTPUT_HINT
         )
         output_hint.setObjectName('hintLabel')
         output_hint.setWordWrap(True)
         output_layout.addWidget(output_hint)
-        self.screenshot_card, screenshot_layout = self._make_card('EVENT SCREENSHOTS')
+        self.screenshot_card, screenshot_layout = self._make_card(S.CARD_SCREENSHOTS)
         if self.session_dir is None:
-            session_text = 'Event screenshots are saved in a numbered session folder.'
+            session_text = S.SCREENSHOTS_NUMBERED
         else:
             session_path = self.session_dir.relative_to(Path(__file__).resolve().parent)
-            session_text = 'Event screenshots: {}'.format(session_path)
+            session_text = S.SCREENSHOTS_IN.format(session_path)
         self.session_label = QLabel(session_text)
         self.session_label.setObjectName('hintLabel')
         self.session_label.setWordWrap(True)
@@ -3952,16 +3958,16 @@ class MainWindow(QMainWindow):
         content = QVBoxLayout()
         content.setSpacing(12)
         status_row = QHBoxLayout()
-        self.live_status = QLabel('Waiting for input')
+        self.live_status = QLabel(S.WAITING_FOR_INPUT)
         self.live_status.setObjectName('sectionTitle')
         status_row.addWidget(self.live_status)
         status_row.addStretch(1)
-        self.region_count = QLabel('0 regions')
+        self.region_count = QLabel(regions_text(0))
         self.region_count.setObjectName('metricLabel')
         status_row.addWidget(self.region_count)
         content.addLayout(status_row)
 
-        self.alert_banner = QLabel('No active alerts')
+        self.alert_banner = QLabel(S.NO_ACTIVE_ALERTS)
         self.alert_banner.setObjectName('alertBanner')
         content.addWidget(self.alert_banner)
 
@@ -3983,11 +3989,11 @@ class MainWindow(QMainWindow):
         content.addWidget(self.roi_hint)
 
         footer = QHBoxLayout()
-        self.frame_label = QLabel('Frame —')
+        self.frame_label = QLabel(S.FRAME_NONE)
         self.frame_label.setObjectName('mutedLabel')
         footer.addWidget(self.frame_label)
         footer.addStretch(1)
-        self.event_label = QLabel('Ready')
+        self.event_label = QLabel(S.READY)
         self.event_label.setObjectName('mutedLabel')
         footer.addWidget(self.event_label)
         self.event_count_label = QLabel('Подій: 0')
@@ -4068,7 +4074,7 @@ class MainWindow(QMainWindow):
         else:
             field = QComboBox()
             for option in spec.options:
-                field.addItem(str(option), option)
+                field.addItem(option_label(key, option), option)
             field.setCurrentIndex(field.findData(self.settings_values[key]))
             field.currentIndexChanged.connect(
                 lambda _index, setting=key, widget=field: self._setting_changed(
@@ -4093,7 +4099,7 @@ class MainWindow(QMainWindow):
             field.blockSignals(previous)
 
     def _build_parameter_panel(self, sidebar_layout):
-        card, layout = self._make_card('PARAMETERS')
+        card, layout = self._make_card(S.CARD_PARAMETERS)
         layout.setSpacing(6)
         self.params_panel = card
         self._param_controls = {}
@@ -4141,7 +4147,7 @@ class MainWindow(QMainWindow):
                     wrapper_layout = QVBoxLayout(wrapper)
                     wrapper_layout.setContentsMargins(0, 0, 0, 0)
                     wrapper_layout.setSpacing(4)
-                    title = QLabel(spec.subsection)
+                    title = QLabel(SUBSECTION_LABELS.get(spec.subsection, spec.subsection))
                     title.setObjectName('paramSubheading')
                     title.setStyleSheet('font-weight: bold; color: #6f9;')
                     wrapper_layout.addWidget(title)
@@ -4180,7 +4186,7 @@ class MainWindow(QMainWindow):
             if key == 'alarm_muted':
                 target_layout.addWidget(self._make_alarm_test_row())
             if spec.type == 'bool':
-                getter = lambda field=control: 'Enabled' if field.isChecked() else 'Disabled'
+                getter = lambda field=control: S.ENABLED if field.isChecked() else S.DISABLED
             elif spec.type == 'choice':
                 getter = lambda field=control: field.currentText()
             else:
@@ -4466,7 +4472,7 @@ class MainWindow(QMainWindow):
         self._register_copyable_row(
             row_widget,
             checkbox,
-            lambda field=checkbox: 'Enabled' if field.isChecked() else 'Disabled',
+            lambda field=checkbox: S.ENABLED if field.isChecked() else S.DISABLED,
         )
         return checkbox
 
@@ -4719,9 +4725,9 @@ class MainWindow(QMainWindow):
     def _save_parameters(self):
         path, _ = QFileDialog.getSaveFileName(
             self,
-            'Save parameters',
+            S.SAVE_PARAMETERS_TITLE,
             'frameguard_params.json',
-            'JSON files (*.json);;All files (*)',
+            S.JSON_FILTER,
         )
         if not path:
             return
@@ -4729,16 +4735,16 @@ class MainWindow(QMainWindow):
             with open(path, 'w', encoding='utf-8') as handle:
                 json.dump(self._settings_snapshot(), handle, indent=2)
         except OSError as error:
-            QMessageBox.warning(self, 'Save failed', str(error))
+            QMessageBox.warning(self, S.SAVE_FAILED, str(error))
             return
-        self._set_status('Parameters saved to {}'.format(path))
+        self._set_status(S.PARAMETERS_SAVED.format(path))
 
     def _load_parameters(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            'Load parameters',
+            S.LOAD_PARAMETERS_TITLE,
             '',
-            'JSON files (*.json);;All files (*)',
+            S.JSON_FILTER,
         )
         if not path:
             return
@@ -4746,13 +4752,13 @@ class MainWindow(QMainWindow):
             with open(path, 'r', encoding='utf-8') as handle:
                 loaded = json.load(handle)
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, 'Load failed', str(error))
+            QMessageBox.warning(self, S.LOAD_FAILED, str(error))
             return
         if not isinstance(loaded, dict):
             QMessageBox.warning(
                 self,
-                'Invalid file',
-                'The file does not contain a valid parameter object.',
+                S.INVALID_FILE,
+                S.INVALID_PARAMETER_FILE,
             )
             return
         # keys the app no longer has (e.g. the removed CVVideoChange's) are ignored
@@ -4787,7 +4793,7 @@ class MainWindow(QMainWindow):
             self.settings_store.setValue(key, value)
         self._restore_controls()
         self._apply_pending_model_settings()
-        self._set_status('Parameters loaded from {}'.format(path)
+        self._set_status(S.PARAMETERS_LOADED.format(path)
                          + (' · ' + algorithm_note if algorithm_note else ''))
 
     def _settings_snapshot(self):
@@ -4849,9 +4855,9 @@ class MainWindow(QMainWindow):
     def _choose_video(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            'Open video',
+            S.OPEN_VIDEO_TITLE,
             '',
-            'Video files (*.avi *.mp4 *.mov *.mkv *.m4v);;All files (*)',
+            S.VIDEO_FILTER,
         )
         if path:
             self._start_video(path)
@@ -4859,9 +4865,9 @@ class MainWindow(QMainWindow):
     def _choose_output(self):
         path, _ = QFileDialog.getSaveFileName(
             self,
-            'Save annotated video',
+            S.SAVE_VIDEO_TITLE,
             self.output_path.text() or 'output.avi',
-            'AVI video (*.avi)',
+            S.AVI_FILTER,
         )
         if path:
             if not path.lower().endswith('.avi'):
@@ -4937,8 +4943,8 @@ class MainWindow(QMainWindow):
         if not is_valid_rtsp_url(url):
             QMessageBox.warning(
                 self,
-                'Invalid RTSP URL',
-                'Enter a valid rtsp:// or rtsps:// URL with a camera host.',
+                S.INVALID_RTSP_TITLE,
+                S.INVALID_RTSP,
             )
             return
         if self.capture_backend.currentData() == 'gstreamer':
@@ -4994,7 +5000,7 @@ class MainWindow(QMainWindow):
             return
         source_path = Path(path)
         if not source_path.is_file():
-            QMessageBox.warning(self, 'Video unavailable', 'File not found:\n{}'.format(path))
+            QMessageBox.warning(self, S.VIDEO_UNAVAILABLE, S.FILE_NOT_FOUND.format(path))
             return
         if output:
             output_path = Path(output)
@@ -5012,8 +5018,8 @@ class MainWindow(QMainWindow):
         if source_path.resolve() == output_path.resolve():
             QMessageBox.warning(
                 self,
-                'Invalid output path',
-                'The output video cannot replace the input video.',
+                S.INVALID_OUTPUT_TITLE,
+                S.OUTPUT_REPLACES_INPUT,
             )
             return
         self._start_worker('video', str(source_path), str(output_path), fps)
@@ -5023,9 +5029,9 @@ class MainWindow(QMainWindow):
         self._last_error = None
         self._weak_link_active = bool(weak_link) and source_type == 'rtsp'
         if source_type == 'camera':
-            self.current_source = 'Webcam {}'.format(source)
+            self.current_source = S.SOURCE_WEBCAM_N.format(source)
         elif source_type == 'rtsp':
-            self.current_source = 'IP camera (RTSP)'
+            self.current_source = S.SOURCE_RTSP
         else:
             self.current_source = Path(source).name
         self.worker_source_type = source_type
@@ -5084,9 +5090,9 @@ class MainWindow(QMainWindow):
         )
         worker.start()
         self._set_running_controls(True)
-        self.status_chip.setText('CONNECTING')
+        self.status_chip.setText(S.CHIP_CONNECTING)
         self._stop_alarm()
-        self.alert_banner.setText('Monitoring started')
+        self.alert_banner.setText(S.MONITORING_STARTED)
         self.alert_banner.setProperty('alert', False)
         self.alert_banner.style().unpolish(self.alert_banner)
         self.alert_banner.style().polish(self.alert_banner)
@@ -5095,8 +5101,8 @@ class MainWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(
                 self,
-                'Source already active',
-                'Stop the current source before opening another one.',
+                S.SOURCE_ACTIVE_TITLE,
+                S.SOURCE_ACTIVE,
             )
             return False
         return True
@@ -5115,12 +5121,12 @@ class MainWindow(QMainWindow):
         # Pending model changes go first so the model is built once.
         self._apply_pending_model_settings()
         self._send_command('start_detection')
-        self.start_detection_button.setText('Detection active')
+        self.start_detection_button.setText(S.DETECTION_ACTIVE)
         self.start_detection_button.setEnabled(False)
 
     def _disable_detection(self):
         self._send_command('disable_detection')
-        self.start_detection_button.setText('Enable detection')
+        self.start_detection_button.setText(S.ENABLE_DETECTION)
         self.start_detection_button.setEnabled(True)
 
     def _toggle_pause(self):
@@ -5131,21 +5137,21 @@ class MainWindow(QMainWindow):
         ):
             return
         self._send_command('pause')
-        if self.pause_button.text() == 'Pause video processing':
-            self.pause_button.setText('Resume video processing')
+        if self.pause_button.text() == S.PAUSE_VIDEO:
+            self.pause_button.setText(S.RESUME_VIDEO)
         else:
-            self.pause_button.setText('Pause video processing')
+            self.pause_button.setText(S.PAUSE_VIDEO)
 
     def _toggle_show_masks(self):
         self.canvas.toggle_show_regions()
         self._set_status(
-            'Ignore masks visible' if self.canvas.show_regions else 'Ignore masks hidden'
+            S.MASKS_VISIBLE if self.canvas.show_regions else S.MASKS_HIDDEN
         )
 
     def _clear_ignore_masks(self):
         self.canvas.clear_ignore_regions()
         self._publish_roi_zones()
-        self._set_status('Ignore masks cleared')
+        self._set_status(S.MASKS_CLEARED)
 
     def _toggle_roi_edit_mode(self):
         focus = QApplication.focusWidget()
@@ -5196,7 +5202,7 @@ class MainWindow(QMainWindow):
         self._discard_pending_model_settings()
         if self.worker is not None and self.worker.isRunning():
             self.worker.request('stop')
-            self.status_chip.setText('STOPPING')
+            self.status_chip.setText(S.CHIP_STOPPING)
 
     def _worker_finished(self, finished_worker=None):
         if finished_worker is not None and finished_worker is not self.worker:
@@ -5206,17 +5212,17 @@ class MainWindow(QMainWindow):
         self._discard_pending_model_settings()
         event_text = self.event_label.text().lower()
         if self._last_error is not None:
-            self.status_chip.setText('ERROR')
+            self.status_chip.setText(S.CHIP_ERROR)
         elif 'завершено' in event_text:
-            self.status_chip.setText('COMPLETE')
+            self.status_chip.setText(S.CHIP_COMPLETE)
         elif 'зупинено' in event_text:
-            self.status_chip.setText('STOPPED')
+            self.status_chip.setText(S.CHIP_STOPPED)
         else:
-            self.status_chip.setText('READY')
+            self.status_chip.setText(S.CHIP_READY)
         self._set_running_controls(False)
         self.worker_source_type = None
-        self.start_detection_button.setText('Enable detection')
-        self.pause_button.setText('Pause video processing')
+        self.start_detection_button.setText(S.ENABLE_DETECTION)
+        self.pause_button.setText(S.PAUSE_VIDEO)
 
     def _set_running_controls(self, running):
         self.change_setup_button.setEnabled(not running)
@@ -5259,29 +5265,29 @@ class MainWindow(QMainWindow):
         if message == MODEL_PENDING_STATUS:
             return  # parameter feedback; the source state is unchanged
         if 'втрачено' in lowered:
-            self.status_chip.setText('SIGNAL LOST')
+            self.status_chip.setText(S.CHIP_SIGNAL_LOST)
         elif 'завершено' in lowered:
-            self.status_chip.setText('COMPLETE')
+            self.status_chip.setText(S.CHIP_COMPLETE)
         elif 'зупинено' in lowered:
-            self.status_chip.setText('STOPPED')
+            self.status_chip.setText(S.CHIP_STOPPED)
         elif lowered.startswith('пауза'):
-            self.status_chip.setText('PAUSED')
+            self.status_chip.setText(S.CHIP_PAUSED)
         elif 'погіршено' in lowered:
-            self.status_chip.setText('SIGNAL DEGRADED')
+            self.status_chip.setText(S.CHIP_SIGNAL_DEGRADED)
         elif (
             lowered.startswith('обробка')
             or 'активна' in lowered
             or message.startswith(('Биті кадри', 'Сигнал відновлено'))
         ):
-            self.status_chip.setText('RUNNING')
+            self.status_chip.setText(S.CHIP_RUNNING)
         else:
-            self.status_chip.setText('CONNECTED')
+            self.status_chip.setText(S.CHIP_CONNECTED)
 
     def _show_error(self, message):
         self._last_error = message
-        self.status_chip.setText('ERROR')
+        self.status_chip.setText(S.CHIP_ERROR)
         self.event_label.setText(message)
-        QMessageBox.critical(self, 'Processing error', message)
+        QMessageBox.critical(self, S.PROCESSING_ERROR, message)
 
     def _show_alert(self, message):
         LOG.warning('%s', mask_rtsp_text(message))
@@ -5336,14 +5342,14 @@ class MainWindow(QMainWindow):
 
     def _confirm_change(self):
         self._stop_alarm()
-        self._set_status('Change acknowledged · alarm silenced')
+        self._set_status(S.CHANGE_ACKNOWLEDGED)
 
     def _screenshots_saved(self, event_number, saved_count):
         if self.session_dir is None:
             return
         session_path = self.session_dir.relative_to(Path(__file__).resolve().parent)
         self.event_label.setText(
-            'Saved {} JPEG file(s) for event {:03d} · {}'.format(
+            S.SCREENSHOTS_SAVED.format(
                 saved_count,
                 event_number,
                 session_path,
@@ -5357,12 +5363,12 @@ class MainWindow(QMainWindow):
 
     def _show_screenshot_error(self, message):
         self._last_error = message
-        self.status_chip.setText('ERROR')
+        self.status_chip.setText(S.CHIP_ERROR)
         self.event_label.setText(message)
         # one dialog per session: a full disk would otherwise stack one per file
         if not getattr(self, '_screenshot_error_shown', False):
             self._screenshot_error_shown = True
-            QMessageBox.critical(self, 'Screenshot save error', message)
+            QMessageBox.critical(self, S.SCREENSHOT_ERROR, message)
 
     def _update_display_fps(self):
         now = time.perf_counter()
@@ -5376,7 +5382,7 @@ class MainWindow(QMainWindow):
             )
         self._last_display_refresh = now
         self._set_metric_text(
-            self.display_fps_chip, '{:.1f} FPS'.format(self._display_fps)
+            self.display_fps_chip, S.FPS.format(self._display_fps)
         )
 
     def _stop_display_scaler(self):
@@ -5444,10 +5450,10 @@ class MainWindow(QMainWindow):
         )
         alert_ms = float(metrics.get('alert_latency_ms', 0.0))
         self._set_metric_text(
-            self.display_latency_label, '{:.0f} ms'.format(display_ms)
+            self.display_latency_label, S.MS.format(display_ms)
         )
         self._set_metric_text(
-            self.latency_label, '{:.0f} ms'.format(alert_ms)
+            self.latency_label, S.MS.format(alert_ms)
         )
         self._set_metric_text(
             self.dropped_frames_label,
@@ -5459,10 +5465,10 @@ class MainWindow(QMainWindow):
         )
         self._set_network_metric(metrics)
         stride = int(metrics.get('analysis_stride', 1) or 1)
-        fps_text = '{:.1f} FPS'.format(float(metrics.get('processing_fps', 0.0)))
+        fps_text = S.FPS.format(float(metrics.get('processing_fps', 0.0)))
         self._set_metric_text(
             self.processing_fps_label,
-            fps_text if stride <= 1 else '1/{} · {:.1f}'.format(stride, float(metrics.get('processing_fps', 0.0))),
+            fps_text if stride <= 1 else S.FPS_STRIDE.format(stride, float(metrics.get('processing_fps', 0.0))),
         )
         if 'analysis_fps' in metrics:
             self.processing_fps_label.setToolTip(
@@ -5488,47 +5494,45 @@ class MainWindow(QMainWindow):
     def _apply_frame_info(self, info):
         self.live_status.setText(info['state'])
         if info['state'].startswith(STATE_WARMING_UP):
-            self.status_chip.setText('WARMING UP')
-            self.start_detection_button.setText('Warming up')
+            self.status_chip.setText(S.CHIP_WARMING_UP)
+            self.start_detection_button.setText(S.WARMING_UP)
             self.start_detection_button.setEnabled(False)
         elif info['state'] == STATE_DETECTING:
-            self.status_chip.setText('DETECTING')
-            self.start_detection_button.setText('Detection active')
+            self.status_chip.setText(S.CHIP_DETECTING)
+            self.start_detection_button.setText(S.DETECTION_ACTIVE)
             self.start_detection_button.setEnabled(False)
         elif self.worker_source_type in ('camera', 'rtsp'):
-            self.status_chip.setText('LIVE')
+            self.status_chip.setText(S.CHIP_LIVE)
             if self.start_detection_button.text() not in (
-                'Warming up',
-                'Detection active',
+                S.WARMING_UP,
+                S.DETECTION_ACTIVE,
             ):
-                self.start_detection_button.setText('Enable detection')
+                self.start_detection_button.setText(S.ENABLE_DETECTION)
                 self.start_detection_button.setEnabled(True)
         else:
-            self.status_chip.setText('PROCESSING')
-        self._set_metric_text(self.fps_chip, '{:.1f} FPS'.format(info['fps']))
+            self.status_chip.setText(S.CHIP_PROCESSING)
+        self._set_metric_text(self.fps_chip, S.FPS.format(info['fps']))
         min_speed = minimum_confirmed_speed_bodies_per_second(
             self._settings_snapshot(), info.get('source_fps', REFERENCE_FPS)
         )
         self._set_metric_text(
-            self.min_move_label, '{:.3f} body/s'.format(min_speed)
+            self.min_move_label, S.BODY_SPEED.format(min_speed)
         )
         processing_size = info.get('processing_size')
         if processing_size is not None:
             self._set_metric_text(
                 self.processing_size_label,
-                'Processing: {}x{}'.format(processing_size[0], processing_size[1]),
+                S.PROCESSING_SIZE.format(processing_size[0], processing_size[1]),
             )
         if not info.get('corrupted'):
             # A skipped frame has no blobs of its own; keep the last count.
-            self.region_count.setText(
-                '{} region{}'.format(info['nblobs'], '' if info['nblobs'] == 1 else 's')
-            )
+            self.region_count.setText(regions_text(info['nblobs']))
         if info['total_frames']:
             self.frame_label.setText(
-                'Frame {:,} / {:,}'.format(info['frame_index'], info['total_frames'])
+                S.FRAME_OF.format(info['frame_index'], info['total_frames'])
             )
         else:
-            self.frame_label.setText('Frame {:,}'.format(info['frame_index']))
+            self.frame_label.setText(S.FRAME.format(info['frame_index']))
         metrics = info.get('metrics')
         if metrics is not None:
             self._set_latency_labels(
@@ -5536,7 +5540,7 @@ class MainWindow(QMainWindow):
             )
         active_ids = list(info.get('active_ids', []))
         if active_ids:
-            banner_text = 'New moving object detected · {}'.format(
+            banner_text = S.NEW_OBJECT_BANNER.format(
                 ', '.join('#{}'.format(track_id) for track_id in active_ids)
             )
             if (
@@ -5548,7 +5552,7 @@ class MainWindow(QMainWindow):
                 self.alert_banner.style().unpolish(self.alert_banner)
                 self.alert_banner.style().polish(self.alert_banner)
         elif self.alert_banner.property('alert'):
-            self.alert_banner.setText('Monitoring · no confirmed change')
+            self.alert_banner.setText(S.MONITORING_NO_CHANGE)
             self.alert_banner.setProperty('alert', False)
             self.alert_banner.style().unpolish(self.alert_banner)
             self.alert_banner.style().polish(self.alert_banner)
@@ -5738,8 +5742,8 @@ class MainWindow(QMainWindow):
             if not self.worker.wait(2500):
                 QMessageBox.warning(
                     self,
-                    'Stopping source',
-                    'The camera or video source is still shutting down.',
+                    S.STOPPING_SOURCE_TITLE,
+                    S.STOPPING_SOURCE,
                 )
                 event.ignore()
                 return
@@ -5747,8 +5751,8 @@ class MainWindow(QMainWindow):
             if not self.screenshot_writer.stop_saving():
                 QMessageBox.warning(
                     self,
-                    'Saving screenshots',
-                    'Event screenshots are still being saved.',
+                    S.SAVING_SCREENSHOTS_TITLE,
+                    S.SAVING_SCREENSHOTS,
                 )
                 event.ignore()
                 return
@@ -5805,7 +5809,7 @@ def main(argv=None):
         session_dir = create_session_directory()
     except OSError as exc:
         raise SystemExit(
-            'Could not create the screenshots session folder: {}'.format(exc)
+            S.SESSION_DIR_FAILED.format(exc)
         ) from exc
     window = MainWindow(args, session_dir)
     window.show()

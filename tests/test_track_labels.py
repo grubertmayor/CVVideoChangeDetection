@@ -1,4 +1,4 @@
-"""P1.9: confirmed boxes carry their track id to the canvas and are labelled 'NEW OBJECT #<id>'."""
+"""P1.9: confirmed boxes carry their track id to the canvas and are labelled 'НОВИЙ ОБ’ЄКТ #<id>' (S10 U1: Ukrainian)."""
 
 import os
 
@@ -64,8 +64,8 @@ class LabelPlacementTests(WatchdogTestCase):
         self.assertLessEqual(rect.right(), self.image.right())
 
     def test_the_label_text(self):
-        self.assertEqual(app.track_label_text(7), 'NEW OBJECT #7')
-        self.assertEqual(app.track_label_text(None), 'NEW OBJECT')
+        self.assertEqual(app.track_label_text(7), 'НОВИЙ ОБ’ЄКТ #7')
+        self.assertEqual(app.track_label_text(None), 'НОВИЙ ОБ’ЄКТ')
 
 
 class CanvasLabelTests(WatchdogTestCase):
@@ -86,16 +86,16 @@ class CanvasLabelTests(WatchdogTestCase):
         box_rect = QRect(*canvas._pixel_to_canvas(200, 150), 0, 0)
         plate = image.pixelColor(box_rect.left() + 2, box_rect.top() - 3)
         self.assertLess(max(plate.red(), plate.green(), plate.blue()), 90)
-        self.assertEqual(canvas.last_overlay_labels, ['NEW OBJECT #4'])
+        self.assertEqual(canvas.last_overlay_labels, ['НОВИЙ ОБ’ЄКТ #4'])
 
     def test_the_age_marker_follows_the_label_only_for_an_older_frame(self):
         frame = np.zeros((360, 640, 3), np.uint8)
         canvas = self._canvas(frame, [(200, 150, 300, 250, 4)], age=3)
         canvas.grab()
-        self.assertEqual(canvas.last_overlay_labels, ['NEW OBJECT #4 3f'])
+        self.assertEqual(canvas.last_overlay_labels, ['НОВИЙ ОБ’ЄКТ #4 3к'])
         canvas = self._canvas(frame, [(200, 150, 300, 250, 4)], age=0)
         canvas.grab()
-        self.assertEqual(canvas.last_overlay_labels, ['NEW OBJECT #4'])
+        self.assertEqual(canvas.last_overlay_labels, ['НОВИЙ ОБ’ЄКТ #4'])
 
     def test_the_font_grows_with_the_canvas(self):
         frame = np.zeros((360, 640, 3), np.uint8)
@@ -130,7 +130,7 @@ class CanvasLabelTests(WatchdogTestCase):
         frame = np.zeros((360, 640, 3), np.uint8)
         canvas = self._canvas(frame, [(200, 150, 300, 250)])
         canvas.grab()
-        self.assertEqual(canvas.last_overlay_labels, ['NEW OBJECT'])
+        self.assertEqual(canvas.last_overlay_labels, ['НОВИЙ ОБ’ЄКТ'])
 
 
 class FileSourceOverlayTests(WatchdogTestCase):

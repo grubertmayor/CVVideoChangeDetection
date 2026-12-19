@@ -300,7 +300,7 @@ class RtspTimeoutParameterPolicyTests(WatchdogTestCase):
 
         labels = [label.text() for label in self.window.findChildren(QLabel)]
         self.assertTrue(
-            any('NEW' in text and 'timeout' in text.lower() for text in labels),
+            any('NEW' in text and 'таймаут' in text.lower() for text in labels),
             labels,
         )
         headings = [

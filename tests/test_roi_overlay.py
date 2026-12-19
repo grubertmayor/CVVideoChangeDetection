@@ -31,7 +31,7 @@ def _green_mask(image):
 
 
 def _box_mask(canvas):
-    """Green pixels of the box outlines only: the 'NEW OBJECT #id' label plates are cut out.
+    """Green pixels of the box outlines only: the 'НОВИЙ ОБ’ЄКТ #id' label plates are cut out.
 
     The labels have their own tests (tests/test_track_labels.py); here only the box geometry counts.
     """
@@ -183,7 +183,7 @@ class CanvasOverlayGeometryTests(WatchdogTestCase):
         mask = _green_mask(canvas.grab().toImage())        # the label itself
         above = mask[max(0, expected[1] - 18):expected[1], expected[0]:expected[2]]
         self.assertGreater(above.sum(), 0, 'age label was not rendered')
-        # the '7f' marker: green pixels past the end of the 'NEW OBJECT' text, on the plate
+        # the '7к' marker: green pixels past the end of the 'НОВИЙ ОБ’ЄКТ' text, on the plate
         plate = canvas.last_overlay_label_rects[0]
         canvas.set_frame(frame, overlay_boxes=[box_px], overlay_age=0)
         canvas.grab()
@@ -276,8 +276,8 @@ class CanvasIgnoreRuleTests(WatchdogTestCase):
         window = MainWindow(None, None)
         self.canvases.append(window.canvas)
         tooltip = window.apply_roi_button.toolTip().lower()
-        self.assertIn('center', tooltip)
-        self.assertIn('alert', tooltip)
+        self.assertIn('центр', tooltip)
+        self.assertIn('тривог', tooltip)
         window.close()
         window.refresh_timer.stop()
 

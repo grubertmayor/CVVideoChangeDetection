@@ -58,21 +58,21 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
     def test_value_text_changes_do_not_move_or_resize_indicators(self):
         labels = self.labels()
         smallest = [
-            '0.0 FPS',
-            '0.0 FPS',
-            '0.0 FPS',
-            '0.0 ms',
-            '0.0 ms',
+            '0.0 к/с',
+            '0.0 к/с',
+            '0.0 к/с',
+            '0.0 мс',
+            '0.0 мс',
             '0',
             '0',
             '—',
         ]
         largest = [
-            '999.9 FPS',
-            '999.9 FPS',
-            '999.9 FPS',
-            '99999 ms',
-            '99999 ms',
+            '999.9 к/с',
+            '999.9 к/с',
+            '999.9 к/с',
+            '99999 мс',
+            '99999 мс',
             '>9999',
             '9999',
             'track=999.99, blur=999.99, morph=999.99',
@@ -154,16 +154,16 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
                 },
             },
         )
-        self.window._set_metric_text(self.window.fps_chip, '24.0 FPS')
-        self.window._set_metric_text(self.window.display_fps_chip, '23.9 FPS')
+        self.window._set_metric_text(self.window.fps_chip, '24.0 к/с')
+        self.window._set_metric_text(self.window.display_fps_chip, '23.9 к/с')
         QApplication.processEvents()
 
         expected_parts = (
-            '24.0 FPS',
-            '23.9 FPS',
-            '29.7 FPS',
-            '42 ms',
-            '18 ms',
+            '24.0 к/с',
+            '23.9 к/с',
+            '29.7 к/с',
+            '42 мс',
+            '18 мс',
             '3',
             '12',
             'track=3.00',
@@ -188,7 +188,7 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
     def test_minimum_confirmed_speed_is_a_read_only_diagnostic(self):
         label = self.window.min_move_label
         self.assertEqual(label.objectName(), 'motionMinSpeedLabel')
-        self.assertIn('read-only', label.toolTip().lower())
+        self.assertIn('лише для перегляду', label.toolTip().lower())
 
         info = {
             'state': 'ПЕРЕГЛЯД НАЖИВО',
@@ -206,7 +206,7 @@ class MetricIndicatorLayoutTests(WatchdogTestCase):
             self.window.settings_values, fps=30.0
         )
         self.assertIn('{:.3f}'.format(expected), label.text())
-        self.assertIn('body/s', label.text())
+        self.assertIn('тіл/с', label.text())
 
 
 if __name__ == '__main__':
