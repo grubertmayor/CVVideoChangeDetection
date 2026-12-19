@@ -289,7 +289,7 @@ class WindowBindingTests(WatchdogTestCase):
         self.assertEqual([(s['cmd'], s.get('on', s.get('level'))) for s in self.clients[0].sent],
                          [('reverse', True), ('smoothing', 2)])
         self.assertIsNone(catalog.run('record.video', 'Клавіша F7'))
-        self.assertIn('з кроку U7', self.journal_text())
+        self.assertIn('запис відео вимкнено (Налаштування → Вивід)', self.journal_text())   # U7: off by default
 
     def test_macro_runs_its_steps_and_stop_cancels_it(self):
         page = self.open()

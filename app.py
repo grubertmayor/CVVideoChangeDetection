@@ -122,6 +122,7 @@ from ui.panels import PanelMover
 from ui.robot_control import RobotControl
 from ui.robot_pages import RobotPages
 from ui.action_bindings import ActionBindings, BindingsSection
+from ui.recording import VideoRecordControl
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 
 
@@ -4621,6 +4622,8 @@ class MainWindow(QMainWindow):
         self.robot_ui.attach_pages(self.robot_pages)
         self.action_bindings = ActionBindings(self)  # S10 U6: catalog actions on keys / remote buttons, macros
         self.robot_pages.attach_bindings(BindingsSection(self.action_bindings, self.robot_pages))
+        self.video_record = VideoRecordControl(self, self.settings_store)   # S10 U7: «Запис відео»
+        self.ip_page.add_settings_tab('Вивід', self.video_record.settings_widget)
         self.ip_page.connect_video_button.clicked.connect(lambda: self._connect_cameras())
         self.ip_page.disconnect_video_button.clicked.connect(lambda: self._disconnect_cameras())
         view = self.ip_page.cameras_view
@@ -5850,6 +5853,7 @@ class MainWindow(QMainWindow):
             self.status_chip.setText(S.CHIP_READY)
         self._set_running_controls(False)
         self.worker_source_type = None
+        self.video_record.video_stopped()       # S10 U7: camera-only mode: the ride's video ends with the video
         self.start_detection_button.setText(S.ENABLE_DETECTION)
         self.pause_button.setText(S.PAUSE_VIDEO)
 
@@ -6389,6 +6393,7 @@ class MainWindow(QMainWindow):
         self._stop_alarm()                      # only once the window really closes
         # keyboard STOP (Space, Pause) stays until the window really closes: a cancelled close keeps it
         # every child process and thread below ends in a bounded time: closing never hangs
+        self.video_record.shutdown()
         self.robot_ui.disconnect()
         self.robot_pages.shutdown()
         self.cameras.stop_all()

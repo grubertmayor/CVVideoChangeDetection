@@ -219,8 +219,7 @@ class IpPage(QWidget):
                                            'поїздки» з нього — у вкладці «Журнал».')
         self.record_video_button = QPushButton('Запис відео')
         self.record_video_button.setObjectName('recordVideoButton')
-        self.record_video_button.setEnabled(False)
-        self.record_video_button.setToolTip('Запис відео, як бачить оператор (наступний крок, U7).')
+        self.record_video_button.setEnabled(False)          # ui.recording.VideoRecordControl drives it
         self.readiness_button = QPushButton('Готовність')
         self.readiness_button.setObjectName('readinessButton')
         self.readiness_button.setToolTip('Панель «Готовність до поїздки» збоку від відео (клавіша R). Відкривається '
@@ -315,6 +314,15 @@ class IpPage(QWidget):
         self.settings_tabs.addTab(self.camera_editor, 'Камери')
         layout.addWidget(self.settings_tabs, 1)
         return tab
+
+    def add_settings_tab(self, title, widget):
+        """A page of Налаштування (U7 Вивід, U8 the others), scrolled, with the usual margins."""
+        holder, layout = _column(10)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.addWidget(widget)
+        layout.addStretch(1)
+        index = self.settings_tabs.addTab(_scroll(holder), title)
+        return index
 
     def close_filters(self):
         app = QApplication.instance()

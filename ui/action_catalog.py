@@ -17,7 +17,7 @@ from PySide6.QtCore import QObject, QTimer
 
 from ui import strings as S
 from ui.bindings import Macro, macros_from_json
-from ui.journal_model import WARNING
+from ui.journal_model import INFO, OPERATOR, WARNING
 
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,14 +38,14 @@ FIXED = (
     ('detector.confirm', G_DETECTOR, 'підтвердити зміну (вимкнути звук тривоги)'),
     ('detector.mute', G_DETECTOR, 'звук тривоги вимк / увімк'),
     ('record.ride', G_RECORD, 'запис поїздки старт / стоп'),
-    ('record.video', G_RECORD, 'запис відео старт / стоп (з U7)'),
+    ('record.video', G_RECORD, 'запис відео старт / стоп'),
     ('record.screenshot', G_RECORD, 'знімок основної камери'),
     ('robot.stop', G_ROBOT, 'СТОП'),
     ('robot.readiness', G_ROBOT, 'готовність'),
     ('robot.reverse', G_ROBOT, 'реверс увімк / вимк'),
     ('script.python', G_SCRIPT, 'скрипт Python (буде пізніше)'),
 ) + tuple(('robot.smoothing:' + level, G_ROBOT, 'згладжування: ' + text) for level, text in SMOOTHING_LEVELS)
-UNAVAILABLE = {'record.video': 'запис відео — з кроку U7', 'script.python': 'скрипти Python — пізніше'}
+UNAVAILABLE = {'script.python': 'скрипти Python — пізніше'}
 
 
 class ActionCatalog(QObject):
@@ -113,7 +113,7 @@ class ActionCatalog(QObject):
             return None
         ok, text = result
         if ok:
-            self.journal.operator(source, '{} → {}'.format(source, text))
+            self.journal.add(INFO, OPERATOR, '{} → {}'.format(source, text))   # «Клавіша F2 → детекція увімк»
         else:
             self.journal.add(WARNING, 'дії', '{} → {}: {}'.format(source, self.title(action), text))
         return text if ok else None
@@ -205,6 +205,8 @@ class ActionCatalog(QObject):
                 return False, 'робот не підключений'
             button.toggle()
             return True, 'запис поїздки {}'.format('старт' if button.isChecked() else 'стоп')
+        if action == 'record.video':
+            return w.video_record.toggle(source)
         if action == 'record.screenshot':
             return self._screenshot()
         if action.startswith('macro:'):
