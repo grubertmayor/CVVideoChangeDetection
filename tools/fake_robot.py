@@ -45,7 +45,8 @@ PARAM_ERROR). `--param NAME=VALUE` changes one. No RC receiver. Stock ArduPilot 
   on without limit. A scaled function (140..155, RCINnScaled) with its SERVO_RC_FS_MSK bit goes to trim
   RC_FS_TIMEOUT after the last override (FS_THR_ENABLE not 0).
 - rover: SERVO1_FUNCTION 73 / SERVO3_FUNCTION 74 (ThrottleLeft / Right), MANUAL_CONTROL needs ARM; on a loss
-  after RC_FS_TIMEOUT: FS_ACTION 0 -> neutral (the S5 contract), else HOLD ("Radio Failsafe"), stock FS_ACTION 2.
+  after RC_FS_TIMEOUT: FS_ACTION 0 -> neutral (the S5 contract), 5 -> disarm (Terminate, bucefal2), else HOLD
+  ("Radio Failsafe"), stock FS_ACTION 2.
 `--prearm-fail "text;text"`: ARM is refused (MAV_RESULT_FAILED) with one STATUSTEXT "PreArm: text" each, unless
 forced (param2 21196), like ArduPilot.
 
@@ -77,6 +78,7 @@ from robot.rc_monitor import scaled_output
 
 MODE_MANUAL = 0
 MODE_HOLD = 1
+FS_TERMINATE = 5                       # FS_ACTION 5: Terminate (Rover: a disarm), bucefal2
 MODE_GUIDED = 2          # drives straight on at --initial-speed (like a GCS "fly to here")
 MODE_NAMES = {MODE_MANUAL: 'MANUAL', MODE_HOLD: 'HOLD', MODE_GUIDED: 'GUIDED'}
 ARDUPILOT_MODES = {MODE_MANUAL: 0, MODE_HOLD: 4, MODE_GUIDED: 15}     # --outputs: our mode -> custom_mode
@@ -783,6 +785,12 @@ class FakeRobot:
             return
         if now - self.control_ref > self.args.control_timeout and self.ardupilot and \
                 int(self.params.get('FS_ACTION', 0)) != 0 and int(self.params.get('FS_THR_ENABLE', 1)) != 0:
+            if int(self.params.get('FS_ACTION', 0)) == FS_TERMINATE:
+                self.armed = False                     # S9.0: bucefal2's FS_ACTION 5 (Terminate) is a disarm
+                self.manual_x = self.manual_y = 0
+                self._statustext('Radio Failsafe', mavlink.MAV_SEVERITY_WARNING)
+                self._statustext('Disarmed', mavlink.MAV_SEVERITY_INFO)
+                return
             self.mode = MODE_HOLD                      # stock ArduPilot: radio failsafe -> FS_ACTION (2 = HOLD)
             self.manual_x = self.manual_y = 0
             self._statustext('Radio Failsafe', mavlink.MAV_SEVERITY_WARNING)

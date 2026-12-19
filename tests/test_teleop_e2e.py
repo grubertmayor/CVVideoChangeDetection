@@ -326,19 +326,21 @@ class JoystickLostTest(WatchdogTestCase):
         rig.fake.unplug(GUID)
         self.assertTrue(wait_for(lambda: rig.robot.manual_x == 0, 1, step=0.005))
         t_neutral = time.perf_counter() - t0
-        self.assertTrue(wait_for(lambda: rig.teleop.status().not_sending is not None, 2))
-        self.assertIsNotNone(rig.robot.last_manual)
-        t_silent = rig.robot.last_manual - t0
         self.assertTrue(wait_for(lambda: abs(rig.robot.speed) < 0.05, 3))
         t_stop = time.perf_counter() - t0
-        self.assertTrue(wait_for(lambda: rig.robot.failsafe == 'Control timeout: motors neutral', 3),
-                        rig.robot.failsafe)
-        print('\nunplug: neutral at the robot {:.0f} ms, last MANUAL_CONTROL {:.2f} s, stopped {:.2f} s, '
-              'failsafe "{}"'.format(t_neutral * 1e3, t_silent, t_stop, rig.robot.failsafe))
+        # S9.0 (was: silence after neutral_on_loss_s, then the robot's control-timeout failsafe): the robot may be
+        # armed, so the neutral goes on at the normal rate and its failsafe never fires
+        time.sleep(1.0)
+        self.assertIsNotNone(rig.robot.last_manual)
+        t_last = rig.robot.last_manual - t0
+        t_now = time.perf_counter() - t0
+        print('\nunplug: neutral at the robot {:.0f} ms, stopped {:.2f} s, last MANUAL_CONTROL {:.2f} s of {:.2f} s, '
+              'failsafe "{}"'.format(t_neutral * 1e3, t_stop, t_last, t_now, rig.robot.failsafe))
         self.assertLess(t_neutral, 0.15)
-        self.assertGreater(t_silent, 0.4)
-        self.assertLess(t_silent, 0.65)
-        self.assertTrue(rig.robot.armed)                               # the robot's failsafe, not a disarm
+        self.assertGreater(t_last, t_now - 0.1)                        # still sending, never silent
+        self.assertNotEqual(rig.robot.failsafe, 'Control timeout: motors neutral')
+        self.assertEqual(rig.robot.manual_x, 0)
+        self.assertTrue(rig.robot.armed)
         self.assertEqual(rig.robot.mode, MODE_MANUAL)                  # S5: and no mode change
 
 

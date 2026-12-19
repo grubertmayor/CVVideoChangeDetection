@@ -437,7 +437,7 @@ class TeleopTool:
         if resolved:
             self.journal.add(INFO, 'teleop', 'Робота впізнано: мапінг каналів RC той самий, що й у використанні')
         if change is not None and plan.method == 'rc_override':
-            self.teleop.set_plan(plan)
+            self.teleop.set_plan(plan, robot=config.key)
             return
         need_ack = (audit is not None and audit.level == 'critical' and plan.method in ('manual_control', 'rc_override')
                     and not self.ack_store.acked(config.key))
@@ -461,7 +461,7 @@ class TeleopTool:
                 self._close_locked('{} питання закрито: підтвердження більше не потрібне'.format(stamp()))
         if wanted is not None and not rereading:     # not while the parameters P wrote are read again
             self._ask(*wanted)
-        self.teleop.set_plan(plan)
+        self.teleop.set_plan(plan, robot=config.key)     # S9.0: the uid, for the neutral while blocked
 
     def _on_mapping_ack(self, answer):
         """S6.9.1: «так» accepts the changed mapping (a guess still refuses ARM on its own)."""

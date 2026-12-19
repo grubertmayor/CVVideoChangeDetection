@@ -13,7 +13,12 @@ ControlMapper, so they are not applied twice here). It measures its own rate and
 When it sends:
 - only while the link has a target whose profile has a MANUAL_CONTROL mapping and the joystick is
   connected; joystick lost -> neutral for neutral_on_loss_s, then silence, so the robot's own timeout
-  (ArduPilot RC_OVERRIDE_TIME, docs/robot_contract.md item 5) stops it;
+  (ArduPilot RC_OVERRIDE_TIME, docs/robot_contract.md item 5) stops it; S9.0: while the robot is (or may be)
+  armed the neutral goes on instead of the silence (an unplugged joystick is not a lost link: stop, not disarm);
+- S9.0: plan wait / blocked (the configuration not read or not recognised after a reconnect) while the robot is
+  (or may be) armed -> neutral at the normal rate with the last plan that worked for the same robot uid (rc_override:
+  trim on its channels; manual_control: zero sticks), journaled once; sticks and ARM stay blocked. bucefal2 was
+  disarmed by its RC failsafe (FS_ACTION 5) after 2.7-3.4 s of silence. No working plan for that uid: nothing;
 - link LOST -> it keeps sending what the joystick says (UDP: packets may arrive when it recovers);
   journaled once per loss;
 - after a DISARM or stop request -> neutral until the next ARM request is accepted (S4.6.3; ControlMapper
@@ -108,6 +113,15 @@ NOT_SENDING_CLOSED = 'зупинено'
 TCP_HOLD_NOTE = 'TCP: тиша від робота: нейтраль (остання команда перед паузою)'
 QUESTION_NOTE = 'питання в консолі: нейтраль, доки його не закрито'      # S6.10.3
 TCP_HOLD_WHY = 'TCP: тиша від робота: команди не накопичую, керування відновиться з першими даними від робота'
+# S9.0: never silent while the robot may be armed
+KEEP_NOTE = 'схему не підтверджено, робот може бути озброєний: нейтраль'
+KEEP_JOURNAL = ('Схему керування не підтверджено ({}), а робот може бути озброєний: надсилаю нейтраль за останньою '
+                'робочою схемою цього робота (остання робоча схема, той самий uid), щоб його failsafe не спрацював; '
+                'стіки й ARM заблоковано')
+JOYSTICK_OFF_ARMED = 'пульт відключено, робот озброєний: нейтраль (не тиша)'
+JOYSTICK_OFF_ARMED_JOURNAL = ('Пульт відключено, а робот озброєний: надсилаю нейтраль, доки пульт не повернеться або '
+                              'робота не роззброєно (відключений пульт — не обрив зв’язку: зупинка, не роззброєння)')
+WORKING = ('manual_control', 'rc_override')
 
 
 def command_magnitude(fields=None, rc=None, neutral=None):
@@ -238,6 +252,10 @@ class Teleop:
         # S6.7.2: the control method (None = MANUAL_CONTROL by the profile, as before S6.7)
         self._plan = None
         self._plan_noted = set()
+        self._plan_robot = None          # S9.0: the robot uid the current plan is for (None = not known)
+        self._good_plans = {}            # S9.0: uid -> the last plan that worked (manual_control / rc_override)
+        self._keep_noted = False         # S9.0: the neutral-instead-of-silence journaled (send thread)
+        self._lost_armed_noted = False
         self._reconfirm = False          # a new connection: trim and no ARM until the configuration is read again
         self._question = None            # S6.10.3: a question is open in the console: neutral, ARM refused
         self._last_rc = None
@@ -248,11 +266,16 @@ class Teleop:
         self.aux = AuxSender(link, journal)
         self._aux_dropped = set()
 
-    def set_plan(self, plan):
+    def set_plan(self, plan, robot=None):
         """S6.7.2: a robot.rc_override.ControlPlan (manual_control / rc_override / wait / blocked); thread-safe.
-        A change of method or mapping drops a granted ARM: the sticks are neutral until the next ARM."""
+        A change of method or mapping drops a granted ARM: the sticks are neutral until the next ARM.
+        robot (S9.0): the uid (config key) the plan is for; a working plan is remembered for it, and a later wait /
+        blocked plan for the same uid keeps sending its neutral while the robot may be armed."""
         with self._lock:
             old, self._plan = self._plan, plan
+            self._plan_robot = robot
+            if robot is not None and plan.method in WORKING and not plan.arm_refused:
+                self._good_plans[robot] = plan
             self._reconfirm = False
             if (old is not None and (old.method, old.mapping) != (plan.method, plan.mapping)) or plan.arm_refused:
                 self._neutral = True               # S6.9.1: a refused plan also drops a granted ARM
@@ -288,6 +311,24 @@ class Teleop:
     def _plan_now(self):
         with self._lock:
             return self._plan
+
+    def _may_be_armed(self, plan):
+        """S9.0: True unless the robot is known (fresh HEARTBEAT) to be disarmed; an RC override plan with the software
+        ARM always (raw pass-through outputs hold the last PWM without a receiver: silence would keep them)."""
+        if plan is not None and plan.method == 'rc_override' and plan.arm == 'software':
+            return True
+        status = self.link.status()
+        return not (status.armed is False and not status.vehicle_state_stale)
+
+    def _keep_plan(self, profile):
+        """S9.0: the last working plan of the current plan's robot uid, if its neutral can be sent and the robot may be
+        armed; else None."""
+        with self._lock:
+            robot = self._plan_robot
+            good = self._good_plans.get(robot) if robot is not None else None
+        if good is None or (good.method == 'manual_control' and (profile is None or profile.manual is None)):
+            return None
+        return good if self._may_be_armed(good) else None
 
     # -- lifecycle ------------------------------------------------------------------------------
     def start(self):
@@ -425,14 +466,25 @@ class Teleop:
         with self._lock:
             reconfirm = (self._reconfirm or plan.arm_refused is not None) if rc else False   # S6.9.1: trim only
             question = self._question
+        keep = None
+        if target is not None and plan is not None and plan.method not in WORKING:
+            keep = self._keep_plan(profile)
+        if keep is None:
+            self._keep_noted = False
         if target is None:
             why_not = NOT_SENDING_NO_TARGET
-        elif plan is not None and plan.method not in ('manual_control', 'rc_override'):
+        elif keep is not None:                     # S9.0: never silent while the robot may be armed
+            fields, note = self._neutral_out(profile, keep), KEEP_NOTE
+            if not self._keep_noted:
+                self._keep_noted = True
+                self.journal.add(WARNING, 'teleop', KEEP_JOURNAL.format(plan.why))
+        elif plan is not None and plan.method not in WORKING:
             why_not = plan.why                     # S6.7.2: wait for the configuration / blocked
         elif not rc and profile.manual is None:
             why_not = NOT_SENDING_NO_MAPPING.format(profile.name)
         elif c.connected:
             self._ever_connected, self._joystick_lost_at = True, None
+            self._lost_armed_noted = False
             with self._lock:
                 neutral = self._neutral = self._neutral and not c.arm_unusable    # see ControlInput
             if neutral or reconfirm or question:
@@ -458,9 +510,16 @@ class Teleop:
                 self._joystick_lost_at = now
             if now - self._joystick_lost_at < self.settings.neutral_on_loss_s:
                 fields, note = self._neutral_out(profile, plan), JOYSTICK_OFF
+            elif self._may_be_armed(plan):         # S9.0: stop, not a disarm by the robot's failsafe
+                fields, note = self._neutral_out(profile, plan), JOYSTICK_OFF_ARMED
+                if not self._lost_armed_noted:
+                    self._lost_armed_noted = True
+                    self.journal.add(WARNING, 'teleop', JOYSTICK_OFF_ARMED_JOURNAL)
             else:
                 why_not = NOT_SENDING_LOST
         force = False
+        if keep is not None:                       # S9.0: the neutral goes out by the last working plan
+            plan, rc = keep, keep.method == 'rc_override'
         if fields is not None and self._tcp_hold():
             sent = (0.0, 0.0)
             if not self._tcp_held:                 # S6.9.2: the backlog's newest command is neutral
@@ -476,7 +535,7 @@ class Teleop:
             self._tcp_held = False
             self.journal.add(INFO, 'teleop', 'TCP: робот знову на зв’язку: керування відновлено')
         self._slew_prev, self._slew_t = sent, now       # neutral / silence: the next rise starts from 0
-        aux = self._aux_pwms(c, plan, rc, fields) if fields is not None else {}
+        aux = self._aux_pwms(c, plan, rc, fields) if fields is not None and keep is None else {}
         if fields is not None and rc:
             self._send_rc({**fields, **aux}, target, force=force, counted=fields)
         elif fields is not None:

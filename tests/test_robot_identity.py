@@ -297,7 +297,7 @@ class ReplanWhileBlockedTest(WatchdogTestCase):
         tool._lock, tool._stand, tool._audit, tool._line = threading.Lock(), None, None, None
         tool._rereading = None
         tool.guard, tool._guard_change, tool.journal = MappingGuard(), None, StubJournal()
-        tool.teleop = types.SimpleNamespace(set_plan=plans.append)
+        tool.teleop = types.SimpleNamespace(set_plan=lambda plan, robot=None: plans.append(plan))
         tool.ack_store = types.SimpleNamespace(acked=lambda key: True)
         tool._ask = lambda prompt, fn: prompt in asked or asked.append(prompt)      # idempotent, as TeleopTool._ask
         stores = {'sysid1-uid': _direct()}
