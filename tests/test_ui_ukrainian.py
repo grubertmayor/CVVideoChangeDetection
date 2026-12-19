@@ -28,7 +28,7 @@ ALLOWED = {
     'jpeg', 'jpg', 'png', 'bgr', 'rgb', 'hsv', 'lab', 'byte', 'bytetrack', 'kalman', 'pixi', 'robot_deps', 'docs',
     'md', 'rtp', 'rtcp', 'nat', 'vpn', 'tailscale', 'wi-fi', 'wifi', 'lte', 'qos', 'dscp', 'buffer_size', 'av',
     'reinit', 'ip', 'tx12', 'arm', 'disarm', 'manual', 'stop', 'sf', 'tlv', 'pid', 'libav', 'x264', 'nvenc', 'mjpeg',
-    'yuv', 'qsv', 'vaapi', 'mavlink', 'blob', 'blobs', 'warm-up', 'warmup', 'pause', 'break',
+    'yuv', 'qsv', 'vaapi', 'mavlink', 'blob', 'blobs', 'warm-up', 'warmup', 'pause', 'break', 'ctrl',
     # library, element and product names; metric and algorithm-parameter names from the papers
     'pygobject', 'appsink', 'rtspsrc', 'avdec', 'drop-on-latency', 'igpu', 'starlink', 'dbfs', 'presets',
     'alpha', 'beta', 'delta', 'giou', 'ciou', 'diou', 'typical480', 'field-starlink',
@@ -51,8 +51,21 @@ def english_words(text):
     return found
 
 
+def _tool_option(widget):
+    """S10 U5: a control of a console tool's own option (ui.tool_runner.ArgForm): its texts are the tool's argparse
+    help and choice values, the literal console words (auto, MANUAL_CONTROL), checked with the tools."""
+    parent = widget
+    while parent is not None:
+        if parent.objectName() == 'argForm' or parent.objectName() == 'controlForm':
+            return True
+        parent = parent.parentWidget()
+    return False
+
+
 def visible_texts(window):
     for widget in window.findChildren(QWidget):
+        if _tool_option(widget):
+            continue
         where = '{} {}'.format(type(widget).__name__, widget.objectName())
         if isinstance(widget, QLabel):
             yield where + ' text', widget.text()
@@ -75,6 +88,10 @@ class UkrainianUiTests(WatchdogTestCase):
 
     def setUp(self):
         super().setUp()
+        store = app.open_settings_store()       # a profile name another test left as «Останній: …» is not prose
+        store.remove(app.LAST_SOURCE_KEY)
+        store.remove(app.LAST_PROFILE_KEY)
+        store.sync()
         self.window = MainWindow(None, None)
 
     def tearDown(self):

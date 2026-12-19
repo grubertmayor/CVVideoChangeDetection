@@ -25,6 +25,7 @@ class RobotControl(QObject):
         self.controller = controller or RobotController(self.journal, parent=self)
         self.status = None
         self.dialog = None
+        self.pages = None                     # ui.robot_pages.RobotPages (U5), set by attach_pages()
         self.hud = RobotHud()
         self.hud_settings = self._load_hud()
         self.hud.set_style(self.hud_settings['size'], self.hud_settings['opacity'])
@@ -50,6 +51,14 @@ class RobotControl(QObject):
         self.controller.readiness.connect(self._readiness)
         self.controller.exited.connect(self._exited)
         self.update_buttons()
+
+    def attach_pages(self, pages):
+        """S10 U5: the Робот tab's pages get the status, STOP stops their tools too."""
+        self.pages = pages
+        self.controller.status.connect(pages.set_status)
+        self.controller.exited.connect(lambda *_a: pages.set_status(None))
+        self.window.actions.stop_handlers.append(pages.stop_tools)
+        pages.set_status(None)
 
     # -- the operator's buttons ---------------------------------------------------------------------------------
     def connect(self):
@@ -82,8 +91,14 @@ class RobotControl(QObject):
                 self.journal.operator(origin, 'R → готовність (робот не підключений)')
 
     def _redetect(self):
+        """The robot never answered: stop trying with the saved connection, detect it again (Робот → Профіль)."""
         self.journal.operator(SOURCE_SCREEN, 'визначити підключення знову')
-        self.page.show_robot_step(view.STEP_PROFILE)
+        if self.controller.client is not None:
+            self.disconnect()
+        if self.pages is not None:
+            self.pages.redetect()
+        else:
+            self.page.show_robot_step(view.STEP_PROFILE)
 
     def _record_toggled(self, on):
         if not self.controller.send('record', on=on):

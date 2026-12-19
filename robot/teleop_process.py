@@ -54,6 +54,14 @@ def why_not_moving(status, link_state, joystick_connected):
     return ''
 
 
+def _masked(value):
+    if isinstance(value, str):
+        return privacy.mask(value)
+    if isinstance(value, list):
+        return [_masked(v) for v in value]
+    return value
+
+
 def _num(value, digits=1):
     return None if value is None else round(float(value), digits)
 
@@ -227,9 +235,40 @@ def _tool_class():
                 'recording': self.record_path if self._record_thread is not None else None,
                 'journal_path': self.journal.file_path,
             }
+            out.update(self._details(s, t))
             out['why'] = why_not_moving(out, state, js.connected)
-            return {k: privacy.mask(v) if isinstance(v, str) and k not in ('ev', 'link') else v
-                    for k, v in out.items()}
+            return {k: _masked(v) if k not in ('ev', 'link', 'aux_rows') else v for k, v in out.items()}
+
+        def _details(self, s, t):
+            """S10 U5: what the Робот pages show live (Зв'язок, Безпека обриву, Схема коліс)."""
+            with self._lock:
+                audit, config = self._audit, self._config
+            plan = self.teleop._plan_now()
+            mapping = plan.mapping if plan is not None else None
+            watch = getattr(self, 'tailscale', None)
+            path = watch.path() if watch is not None else None
+            return {
+                'hb_age_s': _num(s.heartbeat_age_s), 'loss_total': _num(s.loss_total, 3),
+                'rtt_p95_ms': _num(s.rtt_p95_s * 1000 if s.rtt_p95_s is not None else None, 0),
+                'rx_per_s': _num(s.rx_msgs_per_s), 'connects': s.connects, 'hint': s.hint,
+                'bad_data': s.bad_data, 'others': [str(o) for o in s.other_sources][:5],
+                'foreign': ['sysid {} ({})'.format(sysid, kind) for sysid, _c, kind in
+                            self.link.foreign_controllers(readiness.FOREIGN_RECENT_S)],
+                'tunnel': path.journal_text() if path is not None else None,
+                'speed': _num(t.ground_speed.value, 2) if t.ground_speed.known else None,
+                'heading': _num(t.heading.value, 0) if t.heading.known else None,
+                'audit_level': audit.level if audit is not None else None,
+                'audit_text': audit.text if audit is not None else None,
+                'audit_receiver': audit.receiver_text if audit is not None else None,
+                'audit_fix': bool(audit.fix) if audit is not None else False,
+                'mapping': mapping.describe() if mapping is not None else None,
+                'mapping_origin': mapping.origin() if mapping is not None else None,
+                'mapping_verified': bool(mapping.verified) if mapping is not None else None,
+                'plan_why': plan.why if plan is not None else None,
+                'robot_key': config.key if config is not None else None,
+                'question': self._line[0] if self._line is not None else None,
+                'stand': self._stand is not None,
+            }
 
     return ProcessTeleop
 

@@ -1313,6 +1313,8 @@ def parse_args(argv=None):
                                                           'налаштувань робота)')
     args = parser.parse_args(argv)
     try:
+        args.control_from_profile = apply_profile_control(parser, args, sys.argv[1:] if argv is None else argv,
+                                                          ProfileStore(args.mapping_dir or None))
         TeleopSettings(control_rate_hz=args.rate, throttle_slew_per_s=args.throttle_slew,
                        steering_slew_per_s=args.steering_slew).validate()
         JoystickSettings(expo_max=args.expo_max, expo_levels=args.expo_levels).validate()
@@ -1329,6 +1331,50 @@ def parse_args(argv=None):
     except ValueError as exc:
         parser.error(privacy.mask(exc))
     return args
+
+
+def given_dests(parser, argv):
+    """The option dests typed on this command line (--rate 30, --rate=30, the store_true flags)."""
+    words = [str(w).split('=', 1)[0] for w in argv]
+    return {a.dest for a in parser._actions if a.option_strings and set(a.option_strings) & set(words)}
+
+
+def apply_profile_control(parser, args, argv, store):
+    """S10 U5: the control options saved in the robot's profile (Робот → Параметри керування) as this run's values,
+    except the keys typed on this command line (they override for one run). Returns the dests taken from the
+    profile. A value that does not fit the option raises ValueError (Ukrainian)."""
+    if len(args.connection) != 1:
+        return []
+    try:
+        profile = store.get(args.connection[0])
+    except (KeyError, ValueError):
+        return []
+    typed = given_dests(parser, argv)
+    by_dest = {a.dest: a for a in parser._actions if a.option_strings}
+    taken = []
+    for dest, value in profile.control:
+        action = by_dest.get(dest)
+        if action is None or dest in typed or dest in PROFILE_CONTROL_SKIP:
+            continue
+        if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+            value = bool(value) if isinstance(value, bool) else str(value).lower() in ('1', 'true', 'так')
+            value = value if isinstance(action, argparse._StoreTrueAction) else not value
+        elif action.type is not None:
+            try:
+                value = action.type(str(value))
+            except (TypeError, ValueError, argparse.ArgumentTypeError) as exc:
+                raise ValueError('профіль {}: {} = {!r}: {}'.format(profile.name, max(action.option_strings, key=len),
+                                                                     value, exc)) from None
+        if action.choices and value not in action.choices:
+            raise ValueError('профіль {}: {} = {!r}: можна {}'.format(profile.name, max(action.option_strings, key=len),
+                                                                   value, ', '.join(map(str, action.choices))))
+        setattr(args, dest, value)
+        taken.append(dest)
+    return taken
+
+
+# options a profile never sets (a run's own: where its files go, how long it runs)
+PROFILE_CONTROL_SKIP = ('journal', 'record', 'seconds', 'observe_after_quit', 'mapping_dir', 'show_addresses')
 
 
 class _ConsoleHandler(privacy.MaskedHandler):

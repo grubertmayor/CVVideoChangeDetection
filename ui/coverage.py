@@ -101,6 +101,9 @@ DONE = {                 # (tool, key) whose place exists; filled as the steps l
     ('srt_gateway', '*'),                                                         # U3: started for SRT cameras
     ('teleop', '--record'), ('teleop', '--journal'), ('teleop', 'key:SF'),       # U4: the robot process
     ('teleop', 'key:R'), ('teleop', 'key:questions'), ('teleop', 'key:status'),
+    ('robot_profile', '*'), ('mav_probe', '*'), ('path_mtu_check', '*'), ('joy_probe', '*'),   # U5: Робот tab
+    ('robot_audit', '*'), ('robot_setup', '*'), ('robot_aux', '*'), ('teleop', '*'),
+    ('teleop', 'key:P'), ('teleop', 'key:S'),
 }
 
 PLACES = {(tool, key): Place(where, step, (tool, key) in DONE) for tool, key, where, step in _PLAN}

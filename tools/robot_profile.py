@@ -21,6 +21,7 @@ address; the others are listed with the command that adds them.
 
 Exit codes: 0 done, 1 not done (unknown name, refused), 6 bad arguments.
 """
+import dataclasses
 import json
 import os
 import sys
@@ -148,7 +149,7 @@ def _detect(args, store, say, ask):
                          'robot_profile add {} АДРЕСА ПОРТ --force'.format(old.name, old.name))
     detection = _detect_words(words, old.sysid, say, ask)
     new = rp.profile_from_detection(old.name, detection, words, sysid=old.sysid, notes=old.notes)
-    new = new.with_camera_setup(old.camera_setup)
+    new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control)
     if (new.transport, new.host, new.port) == (old.transport, old.host, old.port):
         store.add(new, overwrite=True)
         say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection()))

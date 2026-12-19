@@ -10,7 +10,8 @@
 A profile is only the human name: the RC mapping, the vehicle-config cache and the link-loss «так» stay keyed by the
 robot's identity (sysid + board uid, robot.vehicle_config), so two profiles that reach the same robot share them.
 `cameras` (robot.cameras.Camera: name, HD / SD URL without the password, role main | extra, transport, the shown
-stream), `layout` and `detector_camera` are the S10 UI's: `profile.camera_setup` / `profile.with_camera_setup(setup)`.
+stream), `layout`, `detector_camera` and `control` (S10 U5: the teleop options of this robot, saved per profile; a
+console key still overrides them for one run) are the S10 UI's: `profile.camera_setup` / `profile.with_camera_setup(setup)`.
 Old files load (a camera's "url" is its HD URL, a "sub" camera the main one's SD URL); the keys are written only when
 set, so an older program still reads the file.
 
@@ -59,6 +60,7 @@ class RobotProfile:
     layout: Layout = Layout()         # S10 U3: the camera layout saved for this robot
     detector_camera: str = ''         # S10 U3: the camera the detector runs on ('' = the main one)
     extra_paused: bool = False        # S10 U3: «пауза додаткових камер»
+    control: tuple = ()               # S10 U5: teleop options of this robot ((dest, value), ...), the console keys
 
     @property
     def camera_setup(self):
@@ -88,6 +90,8 @@ class RobotProfile:
             data['detector_camera'] = self.detector_camera
         if self.extra_paused:
             data['extra_paused'] = True
+        if self.control:                  # S10 U5 key only when used
+            data['control'] = dict(self.control)
         if self.detected:                 # S9.2 keys only when used: older programs read the file as before
             data.update(detected=True, detected_at=self.detected_at, typed=self.typed)
         return data
@@ -105,9 +109,24 @@ class RobotProfile:
                       str(data.get('notes', '') or ''), cameras, bool(data.get('detected', False)),
                       str(data.get('detected_at', '') or ''), str(data.get('typed', '') or ''),
                       Layout.from_json(data.get('layout')), str(data.get('detector_camera', '') or ''),
-                      bool(data.get('extra_paused', False)))
+                      bool(data.get('extra_paused', False)), _control_from_json(data.get('control')))
         profile.settings()                # validates transport / host / port / sysid
         return profile
+
+
+def _control_from_json(data):
+    """S10 U5: {dest: value} of plain values; anything else is dropped with a warning (never a crash on load)."""
+    if not isinstance(data, dict):
+        if data is not None:
+            log.warning('profile control options ignored: not an object')
+        return ()
+    pairs = []
+    for key, value in sorted(data.items()):
+        if isinstance(key, str) and isinstance(value, (bool, int, float, str)):
+            pairs.append((key, value))
+        else:
+            log.warning('profile control option %r ignored', key)
+    return tuple(pairs)
 
 
 def check_name(name):

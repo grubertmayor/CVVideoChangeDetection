@@ -120,6 +120,7 @@ from ui.journal_model import SOURCE_SCREEN, UiJournal
 from ui.main_window import TAB_ROBOT, IpPage
 from ui.panels import PanelMover
 from ui.robot_control import RobotControl
+from ui.robot_pages import RobotPages
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 
 
@@ -3517,6 +3518,7 @@ class MainWindow(QMainWindow):
         self.rtsp_controls.show()
         self.ip_profile = profile
         page.top_bar.set_profiles(self.ip_profile_combo_names(), profile)
+        self.robot_pages.set_profile(profile)
         self.canvas.setMinimumSize(160, 90)    # S10 U3: a tile of any layout; the classic window keeps 520x360
         self._load_cameras(profile)
         self.page_stack.setCurrentWidget(page)
@@ -3750,6 +3752,7 @@ class MainWindow(QMainWindow):
         self.ip_profile = profile
         self._remember_start_choice('rtsp', profile)
         self.robot_ui.update_buttons()
+        self.robot_pages.set_profile(profile)
         if self.worker is None or not self.worker.isRunning():
             self._load_cameras(profile)
         else:
@@ -3858,6 +3861,7 @@ class MainWindow(QMainWindow):
     def _show_selection_page(self):
         if self._ensure_stopped():
             self.robot_ui.disconnect()         # S10 U4: neutral x3, no disarm (the robot's own timeout stops it)
+            self.robot_pages.stop_tools()      # S10 U5: a stand test or a probe of the Робот tab: Ctrl+C
             self.cameras.stop_all()            # S10 U3: extra cameras, SRT gateways, camera windows
             self.ip_page.cameras_view.close_windows()
             self._unregister_global_hotkey()
@@ -4591,6 +4595,8 @@ class MainWindow(QMainWindow):
         self.ip_page.settings_video.addStretch(1)
         self.robot_ui = RobotControl(self)          # S10 U4: the robot process, its chips, HUD, row, questions
         self.readiness_shortcut = self.robot_ui.shortcut     # R in the IP window (ROI's R is off there)
+        self.robot_pages = RobotPages(self)         # S10 U5: the seven steps of the Робот tab
+        self.robot_ui.attach_pages(self.robot_pages)
         self.ip_page.connect_video_button.clicked.connect(lambda: self._connect_cameras())
         self.ip_page.disconnect_video_button.clicked.connect(lambda: self._disconnect_cameras())
         view = self.ip_page.cameras_view
@@ -6360,6 +6366,7 @@ class MainWindow(QMainWindow):
         self._stop_alarm()                      # only once the window really closes
         # keyboard STOP (Space, Pause) stays until the window really closes: a cancelled close keeps it
         self.robot_ui.disconnect()
+        self.robot_pages.stop_tools()
         self.cameras.stop_all()
         self.ip_page.cameras_view.close_windows()
         self._unregister_global_hotkey()
