@@ -42,9 +42,10 @@ class InventoryTests(WatchdogTestCase):
     def test_registered_settings_show_their_key(self):
         rows = dump_ui_tree.inventory_rows(self.window)
         keys = {row['key'] for row in rows if row['key']}
-        for key in ('rtsp_transport', 'capture_backend', 'min_area_px', 'alarm_volume_pct', 'weak_link_mode'):
+        for key in ('rtsp_transport', 'capture_backend', 'min_area_px', 'alarm_volume_pct'):
             with self.subTest(key=key):
                 self.assertIn(key, keys)
+        self.assertNotIn('weak_link_mode', keys)       # S10 U3: HD / SD per camera; the old value migrates
 
     def test_markdown_inventory(self):
         text = dump_ui_tree.inventory_markdown(self.window)

@@ -131,6 +131,7 @@ FEATURES = {
     'processing_mode_combo': ('start form: processing_max_dimension (320 / 640 / full)',
                               DETECTOR + ' → розмір обробки'),
     'choose_setup_button': ('start form: open the configuration page', 'Стартове вікно → «Почати»'),
+    'hud_kbps': ('S10 U3: video kbit/s on the HUD (display only)', 'Налаштування → Відео → «Показувати кбіт/с»'),
     'ip_profile_combo': ('S10 U2 start form: the robot profile of the IP mode (or cameras only)',
                          'Стартове вікно → «Робот»'),
     'change_setup_button': ('back to the start form (source / algorithm)',

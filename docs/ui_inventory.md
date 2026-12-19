@@ -5,7 +5,7 @@
 | Сторінка | Тип | Атрибут | Ключ налаштування | Текст | Що робить | Нове місце |
 | --- | --- | --- | --- | --- | --- | --- |
 | ip | QLineEdit | rtsp_url | rtsp_url | rtsp://адреса-камери:554/потік | RTSP URL for this session (not saved) | Робот → Профіль → камери (HD URL); U3 |
-| ip | QCheckBox | weak_link | weak_link_mode |  | weak_link_mode: open the sub stream, detector at its native size (<= 640 px) | прибрати; HD/SD на камеру + «пауза додаткових камер» + кбіт/с у HUD (U3) |
+| ip | QCheckBox | hud_kbps |  | Показувати кбіт/с на відео · NEW | S10 U3: video kbit/s on the HUD (display only) | Налаштування → Відео → «Показувати кбіт/с» |
 | ip | QLineEdit | rtsp_sub_url |  | rtsp://адреса-камери:554/під-потік | sub-stream URL for «слабкий зв'язок» (not saved) | Робот → Профіль → камери (SD URL); U3 |
 | ip | QComboBox | rtsp_transport | rtsp_transport | TCP / UDP | rtsp_transport TCP / UDP (strict) | Налаштування → Відео; транспорт камери в профілі (U3) |
 | ip | QComboBox | capture_backend | capture_backend | PyAV · NEW / FFmpeg / GStreamer · NEW | capture_backend PyAV / FFmpeg / GStreamer | Налаштування → Відео |
@@ -145,7 +145,7 @@
 | configuration | QPushButton |  |  | Скинути розділ | reset one parameter section to defaults | Детектор → «Скинути розділ» |
 | configuration | NoWheelSpinBox | analysis_max_stride | analysis_max_stride |  | analysis_max_stride: Пропуск кадрів аналізу: найбільший крок | Детектор → Продуктивність і діагностика |
 | selection | QComboBox | source_type_combo |  | Веб-камера / Відеофайл / IP-камери і робот | start form: input source (webcam / video file / RTSP) | Стартове вікно: «Веб-камера» / «Відеофайл» / «IP-камери і робот» |
-| selection | QComboBox | ip_profile_combo |  | без робота, лише камери / bucefal / bucefal2 / robot_sim_rover | S10 U2 start form: the robot profile of the IP mode (or cameras only) | Стартове вікно → «Робот» |
+| selection | QComboBox | ip_profile_combo |  | без робота, лише камери | S10 U2 start form: the robot profile of the IP mode (or cameras only) | Стартове вікно → «Робот» |
 | selection | QComboBox | algorithm_combo |  | MOG2 / GSOC / SuBSENSE | start form: background-subtraction algorithm | Детектор → алгоритм |
 | selection | QComboBox | processing_mode_combo | processing_max_dimension | Швидко · до 320 px / Збалансовано · до 640 px / Повна роздільність джерела | start form: processing_max_dimension (320 / 640 / full) | Детектор → розмір обробки |
 | selection | QPushButton | choose_setup_button |  | Почати | start form: open the configuration page | Стартове вікно → «Почати» |

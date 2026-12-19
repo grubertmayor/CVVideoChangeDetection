@@ -1,0 +1,110 @@
+"""S10 U3: an extra camera of the IP window: its own capture (display only, no detector) on its own canvas.
+
+The classes of app.py come in as factories, so this module needs no import of app:
+
+    extra = ExtraCamera(camera, url, transport, make_worker, make_canvas, make_scaler)
+    extra.start(); extra.switch(url, 'hd'); extra.stop()
+"""
+import logging
+import time
+
+from PySide6.QtCore import QTimer
+
+from robot.cameras import STREAMS
+
+log = logging.getLogger(__name__)
+REFRESH_MS = 40                 # 25 Hz is enough for a side tile; the detector camera keeps its 16 ms
+STALL_S = 2.0
+TILE_MIN_CANVAS = (160, 90)
+_STOPPING = set()               # captures asked to stop that have not ended yet
+
+
+class ExtraCamera:
+    def __init__(self, camera, url, transport, make_worker, make_canvas, make_scaler, state_text=None,
+                 on_error=None):
+        self.camera = camera
+        self.url = url
+        self.transport = transport
+        self.stream = camera.url_role
+        self.canvas = make_canvas()
+        self.canvas.roi_allowed = False          # double-click edits ROI only on the detector camera
+        self.canvas.setMinimumSize(*TILE_MIN_CANVAS)   # a side tile: the canvas fits it, never clipped
+        self._make_worker = make_worker
+        self._make_scaler = make_scaler
+        self._state_text = state_text or (lambda _worker: '')   # worker -> '' when the video is fine
+        self._on_error = on_error or (lambda _text: None)         # the capture's error, for the journal
+        self.worker = None
+        self.scaler = None
+        self._last_sequence = 0
+        self._last_frame_at = None
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.refresh)
+        self.errors = []
+
+    @property
+    def name(self):
+        return self.camera.name
+
+    def start(self):
+        if self.worker is not None:
+            return
+        worker = self._make_worker(self.url, self.transport)
+        worker.display_only = True
+        worker.stream = self.stream
+        worker.native_processing = self.stream == 'sd'
+        worker.camera_name = self.camera.name
+        worker.errorOccurred.connect(self._error)
+        self.worker = worker
+        self.scaler = self._make_scaler(worker.take_display_frame)
+        self._last_frame_at = time.perf_counter()
+        worker.start()
+        self.timer.start(REFRESH_MS)
+
+    def _error(self, text):
+        self.errors.append(text)
+        self._on_error(text)
+
+    def switch(self, url, stream):
+        """The other stream of this camera: the same worker reopens (one stream at a time)."""
+        if stream not in STREAMS:
+            raise ValueError(stream)
+        self.url, self.stream = url, stream
+        if self.worker is not None:
+            self.worker.switch_stream(url, stream)
+
+    def reconnect(self):
+        if self.worker is not None:
+            self.worker.switch_stream(self.url, self.stream)
+
+    def refresh(self):
+        worker, scaler = self.worker, self.scaler
+        if worker is None:
+            return
+        ratio = self.canvas.devicePixelRatioF()
+        scaler.set_target(round(self.canvas.width() * ratio), round(self.canvas.height() * ratio))
+        display = scaler.take()
+        now = time.perf_counter()
+        if display is not None and display['sequence'] != self._last_sequence:
+            self._last_sequence = display['sequence']
+            self._last_frame_at = now
+            self.canvas.set_frame(display['frame'], source_size=display.get('source_size'))
+        state = self._state_text(worker)
+        if not state and self._last_frame_at is not None and now - self._last_frame_at >= STALL_S:
+            state = 'немає сигналу {} с'.format(int(now - self._last_frame_at))
+        self.canvas.set_stale_text(state)
+
+    def stop(self, timeout=5.0):
+        self.timer.stop()
+        worker, scaler = self.worker, self.scaler
+        self.worker = self.scaler = None
+        if scaler is not None:
+            scaler.stop()
+        if worker is not None:
+            worker.request('stop')
+            if not worker.wait(int(timeout * 1000)):
+                # kept referenced until it ends: a QThread destroyed while running aborts the process
+                _STOPPING.add(worker)
+                worker.finished.connect(lambda: _STOPPING.discard(worker))
+                log.warning('Extra camera %s: the capture did not stop in %.0f s', self.camera.name, timeout)
+                return False
+        return True

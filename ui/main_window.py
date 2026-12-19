@@ -10,6 +10,8 @@ button, and Pause anywhere in Windows (ui.global_hotkey).
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -24,7 +26,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from robot.cameras import LAYOUT_NAMES, LAYOUTS
 from ui.actions import STOP_BUTTON, STOP_SPACE
+from ui.camera_layout import CameraArea
+from ui.camera_list import CameraListEditor
 from ui.journal_tab import JournalTab, LastLines
 from ui.top_bar import TopBar
 
@@ -122,9 +127,11 @@ class IpPage(QWidget):
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(8)
-        self.camera_area = QVBoxLayout()         # the camera(s); U3 puts the layouts here
+        self.camera_area = QVBoxLayout()         # the camera(s)
         self.camera_area.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(self.camera_area, 1)
+        self.cameras_view = CameraArea()         # S10 U3: one tile per shown camera, by the chosen layout
+        self.camera_area.addWidget(self.cameras_view, 1)
         bottom = QFrame()
         bottom.setObjectName('card')
         bottom_layout = QHBoxLayout(bottom)
@@ -139,6 +146,28 @@ class IpPage(QWidget):
         for button in (self.connect_video_button, self.disconnect_video_button):
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             bottom_layout.addWidget(button)
+        bottom_layout.addSpacing(12)
+        self.layout_combo = QComboBox()
+        self.layout_combo.setObjectName('cameraLayoutCombo')
+        for preset in LAYOUTS:
+            self.layout_combo.addItem(LAYOUT_NAMES[preset], preset)
+        self.layout_combo.setToolTip('[NEW] Розкладка камер: основна велика + смуга збоку, сітка 2×2, окремі '
+                                     'вікна або власна (тягніть заголовок камери, щоб перемістити, край — щоб '
+                                     'змінити розмір). За замовчуванням: основна велика + смуга збоку.')
+        self.save_layout_button = QPushButton('Зберегти як розкладку цього робота')
+        self.save_layout_button.setToolTip('Запам’ятати поточну розкладку (і розміри камер у власній) у профілі '
+                                           'робота, або для режиму «без робота».')
+        self.reset_layout_button = QPushButton('Скинути')
+        self.reset_layout_button.setToolTip('Повернути розкладку за замовчуванням (основна велика + смуга збоку).')
+        self.pause_extras_box = QCheckBox('Пауза додаткових камер')
+        self.pause_extras_box.setObjectName('pauseExtraCameras')
+        self.pause_extras_box.setToolTip('[NEW] Додаткові камери не підключаються (нуль трафіку від них); '
+                                         'основна і камера детектора працюють. Для слабкого зв’язку. Зберігається '
+                                         'для робота. Варіанти: так / ні. За замовчуванням: ні.')
+        for widget in (self.layout_combo, self.save_layout_button, self.reset_layout_button,
+                       self.pause_extras_box):
+            widget.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            bottom_layout.addWidget(widget)
         bottom_layout.addSpacing(12)
         self.last_lines = LastLines(self.journal)
         self.last_lines.setObjectName('hintLabel')
@@ -189,6 +218,8 @@ class IpPage(QWidget):
         video, self.settings_video = _column(10)
         self.settings_video.setContentsMargins(12, 12, 12, 12)
         self.settings_tabs.addTab(_scroll(video), 'Відео')
+        self.camera_editor = CameraListEditor()      # S10 U3: the cameras of the robot / «без робота»
+        self.settings_tabs.addTab(self.camera_editor, 'Камери')
         layout.addWidget(self.settings_tabs, 1)
         return tab
 

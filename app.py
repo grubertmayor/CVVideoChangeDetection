@@ -19,6 +19,8 @@ import cv2
 import logging
 import numpy as np
 from PySide6.QtCore import (
+    QProcess,
+    QProcessEnvironment,
     QEvent,
     QLocale,
     QSettings,
@@ -105,9 +107,13 @@ from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_name
 import alarm
 from stabilizer import FrameStabilizer
 from robot.journal import WARNING as JOURNAL_WARNING
+from robot.cameras import Camera, Layout
+from robot.journal import INFO as JOURNAL_INFO
 from robot.robot_profiles import ProfileStore
 from ui import strings as S
 from ui.actions import Actions, STOP_PAUSE
+from ui.camera_session import CameraSession
+from ui.extra_camera import ExtraCamera
 from ui.global_hotkey import GlobalHotkey
 from ui.journal_model import SOURCE_SCREEN, UiJournal
 from ui.main_window import TAB_ROBOT, IpPage
@@ -325,6 +331,7 @@ def track_label_text(track_id):
 
 
 LAST_SOURCE_KEY = 'ui/last_source'        # S10 U2: the start window's last choice
+HUD_KBPS_KEY = 'ui/hud_kbps'              # S10 U3: kbit/s on the video (display only)
 LAST_PROFILE_KEY = 'ui/last_profile'
 
 
@@ -2557,6 +2564,7 @@ class VideoCanvas(QWidget):
         self.resized = None                 # callback: the display target size changed
         self.corrupted_indicator = False
         self.draw_mode = False
+        self.roi_allowed = True            # S10 U3: False on an extra camera: ROI is the detector camera's
         self.roi_state = RoiState()
         self.show_regions = True
         self.roi_changed = None
@@ -2923,7 +2931,7 @@ class VideoCanvas(QWidget):
         event.accept()
 
     def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and self.roi_allowed:
             if self._draw_start is not None or self._drawing:
                 self._drawing = False
                 self._draw_start = None
@@ -3038,6 +3046,11 @@ class MainWindow(QMainWindow):
         # FRAMEGUARD_GLOBAL_HOTKEY=0 (the tests): never take the system-wide Pause key
         self._global_hotkey_enabled = os.environ.get('FRAMEGUARD_GLOBAL_HOTKEY', '1') != '0'
         self.ip_profile = ''
+        # S10 U3: the cameras of the IP window (profile / «без робота»), extra cameras display only
+        self.cameras = CameraSession(self.journal, self._make_extra_camera,
+                                     srt_latency_ms=lambda: self.settings_values.get('srt_latency_ms', 400))
+        # the camera typed in Налаштування → Відео (no list): its shown stream, kept in the old weak_link_mode key
+        self._form_stream = 'sd' if self.settings_values.get('weak_link_mode') else 'hd'
         self._build_ui()
         self._start_gstreamer_probe()
         self._refresh_roi_controls()
@@ -3497,10 +3510,215 @@ class MainWindow(QMainWindow):
         self.rtsp_controls.show()
         self.ip_profile = profile
         page.top_bar.set_profiles(self.ip_profile_combo_names(), profile)
+        self.canvas.setMinimumSize(160, 90)    # S10 U3: a tile of any layout; the classic window keeps 520x360
+        self._load_cameras(profile)
         self.page_stack.setCurrentWidget(page)
         self._register_global_hotkey()
 
+    # -- S10 U3: cameras --------------------------------------------------------------------------------------
+    def _make_extra_camera(self, camera, url, transport):
+        return ExtraCamera(
+            camera, url, transport,
+            lambda source, rtsp_transport: CaptureWorker('rtsp', source, '', self._settings_snapshot(), None, None,
+                                                         self.selected_algorithm, rtsp_transport),
+            VideoCanvas, DisplayScaler, self._extra_state_text,
+            lambda text, name=camera.name: self.journal.add(JOURNAL_WARNING, 'камера {}'.format(name), text))
+
+    @staticmethod
+    def _extra_state_text(worker):
+        """An extra camera's state ('' when fine): the same words as the detector camera's HUD."""
+        state, detail = worker.hud_state()
+        if state == 'ok':
+            return ''
+        return video_hud_text(state, None, None, '', attempt=detail).replace('відео: ', '')
+
+    def _load_cameras(self, profile):
+        migrated = self.cameras.load(profile, weak_link_mode=bool(self.settings_values.get('weak_link_mode')))
+        if migrated:
+            self._form_stream = 'hd'
+            self._setting_changed('weak_link_mode', False)       # moved into the cameras: once
+        setup = self.cameras.setup
+        page = self.ip_page
+        page.camera_editor.set_cameras(setup.cameras, 'Камери · {}'.format(self.cameras.where()))
+        blocked = page.layout_combo.blockSignals(True)
+        page.layout_combo.setCurrentIndex(max(0, page.layout_combo.findData(setup.layout.preset)))
+        page.layout_combo.blockSignals(blocked)
+        blocked = page.pause_extras_box.blockSignals(True)
+        page.pause_extras_box.setChecked(setup.extra_paused)
+        page.pause_extras_box.blockSignals(blocked)
+        self._show_camera_tiles()
+
+    def _form_camera(self):
+        """The camera typed in Налаштування → Відео when the list is empty (this session only, not saved)."""
+        return Camera('камера', hd_url=self.rtsp_url.text().strip(), sd_url=self.rtsp_sub_url.text().strip(),
+                      transport=self.rtsp_transport.currentData() or 'tcp',
+                      shown=self._form_stream)
+
+    def _detector_camera(self):
+        return self.cameras.setup.detector() or self._form_camera()
+
+    def _show_camera_tiles(self):
+        setup = self.cameras.setup
+        detector = self._detector_camera()
+        video = self._panels.widget('video')
+        tiles = [(detector.name, video)] + [(name, extra.canvas) for name, extra in self.cameras.extras.items()]
+        main = setup.main().name if setup.main() is not None else detector.name
+        view = self.ip_page.cameras_view
+        view.set_cameras(tiles, main)
+        view.set_layout(setup.layout)
+        for name, tile in view.tiles.items():
+            camera = setup.get(name) or detector
+            tile.set_info(stream=camera.url_role, main=name == main, detector=name == detector.name)
+
+    def _connect_cameras(self):
+        """«Підключити відео»: the detector camera (and the extra cameras unless paused)."""
+        if self.cameras.profile != self.ip_profile and (self.worker is None or not self.worker.isRunning()):
+            self._load_cameras(self.ip_profile)                  # a profile chosen while the video ran
+        setup = self.cameras.setup
+        if not setup.cameras:
+            self._start_rtsp(stream=self._form_stream)          # the camera typed in Налаштування → Відео
+            return
+        camera = setup.detector()
+        if not camera.url:
+            QMessageBox.warning(self, 'Немає URL камери',
+                                'У камери «{}» немає {} URL. Задайте його в Налаштування → Камери.'
+                                .format(camera.name, camera.url_role.upper()))
+            return
+        url, transport = self.cameras.source(camera)
+        if url is None:
+            return
+        if not self._capture_backend_ready():
+            return
+        if self._ensure_stopped():
+            self._start_worker('rtsp', url, '', None, transport, weak_link=camera.url_role == 'sd',
+                               both_streams=camera.has_both())
+            self.cameras.connect_extras()
+            self._show_camera_tiles()
+
+    def _disconnect_cameras(self):
+        self.cameras.stop_all()                # extra cameras and every SRT gateway
+        self._stop_source()
+        if self.cameras.profile != self.ip_profile:
+            self._load_cameras(self.ip_profile)                  # a profile chosen while the video ran
+
+    def _camera_menu_stream(self, name):
+        detector = self._detector_camera()
+        if not self.cameras.setup.cameras:                       # the typed camera: this session only
+            camera = self._form_camera()
+            if not camera.has_both():
+                self.journal.add(JOURNAL_WARNING, 'камери', 'у камери один потік: задайте і HD, і SD URL')
+                return
+            camera = camera.switched()
+            self._form_stream = camera.url_role
+            self._setting_changed('weak_link_mode', camera.url_role == 'sd')    # kept for the next session
+            url = camera.url
+        else:
+            camera = self.cameras.toggle(name)
+            if camera is None:
+                self.journal.add(JOURNAL_WARNING, 'камери', 'у камери {} один потік: задайте і HD, і SD URL'
+                                 .format(name))
+                return
+            url, _transport = self.cameras.source(camera) if name == detector.name else (None, None)
+        if name == detector.name and self.worker is not None and self.worker.isRunning() and url:
+            self._show_stream_label = True
+            self.worker.switch_stream(url, camera.url_role)
+        self._show_camera_tiles()
+
+    def _camera_menu_main(self, name):
+        if self.cameras.setup.get(name) is not None:           # the detector stays on its camera
+            self.cameras.make_main(name)
+            self._show_camera_tiles()
+
+    def _camera_menu_reconnect(self, name):
+        if name == self._detector_camera().name:
+            if self.worker is not None and self.worker.isRunning():
+                self.worker.switch_stream(self.worker.source, getattr(self.worker, 'stream', 'hd'))
+        elif name in self.cameras.extras:
+            self.cameras.extras[name].reconnect()
+        self.journal.operator(SOURCE_SCREEN, 'перепідключити камеру {}'.format(name))
+
+    def _camera_menu_check(self, name):
+        """«Перевірити потік…»: tools.video_link_check on this camera, its lines into the journal."""
+        camera = self.cameras.setup.get(name)
+        if camera is not None and self.cameras.profile:
+            target = '{}/{}'.format(self.cameras.profile, name)
+        else:
+            camera = camera or self._form_camera()
+            target = self.cameras.secrets.full_url(camera.url)
+        if not target:
+            return
+        process = QProcess(self)
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        process.setWorkingDirectory(str(Path(__file__).resolve().parent))
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert('PYTHONIOENCODING', 'utf-8')      # the child's Ukrainian lines, not the ANSI page
+        process.setProcessEnvironment(environment)
+        pending = bytearray()
+        source = 'перевірка {}'.format(name)
+
+        def lines(final=False):
+            pending.extend(bytes(process.readAll()))
+            *complete, rest = bytes(pending).split(b'\n')
+            if final:
+                complete.append(rest)
+                rest = b''
+            pending[:] = rest
+            for line in complete:
+                text = line.decode('utf-8', 'replace').strip()
+                if text:
+                    self.journal.add(JOURNAL_INFO, source, text)
+
+        def failed(error):
+            self.journal.add(JOURNAL_WARNING, source, 'перевірку не запущено: {}'.format(process.errorString()))
+            process.deleteLater()
+
+        process.readyRead.connect(lines)
+        process.errorOccurred.connect(failed)
+        process.finished.connect(lambda *_a: (lines(True), process.deleteLater()))
+        self.journal.operator(SOURCE_SCREEN, 'перевірити потік камери {}'.format(name))
+        process.start(sys.executable, ['-m', 'tools.video_link_check', target])
+
+    def _camera_layout_chosen(self, _index=None):
+        preset = self.ip_page.layout_combo.currentData()
+        self.cameras.set_layout(Layout(preset, self.cameras.setup.layout.rects), save=False)
+        self.ip_page.cameras_view.set_layout(self.cameras.setup.layout)
+
+    def _camera_layout_save(self):
+        self.cameras.set_layout(self.ip_page.cameras_view.current_layout())
+        self.journal.operator(SOURCE_SCREEN, 'розкладку камер збережено ({})'.format(self.cameras.where()))
+
+    def _camera_layout_reset(self):
+        self.cameras.set_layout(Layout())
+        self.ip_page.layout_combo.setCurrentIndex(self.ip_page.layout_combo.findData(Layout().preset))
+        self.ip_page.cameras_view.set_layout(Layout())
+
+    def _camera_pause_extras(self, paused):
+        self.cameras.set_paused(bool(paused))
+        self._show_camera_tiles()
+
+    def _camera_list_saved(self, cameras):
+        try:
+            self.cameras.set_cameras(cameras)
+        except ValueError as error:
+            self.ip_page.camera_editor.error_label.setText('Не збережено: {}'.format(error))
+            return
+        self.ip_page.camera_editor.set_cameras(self.cameras.setup.cameras,
+                                               'Камери · {}'.format(self.cameras.where()))
+        self._show_camera_tiles()
+
+    def _capture_backend_ready(self):
+        if self.capture_backend.currentData() == 'gstreamer':
+            status = getattr(self, '_gstreamer_status', None)
+            if status is None or not status.available:
+                QMessageBox.warning(
+                    self, 'GStreamer недоступний',
+                    status.message if status is not None else 'Перевірка GStreamer ще триває.',
+                )
+                return False
+        return True
+
     def _enter_classic_mode(self):
+        self.canvas.setMinimumSize(520, 360)
         self._panels.restore_all()
         self.connect_rtsp_button.show()
         self._unregister_global_hotkey()
@@ -3512,6 +3730,10 @@ class MainWindow(QMainWindow):
     def _ip_profile_chosen(self, profile):
         self.ip_profile = profile
         self._remember_start_choice('rtsp', profile)
+        if self.worker is None or not self.worker.isRunning():
+            self._load_cameras(profile)
+        else:
+            self.journal.add(JOURNAL_WARNING, 'камери', 'камери іншого профілю — після «Відключити відео»')
         self.journal.operator(SOURCE_SCREEN, 'профіль: {}'.format(profile or S.NO_ROBOT))
 
     def _manage_profiles(self):
@@ -3532,6 +3754,7 @@ class MainWindow(QMainWindow):
         if page is None or not page.isVisible():
             return
         bar = page.top_bar
+        self.cameras.poll()                    # SRT gateways that stopped: into the journal
         worker = self.worker
         running = worker is not None and worker.isRunning() and self.worker_source_type == 'rtsp'
         if not running:
@@ -3614,6 +3837,8 @@ class MainWindow(QMainWindow):
 
     def _show_selection_page(self):
         if self._ensure_stopped():
+            self.cameras.stop_all()            # S10 U3: extra cameras, SRT gateways, camera windows
+            self.ip_page.cameras_view.close_windows()
             self._unregister_global_hotkey()
             self._fill_start_choices()
             self.page_stack.setCurrentWidget(self.selection_page)
@@ -3891,19 +4116,22 @@ class MainWindow(QMainWindow):
         rtsp_hint.setObjectName('hintLabel')
         rtsp_hint.setWordWrap(True)
         rtsp_controls_layout.addWidget(rtsp_hint)
-        # S7 V6: «слабкий зв'язок» — the camera's sub stream instead of the main one, strictly by the user
-        self.weak_link = QCheckBox()
-        self.weak_link.setObjectName('sourceWeakLink')
-        self.weak_link.setChecked(bool(self.settings_values['weak_link_mode']))
-        self.weak_link.toggled.connect(lambda value: self._setting_changed('weak_link_mode', bool(value)))
-        self._add_source_row(rtsp_controls_layout, 'weak_link_mode', self.weak_link)
+        # S10 U3: no «слабкий зв'язок» switch any more: HD / SD per camera (right-click on the camera), the
+        # extra cameras' pause in Керування; kbit/s on the video below. An old saved switch moves into the cameras.
+        self.hud_kbps = QCheckBox('Показувати кбіт/с на відео · NEW')
+        self.hud_kbps.setObjectName('hudKbps')
+        self.hud_kbps.setChecked(str(self.settings_store.value(HUD_KBPS_KEY, 'true')).lower() == 'true')
+        self.hud_kbps.setToolTip('[NEW] Кбіт/с відео в рядку стану на картинці (PyAV рахує пакети). Лише показ: '
+                                 'на детекцію і трафік не впливає. Варіанти: так / ні. За замовчуванням: так.')
+        self.hud_kbps.toggled.connect(lambda value: self.settings_store.setValue(HUD_KBPS_KEY, bool(value)))
+        rtsp_controls_layout.addWidget(self.hud_kbps)
         self.rtsp_sub_url = QLineEdit()
         self.rtsp_sub_url.setObjectName('sourceRtspSubUrl')
         self.rtsp_sub_url.setPlaceholderText(S.RTSP_SUB_URL_PLACEHOLDER)
         self.rtsp_sub_url.setToolTip(
-            "URL під-потоку тієї ж камери (менша роздільність і бітрейт) для режиму «слабкий зв'язок». "
-            'Як і основний URL, не зберігається.')
-        sub_label = QLabel("URL під-потоку (слабкий зв'язок)")
+            'SD URL — другий (менший) потік тієї ж камери: менше трафіку, дрібніша картинка. Перемикання HD / SD — '
+            'правою кнопкою на камері. Як і основний URL, не зберігається (для збереження — Налаштування → Камери).')
+        sub_label = QLabel('SD URL (під-потік)')
         sub_label.setObjectName('sourceRtspSubUrlLabel')
         sub_label.setToolTip(self.rtsp_sub_url.toolTip())
         rtsp_controls_layout.addWidget(sub_label)
@@ -4340,8 +4568,18 @@ class MainWindow(QMainWindow):
         self.ip_page = IpPage(self, self.journal, self.actions)
         self.ip_page.settings_video.addWidget(self.rtsp_controls)
         self.ip_page.settings_video.addStretch(1)
-        self.ip_page.connect_video_button.clicked.connect(lambda: self._start_rtsp())
-        self.ip_page.disconnect_video_button.clicked.connect(lambda: self._stop_source())
+        self.ip_page.connect_video_button.clicked.connect(lambda: self._connect_cameras())
+        self.ip_page.disconnect_video_button.clicked.connect(lambda: self._disconnect_cameras())
+        view = self.ip_page.cameras_view
+        view.toggleStream.connect(self._camera_menu_stream)
+        view.makeMain.connect(self._camera_menu_main)
+        view.reconnect.connect(self._camera_menu_reconnect)
+        view.checkStream.connect(self._camera_menu_check)
+        self.ip_page.layout_combo.currentIndexChanged.connect(self._camera_layout_chosen)
+        self.ip_page.save_layout_button.clicked.connect(self._camera_layout_save)
+        self.ip_page.reset_layout_button.clicked.connect(self._camera_layout_reset)
+        self.ip_page.pause_extras_box.toggled.connect(self._camera_pause_extras)
+        self.ip_page.camera_editor.saved.connect(self._camera_list_saved)
         self.ip_page.top_bar.startScreen.connect(self._show_selection_page)
         self.ip_page.top_bar.profileChosen.connect(self._ip_profile_chosen)
         self.ip_page.top_bar.manageProfiles.connect(self._manage_profiles)
@@ -4900,7 +5138,6 @@ class MainWindow(QMainWindow):
         self._set_control_value(self.gst_drop_on_latency, self.settings_values['gst_drop_on_latency'])
         self._set_control_value(self.rtsp_gap_hold, self.settings_values['rtsp_gap_hold'])
         self._set_control_value(self.gst_retransmission, self.settings_values['gst_retransmission'])
-        self._set_control_value(self.weak_link, self.settings_values['weak_link_mode'])
         self._set_control_value(self.srt_latency, self.settings_values['srt_latency_ms'])
         for key, field in self._param_controls.items():
             self._set_control_value(field, self.settings_values[key])
@@ -5261,17 +5498,17 @@ class MainWindow(QMainWindow):
         self._gstreamer_status = status
         self._set_gstreamer_choice_enabled(status.available, status.message)
 
-    def _start_rtsp(self):
-        weak_link = self.weak_link.isChecked()
+    def _start_rtsp(self, stream='hd'):
+        weak_link = stream == 'sd'                # S10 U3: the SD stream of the typed camera
         url = self.rtsp_url.text().strip()
         if weak_link:
             # strict: the sub stream or nothing, never a silent fall back to the main stream
             url = self.rtsp_sub_url.text().strip()
             if not is_valid_rtsp_url(url):
                 QMessageBox.warning(
-                    self, "Слабкий зв'язок",
-                    "Увімкнено «слабкий зв'язок», але URL під-потоку не задано або він неправильний. "
-                    'Введіть URL під-потоку камери або вимкніть режим.',
+                    self, 'SD-потік',
+                    'Вибрано SD-потік камери, але SD URL (під-потік) не задано або він неправильний. '
+                    'Введіть SD URL або перемкніть камеру на HD (права кнопка на камері).',
                 )
                 return
         if not is_valid_rtsp_url(url):
@@ -5292,6 +5529,8 @@ class MainWindow(QMainWindow):
                 return
         if self._ensure_stopped():
             extra = {'weak_link': True} if weak_link else {}     # the usual call stays as it was
+            if is_valid_rtsp_url(self.rtsp_sub_url.text().strip()):
+                extra['both_streams'] = True
             self._start_worker(
                 'rtsp',
                 url,
@@ -5317,7 +5556,6 @@ class MainWindow(QMainWindow):
             return
         for widget, apply in ((self.rtsp_url, lambda: self.rtsp_url.setText(url)),
                               (self.rtsp_sub_url, lambda: sub_url and self.rtsp_sub_url.setText(sub_url)),
-                              (self.weak_link, lambda: self.weak_link.setChecked(bool(weak_link))),
                               (self.rtsp_transport, lambda: transport and self.rtsp_transport.setCurrentIndex(
                                   self.rtsp_transport.findData(transport)))):
             blocked = widget.blockSignals(True)
@@ -5327,7 +5565,8 @@ class MainWindow(QMainWindow):
                 widget.blockSignals(blocked)
         if transport:
             self._session_rtsp_transport = normalize_rtsp_transport(transport)
-        self._start_rtsp()
+        self._form_stream = 'sd' if weak_link else 'hd'     # --weak-link: the SD stream of this session's camera
+        self._start_rtsp(stream=self._form_stream)
 
     def _start_video(self, path, output=None, fps=None):
         if not self._ensure_stopped():
@@ -5359,11 +5598,11 @@ class MainWindow(QMainWindow):
         self._start_worker('video', str(source_path), str(output_path), fps)
 
     def _start_worker(self, source_type, source, output_path, output_fps, rtsp_transport='tcp',
-                      weak_link=False):
+                      weak_link=False, both_streams=False):
         self._last_error = None
         self._weak_link_active = bool(weak_link) and source_type == 'rtsp'
         # S10 U3: the HUD names the shown stream (HD / SD) when the camera has both
-        self._show_stream_label = self._weak_link_active
+        self._show_stream_label = self._weak_link_active or bool(both_streams)
         if source_type == 'camera':
             self.current_source = S.SOURCE_WEBCAM_N.format(source)
         elif source_type == 'rtsp':
@@ -5776,7 +6015,8 @@ class MainWindow(QMainWindow):
         # the lag comes with frames: in any other state it is an old number, the banner shows the age
         lag = metrics.get('stream_lag_ms') if state in ('ok', 'catchup') else None
         stream = STREAM_LABELS.get(getattr(worker, 'stream', 'hd'), '') if getattr(self, '_show_stream_label', False) else ''
-        return video_hud_text(state, lag, worker.video_kbps(), stream,
+        kbps = worker.video_kbps() if self.hud_kbps.isChecked() else None
+        return video_hud_text(state, lag, kbps, stream,
                               attempt=attempt if state in ('reconnect', 'switch') else None)
 
     def _set_latency_labels(self, display, metrics):
@@ -6096,6 +6336,8 @@ class MainWindow(QMainWindow):
                 return
         self._stop_alarm()                      # only once the window really closes
         # keyboard STOP (Space, Pause) stays until the window really closes: a cancelled close keeps it
+        self.cameras.stop_all()
+        self.ip_page.cameras_view.close_windows()
         self._unregister_global_hotkey()
         self.ip_page.close_filters()
         event.accept()

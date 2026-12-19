@@ -63,7 +63,9 @@ class SettingTest(WatchdogTestCase):
         spec = PARAM_SPECS['weak_link_mode']
         self.assertIs(spec.default, False)
         self.assertTrue(spec.new)
-        self.assertIn('під-потік', spec.what)
+        self.assertIn('SD URL', spec.what)                      # S10 U3: the typed camera's SD stream
+        self.assertIn('переноситься', spec.what)                 # ... and the one-off migration of the list
+        self.assertFalse(spec.ui)                                  # no switch: HD / SD on the camera
 
 
 class FormTest(WatchdogTestCase):
@@ -83,23 +85,20 @@ class FormTest(WatchdogTestCase):
         window.rtsp_url.setText(MAIN)
         return window
 
-    def test_weak_link_without_a_sub_url_does_not_start(self):
+    def test_sd_without_a_sub_url_does_not_start(self):
         window = self.make_window()
-        box = window.findChild(QCheckBox, 'sourceWeakLink')
-        self.assertIn('[NEW]', box.toolTip())
-        box.setChecked(True)
+        self.assertIsNone(window.findChild(QCheckBox, 'sourceWeakLink'))     # S10 U3: no switch any more
         with patch.object(app.QMessageBox, 'warning') as warn, patch.object(window, '_start_worker') as start:
-            window._start_rtsp()
+            window._start_rtsp(stream='sd')
         start.assert_not_called()
-        self.assertIn('під-потоку', warn.call_args.args[2])
+        self.assertIn('SD URL', warn.call_args.args[2])
 
-    def test_weak_link_opens_the_sub_url_at_native_size(self):
+    def test_sd_opens_the_sub_url_at_native_size(self):
         window = self.make_window()
-        window.findChild(QCheckBox, 'sourceWeakLink').setChecked(True)
         window.findChild(QLineEdit, 'sourceRtspSubUrl').setText(SUB)
         with patch.object(window, '_ensure_stopped', return_value=True), \
                 patch.object(window, '_start_worker') as start:
-            window._start_rtsp()
+            window._start_rtsp(stream='sd')
         self.assertEqual(start.call_args.args[1], SUB)
         self.assertTrue(start.call_args.kwargs.get('weak_link'))
 
@@ -171,19 +170,18 @@ class WindowHudTest(FormTest):
 class ReviewFixesTest(FormTest):
     def test_a_cli_start_without_weak_link_clears_a_saved_switch(self):
         window = self.make_window()
-        window.weak_link.setChecked(True)                    # saved from an earlier session
+        window._setting_changed('weak_link_mode', True)      # saved from an earlier session
         with patch.object(window, '_ensure_stopped', return_value=True), \
                 patch.object(window, '_start_worker') as start:
             window._start_rtsp_from_arguments(MAIN)
         self.assertEqual(start.call_args.args[1], MAIN)
         self.assertTrue(window._settings_snapshot()['weak_link_mode'])     # the saved value is untouched
 
-    def test_copying_the_switch_row_reads_the_box(self):
-        window = self.make_window()
+    def test_the_switch_row_is_gone(self):
+        window = self.make_window()                          # S10 U3: HD / SD per camera instead
         rows = [item for item in window._copy_selection_items
                 if item['row'].objectName() == 'sourceWidget:weak_link_mode']
-        self.assertEqual(len(rows), 1)
-        self.assertIs(rows[0]['value_getter'](), False)
+        self.assertEqual(rows, [])
 
     def test_the_hud_sits_below_the_corrupted_badge(self):
         from PySide6.QtGui import QImage, QPainter

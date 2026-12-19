@@ -63,8 +63,8 @@ _PLAN = (
     ('app', '--input', _START + ' → «Відеофайл»', 'U2'),
     ('app', '--webcam', _START + ' → «Веб-камера»', 'U2'),
     ('app', '--rtsp', _START + ' → «IP-камери і робот» (камера на сеанс)', 'U2'),
-    ('app', '--transport', 'Робот → Профіль → камери (транспорт камери)', 'U3'),
-    ('app', '--sub-url', 'Робот → Профіль → камери (SD URL)', 'U3'),
+    ('app', '--transport', 'Налаштування → Камери (транспорт камери); Налаштування → Відео', 'U3'),
+    ('app', '--sub-url', 'Налаштування → Камери (SD URL); Налаштування → Відео (SD URL)', 'U3'),
     ('app', '--weak-link', 'Камера: ПКМ → «HD / SD»; Керування → «Пауза додаткових камер»', 'U3'),
     ('app', '--output', 'Налаштування → Вивід (відеофайл)', 'U8'),
     ('app', '--fps', 'Налаштування → Вивід (відеофайл)', 'U8'),
@@ -97,6 +97,8 @@ _PLAN = (
 DONE = {                 # (tool, key) whose place exists; filled as the steps land
     ('app', 'run'), ('app', '--input'), ('app', '--webcam'), ('app', '--rtsp'),   # U2: start window
     ('teleop', 'key:Space'),                                                      # U2: Space / Pause / СТОП
+    ('app', '--transport'), ('app', '--sub-url'), ('app', '--weak-link'),         # U3: cameras
+    ('srt_gateway', '*'),                                                         # U3: started for SRT cameras
 }
 
 PLACES = {(tool, key): Place(where, step, (tool, key) in DONE) for tool, key, where, step in _PLAN}

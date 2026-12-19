@@ -152,3 +152,21 @@ class NoDarkeningTests(WatchdogTestCase):
         self.assertEqual(image.pixelColor(*middle).red(), before)              # no darkening, no banner
         corner = image.pixelColor(target.right() - 4, target.top() + 4).red()
         self.assertLess(corner, 100)                                           # the small state plate
+
+
+class RoiAcrossStreamsTests(WatchdogTestCase):
+    """S10 U3: ROI zones are relative (0..1): the same zone covers the same part of the picture in HD and SD,
+    whatever the processing size or the stream's aspect."""
+
+    def test_a_zone_covers_the_same_part_in_hd_and_sd(self):
+        from roi import RoiMaskCache, normalize_rects
+        zones = normalize_rects([(0.25, 0.5, 0.75, 1.0)])
+        cache = RoiMaskCache()
+        for width, height in ((1280, 720), (640, 360), (704, 576), (640, 523)):
+            mask = cache.get(zones, width, height) != 0
+            with self.subTest(size=(width, height)):
+                self.assertAlmostEqual(mask.mean(), 0.25, delta=0.01)        # a quarter of the frame
+                self.assertTrue(mask[height - 1, width // 2])                # bottom middle: inside
+                self.assertFalse(mask[height // 4, width // 2])              # top half: outside
+                self.assertFalse(mask[height - 1, width // 10])              # the left quarter: outside
+
