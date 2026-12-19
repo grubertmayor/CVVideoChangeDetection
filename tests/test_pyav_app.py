@@ -139,7 +139,8 @@ class OverlayTest(WatchdogTestCase):
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
 
-    def test_the_last_good_frame_is_darkened_under_the_text(self):
+    def test_the_last_good_frame_is_not_darkened_under_the_text(self):
+        # S10 U3: no darkening any more (the state text sits small in the top-right corner)
         canvas = app.VideoCanvas()
         canvas.resize(320, 180)
         canvas.set_frame(np.full((90, 160, 3), 200, dtype=np.uint8))
@@ -151,7 +152,7 @@ class OverlayTest(WatchdogTestCase):
         dark = canvas.grab().toImage().pixelColor(x, y).red()
         canvas.close()
         self.assertGreater(bright, 150)
-        self.assertLess(dark, bright * 0.7)
+        self.assertEqual(dark, bright)
 
     def test_indicator_prefers_the_capture_state(self):
         self.assertEqual(app.video_overlay_text(0.2, 2.0, 'втрата пакетів · чекаю ключовий кадр'),

@@ -20,8 +20,8 @@ SUB = 'rtsp://cam.example/sub'
 class HudTextTest(WatchdogTestCase):
     def test_every_state_reads_for_the_operator(self):
         self.assertEqual(app.video_hud_text('ok', 120.4, 310.0, False), 'відео: OK · відставання 120 мс · 310 кбіт/с')
-        self.assertEqual(app.video_hud_text('loss', 900, None, True),
-                         "відео: втрата пакетів · відставання 900 мс · слабкий зв'язок")
+        self.assertEqual(app.video_hud_text('loss', 900, None, 'SD'),
+                         'відео: втрата пакетів · відставання 900 мс · SD')
         self.assertIn('наздоганяю', app.video_hud_text('catchup', 700, None, False))
         self.assertIn('немає сигналу', app.video_hud_text('no_signal', None, None, False))
         self.assertIn('перепідключення · спроба 2', app.video_hud_text('reconnect', None, None, False, attempt=2))
@@ -53,8 +53,9 @@ class NativeSizeTest(WatchdogTestCase):
     def test_weak_link_processes_at_native_size(self):
         worker = app.CaptureWorker('rtsp', SUB, None, dict(app.DEFAULT_SETTINGS))
         self.assertEqual(worker._processing_dimension({'processing_max_dimension': 320}), 320)
-        worker.native_processing = True                # the sub stream's own size, capped for the budget
-        self.assertEqual(worker._processing_dimension({'processing_max_dimension': 320}), 640)
+        worker.native_processing = True                # S10 U3: an SD stream: the setting, capped at 640
+        self.assertEqual(worker._processing_dimension({'processing_max_dimension': 320}), 320)
+        self.assertEqual(worker._processing_dimension({'processing_max_dimension': 0}), 640)
 
 
 class SettingTest(WatchdogTestCase):

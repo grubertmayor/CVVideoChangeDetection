@@ -254,13 +254,13 @@ class StaleIndicatorTests(WatchdogTestCase):
     def test_canvas_paints_the_stale_text_over_the_last_frame(self):
         canvas = app.VideoCanvas()
         canvas.resize(320, 180)
-        canvas.set_frame(np.zeros((90, 160, 3), dtype=np.uint8))
+        canvas.set_frame(np.full((90, 160, 3), 200, dtype=np.uint8))
         canvas.set_stale_text('немає сигналу 3 с')
         self.assertEqual(canvas.stale_text, 'немає сигналу 3 с')
         image = canvas.grab().toImage()
-        yellow = [(x, y) for x in range(320) for y in range(180)
-                  if image.pixelColor(x, y).red() > 150 and image.pixelColor(x, y).blue() < 120]
-        self.assertTrue(yellow)                           # the banner text over the black frame
+        plate = [(x, y) for x in range(320) for y in range(180) if image.pixelColor(x, y).red() < 60]
+        self.assertTrue(plate)                            # S10 U3: a small dark plate over the bright frame
+        self.assertLess(len(plate), 320 * 180 // 4)       # small, not a darkened frame
         canvas.set_stale_text('')
         self.assertEqual(canvas.stale_text, '')
 

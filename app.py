@@ -566,17 +566,23 @@ def _rtsp_stalled(capture, frame_age_s, stall_s):
     return frame_age_s >= NO_CLEAN_FRAME_FACTOR * stall_s
 
 
-WEAK_LINK_MAX_DIMENSION = 640       # S7 V6: a sub stream up to 640 px runs at its own size
+WEAK_LINK_MAX_DIMENSION = 640       # S7 V6 / S10 U3: an SD stream is processed at no more than 640 px
+SMALL_FRAME_WARNING = ('кадр менший за розмір обробки: параметри в пікселях діють інакше — перемкніть обробку на '
+                       'менший розмір')
+STREAM_LABELS = {'hd': 'HD', 'sd': 'SD'}
 HUD_KBPS_STALE_S = 2.0               # no packet for this long: the HUD hides kbit/s
 HUD_STATES = {'ok': 'OK', 'loss': 'втрата пакетів', 'catchup': 'наздоганяю', 'no_signal': 'немає сигналу',
               'dead': 'з’єднання втрачено', 'reconnect': 'перепідключення'}
 
 
-def video_hud_text(state, lag_ms, kbps, weak_link, attempt=None):
-    """S7 V6: the line over the live video: state, how far behind (ms), the video kbit/s, the weak-link mode.
+def video_hud_text(state, lag_ms, kbps, stream, attempt=None):
+    """S7 V6: the line over the live video: state, how far behind (ms), the video kbit/s, the shown stream (S10 U3:
+    'SD' / 'HD' when the camera has both, '' otherwise). While switching, attempt is the stream switched to.
 
     The lag is measured against the best frame of the session (PTS vs arrival): the network's constant delay is
     not in it, a backlog or a stall is."""
+    if state == 'switch':
+        return 'відео: перемикаю на {}'.format(attempt)
     words = [HUD_STATES.get(state, state)]
     if state == 'reconnect' and attempt:
         words[0] += ' · спроба {}'.format(attempt)
@@ -585,8 +591,8 @@ def video_hud_text(state, lag_ms, kbps, weak_link, attempt=None):
         parts.append('відставання {:.0f} мс'.format(lag_ms))
     if kbps is not None:
         parts.append('{:.0f} кбіт/с'.format(kbps))
-    if weak_link:
-        parts.append("слабкий зв'язок")
+    if stream:
+        parts.append(stream)
     return ' · '.join(parts)
 
 
@@ -931,6 +937,30 @@ class LatestFrameReader:
         return not self._thread.is_alive()
 
 
+class _NoDetector:
+    """S10 U3: the processor of a display-only worker (an extra camera): the loop's calls do nothing."""
+
+    detection_enabled = False
+
+    def __init__(self):
+        self.settings = {}
+
+    def update_settings(self, _settings):
+        pass
+
+    def reset_alerts(self):
+        pass
+
+    def cancel_warmup(self):
+        pass
+
+    def set_roi_zones(self, _zones):
+        pass
+
+    def start_detection(self):
+        pass
+
+
 class CaptureWorker(QThread):
     statusChanged = Signal(str)
     errorOccurred = Signal(str)
@@ -958,7 +988,15 @@ class CaptureWorker(QThread):
         self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
         self._active_rtsp_transport = None
         self.camera_name = None          # S7 V3: a robot profile's camera name; errors show it instead of the URL
-        self.native_processing = False   # S7 V6 weak link: the detector runs on the sub stream at its own size
+        self.native_processing = False   # S7 V6 / S10 U3: an SD stream: processed at no more than 640 px
+        self.stream = 'hd'               # S10 U3: the stream of the camera this worker shows: 'hd' | 'sd'
+        self.display_only = False        # S10 U3: an extra camera: frames for the screen, no detector
+        self._pending_switch = None      # S10 U3: (url, stream) asked by switch_stream
+        self._switching_to = None        # S10 U3: the HUD says «перемикаю на SD» meanwhile
+        self._locked_size = None         # S10 U3: (w, h) kept across an HD/SD switch, so the model stays
+        self._last_processing_size = None
+        self._small_frame_warned = False
+        self._processors_created = 0
         self._reconnect_attempt = None   # S7 V6: the HUD says «перепідключення · спроба K» meanwhile
         self.roi_zones = normalize_rects(roi_zones)
         self.stabilizer = FrameStabilizer(settings)
@@ -1010,6 +1048,8 @@ class CaptureWorker(QThread):
             updated = dict(settings)
             if updated == self._settings:
                 return
+            if updated.get('processing_max_dimension') != self._settings.get('processing_max_dimension'):
+                self._locked_size = None             # the user chose a size: it replaces the switch's lock
             self._settings = updated
             self._settings_version += 1
 
@@ -1080,7 +1120,10 @@ class CaptureWorker(QThread):
             return dict(self._metrics)
 
     def hud_state(self):
-        """S7 V6: ('reconnect', K) while reopening, else (state, text) of the capture; OpenCV/GStreamer: 'ok'."""
+        """S7 V6: ('reconnect', K) while reopening, else (state, text) of the capture; OpenCV/GStreamer: 'ok'.
+        S10 U3: ('switch', 'SD') while switching to the other stream."""
+        if self._switching_to is not None:
+            return 'switch', STREAM_LABELS.get(self._switching_to, self._switching_to)
         if self._reconnect_attempt is not None:
             return 'reconnect', self._reconnect_attempt
         state = _capture_state(getattr(self, '_capture', None))
@@ -1098,8 +1141,38 @@ class CaptureWorker(QThread):
         return snapshot().get('bitrate_kbps')
 
     def _processing_dimension(self, settings):
-        # weak link: the sub stream's own size, but never above 640 px, so SuBSENSE stays in its 50 ms budget
-        return WEAK_LINK_MAX_DIMENSION if self.native_processing else settings['processing_max_dimension']
+        """The largest side the detector gets (0 = the frame's own size). After an HD/SD switch the size of the
+        last processed frame is kept, so the model stays; an SD stream never above 640 px (SuBSENSE budget)."""
+        dimension = settings['processing_max_dimension']
+        if self.native_processing:
+            return min(dimension, WEAK_LINK_MAX_DIMENSION) if dimension else WEAK_LINK_MAX_DIMENSION
+        return dimension
+
+    def _lock_processing_size(self):
+        """Before a switch: the model's (w, h) is kept (once locked it stays: a second switch keeps the first
+        stream's size, not a capped SD size)."""
+        if self._locked_size is None and self._last_processing_size:
+            self._locked_size = self._last_processing_size
+
+    def _locked_frame(self, frame, processing_frame):
+        """The processing frame at the locked size: the new stream resized to the model's (w, h) (its aspect may
+        differ by a few per cent). Never upscaled: a stream smaller than the lock drops it and the model restarts
+        at this stream's own size (logged and shown once)."""
+        size = self._locked_size
+        if size is None or (processing_frame.shape[1], processing_frame.shape[0]) == size:
+            return processing_frame
+        if frame.shape[1] < size[0] or frame.shape[0] < size[1]:
+            self._locked_size = None
+            message = ('модель перезапущено: кадр {}x{} менший за розмір обробки {}x{}'
+                       .format(frame.shape[1], frame.shape[0], size[0], size[1]))
+            LOG.warning('%s', message)
+            self.statusChanged.emit(message)
+            return processing_frame
+        return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+
+    def switch_stream(self, url, stream):
+        """S10 U3: show (and detect on) the camera's other stream: one reopen, the same detector model."""
+        self.request(('switch_source', url, stream))
 
     def video_state_text(self):
         """S7 V2: the capture's own state text for the overlay ('' when it has none or all is well)."""
@@ -1221,7 +1294,9 @@ class CaptureWorker(QThread):
             except queue.Empty:
                 break
 
-            if isinstance(command, tuple) and command[0] == 'roi_zones':
+            if isinstance(command, tuple) and command[0] == 'switch_source':
+                self._pending_switch = (command[1], command[2])
+            elif isinstance(command, tuple) and command[0] == 'roi_zones':
                 processor.set_roi_zones(command[1])
             elif command == 'start_detection':
                 self._sync_model_restart_settings(processor)
@@ -1423,6 +1498,7 @@ class CaptureWorker(QThread):
         )
 
     def _create_processor(self, settings):
+        self._processors_created += 1
         settings = self._processor_settings(settings)
         if self.algorithm == 'mog2':
             processor = MOG2FrameProcessor(settings)
@@ -1637,7 +1713,8 @@ class CaptureWorker(QThread):
                 )
             raise RuntimeError('Не вдалося відкрити веб-камеру {}.'.format(self.source))
 
-        processor = self._create_processor(self._settings_snapshot())
+        # an extra camera (display only) has no detector: nothing to build, nothing to warm up
+        processor = _NoDetector() if self.display_only else self._create_processor(self._settings_snapshot())
         self.statusChanged.emit(
             rtsp_status(self._active_rtsp_transport, 'підключено')
             if is_rtsp and self._active_rtsp_transport
@@ -1665,6 +1742,38 @@ class CaptureWorker(QThread):
             while not self._stop_event.is_set():
                 self._drain_commands(processor)
                 settings_version, settings = self.settings_revision()
+                if self._pending_switch is not None and is_rtsp:
+                    # S10 U3: the other stream of the same camera; the old one is closed first (never two at once)
+                    url, stream = self._pending_switch
+                    self._pending_switch = None
+                    self._lock_processing_size()
+                    self.source = url
+                    self.stream = stream
+                    self.native_processing = stream == 'sd'
+                    self._small_frame_warned = False
+                    self._switching_to = stream
+                    try:
+                        reader = self._reopen_rtsp(reader, 'switch',
+                                                   self._active_rtsp_transport or self.rtsp_transport,
+                                                   count=False)
+                    finally:
+                        self._switching_to = None
+                        self._reconnect_attempt = None        # a switch is not a reconnect: the HUD clears
+                    if reader is None:
+                        break
+                    # the same reset as after a reconnect: tracks of the old stream, a running lag hold
+                    processor.reset_alerts()
+                    lag_over_since = None
+                    recover_from = None
+                    signal_lost = False
+                    self.statusChanged.emit(rtsp_status(self._active_rtsp_transport or self.rtsp_transport,
+                                                        'показую {}'.format(STREAM_LABELS.get(stream, stream))))
+                    last_sequence = 0
+                    last_generation = 0
+                    last_good_frame_time = time.perf_counter()
+                    frames_since_good = 0
+                    session_frames = 0
+                    continue
 
                 frame_details = reader.read_latest_detailed(
                     last_sequence, last_generation, 0.1
@@ -1816,6 +1925,8 @@ class CaptureWorker(QThread):
                     )
                     signal_lost = False
 
+                if self.display_only:
+                    continue                 # S10 U3: the reader keeps the newest frame for the screen
                 stride.set_max_stride(settings.get(
                     'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
                 # over budget: analyse every Nth frame (display is not affected);
@@ -1826,10 +1937,15 @@ class CaptureWorker(QThread):
 
                 # Process a reusable buffer; the reader frame stays untouched
                 # for immediate display in the UI thread.
-                processing_frame = self._processing_frame_for(
-                    frame,
-                    self._processing_dimension(settings),
-                )
+                dimension = self._processing_dimension(settings)
+                processing_frame = self._locked_frame(frame, self._processing_frame_for(frame, dimension))
+                self._last_processing_size = (processing_frame.shape[1], processing_frame.shape[0])
+                if dimension and max(frame.shape[:2]) < dimension and not self._small_frame_warned:
+                    # never upscaled: pixel-sized parameters act differently on a smaller frame (S10 U3)
+                    self._small_frame_warned = True
+                    LOG.warning('Frame %dx%d is smaller than the processing size %d: not upscaled',
+                                frame.shape[1], frame.shape[0], dimension)
+                    self.statusChanged.emit(SMALL_FRAME_WARNING)
 
                 # Update on user edits and once the source FPS is known from
                 # capture metadata or measured frame timestamps.
@@ -2023,7 +2139,7 @@ class CaptureWorker(QThread):
         finally:
             self._reconnect_attempt = None
 
-    def _reopen_rtsp(self, reader, reason, transport):
+    def _reopen_rtsp(self, reader, reason, transport, count=True):
         if not reader.stop():
             raise RuntimeError('Could not stop the reader thread.')
         self._reader = None
@@ -2036,6 +2152,17 @@ class CaptureWorker(QThread):
                 return None
             attempt += 1
             self._reconnect_attempt = attempt
+            if not count:                     # an HD/SD switch: the HUD says «перемикаю на …», no status
+                capture, error = self._open_rtsp_in_background()
+                if self._stop_event.is_set():
+                    return None
+                if capture is None or not capture.isOpened():
+                    _log_rate_limited('rtsp-switch', 'RTSP switch attempt %d failed: %s', attempt,
+                                      mask_camera_text(error, self.source, self.camera_name) if error else 'not opened')
+                    if capture is not None:
+                        capture.release()
+                    continue
+                return self._new_reader(capture, attempt, reason, count)
             status = rtsp_status(transport, 'перепідключення · спроба {}'.format(attempt))
             if getattr(self, '_empty_tcp_sessions', 0) >= MTU_HINT_EMPTY_SESSIONS:
                 status += ' · ' + MTU_HINT.format(self._empty_tcp_sessions)    # shown for every attempt
@@ -2050,15 +2177,19 @@ class CaptureWorker(QThread):
                 if capture is not None:
                     capture.release()
                 continue
-            self._capture = capture
-            new_reader = LatestFrameReader(capture)
-            self._reader = new_reader
-            self._last_display_sequence = 0
+            return self._new_reader(capture, attempt, reason, count)
+        return None
+
+    def _new_reader(self, capture, attempt, reason, count):
+        self._capture = capture
+        new_reader = LatestFrameReader(capture)
+        self._reader = new_reader
+        self._last_display_sequence = 0
+        if count:
             with self._metrics_lock:
                 self._metrics['reconnects'] += 1
-            LOG.info('RTSP reopened after %d attempt(s) (%s)', attempt, reason)
-            return new_reader
-        return None
+        LOG.info('RTSP reopened after %d attempt(s) (%s)', attempt, reason)
+        return new_reader
 
     def _open_rtsp_in_background(self):
         """(capture, None) on success, (None, error) on failure, (None, None) on stop."""
@@ -2653,11 +2784,17 @@ class VideoCanvas(QWidget):
             self.update()
 
     def _paint_stale_banner(self, painter, target):
-        painter.fillRect(target, QColor(0, 0, 0, 110))      # S7 V2: the last good frame, darkened
-        banner = QRect(target.left(), target.top() + target.height() // 2 - 20, target.width(), 40)
-        painter.fillRect(banner, QColor(0, 0, 0, 170))
+        """S10 U3: the last good frame stays as it is (no darkening); the state is small, top right."""
+        font = QFont(painter.font())
+        font.setPixelSize(max(11, self._label_font_px() - 3))
+        metrics = QFontMetrics(font)
+        pad = max(3, font.pixelSize() // 4)
+        width = min(target.width(), metrics.horizontalAdvance(self.stale_text) + 2 * pad)
+        plate = QRect(target.right() - width + 1, target.top(), width, metrics.height() + pad)
+        painter.fillRect(plate, QColor(8, 13, 22, 210))
+        painter.setFont(font)
         painter.setPen(QColor(255, 200, 60))
-        painter.drawText(banner, Qt.AlignmentFlag.AlignCenter, self.stale_text)
+        painter.drawText(plate, Qt.AlignmentFlag.AlignCenter, self.stale_text)
 
     @staticmethod
     def _paint_corrupted_marker(painter, target):
@@ -5225,6 +5362,8 @@ class MainWindow(QMainWindow):
                       weak_link=False):
         self._last_error = None
         self._weak_link_active = bool(weak_link) and source_type == 'rtsp'
+        # S10 U3: the HUD names the shown stream (HD / SD) when the camera has both
+        self._show_stream_label = self._weak_link_active
         if source_type == 'camera':
             self.current_source = S.SOURCE_WEBCAM_N.format(source)
         elif source_type == 'rtsp':
@@ -5254,6 +5393,7 @@ class MainWindow(QMainWindow):
             self.canvas.roi_state.committed,
         )
         worker.native_processing = self._weak_link_active
+        worker.stream = 'sd' if self._weak_link_active else 'hd'
         self._attach_worker_settings(worker_settings)
         self.worker = worker
         self._stop_display_scaler()
@@ -5635,8 +5775,9 @@ class MainWindow(QMainWindow):
         metrics = worker.take_metrics()
         # the lag comes with frames: in any other state it is an old number, the banner shows the age
         lag = metrics.get('stream_lag_ms') if state in ('ok', 'catchup') else None
-        return video_hud_text(state, lag, worker.video_kbps(), getattr(self, '_weak_link_active', False),
-                              attempt=attempt if state == 'reconnect' else None)
+        stream = STREAM_LABELS.get(getattr(worker, 'stream', 'hd'), '') if getattr(self, '_show_stream_label', False) else ''
+        return video_hud_text(state, lag, worker.video_kbps(), stream,
+                              attempt=attempt if state in ('reconnect', 'switch') else None)
 
     def _set_latency_labels(self, display, metrics):
         captured_at = float(display.get('captured_at', 0.0))
