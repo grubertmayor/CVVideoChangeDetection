@@ -1381,3 +1381,14 @@ MANUAL_CONTROL, set `COM_RC_IN_MODE` (or its current equivalent) in the start sc
    4. не закривати з'єднання Mission Planner на 5760, поки потрібен SITL (див. таблицю портів).
 5. Паралельно з Mission Planner запустити перевірку нашого клієнта на порту 5762:
    `bgslibrary\.pixi\envs\default\python.exe -m tools.sim_smoke tcp:127.0.0.1:5762`.
+
+## S9: визначення підключення і схема з параметрів на SITL (2026-12-19)
+
+SITL-копія robot1 (`SITL_CONTRACT=0`, `SITL_EXTRA_PARM=tools\sim\robot1_replica.parm`, `--wipe`), потім
+`python -m tools.sim.detect_check`: (1) «127.0.0.1 5762» → `tcp_client`, 1 мс RTT, 3,0 с; (2) релей читає SITL на TCP
+5763 і штовхає кадри UDP на 14550 з 127.0.0.1, введено «127.0.0.2 5999» → `udp_listen 0.0.0.0 14550` з поясненням
+«дані приходять не з введеної адреси…», 2,9 с; (3) схема з параметрів → direct RC3/RC1, впевненість середня. Потім
+`robot_setup tcp_client 127.0.0.1 5762 --from-params` + «так» зберіг direct RC3/RC1 (з параметрів, не перевірено), і
+`python -m tools.sim.teleop_drive --rc-mapping-from <папка>` проїхав з нею: RC3 1689 → вихід 2 +189 мкс. Фізика
+rover-skid читає виходи 1 і 3, тож швидкість копії мала (0,14 м/с) — це обмеження копії, не схеми.
+Серійний міст через pty (Linux) — лише тест `tests/test_serial_s9.py` (на Windows пропускається); не запускався.
