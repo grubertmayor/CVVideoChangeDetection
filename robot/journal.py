@@ -208,6 +208,11 @@ class Journal:
     def file_path(self):
         return self._file_path
 
+    def flap_count(self):
+        """S10 U4: switches in the open flap episode (0 = none open): the top bar's «нестабільний ×N»."""
+        with self._lock:
+            return self._flaps[1] if self._flaps is not None else 0
+
     # -- the API for later stages ------------------------------------------------------------------
     def command(self, name, result, text=None):
         """A command result (stage 4). DENIED / FAILED pairs with the target's STATUSTEXT around it."""

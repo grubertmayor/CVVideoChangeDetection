@@ -83,7 +83,7 @@ _PLAN = (
     ('teleop', 'key:Space', 'Пробіл / кнопка СТОП верхньої панелі; Pause — глобально', 'U2'),
     ('teleop', 'key:SF', 'Пульт SF (ARM); верхня панель ARM', 'U4'),
     ('teleop', 'key:R', 'Керування → «Готовність»', 'U4'),
-    ('teleop', 'key:P', 'Робот → Безпека обриву (діалог «Так» / «Скасувати»)', 'U4'),
+    ('teleop', 'key:P', 'Робот → Безпека обриву (діалог «Так» / «Скасувати»)', 'U5'),
     ('teleop', 'key:S', 'Робот → Схема коліс → перевірка на підставці', 'U5'),
     ('teleop', 'key:questions', 'Діалоги «Так» / «Скасувати» над відео', 'U4'),
     ('teleop', 'key:status', 'HUD; верхня панель; Журнал → поїздка', 'U4'),
@@ -99,6 +99,8 @@ DONE = {                 # (tool, key) whose place exists; filled as the steps l
     ('teleop', 'key:Space'),                                                      # U2: Space / Pause / СТОП
     ('app', '--transport'), ('app', '--sub-url'), ('app', '--weak-link'),         # U3: cameras
     ('srt_gateway', '*'),                                                         # U3: started for SRT cameras
+    ('teleop', '--record'), ('teleop', '--journal'), ('teleop', 'key:SF'),       # U4: the robot process
+    ('teleop', 'key:R'), ('teleop', 'key:questions'), ('teleop', 'key:status'),
 }
 
 PLACES = {(tool, key): Place(where, step, (tool, key) in DONE) for tool, key, where, step in _PLAN}

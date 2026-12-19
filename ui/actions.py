@@ -1,8 +1,8 @@
 """S10 U2: program actions that several controls trigger (the U6 catalog grows from here).
 
 STOP is the first: Space in the window, the top bar's button, Pause anywhere in Windows (ui.global_hotkey), later the
-remote. Every request is journaled with where it came from; the robot part (neutral + DISARM, TeleopLoop) is
-connected in U4 through `stop_handlers`.
+remote. Every request is journaled with where it came from: by the robot process when a robot got it (neutral +
+DISARM, ui.robot_control through `stop_handlers`), else here.
 """
 import logging
 
@@ -37,6 +37,7 @@ class Actions(QObject):
             except Exception as error:        # STOP goes on to the other handlers and the journal
                 log.error('STOP handler failed: %s', error)
                 self.journal.add(WARNING, 'програма', 'СТОП: помилка обробника: {}'.format(error))
-        self.journal.operator(origin, '{} → СТОП{}'.format(control, '' if stopped else ' ({})'.format(NO_ROBOT)))
+        if not stopped:                       # a robot that got it journals «… → СТОП» itself (S10 U4)
+            self.journal.operator(origin, '{} → СТОП ({})'.format(control, NO_ROBOT))
         self.stopRequested.emit(origin, control)
         return stopped

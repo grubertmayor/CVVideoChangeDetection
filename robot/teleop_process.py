@@ -1,0 +1,312 @@
+"""S10 U4: the robot part of the window in its own process (the user's decision: pybgs SuBSENSE holds the GIL for a
+whole frame, so a control loop in the window's process fell to 2.2 Hz with 1.2 s gaps; alone it keeps 25 Hz).
+
+    python -m robot.teleop_process <the console teleop's arguments>      # the window starts it (ui.robot_client)
+
+It is the console teleop (tools.teleop.TeleopTool: the same joystick, link, telemetry, journal, Teleop, questions,
+readiness, stand test, P, records), with the console swapped for a JSON-lines channel:
+
+  stdout (one JSON object per line) -> the window:
+    {"ev": "status", ...}            5 times a second: status_dict()
+    {"ev": "journal", "level", "source", "text", "time"}
+    {"ev": "line", "text"}           a console line that is not a journal entry («пульт підключено», results)
+    {"ev": "question", "prompt", "lines", "label", "yes_no", "hold"} / {"ev": "question_closed", "result"}
+    {"ev": "readiness", "lines": [[mark, name, text], ...], "reason": "connect" / "first_arm" / "asked"}
+    {"ev": "exit", "code", "summary": [...]}
+  stdin <- the window: {"cmd": "stop", "source": "Екран: кнопка СТОП"}, {"cmd": "answer", "prompt", "text"},
+    {"cmd": "readiness"}, {"cmd": "fix"} (P), {"cmd": "stand"} (S), {"cmd": "aux", "name", "share", "source"},
+    {"cmd": "record", "on": true / false, "target": FILE|DIR}, {"cmd": "quit"}.
+
+The end of stdin (the window closed or crashed) is a quit: neutral 3 times, no disarm (Teleop.close()). Anything
+else this process prints goes to stderr: stdout carries the channel only. Addresses are masked as on the console.
+"""
+import collections
+import json
+import logging
+import os
+import sys
+import threading
+import time
+
+from robot import privacy, readiness
+from robot.control_input import smoothing_level_text
+
+log = logging.getLogger(__name__)
+CHANNEL = None                      # the protocol stream (set by main)
+
+
+def why_not_moving(status, link_state, joystick_connected):
+    """S10 U4: one line for the HUD: why the robot does not move now, '' when nothing stops it (pure)."""
+    if link_state not in ('CONNECTED', 'DEGRADED'):
+        return 'немає зв’язку з роботом'
+    if not status.get('sending'):
+        return status.get('not_sending') or 'керування не надсилається'
+    if status.get('output_note'):
+        return 'нейтраль: ' + status['output_note']
+    if status.get('robot_blocked'):
+        return status['robot_blocked']
+    if status.get('arm_refused'):
+        return 'ARM заборонено: ' + status['arm_refused']
+    if not joystick_connected:
+        return 'пульт не підключено'
+    if status.get('armed') is False:
+        return 'не озброєно: перемикач ARM (SF) → ARM'
+    return ''
+
+
+def _num(value, digits=1):
+    return None if value is None else round(float(value), digits)
+
+
+class EventConsole:
+    """tools.teleop.Console's interface, written as channel events."""
+
+    def __init__(self, tool, emit):
+        self.tool = tool
+        self.emit = emit
+        self.show = False
+        self.in_place = False
+        self._asking = False
+
+    def line(self, text):
+        self.emit({'ev': 'line', 'text': privacy.mask(str(text))})
+
+    def block(self, _lines):
+        self.emit(self.tool.status_dict())
+
+    def ask_open(self, lines, label):
+        self._asking = True
+        prompt, own, hold = self.tool._asking
+        self.emit({'ev': 'question', 'prompt': prompt, 'lines': [privacy.mask(x) for x in own],
+                   'label': label, 'yes_no': label == self.tool.YES_NO_LABEL, 'hold': hold})
+
+    def ask_typed(self, _typed):
+        pass
+
+    def ask_close(self, result=None):
+        if not self._asking:
+            return
+        self._asking = False
+        self.emit({'ev': 'question_closed', 'result': privacy.mask(result) if result else None})
+
+    @property
+    def asking(self):
+        return self._asking
+
+
+def _tool_class():
+    from robot import link_loss_audit
+    from tools.teleop import TeleopTool
+
+    class ProcessTeleop(TeleopTool):
+        YES_NO_LABEL = link_loss_audit.PROMPT_LABEL
+
+        def __init__(self, args, emit, joystick_factory=None, **kwargs):
+            self._asking = (None, [], True)
+            super().__init__(args, write=lambda _text: None, keys=lambda: None, joystick_factory=joystick_factory,
+                             in_place=False, **kwargs)
+            self.emit = emit
+            self.console = EventConsole(self, emit)
+            self.lock_who = 'Frameguard'
+            self.ask_foreign = True
+            self._record_stop = None
+            self._record_thread = None
+            self._readiness_reason = 'asked'
+            self._started = time.perf_counter()
+
+        # -- the journal and the questions as events ----------------------------------------------------------
+        def _on_entry(self, entry):
+            if entry.text.startswith(readiness.TITLE):
+                return
+            self.emit({'ev': 'journal', 'level': entry.level, 'source': entry.source,
+                       'text': privacy.mask(entry.text + (' | ' + ' | '.join(entry.related) if entry.related else '')),
+                       'time': entry.time.strftime('%H:%M:%S.%f')[:-3]})
+
+        def _ask(self, prompt, on_answer, lines=(), replace=False, label=link_loss_audit.PROMPT_LABEL, hold=True):
+            self._asking = (prompt, list(lines), hold)
+            super()._ask(prompt, on_answer, lines=lines, replace=replace, label=label, hold=hold)
+
+        def answer(self, prompt, text):
+            """The window's dialog: «Так» -> 'так', «Скасувати» -> ''; False when that question is no longer open."""
+            with self._lock:
+                line = self._line
+                if line is None or line[0] != prompt:
+                    return False
+                self._close_locked()
+            threading.Thread(target=self._answer, args=(line[1], text or ''), name='teleop-answer',
+                             daemon=True).start()
+            return True
+
+        def show_readiness(self, journal=False):
+            lines = super().show_readiness(journal)
+            reason = 'asked' if self._readiness_reason is None else self._readiness_reason
+            self.emit({'ev': 'readiness', 'reason': reason,
+                       'lines': [[x.mark, x.name, privacy.mask(x.text)] for x in lines]})
+            return lines
+
+        def _readiness_tick(self):
+            self._readiness_reason = 'first_arm' if self._ready_shown else 'connect'
+            try:
+                super()._readiness_tick()
+            finally:
+                self._readiness_reason = None
+
+        # -- the window's commands ------------------------------------------------------------------------------
+        def command(self, cmd):
+            kind = cmd.get('cmd')
+            if kind == 'stop':
+                self.mapper.software_stop(source=cmd.get('source') or 'Екран: СТОП')
+                with self._lock:
+                    stand = self._stand
+                if stand is not None:
+                    stand.abort()
+            elif kind == 'answer':
+                self.answer(cmd.get('prompt'), cmd.get('text'))
+            elif kind == 'readiness':
+                self._readiness_reason = 'asked'
+                try:
+                    self.show_readiness()
+                finally:
+                    self._readiness_reason = None
+            elif kind == 'fix':
+                self._fix_key()
+            elif kind == 'stand':
+                self._stand_key()
+            elif kind == 'aux':
+                self.teleop.aux.set(cmd['name'], float(cmd.get('share', 0.0)), source=cmd.get('source') or 'Екран')
+            elif kind == 'record':
+                self.set_record(bool(cmd.get('on')), cmd.get('target') or '')
+            elif kind == 'quit':
+                self._quit.set()
+            else:
+                self.console.line('невідома команда вікна: {}'.format(kind))
+
+        def set_record(self, on, target=''):
+            """«Запис поїздки»: the console's --record CSV (target: as --record FILE|DIR; '' = logs/robot), started /
+            stopped during the run."""
+            if on and self._record_thread is None:
+                self._record_stop = threading.Event()
+                self._record_thread = threading.Thread(target=self._record, args=(target, self._record_stop),
+                                                       name='teleop-record', daemon=True)
+                self._record_thread.start()
+            elif not on and self._record_thread is not None:
+                self._record_stop.set()           # the CSV thread ends by itself: a STOP right after is never held
+                self._record_thread = None
+                self.console.line('запис поїздки зупинено: {}'.format(self.record_path))
+
+        # -- the status for the window --------------------------------------------------------------------------
+        def status_dict(self):
+            s = self.link.status()
+            t = self.telemetry.snapshot()
+            tp = self.teleop.status()
+            js = self.mapper.snapshot()
+            state = s.state.value
+            out = {
+                'ev': 'status', 'profile': getattr(self.args, 'profile', None),
+                'link': state, 'rtt_ms': _num(s.rtt_last_s * 1000 if s.rtt_last_s is not None else None, 0),
+                'loss': _num(s.loss_window, 3), 'silence_s': _num(s.rx_silence_s),
+                'quality': tp.link_quality, 'quality_text': tp.link_quality_text, 'flaps': self.journal.flap_count(),
+                'connected_ever': self.was_connected,
+                'since_start_s': _num(time.perf_counter() - self._started),
+                'armed': tp.armed, 'armed_stale': tp.armed_stale, 'mode': tp.mode, 'mode_stale': tp.mode_stale,
+                'battery_v': _num(t.battery_voltage.value, 2) if t.battery_voltage.known else None,
+                'battery_pct': _num(t.battery_remaining.value, 0) if t.battery_remaining.known else None,
+                'battery_level': tp.battery_level, 'battery_warning': tp.battery_warning,
+                'joystick': js.connected, 'joystick_name': js.device,
+                'throttle': _num(tp.throttle_in, 3), 'steering': _num(tp.steering_in, 3),
+                'reverse': tp.reverse, 'reverse_pending': tp.reverse_pending,
+                'smoothing': (smoothing_level_text(tp.smoothing_level, tp.expo or 0.0) if tp.smoothing_level is not None
+                              else '{:.0f} %'.format(tp.smoothing * 100) if tp.smoothing is not None else None),
+                'unverified': tp.unverified, 'sending': tp.sending, 'not_sending': tp.not_sending,
+                'output_note': tp.output_note, 'robot_blocked': tp.robot_blocked, 'arm_refused': tp.arm_refused,
+                'method': tp.control_method, 'software_arm': tp.software_arm,
+                'neutral_until_arm': tp.neutral_until_arm, 'rate_hz': _num(tp.rate_hz),
+                'p95_ms': _num(tp.interval_p95_s * 1000 if tp.interval_p95_s is not None else None, 0),
+                'motor_delay': self.motor_delay.summary().text().split(': ', 1)[-1],
+                'aux': tp.aux, 'aux_rows': [dict(vars(r)) for r in self.teleop.aux.rows()],
+                'recording': self.record_path if self._record_thread is not None else None,
+                'journal_path': self.journal.file_path,
+            }
+            out['why'] = why_not_moving(out, state, js.connected)
+            return {k: privacy.mask(v) if isinstance(v, str) and k not in ('ev', 'link') else v
+                    for k, v in out.items()}
+
+    return ProcessTeleop
+
+
+def make_tool(args, emit, joystick_factory=None, **kwargs):
+    return _tool_class()(args, emit, joystick_factory=joystick_factory, **kwargs)
+
+
+class Channel:
+    """One JSON object per line, thread-safe; a closed pipe (the window gone) stops writing quietly."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self._lock = threading.Lock()
+        self.broken = False
+
+    def __call__(self, event):
+        text = json.dumps(event, ensure_ascii=False, default=str)
+        with self._lock:
+            if self.broken:
+                return
+            try:
+                self.stream.write(text + '\n')
+                self.stream.flush()
+            except (OSError, ValueError):
+                self.broken = True
+
+
+def read_commands(tool, stream):
+    """The window's commands until the end of stdin, which quits (the window closed or crashed)."""
+    try:
+        for raw in stream:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                cmd = json.loads(raw)
+            except ValueError:
+                tool.console.line('незрозуміла команда вікна')
+                continue
+            try:
+                tool.command(cmd)
+            except Exception as error:              # a bad command never stops the keys (STOP!)
+                tool.console.line('команда вікна {} не виконана: {}'.format(cmd.get('cmd'), error))
+    finally:
+        tool.command({'cmd': 'quit'})
+
+
+def main(argv=None):
+    from tools.robot_deps import require_pymavlink, require_sdl2
+    channel_stream = os.fdopen(os.dup(sys.stdout.fileno()), 'w', encoding='utf-8', newline='\n')
+    sys.stdout = sys.stderr                     # stray prints never break the channel
+    emit = Channel(channel_stream)
+    try:
+        require_pymavlink()
+        require_sdl2()
+    except SystemExit as exc:
+        emit({'ev': 'exit', 'code': 6, 'summary': ['немає пакета: {}'.format(exc)]})
+        return 6
+    from tools import teleop
+    handler = privacy.MaskedHandler(write=lambda text: emit({'ev': 'line', 'text': text}))
+    logging.getLogger('robot').addHandler(handler)
+    logging.getLogger('robot').propagate = False
+    try:
+        args = teleop.parse_args(argv)
+    except SystemExit as exc:
+        emit({'ev': 'exit', 'code': 6 if exc.code else 0, 'summary': ['неправильні параметри керування']})
+        return 6
+    tool = make_tool(args, emit)
+    threading.Thread(target=read_commands, args=(tool, sys.stdin), name='window-commands', daemon=True).start()
+    summary = collections.deque(maxlen=12)       # the last console lines: the exit summary for the window
+    tool.console.line = (lambda original: lambda text: (summary.append(text), original(text)))(tool.console.line)
+    code = tool.run()
+    emit({'ev': 'exit', 'code': code, 'summary': [privacy.mask(x) for x in summary]})
+    return code
+
+
+if __name__ == '__main__':
+    privacy.install_masked_errors()
+    sys.exit(main())

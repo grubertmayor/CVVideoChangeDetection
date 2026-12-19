@@ -15,9 +15,12 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QAbstractSpinBox,
     QFrame,
     QTabWidget,
@@ -31,6 +34,8 @@ from ui.actions import STOP_BUTTON, STOP_SPACE
 from ui.camera_layout import CameraArea
 from ui.camera_list import CameraListEditor
 from ui.journal_tab import JournalTab, LastLines
+from ui.robot_panel import FunctionsBar, ReadinessPanel
+from ui.robot_view import STEP_TITLES, STEPS
 from ui.top_bar import TopBar
 
 TAB_CONTROL, TAB_ROBOT, TAB_DETECTOR, TAB_SETTINGS, TAB_JOURNAL = range(5)
@@ -84,12 +89,14 @@ class SpaceStop(QObject):
         return False
 
     def _ours(self, window):
-        """The IP window itself, or a modal dialog over it (a message box): Space is STOP there too."""
+        """The IP window itself, a modal dialog over it (a message box), or a robot question (S10 U4: not modal, so
+        the STOP button stays clickable): Space is STOP there too."""
         main = self.page.window()
         if window is main:
             return True
         parent = window.parentWidget()
-        return window.isModal() and parent is not None and parent.window() is main
+        return ((window.isModal() or window.objectName() == 'robotQuestion') and parent is not None
+                and parent.window() is main)
 
 
 class IpPage(QWidget):
@@ -129,13 +136,22 @@ class IpPage(QWidget):
         layout.setSpacing(8)
         self.camera_area = QVBoxLayout()         # the camera(s)
         self.camera_area.setContentsMargins(0, 0, 0, 0)
-        layout.addLayout(self.camera_area, 1)
+        middle = QHBoxLayout()
+        middle.setSpacing(8)
+        middle.addLayout(self.camera_area, 1)
+        self.readiness_panel = ReadinessPanel()  # S10 U4: at the side of the video, never in the way of driving
+        middle.addWidget(self.readiness_panel)
+        layout.addLayout(middle, 1)
         self.cameras_view = CameraArea()         # S10 U3: one tile per shown camera, by the chosen layout
         self.camera_area.addWidget(self.cameras_view, 1)
         bottom = QFrame()
         bottom.setObjectName('card')
-        bottom_layout = QHBoxLayout(bottom)
-        bottom_layout.setContentsMargins(12, 8, 12, 8)
+        rows = QVBoxLayout(bottom)
+        rows.setContentsMargins(12, 8, 12, 8)
+        rows.setSpacing(6)
+        bottom_layout = QHBoxLayout()
+        rows.addLayout(bottom_layout)
+        rows.addLayout(self._build_robot_row())
         self.connect_video_button = QPushButton('Підключити відео')
         self.connect_video_button.setObjectName('primaryButton')
         self.connect_video_button.setToolTip('Підключити камеру з налаштувань (Налаштування → Відео). '
@@ -175,20 +191,97 @@ class IpPage(QWidget):
         layout.addWidget(bottom)
         return tab
 
+    def _build_robot_row(self):
+        """S10 U4: the robot's row of Керування."""
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.connect_robot_button = QPushButton('Підключити робота')
+        self.connect_robot_button.setObjectName('primaryButton')
+        self.connect_robot_button.setToolTip(
+            'Підключити робота з профілю (зверху ліворуч): пульт, зв’язок, телеметрія, журнал — в окремому процесі, '
+            'щоб детектор не збивав частоту команд. Транспорт — збережений у профілі; під час сеансу програма '
+            'його не міняє.')
+        self.disconnect_robot_button = QPushButton('Відключити робота')
+        self.disconnect_robot_button.setObjectName('dangerButton')
+        self.disconnect_robot_button.setToolTip('Зупинити керування: нейтраль 3 рази й тиша. Робота НЕ роззброєно '
+                                                '(його власний таймаут зупиняє його), як q у консолі.')
+        self.redetect_button = QPushButton('Визначити підключення знову')
+        self.redetect_button.setObjectName('redetectButton')
+        self.redetect_button.setToolTip('Робот не відповідає вже 10 с: можливо, змінилась мережа. Відкриває '
+                                        'Робот → Профіль, де можна знову знайти робота. Транспорт сам не '
+                                        'змінюється.')
+        self.redetect_button.hide()
+        self.record_ride_button = QPushButton('Запис поїздки')
+        self.record_ride_button.setObjectName('recordRideButton')
+        self.record_ride_button.setCheckable(True)
+        self.record_ride_button.setToolTip('CSV кожні 50 мс (вхід пульта, надіслане, ARM, режим, швидкість, RTT…) '
+                                           'у logs/robot/{дата}_{час}_{робот}.csv, як --record у консолі. «Звіт '
+                                           'поїздки» з нього — у вкладці «Журнал».')
+        self.record_video_button = QPushButton('Запис відео')
+        self.record_video_button.setObjectName('recordVideoButton')
+        self.record_video_button.setEnabled(False)
+        self.record_video_button.setToolTip('Запис відео, як бачить оператор (наступний крок, U7).')
+        self.readiness_button = QPushButton('Готовність')
+        self.readiness_button.setObjectName('readinessButton')
+        self.readiness_button.setToolTip('Панель «Готовність до поїздки» збоку від відео (клавіша R). Відкривається '
+                                         'сама після підключення і перед першим ARM; їхати не заважає.')
+        for button in (self.connect_robot_button, self.disconnect_robot_button, self.redetect_button,
+                       self.record_ride_button, self.record_video_button, self.readiness_button):
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            row.addWidget(button)
+        self.hud_button_slot = QHBoxLayout()     # the HUD menu (the window owns its settings)
+        row.addLayout(self.hud_button_slot)
+        row.addSpacing(12)
+        self.functions_bar = FunctionsBar()
+        row.addWidget(self.functions_bar)
+        row.addStretch(1)
+        self.disconnect_robot_button.setEnabled(False)
+        return row
+
     def _build_robot_tab(self):
         tab = QWidget()
         tab.setObjectName('tab:robot')
-        layout = QVBoxLayout(tab)
+        layout = QHBoxLayout(tab)
         layout.setContentsMargins(16, 16, 16, 16)
-        self.robot_placeholder = QLabel(
-            'Тут будуть кроки налаштування робота: профіль, зв’язок, пульт, безпека обриву, схема коліс, '
-            'функції і кнопки, параметри керування. Поки що робота налаштовують консольні програми '
-            '(robot_profile, robot_setup, robot_audit, joy_probe, robot_aux).')
-        self.robot_placeholder.setObjectName('hintLabel')
-        self.robot_placeholder.setWordWrap(True)
-        layout.addWidget(self.robot_placeholder)
-        layout.addStretch(1)
+        self.robot_steps = QListWidget()
+        self.robot_steps.setObjectName('robotSteps')
+        self.robot_steps.setFixedWidth(220)
+        for number, step in enumerate(STEPS, 1):
+            item = QListWidgetItem('{} {}'.format(number, STEP_TITLES[step]))
+            item.setData(Qt.ItemDataRole.UserRole, step)
+            self.robot_steps.addItem(item)
+        layout.addWidget(self.robot_steps)
+        self.robot_pages = QStackedWidget()
+        self.robot_pages.setObjectName('robotPages')
+        self.robot_page_widgets = {}
+        for step in STEPS:
+            page = QLabel('Робот → {}: сторінка цього кроку з’явиться в U5. Поки що — консольні програми '
+                          '(robot_profile, mav_probe, joy_probe, robot_audit, robot_setup, robot_aux).'.format(
+                              STEP_TITLES[step]))
+            page.setObjectName('hintLabel')
+            page.setWordWrap(True)
+            page.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            self.robot_pages.addWidget(page)
+            self.robot_page_widgets[step] = page
+        layout.addWidget(self.robot_pages, 1)
+        self.robot_steps.currentRowChanged.connect(self.robot_pages.setCurrentIndex)
+        self.robot_steps.setCurrentRow(0)
         return tab
+
+    def set_robot_page(self, step, widget):
+        """U5: a step's real page in place of its placeholder."""
+        index = STEPS.index(step)
+        old = self.robot_page_widgets[step]
+        self.robot_pages.removeWidget(old)
+        old.deleteLater()
+        self.robot_pages.insertWidget(index, widget)
+        self.robot_page_widgets[step] = widget
+        self.robot_pages.setCurrentIndex(self.robot_steps.currentRow())
+
+    def show_robot_step(self, step):
+        """A readiness line or a top bar chip: the Робот tab at that step."""
+        self.tabs.setCurrentIndex(TAB_ROBOT)
+        self.robot_steps.setCurrentRow(STEPS.index(step) if step in STEPS else 0)
 
     def _build_detector_tab(self):
         tab = QWidget()

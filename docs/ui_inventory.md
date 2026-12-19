@@ -151,6 +151,7 @@
 | selection | QPushButton | choose_setup_button |  | Почати | start form: open the configuration page | Стартове вікно → «Почати» |
 | configuration | VideoCanvas | canvas |  |  | video: ROI drawing (double-click, drag, right-click), boxes, HUD | Керування → камери (подвійний клік лишається для ROI) |
 | window | QShortcut R | roi_shortcut |  |  | key R: ROI edit mode on / off | Детектор → ROI (у IP-режимі R = «Готовність», див. docs/ui_inventory.md) |
+| window | QShortcut R | readiness_shortcut |  |  | S10 U4: key R in the IP window: the readiness side panel (the robot process' check) | Керування → «Готовність» (R) |
 
 ## Що план S10 не згадує (знайдено в U0)
 

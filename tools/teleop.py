@@ -65,6 +65,7 @@ from robot.stand_wizard import StandTest  # noqa: E402
 from robot.teleop import Teleop  # noqa: E402
 from robot.vehicle_config import ConfigCache, IdentityStore, VehicleConfigWatch  # noqa: E402
 from robot import privacy, run_files  # noqa: E402
+from robot.run_lock import RunLock  # noqa: E402
 from tools.cli_help import (CONNECTION_HELP, Parser, REDETECT_HELP, SHOW_ADDRESSES_HELP, SYSID_HELP,  # noqa: E402
                             redetect_seconds)
 from tools.mav_probe import fmt_field  # noqa: E402
@@ -75,6 +76,10 @@ STAND_KEYS = ('s', 'S', 'і', 'І', 'ы', 'Ы')
 REREAD_WAIT_S = 15.0              # S6.10.3: after P, the risk question waits this long for the configuration re-read
 QUESTION_HOLD = 'спершу дайте відповідь на питання в консолі (Enter / Esc)'      # S6.10.3: ARM refused meanwhile
 STATUS_HZ = 5
+OTHER_PROGRAM_PROMPT = ('Цим роботом уже керує {} на цьому ПК. Якщо керувати звідси, команди надсилатимуть дві '
+                        'програми. Керувати звідси? («так» — керувати; інше — вийти)')
+FOREIGN_PROMPT = ('Інша програма надсилає роботу команди керування ({}); її команди перекривають наші. Керувати '
+                  'звідси все одно? («так» — керувати; інше — вийти)')
 READINESS_DELAY_S = 2.0            # S6.10.6: after the configuration is read, wait this long (battery, RC_CHANNELS)
 RECORD_NAME_WAIT_S = 3.0           # S6.10.9: --record without a name waits this long for the robot's sysid
 READINESS_MAX_WAIT_S = 5.0         # and at most this long for RC_CHANNELS (then: receiver «невідомо»)
@@ -284,8 +289,7 @@ class TeleopTool:
         self.journal = Journal(self.link, streams=self.streams, robot_name=getattr(args, 'profile', None),
                                settings=JournalSettings(journal_file=args.journal or ''))
         # S6.10.6: the readiness entry is already on the console as its block: not twice
-        self.journal.subscribe('entry', lambda entry: None if entry.text.startswith(readiness.TITLE)
-                               else self.console.line(entry.line()))
+        self.journal.subscribe('entry', self._on_entry)
         self.teleop = Teleop(self.link, self.telemetry, self.journal, self.mapper,
                              TeleopSettings(control_rate_hz=args.rate, reverse_steering=args.reverse_steering,
                                             throttle_slew_per_s=args.throttle_slew,
@@ -341,6 +345,47 @@ class TeleopTool:
         self.record_path = None              # S6.10.9: the record file of this run
         self._journal_path = None
         self.t0 = None
+        self.lock_who = 'консольний teleop'   # S10 U4: what another program sees in the run lock
+        self.ask_foreign = False            # S10 U4: the window asks before driving beside another GCS
+        self._foreign_asked = set()
+        self._run_lock = None
+
+    def _on_entry(self, entry):
+        """A journal entry on the console (the window's robot process sends it as it is, S10 U4)."""
+        if not entry.text.startswith(readiness.TITLE):
+            self.console.line(entry.line())
+
+    # -- one program per robot (S10 U4) ------------------------------------------------------------------
+    def _take_lock(self):
+        """Another teleop / Frameguard on this PC drives the same connection: ask before sending (neutral meanwhile)."""
+        s = self.args.settings
+        self._run_lock = RunLock('{}_{}_{}'.format(s.transport, s.host, s.port), who=self.lock_who)
+        if self._run_lock.acquire():
+            return
+        holder = self._run_lock.holder
+        self.journal.add(WARNING, 'teleop', 'Цим роботом уже керує {} на цьому ПК: питаю оператора'.format(holder))
+        self._ask(OTHER_PROGRAM_PROMPT.format(holder), self._on_other_program)
+
+    def _on_other_program(self, answer):
+        if loss_audit.confirmed(answer):
+            self.journal.add(WARNING, 'operator', 'Оператор: керувати звідси, попри іншу програму керування')
+        else:
+            self.console.line('{} не керую: роботом керує інша програма — вихід'.format(stamp()))
+            self._quit.set()
+
+    def _foreign_tick(self):
+        """S6.9.3 (asked only where ask_foreign: the window): another GCS sends control commands to this robot."""
+        if not self.ask_foreign:
+            return
+        seen = set(self.link.foreign_controllers(readiness.FOREIGN_RECENT_S)) - self._foreign_asked
+        with self._lock:
+            free = self._line is None
+        if not seen or not free:
+            return
+        self._foreign_asked |= seen
+        who = ', '.join('sysid {} ({})'.format(sysid, kind) for sysid, _compid, kind in sorted(seen))
+        self.journal.add(WARNING, 'teleop', 'Інша програма надсилає роботу команди керування: {}'.format(who))
+        self._ask(FOREIGN_PROMPT.format(who), self._on_other_program)
 
     def _on_state(self, old, new, status):
         with self._lock:
@@ -1068,6 +1113,7 @@ class TeleopTool:
                                              a.device or 'перший знайдений'))
         if getattr(a, 'profile_hint', None):
             self.console.line('{} {}'.format(stamp(), a.profile_hint))          # S6.10.1, once per run
+        self._take_lock()                                                       # S10 U4
         # S9.2: a detected profile that does not connect: one hint to detect again (no transport switch)
         self._connect_watch = watch_profile(a, self.link, lambda text: self.console.line('{} {}'.format(stamp(), text)))
         if self.keys is None:
@@ -1094,6 +1140,7 @@ class TeleopTool:
             while not self._quit.is_set() and (end is None or time.perf_counter() < end):
                 try:
                     self._readiness_tick()
+                    self._foreign_tick()
                 except Exception as exc:                     # information only: never stops control
                     self._readiness_errors(exc)
                 self.console.block(self.status_lines())
@@ -1136,6 +1183,8 @@ class TeleopTool:
                 self._journal_path = self.journal.file_path      # close() forgets it
                 self.journal.close()
                 self.poller.close()
+                if self._run_lock is not None:
+                    self._run_lock.release()
         self.summary(summary)
         return self.exit_code()
 

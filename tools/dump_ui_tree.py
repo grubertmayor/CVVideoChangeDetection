@@ -165,6 +165,8 @@ FEATURES = {
     'alarm_test_button': ('play the alarm sound for 2 s', DETECTOR + ' → тривога → «Тест звуку»'),
     'roi_shortcut': ('key R: ROI edit mode on / off',
                      DETECTOR + ' → ROI (у IP-режимі R = «Готовність», див. docs/ui_inventory.md)'),
+    'readiness_shortcut': ('S10 U4: key R in the IP window: the readiness side panel (the robot process\' check)',
+                           'Керування → «Готовність» (R)'),
     'canvas': ('video: ROI drawing (double-click, drag, right-click), boxes, HUD',
                'Керування → камери (подвійний клік лишається для ROI)'),
 }

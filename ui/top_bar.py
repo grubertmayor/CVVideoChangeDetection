@@ -3,9 +3,9 @@
     [Робот: robot2 ▾] ● Відео: 2/3 · 240 мс ● Зв'язок: … ● Пульт: … | ARM … | … ● ЗАПИС · Детекція · Тривога [ СТОП ]
 
 Each indicator is a QLabel chip with a `state` property (ok / warn / bad / off) the stylesheet colours. The robot
-indicators show «—» until the robot part lands (U4). The profile list ends with «Керувати профілями…».
+indicators come from the robot process (S10 U4, ui.robot_view); a click on one leads to its place in the Робот tab. The profile list ends with «Керувати профілями…».
 """
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton
 
 NO_ROBOT = 'без робота, лише камери'
@@ -15,7 +15,7 @@ OK, WARN, BAD, OFF = 'ok', 'warn', 'bad', 'off'
 
 STYLE = """
 QFrame#topBar { background: #0f192a; border: 1px solid #24334a; border-radius: 10px; }
-QLabel[chip="true"] { background: transparent; color: #8da0ba; font-size: 12px; padding: 2px 6px; }
+QLabel[chip="true"] { background: transparent; color: #8da0ba; font-size: 12px; padding: 2px 3px; }
 QLabel[chip="true"][state="ok"] { color: #83e1bd; }
 QLabel[chip="true"][state="warn"] { color: #ffd34d; }
 QLabel[chip="true"][state="bad"] { color: #ff8a8a; font-weight: 700; }
@@ -43,8 +43,25 @@ def set_chip(label, text, state):
         label.style().polish(label)
 
 
+class _Clicks(QObject):
+    """A click on a robot chip leads to its place in the Робот tab (S10 U4)."""
+
+    def __init__(self, bar):
+        super().__init__(bar)
+        self.bar = bar
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            name = watched.property('chipName')
+            if name:
+                self.bar.chipClicked.emit(name)
+                return True
+        return False
+
+
 class TopBar(QFrame):
     stopClicked = Signal()
+    chipClicked = Signal(str)            # link / remote / arm / battery: S10 U4
     profileChosen = Signal(str)          # profile name, '' = no robot
     manageProfiles = Signal()
     startScreen = Signal()
@@ -55,7 +72,7 @@ class TopBar(QFrame):
         self.setStyleSheet(STYLE)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(6)
+        layout.setSpacing(4)
         self.start_button = QPushButton('⟵ Старт')
         self.start_button.setObjectName('topStartButton')
         self.start_button.setToolTip('Повернутися на стартовий екран (вибір джерела). Відео спершу треба зупинити.')
@@ -66,7 +83,7 @@ class TopBar(QFrame):
         self.profile_combo.setObjectName('topProfileCombo')
         self.profile_combo.setToolTip('Профіль робота цього сеансу: його камери, зв’язок і параметри. '
                                       '«{}» — лише камери.'.format(NO_ROBOT))
-        self.profile_combo.setMinimumWidth(170)
+        self.profile_combo.setMinimumWidth(130)
         self.profile_combo.activated.connect(self._profile_activated)
         layout.addWidget(self.profile_combo)
         self.video_chip = chip('● Відео: —', 'topVideo', 'Скільки показаних камер мають відео, і затримка потоку.')
@@ -82,6 +99,13 @@ class TopBar(QFrame):
         for widget in (self.video_chip, self.link_chip, self.remote_chip, _separator(), self.arm_chip,
                        self.battery_chip, self.record_chip, _separator(), self.detection_chip, self.alarm_chip):
             layout.addWidget(widget)
+        self._clicks = _Clicks(self)
+        for name, label in (('link', self.link_chip), ('remote', self.remote_chip), ('arm', self.arm_chip),
+                            ('battery', self.battery_chip)):
+            label.setProperty('chipName', name)
+            label.setCursor(Qt.CursorShape.PointingHandCursor)
+            label.setToolTip(label.toolTip() + ' Натисніть — відповідне місце у вкладці «Робот».')
+            label.installEventFilter(self._clicks)
         layout.addStretch(1)
         self.stop_button = QPushButton('СТОП')
         self.stop_button.setObjectName('stopButton')

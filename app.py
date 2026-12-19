@@ -104,10 +104,10 @@ from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
 from gst_capture import GstreamerOpenError, GstRtspCapture
 from pyav_capture import PyAvOpenError, PyAvRtspCapture, srt_url
 from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_names
-from robot.secret_arg import by_env
 import alarm
 from stabilizer import FrameStabilizer
 from robot.journal import WARNING as JOURNAL_WARNING
+from robot.secret_arg import by_env
 from robot.cameras import Camera, Layout
 from robot.journal import INFO as JOURNAL_INFO
 from robot.robot_profiles import ProfileStore
@@ -119,6 +119,7 @@ from ui.global_hotkey import GlobalHotkey
 from ui.journal_model import SOURCE_SCREEN, UiJournal
 from ui.main_window import TAB_ROBOT, IpPage
 from ui.panels import PanelMover
+from ui.robot_control import RobotControl
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 
 
@@ -327,15 +328,17 @@ def _with_ids(boxes, ids):
     return [tuple(box[:4]) + (track_id,) for box, track_id in zip(boxes, ids)]
 
 
-CHECK_URL_VARIABLE = 'FRAMEGUARD_CAMERA_URL'     # «Перевірити потік…»: the URL goes to the child by the environment
-
-
 def track_label_text(track_id):
     return S.NEW_OBJECT_LABEL if track_id is None else '{} #{}'.format(S.NEW_OBJECT_LABEL, track_id)
 
 
 LAST_SOURCE_KEY = 'ui/last_source'        # S10 U2: the start window's last choice
 HUD_KBPS_KEY = 'ui/hud_kbps'              # S10 U3: kbit/s on the video (display only)
+ROI_HINT_CLASSIC = ('R або подвійний клік - режим редагування · ЛКМ+перетягування - додати · ПКМ - видалити · '
+                    'потім «Ігнорувати вибрані зони»')
+ROI_HINT_IP = ('Подвійний клік - режим редагування зон · ЛКМ+перетягування - додати · ПКМ - видалити · потім '
+               '«Ігнорувати вибрані зони» (R тут - «Готовність»)')
+CHECK_URL_VARIABLE = 'FRAMEGUARD_CAMERA_URL'     # «Перевірити потік…»: the URL goes to the child by the environment
 LAST_PROFILE_KEY = 'ui/last_profile'
 
 
@@ -3518,6 +3521,9 @@ class MainWindow(QMainWindow):
         self._load_cameras(profile)
         self.page_stack.setCurrentWidget(page)
         self._register_global_hotkey()
+        self.roi_shortcut.setEnabled(False)    # S10 U4: R = «Готовність» here; ROI: its button, double-click
+        self.roi_hint.setText(ROI_HINT_IP)
+        self.robot_ui.update_buttons()
 
     # -- S10 U3: cameras --------------------------------------------------------------------------------------
     def _make_extra_camera(self, camera, url, transport):
@@ -3573,6 +3579,7 @@ class MainWindow(QMainWindow):
         for name, tile in view.tiles.items():
             camera = setup.get(name) or detector
             tile.set_info(stream=camera.url_role, main=name == main, detector=name == detector.name)
+        self.robot_ui.attach_hud()
 
     def _connect_cameras(self):
         """«Підключити відео»: the detector camera (and the extra cameras unless paused)."""
@@ -3735,8 +3742,14 @@ class MainWindow(QMainWindow):
         return [self.ip_profile_combo.itemData(i) for i in range(1, self.ip_profile_combo.count())]
 
     def _ip_profile_chosen(self, profile):
+        if self.robot_ui.controller.client is not None:
+            # never another robot under a running control session: «Відключити робота» first
+            self.ip_page.top_bar.set_profiles(self.ip_profile_combo_names(), self.ip_profile)
+            self.journal.add(JOURNAL_WARNING, 'робот', 'інший профіль — після «Відключити робота»')
+            return
         self.ip_profile = profile
         self._remember_start_choice('rtsp', profile)
+        self.robot_ui.update_buttons()
         if self.worker is None or not self.worker.isRunning():
             self._load_cameras(profile)
         else:
@@ -3844,9 +3857,12 @@ class MainWindow(QMainWindow):
 
     def _show_selection_page(self):
         if self._ensure_stopped():
+            self.robot_ui.disconnect()         # S10 U4: neutral x3, no disarm (the robot's own timeout stops it)
             self.cameras.stop_all()            # S10 U3: extra cameras, SRT gateways, camera windows
             self.ip_page.cameras_view.close_windows()
             self._unregister_global_hotkey()
+            self.roi_shortcut.setEnabled(True)
+            self.roi_hint.setText(ROI_HINT_CLASSIC)
             self._fill_start_choices()
             self.page_stack.setCurrentWidget(self.selection_page)
 
@@ -4537,9 +4553,7 @@ class MainWindow(QMainWindow):
         self.roi_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         self.roi_shortcut.activated.connect(self._toggle_roi_edit_mode)
 
-        self.roi_hint = QLabel(
-            'R або подвійний клік - режим редагування · ЛКМ+перетягування - додати · ПКМ - видалити · потім «Ігнорувати вибрані зони»'
-        )
+        self.roi_hint = QLabel(ROI_HINT_CLASSIC)
         self.roi_hint.setObjectName('hintLabel')
         self.roi_hint.setWordWrap(False)
         content.addWidget(self.roi_hint)
@@ -4575,6 +4589,8 @@ class MainWindow(QMainWindow):
         self.ip_page = IpPage(self, self.journal, self.actions)
         self.ip_page.settings_video.addWidget(self.rtsp_controls)
         self.ip_page.settings_video.addStretch(1)
+        self.robot_ui = RobotControl(self)          # S10 U4: the robot process, its chips, HUD, row, questions
+        self.readiness_shortcut = self.robot_ui.shortcut     # R in the IP window (ROI's R is off there)
         self.ip_page.connect_video_button.clicked.connect(lambda: self._connect_cameras())
         self.ip_page.disconnect_video_button.clicked.connect(lambda: self._disconnect_cameras())
         view = self.ip_page.cameras_view
@@ -6343,6 +6359,7 @@ class MainWindow(QMainWindow):
                 return
         self._stop_alarm()                      # only once the window really closes
         # keyboard STOP (Space, Pause) stays until the window really closes: a cancelled close keeps it
+        self.robot_ui.disconnect()
         self.cameras.stop_all()
         self.ip_page.cameras_view.close_windows()
         self._unregister_global_hotkey()
