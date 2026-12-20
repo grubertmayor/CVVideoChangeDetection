@@ -9,9 +9,11 @@ own argparse options as controls (every key, the advanced ones behind «Пока
 import argparse
 import json
 import logging
+import subprocess
 import sys
 from pathlib import Path
 
+import shiboken6
 from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -94,33 +96,50 @@ class ToolRunner(QFrame):
         self._pending = bytearray()
         self.exit_code = None
         self.tool = None
+        self.plain = False
 
     @property
     def running(self):
-        return self.process is not None and self.process.state() != QProcess.ProcessState.NotRunning
+        process = self.process
+        return (process is not None and shiboken6.isValid(process)
+                and process.state() != QProcess.ProcessState.NotRunning)
 
-    def run(self, tool, argv):
+    def run(self, tool, argv, env=None):
+        """A console tool through robot.tool_host (its questions answered here). ``env``: variables for the child
+        only (a camera URL with a password goes there, never on the command line: robot.secret_arg)."""
+        return self._start(tool, sys.executable, ['-m', 'robot.tool_host', tool] + [str(a) for a in argv],
+                           ' '.join([tool] + [str(a) for a in argv]), env, plain=False)
+
+    def run_program(self, title, program, args, env=None, shown_args=None):
+        """Налаштування → Сервіс: a simulator or a test server as it is (plain output; STOP ends its whole process
+        tree, it takes no Ctrl+C message)."""
+        shown = ' '.join([title] + [str(a) for a in (args if shown_args is None else shown_args)])
+        return self._start(title, program, [str(a) for a in args], shown, env, plain=True)
+
+    def _start(self, tool, program, args, shown, env, plain):
         if self.running:
             return False
+        self.plain = plain
         self.tool = tool
         self.exit_code = None
         process = QProcess(self)
         process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         process.setWorkingDirectory(str(ROOT))
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert('PYTHONIOENCODING', 'utf-8')
-        env.insert('PYTHONUNBUFFERED', '1')
-        process.setProcessEnvironment(env)
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert('PYTHONIOENCODING', 'utf-8')
+        environment.insert('PYTHONUNBUFFERED', '1')
+        for key, value in (env or {}).items():
+            environment.insert(key, str(value))
+        process.setProcessEnvironment(environment)
         process.readyRead.connect(self._read)
         process.finished.connect(self._finished)
         process.errorOccurred.connect(self._error)
         self.process = process
         self._pending = bytearray()
-        shown = ' '.join([tool] + [str(a) for a in argv])
         self._line('▶ pixi run {}'.format(privacy.mask(shown)))
         self.state.setText('виконується…')
         self.stop_button.setEnabled(True)
-        process.start(sys.executable, ['-m', 'robot.tool_host', tool] + [str(a) for a in argv])
+        process.start(program, args)
         return True
 
     def _line(self, text):
@@ -177,8 +196,11 @@ class ToolRunner(QFrame):
             return False
         self.ask_row.hide()
         self._line('■ зупинка')
-        self.process.write(b'{"stop": true}\n')
         process = self.process
+        if self.plain:
+            self._kill(process, quiet=True)
+            return True
+        process.write(b'{"stop": true}\n')
         QTimer.singleShot(KILL_AFTER_MS, lambda: self._kill(process))
         return True
 
@@ -186,7 +208,9 @@ class ToolRunner(QFrame):
         """The window closes: Ctrl+C, at most ``wait_ms`` for the tool to end, then kill and at most 1 s more.
         Bounded, so a QProcess is never destroyed while running (its destructor waits up to 30 s)."""
         process = self.process
-        if process is None or process.state() == QProcess.ProcessState.NotRunning:
+        if process is None or not shiboken6.isValid(process):      # a closed dialog's runner: already gone
+            return True
+        if process.state() == QProcess.ProcessState.NotRunning:
             return True
         if not stopped:
             self.stop()
@@ -198,10 +222,23 @@ class ToolRunner(QFrame):
             log.warning('tool %s still running after kill', self.tool)
         return ended
 
-    def _kill(self, process):
-        if process.state() != QProcess.ProcessState.NotRunning:
+    def _kill(self, process, quiet=False):
+        # the delayed kill of stop() may fire after the dialog (and its process) is gone
+        if not shiboken6.isValid(process) or process.state() == QProcess.ProcessState.NotRunning:
+            return
+        if not quiet:
             self._line('інструмент не зупинився за {:.0f} с: процес завершено примусово'.format(KILL_AFTER_MS / 1000))
-            process.kill()
+        pid = process.processId()
+        if sys.platform == 'win32' and pid:
+            # the whole tree: a .bat simulator or «pixi run» starts the real program as a child
+            try:
+                result = subprocess.run(['taskkill', '/T', '/F', '/PID', str(pid)], capture_output=True,
+                                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=5)
+                if result.returncode != 0:
+                    log.warning('taskkill %s: %s', pid, result.stderr.decode('mbcs', 'replace').strip())
+            except (OSError, subprocess.TimeoutExpired) as error:
+                log.warning('taskkill %s failed: %s', pid, error)
+        process.kill()
 
     def _error(self, _error):
         self._line('інструмент не запущено: {}'.format(self.process.errorString()))

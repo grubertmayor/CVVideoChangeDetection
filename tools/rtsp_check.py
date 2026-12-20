@@ -153,7 +153,12 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    url = args.url or os.environ.get(ENV_URL, '')
+    from robot.secret_arg import from_env
+    try:                                  # S10 U8: 'env:NAME' from the window (a password never on the command line)
+        url = from_env(args.url) or os.environ.get(ENV_URL, '')
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 3
     if not url:
         print('No URL: pass it as an argument or set {}.'.format(ENV_URL), file=sys.stderr)
         return 3

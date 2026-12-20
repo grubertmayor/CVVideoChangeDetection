@@ -165,6 +165,16 @@ class CameraSession:
         self.save()
         self.journal.operator(SOURCE_SCREEN, 'основна камера: {}'.format(name))
 
+    def set_detector(self, name):
+        """S10 U8: Детектор → «Камера для детекції» (saved in the profile). The extra cameras are every camera but
+        the detector's, so they are rebuilt (disconnected first); call it while the video is stopped — the window
+        keeps a choice made during a running video until the next «Підключити відео»."""
+        self.disconnect_extras()
+        self.setup = dataclasses.replace(self.setup, detector_camera=name)
+        self.save()
+        self._build_extras()
+        self.journal.operator(SOURCE_SCREEN, 'детектор на камері {}'.format(name))
+
     def set_layout(self, layout, save=True):
         self.setup = dataclasses.replace(self.setup, layout=layout)
         if save:

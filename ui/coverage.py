@@ -66,9 +66,9 @@ _PLAN = (
     ('app', '--transport', 'Налаштування → Камери (транспорт камери); Налаштування → Відео', 'U3'),
     ('app', '--sub-url', 'Налаштування → Камери (SD URL); Налаштування → Відео (SD URL)', 'U3'),
     ('app', '--weak-link', 'Камера: ПКМ → «HD / SD»; Керування → «Пауза додаткових камер»', 'U3'),
-    ('app', '--output', 'Налаштування → Вивід (відеофайл)', 'U8'),
-    ('app', '--fps', 'Налаштування → Вивід (відеофайл)', 'U8'),
-    ('app', '--no-loop', 'Налаштування → Вивід (відеофайл)', 'U8'),
+    ('app', '--output', 'Класичне вікно (відеофайл): «Вихідне відео» → шлях', 'U8'),
+    ('app', '--fps', 'Класичне вікно (відеофайл): «Вихідне відео» → «Частота вихідного відео»', 'U8'),
+    ('app', '--no-loop', 'Класичне вікно: відео обробляється один раз (цикл не потрібен)', 'U8'),
     # robot tools: all keys of a tool in one place, as Appendix B says
     ('robot_profile', '*', 'Робот → Профіль; верхня панель (список профілів); кнопка «око»', 'U5'),
     ('mav_probe', '*', "Робот → Зв'язок", 'U5'),
@@ -104,6 +104,9 @@ DONE = {                 # (tool, key) whose place exists; filled as the steps l
     ('robot_profile', '*'), ('mav_probe', '*'), ('path_mtu_check', '*'), ('joy_probe', '*'),   # U5: Робот tab
     ('robot_audit', '*'), ('robot_setup', '*'), ('robot_aux', '*'), ('teleop', '*'),
     ('teleop', 'key:P'), ('teleop', 'key:S'),
+    ('app', '--output'), ('app', '--fps'), ('app', '--no-loop'),                  # U8: the classic window's output
+    ('ride_report', '*'),                                                         # U8: Журнал → «Звіт поїздки»
+    ('video_link_check', '*'), ('onvif_read', '*'), ('rtsp_check', '*'),          # U8: Налаштування → Перевірка
 }
 
 PLACES = {(tool, key): Place(where, step, (tool, key) in DONE) for tool, key, where, step in _PLAN}

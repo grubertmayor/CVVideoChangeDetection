@@ -29,10 +29,12 @@ from PySide6.QtCore import (
     Qt,
     QThread,
     QTimer,
+    QUrl,
     Signal,
 )
 from PySide6.QtGui import (
     QColor,
+    QDesktopServices,
     QFont,
     QFontDatabase,
     QFontMetrics,
@@ -123,6 +125,8 @@ from ui.robot_control import RobotControl
 from ui.robot_pages import RobotPages
 from ui.action_bindings import ActionBindings, BindingsSection
 from ui.recording import VideoRecordControl
+from ui.settings_pages import FilesPage, PrivacyPage, ServicePage, VideoCheckPage
+from ui.detector_panels import DetectorCameraChoice, EventsGallery, StageTable
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 
 
@@ -263,7 +267,8 @@ class BoxBlob:
 # The registry is the single source of truth for defaults and limits.
 DEFAULT_SETTINGS = default_settings()
 # Optimised presets (tools/opt/stage6_final.py): presets/<name>.json, values + meta.
-PRESETS_DIR = Path(__file__).resolve().parent / 'presets'
+ROOT_DIR = Path(__file__).resolve().parent
+PRESETS_DIR = ROOT_DIR / 'presets'
 OPTIMAL_PRESETS = (
     ('subsense_day', 'SuBSENSE — день'),
     ('subsense_night', 'SuBSENSE — ніч'),
@@ -3535,6 +3540,8 @@ class MainWindow(QMainWindow):
         for name in ('detection', 'parameter_buttons', 'screenshots'):
             panels.move(name, page.detector_left)
         panels.move('parameters', page.detector_right)
+        page.detector_left.addWidget(self.stage_table)         # S10 U8: after the moved panels
+        page.detector_left.addWidget(self.events_gallery)
         panels.move('video', page.camera_area, 1)
         self.connect_rtsp_button.hide()        # Керування's «Підключити відео» does it
         self.rtsp_controls.show()
@@ -3544,12 +3551,149 @@ class MainWindow(QMainWindow):
         self.canvas.setMinimumSize(160, 90)    # S10 U3: a tile of any layout; the classic window keeps 520x360
         self._load_cameras(profile)
         self.page_stack.setCurrentWidget(page)
+        self._apply_param_level()
         self._register_global_hotkey()
         self.roi_shortcut.setEnabled(False)    # S10 U4: R = «Готовність» here; ROI: its button, double-click
         self.roi_hint.setText(ROI_HINT_IP)
         self.robot_ui.update_buttons()
 
     # -- S10 U3: cameras --------------------------------------------------------------------------------------
+    def _build_settings_pages(self):
+        """S10 U8: Налаштування → Вивід, Перевірка відео, Конфіденційність, Файли, Сервіс."""
+        page = self.ip_page
+        output = QWidget()
+        output_layout = QVBoxLayout(output)
+        output_layout.setContentsMargins(0, 0, 0, 0)
+        output_layout.setSpacing(14)
+        output_layout.addWidget(self.video_record.settings_widget)
+        snapshots_title = QLabel('Знімки подій')
+        snapshots_title.setObjectName('sectionTitle')
+        output_layout.addWidget(snapshots_title)
+        snapshots_dir = str(self.session_dir) if self.session_dir is not None else str(ROOT_DIR / 'screenshots')
+        snapshots_hint = QLabel('Знімки кожної тривоги (кадр, кадр з позначками, маска) — у теці сеансу: {}. '
+                                'Відео з позначками для відеофайлів — у вікні «Відеофайл», як і раніше.'
+                                .format(snapshots_dir))
+        snapshots_hint.setObjectName('hintLabel')
+        snapshots_hint.setWordWrap(True)
+        output_layout.addWidget(snapshots_hint)
+        open_snapshots = QPushButton('Відкрити теку знімків')
+        open_snapshots.setObjectName('output:openSnapshots')
+        open_snapshots.setToolTip('Відкрити теку знімків цього сеансу у Провіднику.')
+        open_snapshots.clicked.connect(lambda: self._open_folder(snapshots_dir))
+        output_layout.addWidget(open_snapshots, 0, Qt.AlignmentFlag.AlignLeft)
+        page.add_settings_tab('Вивід', output)
+        self.video_check_page = VideoCheckPage()
+        page.add_settings_tab('Перевірка відео', self.video_check_page)
+        self.privacy_page = PrivacyPage(self.settings_store)
+        self.privacy_page.changed.connect(self._show_addresses)
+        page.add_settings_tab('Конфіденційність', self.privacy_page)
+        from robot.settings import default_robot_settings_dir
+        self.files_page = FilesPage([
+            ('Журнали, поїздки, відео', str(ROOT_DIR / 'logs')),
+            ('Знімки подій', snapshots_dir),
+            ('Налаштування робота (профілі, пульт, прив’язки)', default_robot_settings_dir()),
+            ('Тека програми (параметри JSON)', str(ROOT_DIR), False),
+        ], open_url=self._open_folder)
+        page.add_settings_tab('Файли', self.files_page)
+        self.service_page = ServicePage()
+        self.service_page.profile_added.connect(lambda _name: self._service_profile_added())
+        page.add_settings_tab('Сервіс', self.service_page)
+        self._show_addresses(self.privacy_page.show_addresses.isChecked())
+
+    def _build_detector_panels(self):
+        """S10 U8: Детектор → camera for detection, stage table with the budget, events gallery, advanced toggle."""
+        page = self.ip_page
+        self.detector_camera_choice = DetectorCameraChoice()
+        self.detector_camera_choice.chosen.connect(self._detector_camera_chosen)
+        page.detector_left.addWidget(self.detector_camera_choice)
+        self.stage_table = StageTable()            # placed after the moved panels (_enter_ip_mode)
+        snapshots = self.session_dir if self.session_dir is not None else ROOT_DIR / 'screenshots'
+        self.events_gallery = EventsGallery(snapshots, open_url=self._open_folder)
+        self.show_advanced_params = QCheckBox('Показати розширені параметри')
+        self.show_advanced_params.setObjectName('showAdvancedParams')
+        self.show_advanced_params.setToolTip('[NEW] Розширені параметри (ті, що рідко треба міняти) у вкладці '
+                                             'Детектор. Вимкнено — лише основні. Вікно веб-камери / файлу показує '
+                                             'всі, як і раніше. Типово: вимкнено.')
+        self.show_advanced_params.toggled.connect(self._apply_param_level)
+        page.detector_right.addWidget(self.show_advanced_params)
+
+    def _apply_param_level(self, *_):
+        """Advanced rows hidden in the IP window unless «Показати розширені»; the classic window shows all."""
+        show_all = self.show_advanced_params.isChecked() or self.page_stack.currentWidget() is not self.ip_page
+        algorithm_subsections = {(section, name) for section, names in self._param_algorithm_sections.items()
+                                 for name in names}
+        with_basic = {(s.section, s.subsection) for k, s in PARAM_SPECS.items()
+                      if k in self._param_labels and s.group != 'Advanced'}
+        # an algorithm's own subsection with no basic row (MOG2, OC-SORT) shows whole: choosing it shows its knobs
+        whole = algorithm_subsections - with_basic
+        shown_sections, shown_subsections = set(), set()
+        for key, label in self._param_labels.items():
+            row = label.parentWidget()
+            spec = PARAM_SPECS.get(key)
+            if row is not None and spec is not None:
+                shown = show_all or spec.group != 'Advanced' or (spec.section, spec.subsection) in whole
+                row.setVisible(shown)
+                if shown:
+                    shown_sections.add(spec.section)
+                    shown_subsections.add((spec.section, spec.subsection))
+        for section, widgets in self._param_section_widgets.items():     # no empty headings
+            for widget in widgets:
+                widget.setVisible(section in shown_sections)
+        algorithm_wrappers = {id(w) for sections in self._param_algorithm_sections.values() for w in sections.values()}
+        for key, title in self._param_subsection_titles.items():
+            wrapper = title.parentWidget()
+            wrapper.setProperty('levelEmpty', key not in shown_subsections)
+            if id(wrapper) not in algorithm_wrappers:
+                wrapper.setVisible(key in shown_subsections)
+        self._update_algorithm_controls()                       # the algorithm's subsections, now with the level
+
+    def _detector_camera_chosen(self, name):
+        if not name or self.cameras.setup.get(name) is None:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            self._pending_detector = (self.cameras.profile, name)      # the running video stays as it is
+            self._set_status('Детектор перейде на камеру {} після «Підключити відео».'.format(name))
+            return
+        self._pending_detector = None
+        self.cameras.set_detector(name)
+        self._show_camera_tiles()
+
+    def _apply_pending_detector(self):
+        pending, self._pending_detector = getattr(self, '_pending_detector', None), None
+        if pending and pending[0] == self.cameras.profile and self.cameras.setup.get(pending[1]) is not None:
+            self.cameras.set_detector(pending[1])
+
+    def _fill_detector_cameras(self):
+        setup = self.cameras.setup
+        detector = setup.detector()
+        self.detector_camera_choice.set_cameras([c.name for c in setup.cameras],
+                                                detector.name if detector is not None else '')
+
+    @staticmethod
+    def _open_folder(path):
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError as error:
+            LOG.warning('folder %s not created: %s', path, error)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _show_addresses(self, on):
+        """Конфіденційність: the eye buttons start open (this screen only)."""
+        self.ip_page.camera_editor.show_button.setChecked(bool(on))
+        from ui.robot_view import STEP_PROFILE
+        profile_page = self.robot_pages.pages.get(STEP_PROFILE)
+        if profile_page is not None and hasattr(profile_page, 'eye'):
+            profile_page.eye.setChecked(bool(on))
+
+    def _apply_privacy(self):
+        if hasattr(self, 'privacy_page'):       # built after the first camera list
+            self._show_addresses(self.privacy_page.show_addresses.isChecked())
+
+    def _service_profile_added(self):
+        self._fill_start_choices()
+        self.ip_page.top_bar.set_profiles(self.ip_profile_combo_names(), self.ip_profile)
+        self.robot_pages.profiles_changed()
+
     def _make_extra_camera(self, camera, url, transport):
         return ExtraCamera(
             camera, url, transport,
@@ -3575,6 +3719,7 @@ class MainWindow(QMainWindow):
         setup = self.cameras.setup
         page = self.ip_page
         page.camera_editor.set_cameras(setup.cameras, 'Камери · {}'.format(self.cameras.where()))
+        self._apply_privacy()                   # a new list starts masked unless Конфіденційність says otherwise
         blocked = page.layout_combo.blockSignals(True)
         page.layout_combo.setCurrentIndex(max(0, page.layout_combo.findData(setup.layout.preset)))
         page.layout_combo.blockSignals(blocked)
@@ -3582,6 +3727,8 @@ class MainWindow(QMainWindow):
         page.pause_extras_box.setChecked(setup.extra_paused)
         page.pause_extras_box.blockSignals(blocked)
         self._show_camera_tiles()
+        if hasattr(self, 'detector_camera_choice'):          # S10 U8: Детектор → «Камера для детекції»
+            self._fill_detector_cameras()
 
     def _form_camera(self):
         """The camera typed in Налаштування → Відео when the list is empty (this session only, not saved)."""
@@ -3610,6 +3757,7 @@ class MainWindow(QMainWindow):
         """«Підключити відео»: the detector camera (and the extra cameras unless paused)."""
         if self.cameras.profile != self.ip_profile and (self.worker is None or not self.worker.isRunning()):
             self._load_cameras(self.ip_profile)                  # a profile chosen while the video ran
+        self._apply_pending_detector()                          # «Камера для детекції» chosen while it ran
         setup = self.cameras.setup
         if not setup.cameras:
             self._start_rtsp(stream=self._form_stream)          # the camera typed in Налаштування → Відео
@@ -3743,6 +3891,7 @@ class MainWindow(QMainWindow):
             return
         self.ip_page.camera_editor.set_cameras(self.cameras.setup.cameras,
                                                'Камери · {}'.format(self.cameras.where()))
+        self._apply_privacy()
         self._show_camera_tiles()
 
     def _capture_backend_ready(self):
@@ -3864,7 +4013,7 @@ class MainWindow(QMainWindow):
                     visible = is_ocsort
                 else:
                     visible = True
-                widget.setVisible(visible)
+                widget.setVisible(visible and not widget.property('levelEmpty'))   # S10 U8: no basic rows
         self._update_blur_control()
 
     def _update_blur_control(self):
@@ -3892,6 +4041,7 @@ class MainWindow(QMainWindow):
             self.roi_hint.setText(ROI_HINT_CLASSIC)
             self._fill_start_choices()
             self.page_stack.setCurrentWidget(self.selection_page)
+            self._apply_param_level()          # the classic window shows every parameter row
 
     def _metric_caption(self, text, tooltip, width):
         label = QLabel(text)
@@ -4517,6 +4667,24 @@ class MainWindow(QMainWindow):
             output_label,
             lambda field=self.output_path: field.text(),
         )
+        fps_row = QHBoxLayout()                        # S10 U8: app --fps (the annotated AVI's frame rate)
+        fps_label = QLabel('Частота вихідного відео')
+        self.output_fps_spin = NoWheelDoubleSpinBox()
+        self.output_fps_spin.setObjectName('outputFps')
+        self.output_fps_spin.setRange(0.0, 120.0)
+        self.output_fps_spin.setDecimals(1)
+        self.output_fps_spin.setSuffix(' к/с')
+        self.output_fps_spin.setSpecialValueText('як у джерела')
+        fps_tip = ('[NEW] Частота кадрів файлу AVI з позначками (як --fps у консолі). 0 = як у відеофайлу '
+                   '(30 к/с, якщо файл її не повідомляє). Більше — відео пройде швидше, менше — повільніше; '
+                   'обробка від цього не змінюється. Діапазон 0–120 к/с, типово 0. Відео у вікні обробляється '
+                   'один раз (як --no-loop).')
+        self.output_fps_spin.setToolTip(fps_tip)
+        fps_label.setToolTip(fps_tip)
+        fps_row.addWidget(fps_label)
+        fps_row.addStretch(1)
+        fps_row.addWidget(self.output_fps_spin)
+        output_layout.addLayout(fps_row)
         output_hint = QLabel(
             S.OUTPUT_HINT
         )
@@ -4623,7 +4791,8 @@ class MainWindow(QMainWindow):
         self.action_bindings = ActionBindings(self)  # S10 U6: catalog actions on keys / remote buttons, macros
         self.robot_pages.attach_bindings(BindingsSection(self.action_bindings, self.robot_pages))
         self.video_record = VideoRecordControl(self, self.settings_store)   # S10 U7: «Запис відео»
-        self.ip_page.add_settings_tab('Вивід', self.video_record.settings_widget)
+        self._build_settings_pages()                                        # S10 U8
+        self._build_detector_panels()                                       # S10 U8
         self.ip_page.connect_video_button.clicked.connect(lambda: self._connect_cameras())
         self.ip_page.disconnect_video_button.clicked.connect(lambda: self._disconnect_cameras())
         view = self.ip_page.cameras_view
@@ -4733,6 +4902,8 @@ class MainWindow(QMainWindow):
         self._param_controls = {}
         self._param_labels = {}
         self._param_algorithm_sections = {}
+        self._param_section_widgets = {}
+        self._param_subsection_titles = {}
         self._build_preset_controls(layout)
         subsection_containers = {}
         current_section = None
@@ -4762,6 +4933,7 @@ class MainWindow(QMainWindow):
                     )
                 )
                 layout.addWidget(reset)
+                self._param_section_widgets[spec.section] = (heading, reset)    # S10 U8: basic / advanced
                 current_section = spec.section
 
             target_layout = layout
@@ -4776,6 +4948,7 @@ class MainWindow(QMainWindow):
                     wrapper_layout.setContentsMargins(0, 0, 0, 0)
                     wrapper_layout.setSpacing(4)
                     title = QLabel(SUBSECTION_LABELS.get(spec.subsection, spec.subsection))
+                    self._param_subsection_titles[subsection_key] = title
                     title.setObjectName('paramSubheading')
                     title.setStyleSheet('font-weight: bold; color: #6f9;')
                     wrapper_layout.addWidget(title)
@@ -5651,11 +5824,17 @@ class MainWindow(QMainWindow):
                 S.OUTPUT_REPLACES_INPUT,
             )
             return
+        if fps:
+            self.output_fps_spin.setValue(float(fps))       # app --fps shows in the window
+        fps = self.output_fps_spin.value() or None
         self._start_worker('video', str(source_path), str(output_path), fps)
 
     def _start_worker(self, source_type, source, output_path, output_fps, rtsp_transport='tcp',
                       weak_link=False, both_streams=False):
         self._last_error = None
+        if hasattr(self, 'stage_table'):         # S10 U8: a new source: the stage table starts empty
+            self.stage_table.reset()
+            self._last_stage_timings = None
         self._weak_link_active = bool(weak_link) and source_type == 'rtsp'
         # S10 U3: the HUD names the shown stream (HD / SD) when the camera has both
         self._show_stream_label = self._weak_link_active or bool(both_streams)
@@ -6124,6 +6303,13 @@ class MainWindow(QMainWindow):
         if extra:
             stage_text += ' +{}'.format(extra)
         self._set_metric_text(self.stage_timing_label, stage_text or '—')
+        # S10 U8: the Детектор tab's table: one sample per detector result (the same result shows on many frames)
+        if timings and timings != getattr(self, '_last_stage_timings', None):
+            self._last_stage_timings = dict(timings)
+            if getattr(self, '_stage_algorithm', None) != self.selected_algorithm:
+                self._stage_algorithm = self.selected_algorithm      # another algorithm: its own p95 and budget
+                self.stage_table.reset()
+            self.stage_table.update_metrics(timings, self.selected_algorithm)
 
     def _apply_frame_info(self, info):
         self.live_status.setText(info['state'])
@@ -6394,6 +6580,10 @@ class MainWindow(QMainWindow):
         # keyboard STOP (Space, Pause) stays until the window really closes: a cancelled close keeps it
         # every child process and thread below ends in a bounded time: closing never hangs
         self.video_record.shutdown()
+        self.events_gallery.shutdown()
+        self.ip_page.journal_tab.runs.shutdown()  # «Звіт поїздки»
+        self.service_page.shutdown()
+        self.video_check_page.shutdown()
         self.robot_ui.disconnect()
         self.robot_pages.shutdown()
         self.cameras.stop_all()

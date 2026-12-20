@@ -378,7 +378,8 @@ class Proxy:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='RTSP proxy with a bad link between camera and viewer.')
-    parser.add_argument('--upstream', default='rtsp://127.0.0.1:8554', help='RTSP server: rtsp://HOST:PORT')
+    parser.add_argument('--upstream', default='rtsp://127.0.0.1:8554',
+                        help='RTSP server: rtsp://HOST:PORT (or env:NAME: the URL from that variable)')
     parser.add_argument('--listen', type=int, default=8654, help='RTSP port of the proxy (default 8654)')
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--public-host', default='127.0.0.1', help='host the viewer uses in its URL')
@@ -389,10 +390,17 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    from robot import privacy
+    from robot.secret_arg import from_env
     args = parse_args(argv)
+    try:
+        args.upstream = from_env(args.upstream)          # S10 U8: Сервіс passes a URL with a password by env
+    except ValueError as error:
+        print('rtsp_impair_proxy: {}'.format(error), file=sys.stderr, flush=True)
+        return 2
     proxy = Proxy(args)
     print('rtsp_impair_proxy: rtsp://{}:{}/<path> -> {} ({})'.format(
-        args.public_host, args.listen, args.upstream, args.profile or 'custom'), flush=True)
+        args.public_host, args.listen, privacy.mask(args.upstream), args.profile or 'custom'), flush=True)
     try:
         proxy.serve(args.seconds)
     except KeyboardInterrupt:

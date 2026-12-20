@@ -129,8 +129,15 @@ def targets(words, store=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='MTU шляху до камери або робота (лише читання).')
-    parser.add_argument('targets', nargs='+', help='rtsp:// URL камери, адреса або назва профілю робота')
+    parser.add_argument('targets', nargs='+', help='rtsp:// URL камери, адреса або назва профілю робота '
+                                                   '(або env:ЗМІННА: адреса з цієї змінної оточення)')
     args = parser.parse_args(argv)
+    from robot.secret_arg import from_env
+    try:
+        args.targets = [from_env(word) for word in args.targets]     # S10 U8: a URL with a password by env
+    except ValueError as error:
+        print('path_mtu_check: {}'.format(error), file=sys.stderr, flush=True)
+        return 2
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(errors='replace')
     worst = 0

@@ -307,13 +307,19 @@ def report_lines(profiles, mtu, mask=str):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='ONVIF: профілі кодування камери (лише читання).')
-    parser.add_argument('device', help='http://камера/onvif/device_service або rtsp:// URL камери')
+    parser.add_argument('device', help='http://камера/onvif/device_service або rtsp:// URL камери '
+                                       '(або env:ЗМІННА: адреса з пароля в змінній оточення)')
     parser.add_argument('--user', default=None)
-    parser.add_argument('--password', default=None)
+    parser.add_argument('--password', default=None, help='пароль (або env:ЗМІННА — не в командному рядку)')
     args = parser.parse_args(argv)
     from robot import privacy
+    from robot.secret_arg import from_env
     from rtsp_secrets import mask_rtsp_text
-    url, user, password = args.device, args.user, args.password
+    try:                                  # S10 U8: the window passes secrets by the environment
+        url, user, password = from_env(args.device), args.user, from_env(args.password)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     if url.lower().startswith('rtsp'):
         user0, password0 = credentials_from(url)
         user, password = user or user0, password or password0

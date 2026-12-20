@@ -26,10 +26,11 @@ ALLOWED = {
     'opencv', 'frameguard', 'px', 'ms', 'kb', 'mb', 'rtx', 'h264', 'h265', 'hevc', 'gop', 'pts', 'cpu', 'gpu', 'mtu',
     'mss', 'nvidia', 'nvdec', 'd3d11', 'dxva', 'mediamtx', 'libsrt', 'onvif', 'windows', 'python', 'exe', 'wav',
     'jpeg', 'jpg', 'png', 'bgr', 'rgb', 'hsv', 'lab', 'byte', 'bytetrack', 'kalman', 'pixi', 'robot_deps', 'docs',
-    'md', 'rtp', 'rtcp', 'nat', 'vpn', 'tailscale', 'wi-fi', 'wifi', 'lte', 'qos', 'dscp', 'buffer_size', 'av',
+    'excel', 'md', 'rtp', 'rtcp', 'nat', 'vpn', 'tailscale', 'wi-fi', 'wifi', 'lte', 'qos', 'dscp', 'buffer_size', 'av',
     'reinit', 'ip', 'tx12', 'arm', 'disarm', 'manual', 'stop', 'sf', 'tlv', 'pid', 'libav', 'x264', 'nvenc', 'mjpeg',
     'yuv', 'qsv', 'vaapi', 'mavlink', 'blob', 'blobs', 'warm-up', 'warmup', 'pause', 'break', 'ctrl',
     # library, element and product names; metric and algorithm-parameter names from the papers
+    'ardupilot', 'rover', 'sitl', 'sim', 'ping',      # simulators (Налаштування → Сервіс) and the ping tool
     'pygobject', 'appsink', 'rtspsrc', 'avdec', 'drop-on-latency', 'igpu', 'starlink', 'dbfs', 'presets',
     'alpha', 'beta', 'delta', 'giou', 'ciou', 'diou', 'typical480', 'field-starlink',
 }
