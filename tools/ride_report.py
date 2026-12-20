@@ -190,6 +190,14 @@ def journal_facts(entries):
     return not_ours, failsafes, lost_cfg
 
 
+def outage_facts(entries):
+    """S11 A2: counts from the journal's one-line LOST episode summaries."""
+    lines = [e.get('text', '') for e in (entries or ()) if "Втрата зв'язку (підсумок)" in e.get('text', '')]
+    tx = [int(m.group(1)) for line in lines for m in [re.search(r'надіслано\s+(\d+)\s+пакетів', line)] if m]
+    return dict(episodes=len(lines), failsafe=sum('Radio Failsafe: так' in line for line in lines),
+                source_changed=sum('адреса робота змінилася: так' in line for line in lines), tx=sum(tx))
+
+
 def _fmt_s(value):
     return '—' if value is None else '{:.1f} с'.format(value)
 
@@ -213,6 +221,11 @@ def report(rows, entries=None, video=None):
         len(new_lost)))
     lines.append('  DEGRADED: {} епізодів{}'.format(len(degraded), '' if not degraded else ', найдовший {}'.format(
         _fmt_s(max(d for _t, d in degraded)))))
+    if entries is not None:
+        outages = outage_facts(entries)
+        if outages['episodes']:
+            lines.append('  LOST (журнал): {} епізодів, Radio Failsafe {}, зміна адреси {}, надіслано {} пакетів'.format(
+                outages['episodes'], outages['failsafe'], outages['source_changed'], outages['tx']))
     silence = [v / 1000.0 for v in (_float(r.get('silence_ms')) for r in rows) if v is not None]
     rtt = [v for v in (_float(r.get('rtt_ms')) for r in rows) if v is not None]
     if silence:

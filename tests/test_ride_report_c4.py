@@ -48,6 +48,28 @@ class RideReportTest(WatchdogTestCase):
         self.assertIn('робот роззброївся сам', text)
         self.assertIn('1 із 1 записаних LOST були хибними', text)
 
+    def test_outage_summary_counts(self):
+        from tools import ride_report
+        folder = Path(tempfile.mkdtemp())
+        ride(folder / 'r.csv')
+        journal = folder / 'j.jsonl'
+        journal.write_text('\n'.join(json.dumps(e, ensure_ascii=False) for e in [
+            dict(time='2026-12-15T12:00:05.000', source='link',
+                 text="Зв'язок: CONNECTED → LOST"),
+            dict(time='2026-12-15T12:00:05.500', source='autopilot', text='Radio Failsafe'),
+            dict(time='2026-12-15T12:00:08.000', source='link',
+                 text="Втрата зв'язку (підсумок): 3.0 с, надіслано 75 пакетів, Radio Failsafe: так, "
+                      "адреса робота змінилася: так (100.64.*.*:**** → 100.64.*.*:****)"),
+            dict(time='2026-12-15T12:00:12.000', source='link',
+                 text="Втрата зв'язку (підсумок): 1.0 с, надіслано 25 пакетів, Radio Failsafe: ні, "
+                      "адреса робота змінилася: ні (100.64.*.*:****)"),
+        ]) + '\n', encoding='utf-8')
+        facts = ride_report.outage_facts(ride_report.read_journal(journal))
+        self.assertEqual((facts['episodes'], facts['failsafe'], facts['source_changed'], facts['tx']), (2, 1, 1, 100))
+        lines = ride_report.report(ride_report.read_record(folder / 'r.csv'), ride_report.read_journal(journal))
+        text = '\n'.join(lines)
+        self.assertIn("LOST (журнал): 2 епізодів, Radio Failsafe 1, зміна адреси 1, надіслано 100 пакетів", text)
+
     def test_cli(self):
         from tools import ride_report
         folder = Path(tempfile.mkdtemp())

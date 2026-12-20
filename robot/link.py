@@ -300,6 +300,8 @@ class LinkStatus:
     reconnecting: bool = False                 # the socket closed after a connection; reopening it
     reconnect_attempts: int = 0                # attempts to reopen since it closed
     reconnect_in_s: float = None               # seconds to the next attempt (0 while one runs)
+    tx_packets: int = 0                        # S11 A2: packets sent since the start (cumulative)
+    source: str = None                         # S11 A2: address:port the last vehicle packet came from
 
 
 # --- hints (Ukrainian, shown to the operator) ----------------------------------------------------
@@ -670,6 +672,7 @@ class MavLink:
         self._rtt = collections.deque()       # (time, rtt_s, source)
         self._rtt_sources = set()
         self._traffic = {'msgs': collections.deque(), 'rx': collections.deque(), 'tx': collections.deque()}
+        self._tx_packets = 0                  # S11 A2: cumulative, unlike the sliding _traffic window
         self._hb_this_connection = False      # a target HEARTBEAT arrived on the current socket
         self._lost_since_hb = False           # S7 C1: LOST came after the last HEARTBEAT (its gap is an outage)
         self._reconnecting = False
@@ -892,7 +895,8 @@ class MavLink:
                 send_blocked=getattr(self._transport, 'blocked', 0) + self._blocked_closed,
                 control_held=self._held,
                 connects=self._connects, reconnecting=self._reconnecting,
-                reconnect_attempts=self._reconnect_attempts, reconnect_in_s=reconnect_in)
+                reconnect_attempts=self._reconnect_attempts, reconnect_in_s=reconnect_in,
+                tx_packets=self._tx_packets, source=self._source_text())
 
     # -- the link thread --------------------------------------------------------------------------
     def _run(self):
@@ -1218,6 +1222,8 @@ class MavLink:
     def _count_traffic(self, kind, n, now):
         dq = self._traffic[kind]
         dq.append((now, n))
+        if kind == 'tx':
+            self._tx_packets += 1                 # S11 A2: for the LOST episode's journal summary
         while dq and dq[0][0] < now - RATE_WINDOW_S:
             dq.popleft()
 

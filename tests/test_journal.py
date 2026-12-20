@@ -278,11 +278,11 @@ class FlapTest(JournalCase):
         self.journal_ = Journal(self.link, monotonic=lambda: self.now[0])
         self.addCleanup(self.journal_.close)
 
-    def state(self, t, old, new, hb_max=1.0):
+    def state(self, t, old, new, hb_max=1.0, **fields):
         import dataclasses
         from robot.link import LinkState
         self.now[0] = t
-        status = dataclasses.replace(self.link.status(), hb_interval_max_window_s=hb_max)
+        status = dataclasses.replace(self.link.status(), hb_interval_max_window_s=hb_max, **fields)
         self.emit(self.link, 'state', LinkState[old], LinkState[new], status)
 
     def tick(self, t):
@@ -334,7 +334,44 @@ class FlapTest(JournalCase):
             (1.0, "Зв'язок нестабільний: короткі перемикання CONNECTED ↔ DEGRADED, вік HB до 1.6 с; "
                   "якщо триватимуть — підсумок після 30 с без них"),
             (5.0, "Зв'язок: CONNECTED → DEGRADED"),
-            (6.5, "Зв'язок: DEGRADED → LOST"), (9.0, "Зв'язок: LOST → CONNECTED")])
+            (6.5, "Зв'язок: DEGRADED → LOST"), (9.0, "Зв'язок: LOST → CONNECTED"),
+            (9.0, "Втрата зв'язку (підсумок): 2.5 с, надіслано 0 пакетів, Radio Failsafe: ні, "
+                  'адреса робота змінилася: ні (невідомо)')])                 # S11 A2: one line per outage
+
+    def test_lost_episode_summary_has_duration_tx_failsafe_and_source_change(self):
+        # S11 A2: one summary when LOST ends, not a line per second of silence.
+        self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
+        self.state(1.0, 'CONNECTED', 'LOST', tx_packets=10, source='100.64.1.2:14550')
+        self.now[0] = 2.0
+        self.link.feed(statustext('Radio Failsafe', 2))          # both directions down
+        self.state(3.5, 'LOST', 'CONNECTED', tx_packets=90, source='100.64.9.9:14550')
+        summaries = [t for t in self.texts(self.journal_, 'link') if t.startswith("Втрата зв'язку (підсумок)")]
+        self.assertEqual(len(summaries), 1, self.links())
+        line = summaries[0]
+        self.assertIn('2.5 с', line)
+        self.assertIn('надіслано 80 пакетів', line)
+        self.assertIn('Radio Failsafe: так', line)
+        self.assertIn('адреса робота змінилася: так', line)
+        self.assertIn('100.64.*.*:****', line)
+        self.assertNotIn('100.64.1.2', line)
+        self.assertNotIn('100.64.9.9', line)
+
+    def test_lost_summary_without_failsafe_or_source_change(self):
+        self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
+        self.state(1.0, 'CONNECTED', 'LOST', tx_packets=5, source='100.64.1.2:14550')
+        self.state(2.0, 'LOST', 'CONNECTED', tx_packets=25, source='100.64.1.2:14550')
+        line = [t for t in self.texts(self.journal_, 'link') if t.startswith("Втрата зв'язку (підсумок)")][0]
+        self.assertIn('Radio Failsafe: ні', line)
+        self.assertIn('адреса робота змінилася: ні', line)
+
+    def test_open_lost_episode_is_summarized_on_close(self):
+        self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')
+        self.state(1.0, 'CONNECTED', 'LOST', tx_packets=7)
+        self.now[0] = 3.0
+        self.journal_.close()
+        summaries = [t for t in self.texts(self.journal_, 'link') if t.startswith("Втрата зв'язку (підсумок)")]
+        self.assertEqual(len(summaries), 1)
+        self.assertIn('2.0 с, надіслано 0 пакетів', summaries[0])   # no tx after LOST, no source seen
 
     def test_pending_flaps_are_written_on_close(self):
         self.state(0.0, 'WAITING_HEARTBEAT', 'CONNECTED')

@@ -144,6 +144,7 @@ class Journal:
         self._expected_mode = None        # (custom_mode, until)
         self._expected_armed = []         # S7 C5: [armed, until, pending, start, window] per ARM / DISARM we sent
         self._flaps = None                # (episode start, switches, max HB interval, last flap): S7 C1
+        self._outage = None               # (start, tx at start, source, failsafe seen): S11 A2
         self._reconnects = (0, 0.0)       # (attempts journaled one by one, last entry t)
         self._file = None
         self._file_path = None
@@ -174,10 +175,13 @@ class Journal:
         for unsubscribe in self._unsubscribe:
             unsubscribe()
         self._unsubscribe = []
+        status = self.link.status()           # S11 A2: a LOST episode still open at close gets its summary
         with self._lock:
             self._flush_chunks(force=True)
             self._link_tick(self._monotonic())
             self._flush_flaps()
+            if self._outage is not None:
+                self._finish_outage(self._monotonic(), status)
         self._drain()
         with self._lock:
             self._closed = True                   # late events (a source without unsubscribe) are ignored
@@ -294,6 +298,8 @@ class Journal:
         with self._lock:
             if new == LinkState.CONNECTED:
                 self._reconnects = (0, 0.0)
+            if new == LinkState.LOST and old != LinkState.LOST and self._outage is None:
+                self._outage = (now, getattr(status, 'tx_packets', 0) or 0, getattr(status, 'source', None), False)
             if old in FLAPPING and new in FLAPPING and self._shown in FLAPPING:
                 self._flap_change(old, new, now, status)
             else:                                    # LOST, leaving LOST, connecting: at once
@@ -303,7 +309,25 @@ class Journal:
                 self._add(STATE_LEVEL.get(new, INFO), 'link', "Зв'язок: {} → {}{}".format(
                     old.value, new.value, extra), now)
                 self._shown, self._actual = new, (new, old, now)
+                if old == LinkState.LOST and new != LinkState.LOST and self._outage is not None:
+                    self._finish_outage(now, status)      # one summary when the episode ends
         self._drain()
+
+    def _finish_outage(self, now, status):
+        """S11 A2: one line per LOST episode: its duration, our TX, failsafe and a possible relay switch.
+        Called with the lock held; addresses are masked by _add()."""
+        start, tx_start, source_before, failsafe = self._outage
+        self._outage = None
+        tx = max(0, (getattr(status, 'tx_packets', 0) or 0) - tx_start)
+        source_after = getattr(status, 'source', None)
+        changed = bool(source_before and source_after and source_before != source_after)
+        if changed:
+            source = 'так ({} → {})'.format(source_before, source_after)
+        else:
+            source = 'ні ({})'.format(source_after or source_before or 'невідомо')
+        self._add(WARNING, 'link', "Втрата зв'язку (підсумок): {:.1f} с, надіслано {} пакетів, "
+                  'Radio Failsafe: {}, адреса робота змінилася: {}'.format(
+                      max(0.0, now - start), tx, 'так' if failsafe else 'ні', source), now)
 
     # -- CONNECTED <-> DEGRADED debounce (under the lock) ------------------------------------------
     def _flap_change(self, old, new, now, status):
@@ -450,6 +474,9 @@ class Journal:
             'компонент {}/{}'.format(*src)
         level = ERROR if text.startswith(ARMING_REFUSAL) else SEVERITY_LEVEL.get(severity, INFO)
         entry = self._add(level, source, text, t, severity=severity)
+        if self._outage is not None and 'radio failsafe' in text.lower():
+            start, tx_start, source_before, _failsafe = self._outage
+            self._outage = (start, tx_start, source_before, True)   # S11 A2: both directions were down
         self._texts.append((t, entry))
         for t_cmd, command in self._commands:          # a failed command just before: pair them
             if 0 <= t - t_cmd <= PAIR_AFTER_S:
