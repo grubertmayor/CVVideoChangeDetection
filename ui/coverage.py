@@ -14,6 +14,7 @@ import argparse
 import collections
 import contextlib
 import importlib
+import os
 
 Place = collections.namedtuple('Place', 'where step done')
 
@@ -209,3 +210,22 @@ def coverage_table():
         rows.append('| {} | {} | {} | {} | {} |'.format(tool, 'усі ключі' if key == '*' else key, place.where,
                                                         place.step, '✓' if place.done else '—'))
     return '\n'.join(rows)
+
+
+GUIDE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'docs', 'ui_guide.md')
+TABLE_START, TABLE_END = '<!-- coverage-table:start -->', '<!-- coverage-table:end -->'
+
+
+def guide_with_table(text):
+    """docs/ui_guide.md with Appendix B's table regenerated between its markers."""
+    head, rest = text.split(TABLE_START, 1)
+    _old, tail = rest.split(TABLE_END, 1)
+    return '{}{}\n{}\n{}{}'.format(head, TABLE_START, coverage_table(), TABLE_END, tail)
+
+
+if __name__ == '__main__':          # python -m ui.coverage: rewrite Appendix B of docs/ui_guide.md
+    with open(GUIDE, encoding='utf-8') as f:
+        updated = guide_with_table(f.read())
+    with open(GUIDE, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(updated)
+    print('{}: {} rows'.format(GUIDE, len(PLACES)))

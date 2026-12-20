@@ -1,5 +1,8 @@
 # Robot simulation bench
 
+> У вікні (S10): «Налаштування → Сервіс» запускає `sim_rover`, `fake_robot`, `sim_smoke` і проксі з втратами
+> окремими процесами; кнопки «Профіль «sim»» / «Профіль «sitl»» створюють профіль. Див. [ui_guide.md](ui_guide.md), розділ 6.
+
 Every robot-control stage is checked against three robots that speak MAVLink 2:
 
 | Robot | Where it runs | Connection string from Windows |

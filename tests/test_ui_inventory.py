@@ -110,6 +110,13 @@ class CoverageRegistryTests(WatchdogTestCase):
         self.assertGreater(len(names), 30)
         self.assertEqual(sorted(n for n in names if not coverage.classified(n)), [])
 
+    def test_the_guide_shows_the_current_table(self):
+        # docs/ui_guide.md, Appendix B: regenerate with python -m ui.coverage
+        from ui import coverage
+        with open(coverage.GUIDE, encoding='utf-8') as f:
+            text = f.read()
+        self.assertEqual(text, coverage.guide_with_table(text))
+
 
 if __name__ == '__main__':
     unittest.main()
