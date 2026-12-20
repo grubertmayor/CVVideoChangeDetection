@@ -246,6 +246,48 @@ class FakeJoystickSource(JoystickSource):
             self._open = None
 
 
+class FileJoystickSource(FakeJoystickSource):
+    """S10 U10: the scripted remote of another process (the window's robot process in an end-to-end test): a JSON
+    file {"device": {"name", "guid", "axes", "buttons", "hats"}, "axes": {"4": 1.0}, "buttons": {"0": true}} read
+    again whenever it changes. Used only when FRAMEGUARD_TEST_JOYSTICK_FILE names it (robot.teleop_process)."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self._stamp = None
+        self._guid = None
+        self._load()
+
+    def _load(self):
+        import json
+        try:                                       # read each time: two writes within one mtime tick both count
+            with open(self.path, encoding='utf-8') as f:
+                text = f.read()
+            if text == self._stamp:
+                return
+            data = json.loads(text)
+        except (OSError, ValueError) as error:     # being replaced / half-written: the next read takes it
+            log.debug('test joystick file not read: %s', error)
+            return
+        self._stamp = text
+        try:
+            if self._guid is None:
+                device = data['device']
+                self.plug(device['name'], device['guid'], device.get('axes', 8), device.get('buttons', 24),
+                          device.get('hats', 0))
+                self._guid = device['guid']
+            for index, value in data.get('axes', {}).items():
+                self.set_axis(self._guid, int(index), value)
+            for index, value in data.get('buttons', {}).items():
+                self.set_button(self._guid, int(index), value)
+        except (KeyError, IndexError, TypeError, ValueError) as error:     # a wrong file: no remote, said once
+            log.warning('test joystick file %s: %s', self.path, error)
+
+    def read(self):
+        self._load()
+        return super().read()
+
+
 class JoystickPoller:
     """Polls one JoystickSource on its own thread; see the module docstring."""
 

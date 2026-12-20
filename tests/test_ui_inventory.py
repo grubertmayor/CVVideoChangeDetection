@@ -26,6 +26,20 @@ class InventoryTests(WatchdogTestCase):
         QApplication.processEvents()
         super().tearDown()
 
+    def test_every_param_spec_key_has_a_place_or_a_reason(self):
+        # U10: each PARAM_SPECS key is a control of this window (both windows build the same widgets), or an old
+        # name kept only so saved settings load (coverage.PARAM_NO_UI)
+        from params import PARAM_SPECS
+        from ui import coverage
+        self.assertTrue(set(coverage.PARAM_NO_UI) <= set(PARAM_SPECS))
+        for key in PARAM_SPECS:
+            with self.subTest(key=key):
+                place = coverage.param_place(self.window, key)
+                if key in coverage.PARAM_NO_UI:
+                    self.assertIsNone(place)
+                else:
+                    self.assertIsNotNone(place, key)
+
     def test_every_interactive_widget_is_listed_with_what_it_drives(self):
         rows = dump_ui_tree.inventory_rows(self.window)
         attrs = {row['attr'] for row in rows}
@@ -109,6 +123,11 @@ class CoverageRegistryTests(WatchdogTestCase):
         names.update(re.findall(r'^([A-Za-z_][\w-]*)\s*=', tasks, re.M))
         self.assertGreater(len(names), 30)
         self.assertEqual(sorted(n for n in names if not coverage.classified(n)), [])
+
+    def test_every_place_of_the_plan_exists(self):
+        # U10: 100 % — every console key of Appendix B has its place in the window now, not only planned
+        from ui import coverage
+        self.assertEqual(sorted(k for k, place in coverage.PLACES.items() if not place.done), [])
 
     def test_the_guide_shows_the_current_table(self):
         # docs/ui_guide.md, Appendix B: regenerate with python -m ui.coverage

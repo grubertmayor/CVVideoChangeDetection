@@ -3923,6 +3923,7 @@ class MainWindow(QMainWindow):
             return
         self.ip_profile = profile
         self._remember_start_choice('rtsp', profile)
+        self.ip_page.top_bar.set_profiles(self.ip_profile_combo_names(), profile)   # chosen elsewhere: shown here
         self.robot_ui.update_buttons()
         self.robot_pages.set_profile(profile)
         if self.worker is None or not self.worker.isRunning():

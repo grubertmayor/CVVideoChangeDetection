@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 from robot.journal import ERROR, INFO, OPERATOR, WARNING
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RUNS_DIR = os.path.join(ROOT, 'logs', 'robot')
+RUNS_DIR = os.environ.get('FRAMEGUARD_RUNS_DIR') or os.path.join(ROOT, 'logs', 'robot')   # see robot.run_files
 LEVELS = (('усі', None), ('попередження і помилки', (WARNING, ERROR)), ('лише помилки', (ERROR,)))
 ALL_SOURCES = 'усі джерела'
 # a measurement or a counter: a number standing alone (not part of a name such as «cam1», «robot2», «B3»), with an

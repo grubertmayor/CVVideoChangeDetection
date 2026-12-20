@@ -167,6 +167,7 @@ class TeleopStatus:
     steering_blocked: str = None
     arm_blocked: str = None            # the last local ARM rejection (until the next accepted ARM)
     neutral_until_arm: bool = False    # S4.6.3: neutral after a DISARM / stop until an ARM is accepted
+    software_armed: bool = False       # S10 U10: RC override: the operator's software ARM is in force
     reverse: bool = False              # S4.6.4: REVERSE in effect
     reverse_pending: bool = False      # the reverse switch changed; neutral until both sticks are centred
     smoothing: float = None            # S4.6.5: the S1 slider 0..1 (None = not read: the settings' expo)
@@ -229,6 +230,7 @@ class Teleop:
         self._joystick_lost_at = None      # perf_counter when the joystick went away (after being connected)
         self._ever_connected = False
         self._neutral = False              # after a DISARM / stop request until an ARM is ACCEPTED (self._lock)
+        self._software_armed = False       # S10 U10: a software ARM was accepted and nothing dropped it since
         self._slew_prev, self._slew_t = (0.0, 0.0), None     # S4.6.5: last slewed stick values (tick thread)
         self._disarm_result = None         # the result of the last DISARM (status: a STOP that did not take)
         self._mode_cmd = None              # (custom_mode, perf_counter) of our last mode command
@@ -278,7 +280,7 @@ class Teleop:
                 self._good_plans[robot] = plan
             self._reconfirm = False
             if (old is not None and (old.method, old.mapping) != (plan.method, plan.mapping)) or plan.arm_refused:
-                self._neutral = True               # S6.9.1: a refused plan also drops a granted ARM
+                self._neutral = self._neutral_dropped()   # S6.9.1: a refused plan also drops a granted ARM
             note_new = plan.note and plan.note not in self._plan_noted
             if note_new:
                 self._plan_noted.add(plan.note)
@@ -298,7 +300,7 @@ class Teleop:
         start of a hold drops a granted ARM (to drive again after the answer: SF DISARM -> ARM)."""
         with self._lock:
             if reason and not self._question:
-                self._neutral = True
+                self._neutral = self._neutral_dropped()
             self._question = reason or None
 
     def reconfirm(self):
@@ -448,7 +450,7 @@ class Teleop:
                 self._arm_request(c, state)
             elif kind in ('disarm', STOP):
                 with self._lock:
-                    self._neutral = True               # neutral from this tick on, before the DISARM's ACK
+                    self._neutral = self._neutral_dropped()   # neutral from this tick on, before the DISARM's ACK
                 self._disarm_at = time.perf_counter()     # not the tick's start: an ARM stamped later in it
                 self._enqueue(('disarm',))
                 self.aux.stop()                        # S8.4: only stop_off functions go off
@@ -809,6 +811,7 @@ class Teleop:
             elif self._software_arm():
                 with self._lock:              # S6.7.3: the autopilot is not armed; sticks go out from now on
                     self._neutral, self._disarm_result = False, None
+                    self._software_armed = True
                     self._last_command, self._last_result = 'ARM (програмний)', 'ACCEPTED'
                 self.journal.add(INFO, 'teleop', 'керування дозволено (програмний ARM)')
                 self._warn_unverified()
@@ -858,6 +861,12 @@ class Teleop:
         if reason is not None:
             self._reject_arm(reason, ' (поки встановлювався режим MANUAL)')
             return False
+        return True
+
+    def _neutral_dropped(self):
+        """Neutral from now on (a DISARM, a stop, a question, a changed plan): a granted software ARM ends too.
+        Called under self._lock; returns True for self._neutral."""
+        self._software_armed = False
         return True
 
     def _software_arm(self):
@@ -915,6 +924,7 @@ class Teleop:
                        last_result=self._last_result, command_pending=self._running_cmd or (
                            self._pending[0][0] if self._pending else None), arm_blocked=self._arm_blocked,
                        neutral_until_arm=self._neutral,
+                       software_armed=self._software_armed and not self._neutral,
                        last_rc=dict(self._last_rc) if self._last_rc else None,
                        control_method=self._plan.method if self._plan is not None else None,
                        software_arm=self._plan is not None and self._plan.method == 'rc_override'

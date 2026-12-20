@@ -490,7 +490,8 @@ class VideoRecordControl(QObject):
             if self.recording.recording:
                 self.stop('Програма', ' (робот відключено)')
             return
-        armed = status.get('armed') is True
+        from robot.teleop_process import control_armed
+        armed = control_armed(status)                   # a software ARM (RC override) is the first ARM too
         if armed and not self._armed_seen:
             self._armed_seen = True
             if self.values['enabled'] and self.values['on_arm'] and not self.recording.recording:

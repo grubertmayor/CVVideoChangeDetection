@@ -6,7 +6,9 @@ compression.
 """
 import os
 
-DEFAULT_DIR = os.path.join('logs', 'robot')
+# FRAMEGUARD_RUNS_DIR: another folder for the run files (tests: never the user's logs/robot; inherited by the
+# window's robot process)
+DEFAULT_DIR = os.environ.get('FRAMEGUARD_RUNS_DIR') or os.path.join('logs', 'robot')
 RECORD_NAME = '{date}_{time}_{robot}.csv'
 
 

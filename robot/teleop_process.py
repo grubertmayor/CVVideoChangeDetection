@@ -35,6 +35,14 @@ log = logging.getLogger(__name__)
 CHANNEL = None                      # the protocol stream (set by main)
 
 
+def control_armed(status):
+    """True when the sticks drive the robot: the autopilot is armed, or (RC override with a software ARM: the
+    autopilot stays disarmed) the operator's ARM allowed control (S10 U10: both are «ARM» on the screen)."""
+    if status.get('armed') is True:
+        return True
+    return status.get('software_armed') is True        # accepted, not just «no DISARM yet» (Teleop starts so)
+
+
 def why_not_moving(status, link_state, joystick_connected):
     """S10 U4: one line for the HUD: why the robot does not move now, '' when nothing stops it (pure)."""
     if link_state not in ('CONNECTED', 'DEGRADED'):
@@ -49,7 +57,7 @@ def why_not_moving(status, link_state, joystick_connected):
         return 'ARM заборонено: ' + status['arm_refused']
     if not joystick_connected:
         return 'пульт не підключено'
-    if status.get('armed') is False:
+    if status.get('armed') is False and not control_armed(status):
         return 'не озброєно: перемикач ARM (SF) → ARM'
     return ''
 
@@ -278,8 +286,12 @@ def _tool_class():
                 'unverified': tp.unverified, 'sending': tp.sending, 'not_sending': tp.not_sending,
                 'output_note': tp.output_note, 'robot_blocked': tp.robot_blocked, 'arm_refused': tp.arm_refused,
                 'method': tp.control_method, 'software_arm': tp.software_arm,
-                'neutral_until_arm': tp.neutral_until_arm, 'rate_hz': _num(tp.rate_hz),
+                'neutral_until_arm': tp.neutral_until_arm, 'software_armed': tp.software_armed,
+                'rate_hz': _num(tp.rate_hz),
                 'p95_ms': _num(tp.interval_p95_s * 1000 if tp.interval_p95_s is not None else None, 0),
+                # S10 U10: the send period of the last 10 s, as p50 / max too (the load measurement)
+                'p50_ms': _num(tp.interval_p50_s * 1000 if tp.interval_p50_s is not None else None, 1),
+                'max_ms': _num(tp.interval_max_s * 1000 if tp.interval_max_s is not None else None, 1),
                 'motor_delay': self.motor_delay.summary().text().split(': ', 1)[-1],
                 'aux': tp.aux, 'aux_rows': [dict(vars(r)) for r in self.teleop.aux.rows()],
                 'recording': self.record_path if self._record_thread is not None else None,
@@ -388,7 +400,13 @@ def main(argv=None):
     except SystemExit as exc:
         emit({'ev': 'exit', 'code': 6 if exc.code else 0, 'summary': ['неправильні параметри керування']})
         return 6
-    tool = make_tool(args, emit)
+    test_joystick = os.environ.get('FRAMEGUARD_TEST_JOYSTICK_FILE')        # S10 U10: end-to-end tests only
+    factory = None
+    if test_joystick:
+        from robot.joystick import FileJoystickSource
+        factory = lambda: FileJoystickSource(test_joystick)  # noqa: E731
+        emit({'ev': 'line', 'text': 'пульт: тестовий файл (FRAMEGUARD_TEST_JOYSTICK_FILE)'})
+    tool = make_tool(args, emit, joystick_factory=factory)
     threading.Thread(target=read_commands, args=(tool, sys.stdin), name='window-commands', daemon=True).start()
     summary = collections.deque(maxlen=12)       # the last console lines: the exit summary for the window
     tool.console.line = (lambda original: lambda text: (summary.append(text), original(text)))(tool.console.line)

@@ -212,6 +212,41 @@ def coverage_table():
     return '\n'.join(rows)
 
 
+# -- PARAM_SPECS keys (U10) --------------------------------------------------------------------------------------
+# A key's place is the window widget named '<prefix><key>' (generated rows, Налаштування → Відео, the classic
+# window's own controls), or one of the two tables below.
+PARAM_WIDGET_PREFIXES = ('paramRow:', 'sourceWidget:', 'legacyRow:', 'settingControl:')
+PARAM_OTHER_PLACES = {   # key -> (window attribute, place)
+    'capture_backend': ('capture_backend', 'Налаштування → Відео → «Бекенд захоплення»'),
+    'weak_link_mode': ('camera_editor', 'Налаштування → Камери: показаний потік HD / SD кожної камери (S10 U3; старе '
+                                        'значення переноситься в камери один раз)'),
+}
+PARAM_NO_UI = {          # key -> why it has no control: kept only so old saved settings load
+    'background_frames': 'стара назва warmup_frames («Кадрів прогрівання»)',
+    'gsoc_warmup_frames': 'стара назва warmup_frames («Кадрів прогрівання»)',
+    'tracker_displacement_pct': 'legacy: ігнорується (MotionConfirmer)',
+    'tracker_motion_window': 'legacy: ігнорується (MotionConfirmer)',
+    'tracker_net_displacement_pct': 'legacy: ігнорується (MotionConfirmer)',
+    'tracker_path_efficiency': 'legacy: ігнорується (MotionConfirmer)',
+    'tracker_direction_consistency': 'legacy: ігнорується (MotionConfirmer)',
+    'tracker_size_change_weight': 'legacy: ігнорується (MotionConfirmer)',
+    'tracker_gating_factor': 'legacy: ігнорується (MotionConfirmer)',
+}
+
+
+def param_place(window, key):
+    """The widget of a PARAM_SPECS key in the window, or None (PARAM_NO_UI keys: always None)."""
+    from PySide6.QtWidgets import QWidget
+    if key in PARAM_OTHER_PLACES:
+        return getattr(window, PARAM_OTHER_PLACES[key][0], None) or getattr(window.ip_page, PARAM_OTHER_PLACES[key][0],
+                                                                            None)
+    for prefix in PARAM_WIDGET_PREFIXES:
+        widget = window.findChild(QWidget, prefix + key)
+        if widget is not None:
+            return widget
+    return None
+
+
 GUIDE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'docs', 'ui_guide.md')
 TABLE_START, TABLE_END = '<!-- coverage-table:start -->', '<!-- coverage-table:end -->'
 

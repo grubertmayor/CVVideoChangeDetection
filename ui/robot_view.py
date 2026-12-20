@@ -53,6 +53,7 @@ def remote_chip(status):
 
 
 def arm_chip(status):
+    from robot.teleop_process import control_armed
     if status is None or status.get('link') not in LIVE + ('LOST',):
         return 'ARM —', OFF
     armed = status.get('armed')
@@ -60,6 +61,8 @@ def arm_chip(status):
     stale = '?' if status.get('armed_stale') else ''
     if armed:
         return 'ARM ■ ОЗБРОЄНО{} · {}'.format(stale, mode), BAD
+    if control_armed(status):
+        return 'ARM ■ ПРОГРАМНИЙ ARM · {}'.format(mode), BAD     # RC override: the sticks drive, autopilot disarmed
     if armed is False:
         return 'ARM □ НЕ ОЗБРОЄНО{} · {}'.format(stale, mode), OK
     return 'ARM ? · {}'.format(mode), WARN

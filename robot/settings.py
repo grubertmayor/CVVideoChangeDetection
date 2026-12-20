@@ -204,7 +204,9 @@ class TelemetrySettings:
 
 # a tool that keeps a journal file writes here (S6.10.9: {date} YYYY-MM-DD and {time} HH-MM-SS of the run's start,
 # {robot} = the profile name or sysidN; a file per run, never appended to: robot.run_files)
-DEFAULT_JOURNAL_FILE = 'logs/robot/{date}_{time}_{robot}.jsonl'
+# FRAMEGUARD_RUNS_DIR (robot.run_files): the same folder for the run's journal (tests: never the user's logs/robot)
+DEFAULT_JOURNAL_FILE = (os.environ.get('FRAMEGUARD_RUNS_DIR', '').replace('\\', '/').rstrip('/') or 'logs/robot') \
+    + '/{date}_{time}_{robot}.jsonl'
 
 
 @dataclasses.dataclass

@@ -24,6 +24,10 @@ from robot import privacy
 log = logging.getLogger(__name__)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == 'win32' else 0
+# S10 U10: the control loop above the window's priority. Measured (3 cameras, SuBSENSE 320, HUD, recording; 6 windows
+# of 10 s): normal priority send period p50 40.2-42.1, p95 66-97, max 88-316 ms; ABOVE_NORMAL p50 40.0-40.1,
+# p95 42-49, max 46-198 ms (target 40 ms at 25 Hz). The window, the detector and the cameras keep NORMAL.
+ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000 if sys.platform == 'win32' else 0
 KILL_WAIT_S = 1.0              # after terminate, then after kill: never an unbounded wait
 QUIT_WAIT_S = 3.0              # Teleop.close() takes 0.5 s; the summary and the journal file a little more
 
@@ -62,7 +66,7 @@ class RobotClient:
         try:
             self.process = self._popen([sys.executable, '-m', self.module] + self.argv, cwd=ROOT,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr,
-                                       creationflags=CREATE_NO_WINDOW, env=env)
+                                       creationflags=CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, env=env)
         except OSError as error:
             self._close_stderr()
             raise RuntimeError('процес керування не запустився: {}'.format(error)) from error

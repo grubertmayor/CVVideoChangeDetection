@@ -47,6 +47,23 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(view.battery_chip(dict(STATUS, battery_level='critical'))[1], view.BAD)
         self.assertEqual(view.remote_chip(dict(STATUS, joystick=False)), ('● Пульт: немає', view.BAD))
 
+    def test_a_software_arm_is_an_arm_on_the_screen(self):
+        # S10 U10 (found by the end-to-end test): RC override arms in software, the autopilot stays disarmed
+        from robot.teleop_process import control_armed, why_not_moving
+        software = dict(STATUS, armed=False, software_arm=True, neutral_until_arm=False, software_armed=True,
+                        sending=True)
+        self.assertEqual(view.arm_chip(software), ('ARM ■ ПРОГРАМНИЙ ARM · MANUAL', view.BAD))
+        self.assertTrue(control_armed(software))
+        self.assertEqual(why_not_moving(software, 'CONNECTED', True), '')
+        connected = dict(software, software_armed=False)                    # connected, no ARM yet (not neutral)
+        self.assertFalse(control_armed(connected))
+        self.assertEqual(view.arm_chip(connected)[0], 'ARM □ НЕ ОЗБРОЄНО · MANUAL')
+        waiting = dict(software, neutral_until_arm=True, software_armed=False)   # after a DISARM or СТОП
+        self.assertEqual(view.arm_chip(waiting), ('ARM □ НЕ ОЗБРОЄНО · MANUAL', view.OK))
+        self.assertFalse(control_armed(waiting))
+        self.assertEqual(why_not_moving(waiting, 'CONNECTED', True), 'не озброєно: перемикач ARM (SF) → ARM')
+        self.assertTrue(control_armed(dict(STATUS, armed=True)))
+
     def test_hud_says_reverse_unverified_and_why_it_does_not_move(self):
         lines = view.hud_lines(dict(STATUS, reverse=True, unverified='схема не перевірена'))
         text = '\n'.join(t for t, _k in lines)

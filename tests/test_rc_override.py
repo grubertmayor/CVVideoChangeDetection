@@ -294,6 +294,7 @@ class SoftwareArmTest(WatchdogTestCase):
         from robot.rc_override import ChannelMap, ControlPlan, RcMapping
         mapping = RcMapping('tank', (ChannelMap(1, 'left'), ChannelMap(3, 'right')))
         teleop, link, control, journal = self._teleop(ControlPlan('rc_override', mapping, arm='software'))
+        self.assertFalse(teleop.status().software_armed)          # S10 U10: connected is not armed
         control.request(STOP)                                    # start disarmed: trim only
         control.set(throttle=0.4)
         time.sleep(0.2)
@@ -306,10 +307,12 @@ class SoftwareArmTest(WatchdogTestCase):
             lambda: (self._rc(link)[-1].chan1_raw, self._rc(link)[-1].chan3_raw) == (1700, 1700), 1))
         self.assertEqual(link.cmds(), [])                         # the autopilot is never armed nor set to MANUAL
         self.assertEqual(teleop.status().last_command, 'ARM (програмний)')
+        self.assertTrue(teleop.status().software_armed)
         control.request('disarm')
         self.assertTrue(wait_for(lambda: (self._rc(link)[-1].chan1_raw, self._rc(link)[-1].chan3_raw) == (1500, 1500),
                                  0.5))
         self.assertTrue(wait_for(lambda: any('програмний DISARM' in t for t in journal.texts()), 1))
+        self.assertFalse(teleop.status().software_armed)
         t = time.perf_counter()
         time.sleep(0.3)
         self.assertEqual({(m.chan1_raw, m.chan3_raw) for m in self._rc(link, t)}, {(1500, 1500)})   # trim held
