@@ -12,6 +12,8 @@ from tests.test_control_input import ARM, ESTOP, GUID, MODE, REV, SD, STR, THR, 
 from tests.test_robot_link import wait_for
 from tools.fake_robot import MODE_MANUAL
 
+DISARM_RETRY_TEXT = 'DISARM повторюю: робот ще озброєний'
+
 SF_UP, SF_DOWN = -1.0, 1.0
 
 
@@ -263,6 +265,89 @@ class DisarmTest(WatchdogTestCase):
         rig.arm()                                                      # SF up -> down
         rig.drive(thr=0.5)
         self.assertTrue(wait_for(lambda: rig.robot.speed > 0.3, 3))
+
+
+# --- S11 A1: DISARM intent survives a 5 s outage (fake_robot, both directions) ----------------------
+class ArmingDuringOutageTest(WatchdogTestCase):
+    def armed_rig(self):
+        """Arm on a live link, then drop both directions for 5 s before touching the switch."""
+        from robot.link import LinkState
+        rig = Rig(self)
+        rig.arm()
+        rig.robot.outage(5)
+        self.assertTrue(wait_for(lambda: rig.link.state == LinkState.LOST, 4), rig.texts())
+        return rig
+
+    def counts(self, rig):
+        return dict(rig.robot.arm_disarm_counts)
+
+    def toggles(self, rig, final_up):
+        for i in range(100):
+            up = (i % 2 == 0) if final_up else (i % 2 == 1)
+            rig.axis(ARM, SF_UP if up else SF_DOWN)
+            time.sleep(0.01)
+        rig.axis(ARM, SF_UP if final_up else SF_DOWN)   # the final position is what matters
+
+    def test_armed_disarm_during_outage_is_sent_after_reconnect(self):
+        rig = self.armed_rig()
+        rig.axis(ARM, SF_UP)
+        time.sleep(5.3)                                  # the robot is silent both ways for 5 s
+        self.assertTrue(wait_for(lambda: not rig.robot.armed, 3), rig.texts())
+        c = self.counts(rig)
+        self.assertEqual(c['ARM'], 1)                    # only the initial ARM
+        self.assertGreaterEqual(c['DISARM'], 1)
+        self.assertLessEqual(c['DISARM'], 4)             # retries <=1/s, not a burst
+        self.assertTrue(wait_for(lambda: DISARM_RETRY_TEXT in rig.texts(), 2), rig.texts())
+
+    def test_100_toggles_ending_disarm_one_disarm_not_a_burst(self):
+        rig = self.armed_rig()
+        self.toggles(rig, final_up=True)
+        time.sleep(5.3)
+        self.assertTrue(wait_for(lambda: not rig.robot.armed, 3), rig.texts())
+        c = self.counts(rig)
+        self.assertEqual(c['ARM'], 1)
+        self.assertGreaterEqual(c['DISARM'], 1)
+        self.assertLessEqual(c['DISARM'], 4)
+
+    def test_100_toggles_ending_arm_zero_commands_robot_stays_armed(self):
+        rig = self.armed_rig()
+        self.toggles(rig, final_up=False)
+        time.sleep(5.3)
+        time.sleep(1.0)
+        self.assertTrue(rig.robot.armed)
+        c = self.counts(rig)
+        self.assertEqual(c['ARM'], 1)
+        self.assertEqual(c['DISARM'], 0)
+
+    def test_disarm_then_arm_during_outage_zero_commands_after(self):
+        rig = self.armed_rig()
+        rig.axis(ARM, SF_UP)
+        time.sleep(0.2)
+        rig.axis(ARM, SF_DOWN)
+        time.sleep(5.3)
+        time.sleep(1.0)
+        self.assertTrue(rig.robot.armed)
+        c = self.counts(rig)
+        self.assertEqual(c['ARM'], 1)
+        self.assertEqual(c['DISARM'], 0)
+
+    def test_disarmed_arm_during_outage_never_sent_later(self):
+        rig = Rig(self, sf=SF_UP)
+        rig.robot.outage(5)
+        from robot.link import LinkState
+        self.assertTrue(wait_for(lambda: rig.link.state == LinkState.LOST, 4), rig.texts())
+        rig.axis(ARM, SF_DOWN)
+        time.sleep(5.3)
+        time.sleep(1.0)
+        self.assertFalse(rig.robot.armed)
+        c = self.counts(rig)
+        self.assertEqual(c['ARM'], 0)
+        self.assertEqual(c['DISARM'], 0)
+        rig.axis(ARM, SF_UP)
+        time.sleep(0.1)
+        rig.axis(ARM, SF_DOWN)                           # a fresh ARM edge with a live link
+        self.assertTrue(wait_for(lambda: rig.robot.armed, 3), rig.texts())
+        self.assertEqual(self.counts(rig)['ARM'], 1)
 
 
 # --- reverse (S4.6.4) ------------------------------------------------------------------------------

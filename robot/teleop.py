@@ -237,6 +237,15 @@ class Teleop:
         self._mode_seen = None             # the robot's custom_mode at the previous check (tick thread)
         self._disarm_at = 0.0              # perf_counter of the last DISARM / stop request
         self._arm_label = None             # the arm control's name for the hints («SF»)
+        # S11 A1: DISARM is a state (not a one-shot command). While the operator's switch says DISARM and the
+        # robot is armed / unknown, keep sending DISARM (<=1/s) until confirmed; send immediately on reconnect.
+        # No command queue: only the current switch position matters. ARM cancels the intent (and is never
+        # sent later / repeated automatically).
+        self._disarm_intent = False
+        self._disarm_intent_at = 0.0
+        self._disarm_intent_last_t = 0.0
+        self._disarm_intent_note_t = 0.0   # rate-limited journal of the pending DISARM
+        self._link_was_live = False
         self._link_lost_noted = False
         self._tcp_held = False             # S6.9.2: the neutral before a TCP hold was sent (send thread only)
         self._warned_targets = set()
@@ -447,12 +456,19 @@ class Teleop:
                 continue
             self._journal_request(request)
             if kind == 'arm':
+                self._disarm_intent = False            # S11 A1: a later ARM cancels DISARM intent (current position)
+                self._drop_pending('disarm')           # even a rejected ARM: a dead link's DISARM must not fire later
                 self._arm_request(c, state)
             elif kind in ('disarm', STOP):
                 with self._lock:
                     self._neutral = self._neutral_dropped()   # neutral from this tick on, before the DISARM's ACK
                 self._disarm_at = time.perf_counter()     # not the tick's start: an ARM stamped later in it
-                self._enqueue(('disarm',))
+                # S11 A1: maintain DISARM until confirmed; only current position matters (no burst/queue).
+                self._disarm_intent = True
+                self._disarm_intent_at = now
+                self._disarm_intent_note_t = 0.0   # a new intent: log the first retry
+                self._disarm_intent_last_t = time.perf_counter()
+                self._enqueue(('disarm',))           # DISARM is never blocked; retries are intent-driven
                 self.aux.stop()                        # S8.4: only stop_off functions go off
         if self._tick_n % CHECK_EVERY == 0:
             self._watch_mode(profile, now)
@@ -460,6 +476,7 @@ class Teleop:
                 self._watch_battery(now)
             except Exception as exc:           # never cost a MANUAL_CONTROL; warnings only
                 self._errors('battery', 'battery warning check failed: %s', exc)
+        self._drive_disarm_intent(state, now)
         # what to send
         fields, note, why_not = None, None, None
         sent = (0.0, 0.0)                          # stick throttle / steering after the slew (its next start)
@@ -771,11 +788,20 @@ class Teleop:
             self.journal.add(WARNING, 'teleop', 'Режим {} змінено не нами; щоб їхати: {}'.format(
                 profile.mode_name(link.custom_mode), self._arm_hint()))
 
+    def _drop_pending(self, kind):
+        """S11 A1: remove not-yet-executed commands when the operator's position changes."""
+        with self._cmd_cond:
+            self._pending = [p for p in self._pending if p[0] != kind]
+
     def _enqueue(self, item):
         kind = item[0]
         with self._cmd_cond:
+            # S11 A1: only the current switch position matters. A new DISARM drops a queued ARM; a fresh ARM
+            # drops a queued DISARM (a DISARM left over from a dead link must not fire after reconnect).
             if kind == 'disarm':
                 self._pending = [p for p in self._pending if p[0] not in ('arm', 'disarm')]
+            elif kind == 'arm':
+                self._pending = [p for p in self._pending if p[0] != 'disarm']
             if item not in self._pending:
                 self._pending.append(item)
             self._cmd_cond.notify_all()
@@ -798,9 +824,45 @@ class Teleop:
                 with self._lock:
                     self._running_cmd = None
 
+    def _disarm_confirmed(self):
+        status = self.link.status()
+        return status.armed is False and not status.vehicle_state_stale
+
+    def _drive_disarm_intent(self, state, now):
+        """S11 A1: while operator wants DISARM and robot is armed/unknown, keep sending DISARM (<=1/s).
+        No queue: only current intent matters. Send immediately on reconnect. ARM never queued from here."""
+        if not self._disarm_intent:
+            self._link_was_live = state in LIVE
+            return
+        if self._disarm_confirmed():
+            self._disarm_intent = False
+            self._disarm_intent_last_t = 0.0
+            self._link_was_live = state in LIVE
+            return
+        if state not in LIVE:
+            self._link_was_live = False
+            return
+        due = (not self._link_was_live) or (now - self._disarm_intent_last_t >= 1.0)
+        self._link_was_live = True
+        if not due:
+            return
+        with self._lock:
+            busy = self._running_cmd is not None or any(p[0] == 'disarm' for p in self._pending)
+        if busy:
+            return
+        if now - self._disarm_intent_note_t >= 1.0:  # rate-limited: at most one line per second
+            self._disarm_intent_note_t = now
+            self.journal.add(WARNING, 'teleop', 'DISARM повторюю: робот ще озброєний')
+        self._disarm_intent_last_t = now
+        self._enqueue(('disarm',))
+
     def _execute(self, item):
         kind = item[0]
         if kind == 'arm':
+            # S11 A1: only current switch position matters; never ARM after a later DISARM.
+            if self._disarm_intent:
+                self._reject_arm('знято з охорони перемикачем (повторіть ARM після нового перемикання)')
+                return
             # checked again when it leaves the queue: it may have waited behind a slow command (S4.5)
             age = time.perf_counter() - item[1]
             reason = self._arm_block_reason(self.control.snapshot(), self.link.state)
@@ -827,10 +889,15 @@ class Teleop:
                     self._last_command, self._last_result = 'DISARM (програмний)', 'ACCEPTED'
                 link = self.link.status()
                 if not link.armed:
+                    self._disarm_intent = False
                     return
-            result = self._arm(False)
+            # S11 A1: an attempt sent on a dead link must not be retried after a later ARM cancels the intent.
+            # The intent driver retries every second while live (and at once on reconnect) instead.
+            result = self._arm(False, attempts=1 if self.link.state not in LIVE else None)
             with self._lock:
                 self._disarm_result = result
+            if result == 'ACCEPTED' and self._disarm_confirmed():
+                self._disarm_intent = False
 
     def _warn_unverified(self):
         """S8.0: every ARM with a mapping not checked on the stand: one ПОПЕРЕДЖЕННЯ (no block)."""
@@ -873,7 +940,7 @@ class Teleop:
         plan = self._plan_now()
         return plan is not None and plan.method == 'rc_override' and plan.arm == 'software'
 
-    def _arm(self, arm):
+    def _arm(self, arm, attempts=None):
         """ARM, or DISARM with the force magic always (S4.6.3: DISARM is the stop, also while moving). S6.7.3:
         arm_force arms with the magic too, after a journal warning listing the pre-arm problems bypassed; S6.8.5:
         so does an rc_override plan with arm 'force'."""
@@ -888,7 +955,8 @@ class Teleop:
             self.journal.add(WARNING, 'teleop', 'Примусовий ARM (21196): обходжу перевірки автопілота{}'.format(
                 ': ' + '; '.join(problems) if problems else ' (повідомлень PreArm не було)'))
             params = (1, FORCE_DISARM_MAGIC)
-        return self._command('ARM' if arm else 'DISARM', mavlink.MAV_CMD_COMPONENT_ARM_DISARM, *params)
+        return self._command('ARM' if arm else 'DISARM', mavlink.MAV_CMD_COMPONENT_ARM_DISARM, *params,
+                             attempts=attempts)
 
     def _set_mode(self, number, name):
         profile = self._profile()
@@ -899,9 +967,9 @@ class Teleop:
         self.journal.expect_mode(number, within_s=self.settings.our_command_window_s)
         return self._command('MODE ' + name, mavlink.MAV_CMD_DO_SET_MODE, *profile.set_mode_params(number))
 
-    def _command(self, name, cmd, *params):
+    def _command(self, name, cmd, *params, attempts=None):
         try:
-            ack = self.link.command(cmd, *params)
+            ack = self.link.command(cmd, *params, attempts=attempts)
             result = enum_name('MAV_RESULT', ack.result).replace('MAV_RESULT_', '')
         except CommandTimeout:
             result = 'TIMEOUT'

@@ -428,6 +428,7 @@ class FakeRobot:
         self.override_log = None                  # a list: (perf_counter, chan1..8) of every RC override handled
         # statistics
         self.rx_counts = {}
+        self.arm_disarm_counts = {'ARM': 0, 'DISARM': 0}   # S11 A1: commands received (not just attempted)
         self.tx_counts = {}
         self._rx_window = 0
         self._tx_window = 0
@@ -650,6 +651,9 @@ class FakeRobot:
         cmd = msg.command
         result = mavlink.MAV_RESULT_UNSUPPORTED
         if cmd == mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+            with self._lock:
+                key = 'ARM' if msg.param1 >= 0.5 else 'DISARM'
+                self.arm_disarm_counts[key] += 1
             result = self._arm(msg.param1 >= 0.5, now, force=msg.param2 == FORCE_DISARM)    # NaN: not forced
             if result == mavlink.MAV_RESULT_DENIED and self.ardupilot and self._prearm_failed:
                 result = mavlink.MAV_RESULT_FAILED              # ArduPilot: pre-arm checks failed

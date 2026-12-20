@@ -972,3 +972,138 @@ class FakeRobotTest(WatchdogTestCase):
         stop.set()
         self.assertAlmostEqual(st.rate_hz, 25.0, delta=2.5)
         self.assertLess(st.interval_p95_s, 0.060)
+
+class DisarmIntentSurvivesLossTest(Base):
+    """S11 A1: DISARM intent survives link loss; only current switch position matters."""
+
+    def disarms(self):
+        m = self.link.mavlink
+        return [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (0,)]
+
+    def arms(self):
+        m = self.link.mavlink
+        return [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
+
+    def test_disarm_retried_after_reconnect_until_confirmed(self):
+        # F2: DISARM during LOST timed out and was never retried -> robot stayed armed.
+        from robot.link import LinkState
+        self.rig()
+        m = self.link.mavlink
+        self.link.armed = True
+        self.control.request('disarm', 'пульт: SF')
+        self.assertTrue(wait_for(lambda: self.disarms(), 1))
+        # link drops both directions: command times out, robot stays armed
+        self.link.state = LinkState.LOST
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [None]  # TIMEOUT
+        self.control.request('disarm', 'пульт: SF')   # intent stays (only current position matters)
+        time.sleep(0.3)  # cannot be delivered while LOST
+        # no automatic ARM, no burst; disarm may have been attempted once but timed out
+        # reconnect: robot still reports armed until a DISARM is actually confirmed
+        self.link.state = LinkState.CONNECTED
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_ACCEPTED]
+        self.assertTrue(wait_for(lambda: len(self.disarms()) >= 3, 3), self.link.cmds())
+        self.assertIn('DISARM повторюю: робот ще озброєний', self.journal.texts())
+        # once confirmed disarmed, no more DISARM spam
+        self.link.armed = False
+        n = len(self.disarms())
+        time.sleep(1.5)
+        self.assertLessEqual(len(self.disarms()), n + 1)
+
+    def test_100_toggles_end_disarm_one_disarm_no_burst(self):
+        from robot.link import LinkState
+        self.rig()
+        m = self.link.mavlink
+        self.link.armed = True
+        # 100 toggles ending on DISARM while link is LOST
+        self.link.state = LinkState.LOST
+        for i in range(100):
+            self.control.request('arm' if i % 2 == 0 else 'disarm', 'pult: SF')
+            time.sleep(0.01)
+        # toggles happened with a dead link: the stub still records commands, so count only after the final
+        # position is set. No ARM command may be sent at any point.
+        arms = [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
+        self.assertEqual(arms, [])
+        baseline = len(self.disarms())
+        self.control.request('disarm', 'pult: SF')
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [None] * 200
+        time.sleep(0.2)
+        # a dead link: one attempt is still sent (DISARM is never blocked), but with no blind retries
+        self.assertEqual(len(self.disarms()) - baseline, 1, self.link.cmds())
+        # reconnect: one DISARM, then rate-limited retries until confirmed, not a burst of 100
+        self.link.state = LinkState.CONNECTED
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_ACCEPTED] * 50
+        self.assertTrue(wait_for(lambda: len(self.disarms()) - baseline >= 1, 3))
+        self.link.armed = False
+        time.sleep(1.5)
+        n = len(self.disarms())
+        self.assertLessEqual(n - baseline, 3, self.link.cmds())
+        total = len(self.disarms())
+        time.sleep(1.0)
+        self.assertLessEqual(len(self.disarms()), total + 1)
+
+    def test_100_toggles_end_arm_robot_armed_zero_commands(self):
+        from robot.link import LinkState
+        self.rig()
+        m = self.link.mavlink
+        self.link.armed = True
+        self.link.state = LinkState.LOST
+        for i in range(100):
+            self.control.request('disarm' if i % 2 == 0 else 'arm', 'pult: SF')
+            time.sleep(0.01)
+        # end on ARM
+        self.control.request('arm', 'pult: SF')
+        time.sleep(0.5)
+        cmds = self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM)
+        arms = [p for _c, p in cmds if p[:1] == (1,)]
+        disarms = [p for _c, p in cmds if p[:1] == (0,)]
+        self.assertEqual(arms, [])
+        # disarms may have been attempted while disarm-intent was active during toggles, but final position is ARM
+        # so no disarm should continue after final ARM
+        n = len(disarms)
+        self.link.state = LinkState.CONNECTED
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_ACCEPTED] * 50
+        time.sleep(1.5)
+        arms2 = [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
+        disarms2 = [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (0,)]
+        self.assertEqual(arms2, [])
+        self.assertEqual(len(disarms2), n)  # no new disarms after final ARM
+
+    def test_disarm_then_arm_during_outage_robot_armed_zero_commands_after(self):
+        from robot.link import LinkState
+        self.rig()
+        m = self.link.mavlink
+        self.link.armed = True
+        self.link.state = LinkState.LOST
+        self.control.request('disarm', 'pult: SF')
+        time.sleep(0.1)
+        self.control.request('arm', 'pult: SF')
+        time.sleep(0.5)
+        # the later ARM cancels DISARM intent; robot was armed -> 0 commands total effect
+        # (disarm may have been enqueued once before arm cancelled; but ARM must not be sent)
+        arms = [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
+        self.assertEqual(arms, [])
+        n = len(self.disarms())
+        self.link.state = LinkState.CONNECTED
+        self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [m.MAV_RESULT_ACCEPTED] * 20
+        time.sleep(1.5)
+        self.assertEqual([p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)], [])
+        self.assertEqual(len(self.disarms()), n)
+
+    def test_arm_during_outage_robot_disarmed_no_auto_arm(self):
+        from robot.link import LinkState
+        self.rig()
+        m = self.link.mavlink
+        self.link.armed = False
+        self.link.state = LinkState.LOST
+        self.control.request('arm', 'pult: SF')
+        time.sleep(0.5)
+        arms = [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
+        self.assertEqual(arms, [])
+        # reconnect: still no ARM until a NEW arm toggle with live link
+        self.link.state = LinkState.CONNECTED
+        time.sleep(1.0)
+        arms = [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
+        self.assertEqual(arms, [])
+        # new ARM toggle while live -> now it can arm
+        self.control.request('arm', 'pult: SF')
+        self.assertTrue(wait_for(lambda: len([p for _c,p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1]==(1,)]) >= 1, 2))
