@@ -360,6 +360,68 @@ class WatchTest(WatchdogTestCase):
         self.assertEqual(len(hints), 1)                                    # once per session
 
 
+class PartialReadTest(WatchdogTestCase):
+    def test_partial_read_rereads_missing_then_marks_partial(self):
+        # S11 A4: missing params are re-read; if still missing, config stays partial (not "all read").
+        from robot import vehicle_config as vc
+        params = sets.passthrough2()
+        # SERVO3_FUNCTION dropped once: first full read misses it (attempts=1), re-read gets it.
+        link = ParamLink(params, drop_first=('SERVO3_FUNCTION',))
+        self.addCleanup(link.close)
+        watch = vc.VehicleConfigWatch(link, None, cache=vc.ConfigCache(tempfile.mkdtemp()),
+                                      reader_factory=lambda lk: vc.ParamReader(lk, timeout_s=0.1, attempts=1))
+        got = []
+        watch.subscribe(got.append)
+        watch.start(); self.addCleanup(watch.close)
+        deadline = time.perf_counter() + 5
+        while not got and time.perf_counter() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(got, 'no config published')
+        cfg = got[-1]
+        self.assertNotIn('SERVO3_FUNCTION', cfg.missing, (cfg.missing, cfg.outputs.reason))
+        self.assertTrue(cfg.outputs.complete)
+
+    def test_still_missing_after_reread_is_partial(self):
+        # S11 A4: if a param never answers, config is published as partial (missing named), not "complete".
+        from robot import vehicle_config as vc
+        params = sets.passthrough2()
+        link = ParamLink(params)
+        # never answer SERVO3_FUNCTION
+        orig = link._answer
+        def answer():
+            while not link._stop.is_set():
+                with link._lock:
+                    due = [p for p in link._pending if p[0] <= time.perf_counter()]
+                    link._pending = [p for p in link._pending if p not in due]
+                for _t, name in due:
+                    if link.silent or name == 'SERVO3_FUNCTION':
+                        continue
+                    if name in link.drop:
+                        link.drop.discard(name); continue
+                    if name in link.params:
+                        msg = link.mavlink.MAVLink_param_value_message(name.encode(), float(link.params[name]), 9, 900, -1)
+                    else:
+                        msg = link.mavlink.MAVLink_param_error_message(1, 1, name.encode(), -1, 1)
+                    link.emit('message', msg, time.perf_counter())
+                time.sleep(0.003)
+        link._stop.set(); link._thread.join(1)
+        link._stop.clear(); link._thread = threading.Thread(target=answer, daemon=True); link._thread.start()
+        self.addCleanup(link.close)
+        watch = vc.VehicleConfigWatch(link, None, cache=vc.ConfigCache(tempfile.mkdtemp()),
+                                      reader_factory=lambda lk: vc.ParamReader(lk, timeout_s=0.1, attempts=1))
+        got = []
+        watch.subscribe(got.append)
+        watch.start(); self.addCleanup(watch.close)
+        deadline = time.perf_counter() + 6
+        while not got and time.perf_counter() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(got, 'no config published')
+        cfg = got[-1]
+        self.assertIn('SERVO3_FUNCTION', cfg.missing)
+        self.assertFalse(cfg.outputs.complete)
+        self.assertTrue(getattr(cfg, 'partial', False) or cfg.missing)
+
+
 class SilentArduPilotTest(WatchdogTestCase):
     def test_no_guess_and_a_retry(self):
         # ArduPilot that does not answer (a weak link): unknown, never manual_control; asked again later

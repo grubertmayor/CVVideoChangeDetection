@@ -114,6 +114,17 @@ def audit_config(config, aux_rc=()):
                                                      '(контракт, docs/robot_contract.md п. 5)')
     if outputs.method == vc.UNKNOWN:
         return Audit('unknown', outputs.method, text='Обрив зв’язку: поведінка невідома — виходи моторів не знайдено')
+
+    # S11 A4: partial read must not be turned into a safe/critical verdict by defaults.
+    missing = tuple(getattr(config, 'missing', ()) or ())
+    partial = bool(getattr(config, 'partial', False))
+    if partial:
+        names = ', '.join(missing[:8])
+        more = '' if len(missing) <= 8 else ' (+{})'.format(len(missing) - 8)
+        detail = ' не дочитано: {}'.format(names + more) if missing else ''
+        return Audit('unknown', outputs.method,
+                     text='Обрив зв’язку: параметри прочитано частково{}; перевірте на підставці, '
+                          'що робот зупиняється сам (аудит без підстановки типових значень)'.format(detail))
     override_time = _num(params, 'RC_OVERRIDE_TIME', 3.0)
     fs_timeout = _num(params, 'RC_FS_TIMEOUT', 1.0)
     rc_loss_s = fs_timeout               # the passthrough trim: the RC library's RC_FS_TIMEOUT in every version

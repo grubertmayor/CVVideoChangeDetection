@@ -238,6 +238,7 @@ class VehicleConfig:
     read_s: float = None           # how long the read took
     identity: str = 'read'         # S6.9.1: the key's board uid: read now / remembered for the address / address
     identity_doubt: str = None     # S6.9.1: why a remembered uid may be another robot (ARM refused), else None
+    partial: bool = False          # S11 A4: some required params still missing after re-read
 
 
 # --- the reader ----------------------------------------------------------------------------------------
@@ -604,18 +605,27 @@ class VehicleConfigWatch:
                     if not changed:
                         params = dict(cached['params'], **fresh)
                         names = ()
+                failed = {}
                 if names:
-                    values, _failed = reader.read([n for n in names if n not in params], self._stop)
+                    values, failed = reader.read([n for n in names if n not in params], self._stop)
                     params.update(values)
+                # S11 A4: re-read missing required params once more before giving up.
+                missing = tuple(n for n in PARAM_NAMES if n not in params)
+                if missing and not self._stop.is_set():
+                    values2, failed2 = reader.read(list(missing), self._stop)
+                    params.update(values2)
+                    failed = {**failed, **failed2}
                 if self._stop.is_set():
                     return
                 missing = tuple(n for n in PARAM_NAMES if n not in params)
+                # Missing because the param does not exist is normal (firmware differs); no answer = partial read.
+                partial = any(failed.get(n) != 'не існує' for n in missing)
                 doubt = self._identity_doubt(key, identity, known, params)
-                if doubt is None:        # a doubtful robot never overwrites the remembered robot's parameters
+                if doubt is None and not partial:        # S11 A4: never cache an incomplete read as the robot's config
                     self.cache.save(key, params, firmware)
                 config = VehicleConfig(key, firmware, params, missing, classify(params),
-                                       from_cache=not names, read_s=time.perf_counter() - t0, identity=identity,
-                                       identity_doubt=doubt)
+                                       from_cache=not names and not partial, read_s=time.perf_counter() - t0,
+                                       identity=identity, identity_doubt=doubt, partial=partial)
         finally:
             reader.close()
         self._kept_once = False

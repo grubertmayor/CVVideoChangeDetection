@@ -100,6 +100,6 @@ each item, full suite at the group boundary.
 | C1 PyAV black screen | done | 1ef0914 | app.py: set_frame робить 
 p.ascontiguousarray лише для non-contiguous (PyAV strided) кадру; guarded display path + статус підключено, кадри надходять, але не показуються: … / підключено, кадрів немає N с; copy ~1.19 ms (1280x720) / ~2.58 ms (1920x1080), contiguous no-op; tests/test_frame_display_c1.py |
 | A3 readiness after reconnect | done | 773ab7b | robot/link.py: скидати loss/rtt/rx-gap/лічильники після reconnect і після тиші > lost_after_s (gap outage не рахується як sequence loss); robot/streams.py: RC_CHANNELS/RC_CHANNELS_RAW/SERVO_OUTPUT_RAW у KEEP і RC_CHANNELS group не вимикається; tools/teleop.py: зберігає останній відомий RC snapshot для readiness |
-| A4 partial parameter read | pending | — | — |
+| A4 partial parameter read | done | 37a01e3 | robot/vehicle_config.py: повторне дочитування missing; no-answer => partial (не кешується як complete); robot/link_loss_audit.py: partial => unknown «прочитано частково» без підстановки дефолтів; tests/test_vehicle_config.py, tests/test_link_loss_audit.py |
 | A5 run-lock key | pending | — | — |
 

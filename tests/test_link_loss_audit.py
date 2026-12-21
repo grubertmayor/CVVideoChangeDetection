@@ -11,6 +11,23 @@ def changes(audit):
     return {c.name: (c.old, c.new) for c in audit.fix}
 
 
+class PartialAuditTest(WatchdogTestCase):
+    def test_partial_config_does_not_substitute_defaults(self):
+        # S11 A4: missing audit params must not be replaced by defaults in the verdict.
+        from robot import vehicle_config as vc
+        from robot import link_loss_audit as la
+        params = sets.scaled2(mask=5)   # would be safe if fully read
+        for k in ('FS_GCS_ENABLE', 'FS_GCS_TIMEOUT', 'FS_ACTION', 'RC_OVERRIDE_TIME', 'RC_FS_TIMEOUT'):
+            params.pop(k, None)
+        missing = tuple(k for k in vc.PARAM_NAMES if k not in params)
+        cfg = vc.VehicleConfig('k', 'ArduRover', params, missing, vc.classify(params), partial=True)
+        audit = la.audit_config(cfg)
+        self.assertEqual(audit.level, 'unknown')
+        self.assertIn('прочитано частково', audit.text)
+        self.assertNotIn('КРИТИЧНО', audit.text)
+        self.assertEqual(audit.fix, ())
+
+
 class AuditTest(WatchdogTestCase):
     def setUp(self):
         from robot import link_loss_audit as la
