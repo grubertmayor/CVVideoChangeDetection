@@ -97,9 +97,9 @@ each item, full suite at the group boundary.
 | --- | --- | --- | --- |
 | A1 DISARM intent across link loss | done | fb305d3 | robot/teleop.py + fake_robot counts; tests/test_teleop.py (5 stub), tests/test_teleop_e2e.py (5 e2e with a 5 s outage) |
 | A2 outage diagnosis | done | 6d5a904 | robot/link.py (cumulative tx + source), robot/journal.py (one summary per LOST episode), tools/ride_report.py; tests/test_journal.py, tests/test_ride_report_c4.py |
-| C1 PyAV black screen | done | ae6a353 | app.py: set_frame робить 
+| C1 PyAV black screen | done | 1ef0914 | app.py: set_frame робить 
 p.ascontiguousarray лише для non-contiguous (PyAV strided) кадру; guarded display path + статус підключено, кадри надходять, але не показуються: … / підключено, кадрів немає N с; copy ~1.19 ms (1280x720) / ~2.58 ms (1920x1080), contiguous no-op; tests/test_frame_display_c1.py |
-| A3 readiness after reconnect | pending | — | — |
+| A3 readiness after reconnect | done | 773ab7b | robot/link.py: скидати loss/rtt/rx-gap/лічильники після reconnect і після тиші > lost_after_s (gap outage не рахується як sequence loss); robot/streams.py: RC_CHANNELS/RC_CHANNELS_RAW/SERVO_OUTPUT_RAW у KEEP і RC_CHANNELS group не вимикається; tools/teleop.py: зберігає останній відомий RC snapshot для readiness |
 | A4 partial parameter read | pending | — | — |
 | A5 run-lock key | pending | — | — |
 

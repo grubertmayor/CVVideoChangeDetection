@@ -47,7 +47,9 @@ EVENTS = ('report',)
 # messages that are not periodic streams: never turned off by trimming
 KEEP = frozenset(('HEARTBEAT', 'STATUSTEXT', 'COMMAND_ACK', 'COMMAND_LONG', 'TIMESYNC', 'PARAM_VALUE',
                   'AUTOPILOT_VERSION', 'MISSION_ACK', 'MISSION_COUNT', 'MISSION_ITEM_INT', 'MISSION_REQUEST',
-                  'MISSION_REQUEST_INT', 'PROTOCOL_VERSION', 'BAD_DATA', 'SYSTEM_TIME'))
+                  'MISSION_REQUEST_INT', 'PROTOCOL_VERSION', 'BAD_DATA', 'SYSTEM_TIME',
+                  # S11 A3: readiness / motor-delay watch reads these; trimming them breaks receiver/readiness.
+                  'RC_CHANNELS', 'RC_CHANNELS_RAW', 'SERVO_OUTPUT_RAW'))
 # REQUEST_DATA_STREAM groups (ArduPilot) for the fallback
 GROUP_OF = {
     'SYS_STATUS': mavlink.MAV_DATA_STREAM_EXTENDED_STATUS,
@@ -56,7 +58,8 @@ GROUP_OF = {
     'IMU': mavlink.MAV_DATA_STREAM_RAW_SENSORS,
     'VFR_HUD': mavlink.MAV_DATA_STREAM_EXTRA2,
 }
-UNUSED_GROUPS = (mavlink.MAV_DATA_STREAM_RAW_CONTROLLER, mavlink.MAV_DATA_STREAM_RC_CHANNELS,
+# S11 A3: keep RC_CHANNELS group (readiness/motor-delay reads RC inputs); raw controller/position/extra3 stay off.
+UNUSED_GROUPS = (mavlink.MAV_DATA_STREAM_RAW_CONTROLLER,
                  mavlink.MAV_DATA_STREAM_POSITION, mavlink.MAV_DATA_STREAM_EXTRA3)
 
 

@@ -931,7 +931,14 @@ class MavLink:
                 self._reconnecting, self._reconnect_attempts, self._next_retry_at = False, 0, None
                 for stats in self._sources.values():        # a new stream: sequence numbers restart
                     stats.last_seq = None
+                    stats.received = 0                       # S11 A3: outage window must not count as loss
+                    stats.lost = 0
+                self._loss_events.clear()                    # S11 A3: restart loss window after reconnect
+                self._rx_gaps.clear()
+                self._rtt.clear()
+                self._rtt_sources.clear()
                 self._target_rx_on_socket = None
+                self._last_target_rx = None
                 # a fresh HEARTBEAT is awaited; the outage is not a heartbeat interval
                 self._hb_this_connection = False
                 self._update_state(self._connected_at)
@@ -1149,6 +1156,15 @@ class MavLink:
                 stats = self._sources[key] = SourceStats()
             elif stats.last_seen is not None and now - stats.last_seen > self.settings.lost_after_s:
                 stats.last_seq = None          # silent longer than LOST: the sender restarted or was gone
+                # S11 A3: outage window must not be reported as current loss after the gap.
+                stats.received = 0
+                stats.lost = 0
+                if self._target is not None and key == (self._target.sysid, self._target.compid):
+                    self._loss_events.clear()
+                    self._rx_gaps.clear()
+                    self._rtt.clear()
+                    self._rtt_sources.clear()
+                    self._last_target_rx = None
             gap = stats.count(msg.get_seq())
             stats.last_seen = now
             stats.msg_types[mtype] = stats.msg_types.get(mtype, 0) + 1

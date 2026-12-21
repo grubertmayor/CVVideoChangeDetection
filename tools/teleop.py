@@ -324,6 +324,7 @@ class TeleopTool:
         self._ready_shown = False            # shown on connect (and journaled once)
         self._ready_arm = None               # the arm request count at start; the first new one shows it again
         self._ready_monitor = None           # RcMonitor of the on-connect block when the output watch has none
+        self._last_rc_snap = None            # S11 A3: keep last known receiver answer across reconnect/monitor gaps
         self._unverified_told = set()        # S8.0: robots whose unchecked mapping was told on the console
         self._arms_seen = None               # S8.0: the arm request count at the last readiness tick
         self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
@@ -814,6 +815,11 @@ class TeleopTool:
             config, audit = self._config, self._audit
         monitor = self._rc_monitor or self._ready_monitor
         snap = monitor.snapshot() if monitor is not None else None
+        # S11 A3: keep last known receiver answer until proven otherwise (reconnect/monitor gap).
+        if snap is not None and snap.rc_t is not None:
+            self._last_rc_snap = snap
+        elif self._last_rc_snap is not None:
+            snap = self._last_rc_snap
         battery = tp.battery_warning
         if battery is None and t.battery_voltage.known:
             battery = '{} V, {} %'.format(fmt_field(t.battery_voltage), fmt_field(t.battery_remaining, '{:.0f}'))

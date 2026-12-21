@@ -243,6 +243,32 @@ class QualityTest(LinkCase):
         link.command(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, mavlink.MAVLINK_MSG_ID_ATTITUDE, 20000,
                      timeout=0.5, attempts=8)
 
+    def test_loss_window_resets_after_reconnect(self):
+        """S11 A3: after an outage the old loss window must not be reported as current loss."""
+        from robot.link import LinkState
+        robot = self.robot('--loss', '0.4', '--seed', '7')
+        link, _rec = self.open_link('udp_client', '127.0.0.1', robot.port)
+        self.wait_state(link, LinkState.CONNECTED)
+        self.fast_attitude(link)
+        time.sleep(3)
+        before = link.status()
+        self.assertIsNotNone(before.loss_window)
+        self.assertGreater(before.loss_window, 0.2)
+        port = robot.port
+        robot.stop()
+        self.wait_state(link, LinkState.LOST, timeout=5)
+        time.sleep(0.5)
+        self.robot('--loss', '0.0', listen='udp:127.0.0.1:{}'.format(port))
+        self.wait_state(link, LinkState.CONNECTED, timeout=8)
+        # give it a moment to receive clean packets on the fresh connection
+        time.sleep(1.5)
+        after = link.status()
+        # the outage gap itself must not become "sequence loss", and old pre-outage
+        # loss must not be shown as the current window after reconnect
+        self.assertIsNotNone(after.loss_window)
+        self.assertLess(after.loss_window, 0.05,
+                        'stale pre-outage loss leaked into post-reconnect window: {}'.format(after.loss_window))
+
     def test_clean_link_has_no_loss_and_rates(self):
         from robot.link import LinkState
         robot = self.robot()

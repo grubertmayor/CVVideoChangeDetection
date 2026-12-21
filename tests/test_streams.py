@@ -214,3 +214,11 @@ class ReviewC3Test(unittest.TestCase):
         self.assertTrue(rate_off('SERVO_OUTPUT_RAW', 5.0, 2.0))
         self.assertTrue(rate_off('VFR_HUD', 2.0, 4.0))
         self.assertFalse(rate_off('VFR_HUD', 2.0, 2.2))
+
+    def test_trim_never_disables_rc_or_servo_output_streams(self):
+        # S11 A3: readiness / motor-delay read RC_CHANNELS and SERVO_OUTPUT_RAW; trimming them hides receiver state.
+        from robot.streams import KEEP, UNUSED_GROUPS
+        from robot.mavlink_v2 import mavlink
+        for name in ('RC_CHANNELS', 'RC_CHANNELS_RAW', 'SERVO_OUTPUT_RAW'):
+            self.assertIn(name, KEEP)
+        self.assertNotIn(mavlink.MAV_DATA_STREAM_RC_CHANNELS, UNUSED_GROUPS)
