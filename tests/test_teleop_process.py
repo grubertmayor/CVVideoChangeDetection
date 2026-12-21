@@ -45,6 +45,23 @@ class RunLockTests(WatchdogTestCase):
         self.assertEqual(lock_name('tcp_client_[::1]:5760'), 'tcp_client__1_5760')
 
 
+    def test_lock_switches_to_robot_identity_after_heartbeat(self):
+        # S11 A5: key is connection before heartbeat, then robot identity (sysid/uid) after heartbeat.
+        # Two profiles of one robot (UDP/TCP) differ by connection key but share robot identity.
+        from robot.run_lock import RunLock
+        rig = Rig(self)
+        # Fake robot heartbeat identity: sysid 1, compid 1, MAV_TYPE_GROUND_ROVER=10.
+        holder = RunLock('robot:sysid1:comp1:type10', who='інша програма')
+        self.assertTrue(holder.acquire())
+        self.addCleanup(holder.release)
+        tool, events, thread, _result = rig.start()
+        self.assertTrue(wait_for(lambda: of(events, 'question'), 10), events()[-10:])
+        question = of(events, 'question')[0]
+        self.assertIn('інша програма', question['prompt'])
+        tool.command({'cmd': 'answer', 'prompt': question['prompt'], 'text': ''})
+        thread.join(10)
+
+
 class Rig:
     def __init__(self, case):
         from robot.control_input import MappingStore

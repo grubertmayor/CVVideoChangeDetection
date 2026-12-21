@@ -357,15 +357,85 @@ class TeleopTool:
             self.console.line(entry.line())
 
     # -- one program per robot (S10 U4) ------------------------------------------------------------------
-    def _take_lock(self):
-        """Another teleop / Frameguard on this PC drives the same connection: ask before sending (neutral meanwhile)."""
+    def _lock_key_connection(self):
         s = self.args.settings
-        self._run_lock = RunLock('{}_{}_{}'.format(s.transport, s.host, s.port), who=self.lock_who)
-        if self._run_lock.acquire():
+        return '{}_{}_{}'.format(s.transport, s.host, s.port)
+
+    def _lock_key_robot(self):
+        """S11 A5: robot identity key once known (board uid, else sysid/compid/type from heartbeat)."""
+        with self._lock:
+            config = self._config
+        if config is not None and config.key:
+            # Real board-uid key (sysidN-<uid>) is stable across transports; address-based fallback is not.
+            key = str(config.key)
+            if getattr(config, 'identity', None) in ('read', 'remembered') and not ('.' in key or ':' in key):
+                return 'robot:{}'.format(key)
+            # address-based/unknown identity: fall through to heartbeat target identity when available.
+        target = self.link.status().target
+        if target is None:
+            return None
+        return 'robot:sysid{}:comp{}:type{}'.format(target.sysid, target.compid, target.mav_type)
+
+    def _take_lock(self, key=None):
+        """Another teleop / Frameguard on this PC drives the same robot: ask before sending (neutral meanwhile)."""
+        # S11 A5: before first heartbeat use connection key; after heartbeat/config use robot identity.
+        if key is None:
+            target = self.link.status().target
+            key = self._lock_key_robot() if target is not None else self._lock_key_connection()
+        lock = RunLock(key, who=self.lock_who)
+        holder = None
+        with self._lock:
+            if lock.acquire():
+                self._run_lock = lock
+            else:
+                holder = lock.holder
+                self._run_lock = lock
+        if holder is None:
             return
-        holder = self._run_lock.holder
         self.journal.add(WARNING, 'teleop', 'Цим роботом уже керує {} на цьому ПК: питаю оператора'.format(holder))
         self._ask(OTHER_PROGRAM_PROMPT.format(holder), self._on_other_program)
+
+    def _refresh_run_lock(self):
+        """S11 A5: switch from connection key to robot identity key after first heartbeat/config."""
+        wanted = self._lock_key_robot()
+        if not wanted:
+            return
+        with self._lock:
+            lock = self._run_lock
+            if lock is None:
+                need_take = True
+                old = None
+            elif lock.key == wanted:
+                return
+            else:
+                need_take = False
+                old = lock
+        if need_take:
+            self._take_lock(wanted)
+            return
+        new = RunLock(wanted, who=self.lock_who)
+        acquired = new.acquire()
+        holder = new.holder
+        with self._lock:
+            # re-check: another thread may have switched already
+            current = self._run_lock
+            if current is not old and current is not None and current.key == wanted:
+                if acquired:
+                    new.release()
+                return
+            if acquired:
+                if current is not None:
+                    current.release()
+                self._run_lock = new
+                conflict = None
+            else:
+                if current is not None and current.key != wanted:
+                    current.release()
+                self._run_lock = new
+                conflict = holder
+        if conflict:
+            self.journal.add(WARNING, 'teleop', 'Цим роботом уже керує {} на цьому ПК: питаю оператора'.format(conflict))
+            self._ask(OTHER_PROGRAM_PROMPT.format(conflict), self._on_other_program)
 
     def _on_other_program(self, answer):
         if loss_audit.confirmed(answer):
@@ -396,6 +466,7 @@ class TeleopTool:
     def _on_link_state(self, old, new, status):
         """S6.7.2: a new connection (not a DEGRADED -> CONNECTED recovery): confirm the robot before RC override."""
         if new == LinkState.CONNECTED and old != LinkState.DEGRADED:
+            self._refresh_run_lock()  # S11 A5: switch to robot identity when heartbeat/target is known
             self.teleop.reconfirm()
 
     def _on_same_robot(self, key):
