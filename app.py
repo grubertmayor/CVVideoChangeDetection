@@ -2695,7 +2695,9 @@ class VideoCanvas(QWidget):
 
     def set_frame(self, frame, overlay_boxes=None, overlay_age=0, corrupted=False, source_size=None):
         """Show ``frame``; ``source_size`` is the camera frame size when ``frame`` was reduced for display."""
-        self._frame_reference = frame
+        if not frame.flags['C_CONTIGUOUS']:
+            frame = np.ascontiguousarray(frame)   # S11 C1: PyAV pads rows (non-C-contiguous): QImage rejects that buffer
+        self._frame_reference = frame             # keep the buffer alive while the QImage uses it
         self._source_size = tuple(source_size) if source_size is not None else None
         self._overlay_boxes = [tuple(box) for box in (overlay_boxes or [])]
         self._overlay_age = int(overlay_age)
@@ -2706,7 +2708,7 @@ class VideoCanvas(QWidget):
             frame.data,
             width,
             height,
-            frame.strides[0],
+            int(frame.strides[0]),
             QImage.Format.Format_BGR888,
         )
         self.update()
@@ -5855,6 +5857,8 @@ class MainWindow(QMainWindow):
         self._last_display_refresh = None
         worker_settings = self._settings_snapshot()
         self._last_new_frame_at = time.perf_counter()     # the stale timer starts with the connection
+        self._last_frame_shown_at = None
+        self._frame_display_error = None
         self.canvas.set_stale_text('')
         worker = CaptureWorker(
             source_type,
@@ -6093,6 +6097,8 @@ class MainWindow(QMainWindow):
             or message.startswith(('Биті кадри', 'Сигнал відновлено'))
         ):
             self.status_chip.setText(S.CHIP_RUNNING)
+        elif 'не показуються' in lowered or 'кадрів немає' in lowered:
+            self.status_chip.setText(S.CHIP_SIGNAL_DEGRADED)
         else:
             self.status_chip.setText(S.CHIP_CONNECTED)
 
@@ -6237,6 +6243,17 @@ class MainWindow(QMainWindow):
         text = '' if last is None else video_overlay_text(now - last, stall_s, state_text)
         self.canvas.set_stale_text(text)
         self.canvas.set_hud_text(self._hud_text(worker, now, last, stall_s))
+        # S11 C1: don't show plain "connected" while frames are not actually rendered.
+        if (
+            worker is not None
+            and self.worker_source_type in ('camera', 'rtsp')
+            and getattr(self, '_last_frame_shown_at', None) is None
+            and not getattr(self, '_frame_display_error', None)
+            and last is not None
+        ):
+            waited = max(0.0, now - last)
+            if waited >= stall_s:
+                self._set_status('підключено, кадрів немає {:.0f} с'.format(waited))
 
     def _hud_text(self, worker, now, last, stall_s):
         if worker is None or self.worker_source_type != 'rtsp':
@@ -6400,21 +6417,29 @@ class MainWindow(QMainWindow):
                     0,
                     display['sequence'] - int(overlay.get('sequence', display['sequence'])),
                 )
-                self.canvas.set_frame(
-                    display['frame'],
-                    overlay_boxes=overlay.get('boxes', []),
-                    overlay_age=age,
-                    corrupted=(
-                        overlay.get('corrupted', False)
-                        and 0
-                        <= display['sequence']
-                        - int(overlay.get('corrupted_sequence', display['sequence']))
-                        <= 1
-                    ),
-                    source_size=display.get('source_size'),
-                )
-                self._update_display_fps()
-                self._set_latency_labels(display, worker.take_metrics())
+                try:
+                    self.canvas.set_frame(
+                        display['frame'],
+                        overlay_boxes=overlay.get('boxes', []),
+                        overlay_age=age,
+                        corrupted=(
+                            overlay.get('corrupted', False)
+                            and 0
+                            <= display['sequence']
+                            - int(overlay.get('corrupted_sequence', display['sequence']))
+                            <= 1
+                        ),
+                        source_size=display.get('source_size'),
+                    )
+                except Exception as err:   # S11 C1: never leave a black canvas with a "connected" status
+                    _log_rate_limited('frame-display', 'Frame display failed: %s', err)
+                    self._frame_display_error = str(err)
+                    self._set_status('підключено, кадри надходять, але не показуються: {}'.format(err))
+                else:
+                    self._frame_display_error = None
+                    self._last_frame_shown_at = now
+                    self._update_display_fps()
+                    self._set_latency_labels(display, worker.take_metrics())
             self._update_stale_indicator(now)
 
         latest = worker.take_latest_frame()

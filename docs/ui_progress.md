@@ -88,3 +88,18 @@ Plan: `docs/s10_ui_prompt.md`. Branch `feature/robot-control`. One commit per it
   CPU (one core = 100 %) feed only 68.1 %, with recording 102.2 % → recording cost 34.1 %; compose on the GUI thread
   p50 4.7 ms, p95 24.1 ms, max 40.1 ms; size 1.45 MB → 87 MB/hour (193 kbit/s). Real cameras compress worse: not measured.
 
+# S11 fix round (group A + C1)
+
+Plan: `docs/robot-s11-fix-round-prompt.md`. Branch `feature/robot-control`. One commit per item; targeted tests after
+each item, full suite at the group boundary.
+
+| Item | State | Commit | Notes |
+| --- | --- | --- | --- |
+| A1 DISARM intent across link loss | done | fb305d3 | robot/teleop.py + fake_robot counts; tests/test_teleop.py (5 stub), tests/test_teleop_e2e.py (5 e2e with a 5 s outage) |
+| A2 outage diagnosis | done | 6d5a904 | robot/link.py (cumulative tx + source), robot/journal.py (one summary per LOST episode), tools/ride_report.py; tests/test_journal.py, tests/test_ride_report_c4.py |
+| C1 PyAV black screen | done | ae6a353 | app.py: set_frame робить 
+p.ascontiguousarray лише для non-contiguous (PyAV strided) кадру; guarded display path + статус підключено, кадри надходять, але не показуються: … / підключено, кадрів немає N с; copy ~1.19 ms (1280x720) / ~2.58 ms (1920x1080), contiguous no-op; tests/test_frame_display_c1.py |
+| A3 readiness after reconnect | pending | — | — |
+| A4 partial parameter read | pending | — | — |
+| A5 run-lock key | pending | — | — |
+
