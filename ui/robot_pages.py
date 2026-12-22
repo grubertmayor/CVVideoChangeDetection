@@ -22,6 +22,12 @@ import logging
 from PySide6.QtCore import QObject, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QLineEdit,
+    QSpinBox,
+    QStackedWidget,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -36,7 +42,9 @@ from PySide6.QtWidgets import (
 )
 
 from robot import privacy
-from robot.robot_profiles import ProfileStore
+from robot.robot_profiles import ProfileStore, check_name
+from robot.secret_arg import by_env
+from robot.settings import SERIAL_BAUD_RANGE
 from ui import robot_view as view
 from ui.journal_model import SOURCE_SCREEN, WARNING
 from ui.tool_runner import ArgForm, ToolRunner, parser_of
@@ -133,7 +141,7 @@ class Page(QScrollArea):
         self.forms[tool] = form
         return form
 
-    def run(self, tool, words, drives=False, with_options=True):
+    def run(self, tool, words, drives=False, with_options=True, env=None):
         """Run the tool for this robot; drives: it moves the wheels or writes parameters (refused while teleop
         drives the robot)."""
         pages = self.pages
@@ -147,10 +155,108 @@ class Page(QScrollArea):
         argv = list(words) + (form.argv() if form is not None else [])
         pages.journal.operator(SOURCE_SCREEN, '{}: {}'.format(view.STEP_TITLES[self.step], privacy.mask(
             ' '.join([tool] + argv))))
-        return self.runner.run(tool, argv)
+        return self.runner.run(tool, argv, env=env) if env else self.runner.run(tool, argv)
 
     def set_status(self, status):
         pass
+
+
+class ConnectionDialog(QDialog):
+    """Build explicit robot_profile arguments. Saving never starts a network probe."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Додати профіль')
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText('До 40 символів — літери, цифри, точка, дефіс або _')
+        self.name.setMaxLength(40)
+        form.addRow('Назва профілю', self.name)
+        self.kind = QComboBox()
+        self.kind.addItems(['UDP', 'TCP', 'COM-порт'])
+        self.kind.setToolTip('[NEW] Спосіб зв’язку з роботом. UDP (типово), TCP або COM-порт.')
+        form.addRow('Тип', self.kind)
+        stack = QStackedWidget()
+        layout.addWidget(stack)
+
+        def fields():
+            page = QWidget()
+            stack.addWidget(page)
+            rows = QFormLayout(page)
+            rows.setContentsMargins(0, 0, 0, 0)
+            return rows
+
+        def port(default, hint):
+            box = QSpinBox()
+            box.setRange(1, 65535)
+            box.setValue(default)
+            box.setToolTip('[NEW] {} Діапазон 1..65535, типово {}.'.format(hint, default))
+            return box
+
+        udp = fields()
+        self.local_port = port(14550, 'Порт приймання й надсилання на цьому ПК. Має збігатися з портом призначення.')
+        self.remote = QLineEdit()
+        self.remote.setToolTip('[NEW] IP або ім’я вузла без порту. Типово порожньо, коли робот сам надсилає дані.')
+        self.remote_port = port(14550, '[ПРИПУЩЕННЯ] Порт робота або сервера для запиту за відсутності даних.')
+        udp.addRow('Порт на цьому ПК', self.local_port)
+        udp.addRow("Адреса робота або сервера (необов'язково)", self.remote)
+        udp.addRow('Порт адреси', self.remote_port)
+        tcp = fields()
+        self.tcp_host = QLineEdit()
+        self.tcp_host.setToolTip('[NEW] IP або ім’я TCP-сервера без порту. Типово порожньо, потрібно заповнити.')
+        self.tcp_port = port(5760, '[ПРИПУЩЕННЯ] Порт TCP-сервера. Вкажіть значення з його налаштувань.')
+        tcp.addRow('Адреса', self.tcp_host)
+        tcp.addRow('Порт', self.tcp_port)
+        serial = fields()
+        self.device = QLineEdit()
+        self.device.setToolTip('[NEW] Назва послідовного порту, наприклад COM5. Типово порожньо, потрібно заповнити.')
+        self.baud = QSpinBox()
+        self.baud.setRange(*SERIAL_BAUD_RANGE)
+        self.baud.setValue(57600)
+        self.baud.setToolTip('[NEW] [ПРИПУЩЕННЯ] Має збігатися зі швидкістю пристрою. '
+                             'Діапазон {}..{} бод, типово 57600 бод.'.format(*SERIAL_BAUD_RANGE))
+        serial.addRow('Порт', self.device)
+        serial.addRow('Швидкість', self.baud)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        buttons.addStretch()
+        cancel = QPushButton('Скасувати')
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        self.save = QPushButton('Зберегти')
+        self.save.setDefault(True)
+        self.save.clicked.connect(self.accept)
+        buttons.addWidget(self.save)
+        self.kind.currentIndexChanged.connect(stack.setCurrentIndex)
+        self.kind.currentIndexChanged.connect(self._update)
+        for field in (self.name, self.remote, self.tcp_host, self.device):
+            field.textChanged.connect(self._update)
+        self._update()
+        self.setMinimumWidth(510)
+
+    def _update(self):
+        self.remote_port.setEnabled(bool(self.remote.text().strip()))
+        endpoint = (self.remote, self.tcp_host, self.device)[self.kind.currentIndex()].text().strip()
+        valid = (self.kind.currentIndex() == 0 or bool(endpoint)) and len(endpoint.split()) <= 1
+        try:
+            check_name(self.name.text().strip())
+        except ValueError as error:
+            self.save.setToolTip(str(error))
+            self.save.setEnabled(False)
+            return
+        self.save.setToolTip('Зберегти профіль без підключення.' if valid else 'Перевірте адресу або назву порту.')
+        self.save.setEnabled(valid)
+
+    def words(self):
+        if self.kind.currentIndex() == 0:
+            words = ['udp', str(self.local_port.value())]
+            if self.remote.text().strip():
+                words.extend([self.remote.text().strip(), str(self.remote_port.value())])
+            return words
+        if self.kind.currentIndex() == 1:
+            return ['tcp_client', self.tcp_host.text().strip(), str(self.tcp_port.value())]
+        return ['serial', self.device.text().strip(), str(self.baud.value())]
 
 
 class ProfilePage(Page):
@@ -175,8 +281,8 @@ class ProfilePage(Page):
         self.button('Що відомо про робота', 'Профіль, ідентифікатор плати, мапінг RC. Консоль: pixi run robot_profile show НАЗВА',
                     lambda: self.pages.need_profile() and self.run('robot_profile', ['show', name()]))
         self.button('Усі профілі', 'Консоль: pixi run robot_profile list', lambda: self.run('robot_profile', ['list']))
-        self.button('Додати профіль…', 'Назва, адреса й порт — програма визначить решту (або послідовний '
-                    'порт). Консоль: pixi run robot_profile add НАЗВА АДРЕСА ПОРТ', self.add, row=2)
+        self.button('Додати профіль…', 'Назва та підключення через UDP, TCP або COM-порт. '
+                    'Консоль: pixi run robot_profile add НАЗВА udp ПОРТ [АДРЕСА ПОРТ]', self.add, row=2)
         self.button('Перейменувати…', 'Мапінг робота не змінюється. Консоль: pixi run robot_profile rename СТАРА НОВА', self.rename, row=2)
         self.button('Видалити…', 'Питає «Так»; мапінг робота лишається. Консоль: pixi run robot_profile remove НАЗВА',
                     lambda: self.pages.need_profile() and self.run('robot_profile', ['remove', name()]), row=2)
@@ -202,7 +308,7 @@ class ProfilePage(Page):
         lines = ['<b>{}</b>: {}'.format(name, profile.connection(show=self.eye.isChecked())),
                  'sysid: {}'.format(profile.sysid or 'перший, що відповість')]
         if profile.detected:
-            lines.append(privacy.mask(profile.detected_text(), show=self.eye.isChecked()))
+            lines.append(privacy.mask(profile.detected_text(show=self.eye.isChecked()), show=self.eye.isChecked()))
         if profile.notes:
             lines.append('примітка: ' + profile.notes)
         if profile.control:
@@ -210,13 +316,11 @@ class ProfilePage(Page):
         self.live.setText('<br>'.join(lines))
 
     def add(self):
-        name, ok = QInputDialog.getText(self, 'Додати профіль', 'Назва (літери, цифри, _ . -):')
-        if not ok or not name.strip():
-            return
-        words, ok = QInputDialog.getText(self, 'Додати профіль', 'Адреса й порт (або «serial», або «tcp_client '
-                                         'АДРЕСА ПОРТ»):')
-        if ok and words.strip():
-            self.run('robot_profile', ['add', name.strip()] + words.split())
+        dialog = ConnectionDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            connection, env = by_env(' '.join(dialog.words()), 'FRAMEGUARD_TOOL_SECRET_1')
+            self.run('robot_profile', ['add', dialog.name.text().strip(), connection], env=env)
+        dialog.deleteLater()
 
     def rename(self):
         if not self.pages.need_profile():

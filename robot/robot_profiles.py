@@ -116,11 +116,14 @@ class RobotProfile:
             data.update(detected=True, detected_at=self.detected_at, typed=self.typed)
         return data
 
-    def detected_text(self):
-        """«визначено автоматично 2026-12-19 14:02 з «100.64.1.204 14550»» (the caller masks it), else ''."""
+    def detected_text(self, show=False):
+        """Mask the original input even when it differs from the stored endpoint."""
         if not self.detected:
             return ''
-        return 'визначено автоматично {} з «{}»'.format(self.detected_at or '(час невідомий)', self.typed or '?')
+        typed = self.typed or '?'
+        if not show and self.transport != 'serial' and typed not in ('?', '14550'):
+            typed = privacy.PORT_MASK
+        return 'визначено автоматично {} з «{}»'.format(self.detected_at or '(час невідомий)', typed)
 
     @classmethod
     def from_json(cls, name, data):
@@ -347,7 +350,12 @@ def resolve(words, store=None, detector=None, **overrides):
     name the store does not know: the known names listed; DetectionFailed: the detection table)."""
     words = list(words)
     from robot import autodetect
-    kind = autodetect.detection_words(words)
+    # Numeric profile names predate port-only discovery. "auto PORT" remains unambiguous.
+    numeric_profile = False
+    if len(words) == 1 and words[0].isdigit():
+        store = store if store is not None else ProfileStore()
+        numeric_profile = words[0] in store.names()
+    kind = None if numeric_profile else autodetect.detection_words(words)
     if kind is not None:
         return _resolve_detected(words, kind, store, detector or autodetect.detect, overrides)
     _register_words(words)                # before parsing: an error message never shows the host (S6.10.2)

@@ -9,6 +9,8 @@ from tests import WatchdogTestCase
 from tests.robot_helpers import start_robot
 from tools import sim_smoke
 
+# The first 3 s are passive on UDP. Push to the default local port to exercise the original 3 s deadline.
+PUSH = ('--push', 'udp:127.0.0.1:14550')
 FAST = ['--seconds', '1.5', '--probe-seconds', '0.5', '--step-seconds', '0.6', '--ack-timeout', '0.5',
         '--heartbeat-timeout', '3', '--arm-retry', '0.3']
 
@@ -27,7 +29,7 @@ class SmokeAgainstFakeRobotTest(WatchdogTestCase):
         return result, '\n'.join(lines)
 
     def test_full_check_over_udp(self):
-        robot = start_robot()
+        robot = start_robot(*PUSH, listen=None)
         self.addCleanup(robot.stop)
         result, text = self.run_smoke('udpout:127.0.0.1:{}'.format(robot.port))
         self.assertEqual(result['autopilot'], 'MAV_AUTOPILOT_GENERIC')
@@ -89,7 +91,7 @@ class SmokeFailureTest(WatchdogTestCase):
         self.assertLess(time.perf_counter() - t0, 5)
 
     def test_arm_denied(self):
-        robot = start_robot('--prearm-seconds', '60')
+        robot = start_robot('--prearm-seconds', '60', *PUSH, listen=None)
         self.addCleanup(robot.stop)
         code, text = self.main('udpout:127.0.0.1:{}'.format(robot.port), '--arm-timeout', '1.5')
         self.assertEqual(code, sim_smoke.EXIT_ARM)
@@ -98,7 +100,7 @@ class SmokeFailureTest(WatchdogTestCase):
         self.assertIn('PreArm', text)
 
     def test_no_motion(self):
-        robot = start_robot('--max-speed', '0', '--max-turn-rate', '0')
+        robot = start_robot('--max-speed', '0', '--max-turn-rate', '0', *PUSH, listen=None)
         self.addCleanup(robot.stop)
         code, text = self.main('udpout:127.0.0.1:{}'.format(robot.port))
         self.assertEqual(code, sim_smoke.EXIT_MAPPING)

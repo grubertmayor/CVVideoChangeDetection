@@ -29,6 +29,7 @@ import sys
 from robot import link_loss_audit as loss_audit
 from robot import autodetect
 from robot import privacy
+from robot.secret_arg import from_env
 from robot import robot_profiles as rp
 from robot.rc_override import RcMappingStore
 from robot.mapping_transfer import known_keys, write_file
@@ -121,6 +122,8 @@ def _detect_words(words, sysid, say, ask, **options):
 
 
 def _add(args, store, say, ask):
+    if args.connection == ['env:FRAMEGUARD_TOOL_SECRET_1']:
+        args.connection = from_env(args.connection[0]).split()
     if args.connection and autodetect.detection_words(args.connection) is not None:          # S9.2: HOST PORT / serial
         rp.check_name(args.name)
         if not args.force and args.name in store.all():
@@ -134,7 +137,7 @@ def _add(args, store, say, ask):
     store.add(profile, overwrite=args.force)
     say('Профіль «{}» збережено: {}{}{}'.format(profile.name, profile.connection(),
                                                ', sysid {}'.format(profile.sysid) if profile.sysid else '',
-                                               ' ({})'.format(profile.detected_text()) if profile.detected else ''))
+                                               ' ({})'.format(profile.detected_text(show=_SHOW[0])) if profile.detected else ''))
     say('Тепер: pixi run teleop {0}  (або mav_probe / robot_setup / robot_audit {0})'.format(profile.name))
     return EXIT_OK
 
@@ -156,7 +159,7 @@ def _detect(args, store, say, ask):
         store.add(new, overwrite=True)
         say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection()))
         return EXIT_OK
-    say('Було: {}{}'.format(old.connection(show=_SHOW[0]), ' ({})'.format(old.detected_text()) if old.detected else ''))
+    say('Було: {}{}'.format(old.connection(show=_SHOW[0]), ' ({})'.format(old.detected_text(show=_SHOW[0])) if old.detected else ''))
     say('Стане: {}'.format(new.connection(show=_SHOW[0])))
     if not loss_audit.confirmed(ask('Замінити збережене підключення? Введіть «так»: ')):
         say('Не замінено: профіль лишився як був')
@@ -190,7 +193,7 @@ def _show(args, store, say, _ask):
     say('Профіль «{}»: {}'.format(p.name, p.connection(show=_SHOW[0])))
     say('  sysid: {}'.format(p.sysid or 'перший, що відповість'))
     if p.detected:
-        say('  ' + p.detected_text())                       # S9.2
+        say('  ' + p.detected_text(show=_SHOW[0]))                       # S9.2
     if p.notes:
         say('  примітка: ' + p.notes)
     say('  камери: {}'.format(', '.join('{} ({})'.format(c.name, c.role) for c in p.cameras) or 'немає'))

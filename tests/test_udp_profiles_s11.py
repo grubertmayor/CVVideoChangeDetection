@@ -33,6 +33,11 @@ class UdpProfiles(WatchdogTestCase):
                                  ('udp', local, host, port, bind))
         self.assertEqual(detection_words(['base:15002']), ('network', 'base', 15002))
 
+    def test_numeric_profile_is_not_a_port_probe(self):
+        self.command('add', '007', 'udp', '15001')
+        resolved = resolve(['007'], self.store, detector=lambda *a, **kw: self.fail('unexpected probe'))
+        self.assertEqual(resolved.settings.local_port, 15001)
+
     def test_migrate_and_export(self):
         path = Path(self.store.path)
         backup = Path(str(path) + '.v1-backup')

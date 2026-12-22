@@ -24,7 +24,9 @@ class CopyFlowTest(WatchdogTestCase):
         self.addCleanup(self.robot2.stop)
         store = ProfileStore(self.folder)
         store.add(RobotProfile('robot1', 'udp_client', '127.0.0.1', self.robot1.port))
-        store.add(RobotProfile('robot2', 'udp_client', '127.0.0.1', self.robot2.port))
+        # Both robots keep transmitting after disconnect, with the same sysid. Give each its own port.
+        from tests.test_robot_link import free_port
+        store.add(RobotProfile('robot2', 'udp', '127.0.0.1', self.robot2.port, local_port=free_port()))
 
     def setup(self, *args, ask=None):
         from tools import robot_setup

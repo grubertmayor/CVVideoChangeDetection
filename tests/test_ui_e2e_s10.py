@@ -190,12 +190,25 @@ class FirstRobotEndToEndTest(WatchdogTestCase):
         window.source_type_combo.setCurrentIndex(window.source_type_combo.findData('rtsp'))
         window._confirm_selection()
 
-        # 1. Робот → Профіль → «Додати профіль…»: a name and an address; the program finds the connection
+        # 1. Save a UDP profile through the same tool as the console, without probing on save.
+        from ui.robot_pages import ConnectionDialog
+        from robot.robot_profiles import ProfileStore
         profile_page = pages.profile_page
-        with mock.patch.object(QInputDialog, 'getText', side_effect=[('e2e', True),
-                                                                      ('127.0.0.1 {}'.format(self.robot.port), True)]):
+
+        def fill(dialog):
+            dialog.name.setText('e2e')
+            dialog.remote.setText('127.0.0.1')
+            dialog.remote_port.setValue(self.robot.port)
+            dialog.save.click()
+            return dialog.result()
+
+        with mock.patch.object(ConnectionDialog, 'exec', fill):
             out = self.run_page_tool(profile_page, profile_page.add)
-        self.assertIn('Вибрано: udp_client', out)
+        self.assertIn('Профіль «e2e» збережено', out)
+        self.assertNotIn(str(self.robot.port), out)
+        profile = ProfileStore().get('e2e')
+        self.assertEqual((profile.transport, profile.local_port, profile.host, profile.port),
+                         ('udp', 14550, '127.0.0.1', self.robot.port))
         combo = window.ip_page.top_bar.profile_combo                 # the operator picks it in the top bar
         index = combo.findData('e2e')
         self.assertGreaterEqual(index, 0, [combo.itemText(i) for i in range(combo.count())])

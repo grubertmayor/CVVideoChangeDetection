@@ -12,6 +12,8 @@ from tests import WatchdogTestCase
 from tests.robot_helpers import start_robot
 from tools import sim_smoke
 
+# The first 3 s are passive on UDP. Push to the default local port to exercise the original 3 s deadline.
+PUSH = ('--push', 'udp:127.0.0.1:14550')
 FAST = ['--seconds', '1', '--probe-seconds', '0.5', '--step-seconds', '0.6', '--ack-timeout', '0.5',
         '--heartbeat-timeout', '3', '--arm-retry', '0.3', '--skip-control-loss']
 
@@ -25,7 +27,7 @@ def free_udp_port():
 class MovingStartTest(WatchdogTestCase):
     def test_armed_and_moving_robot_is_stopped_in_hold_first(self):
         # armed in GUIDED at 1 m/s, braking at 0.5 m/s^2: 2 s and ~1 m to stop, like the coasting rover
-        robot = start_robot('--initial-speed', '1.0', '--max-accel', '0.5')
+        robot = start_robot('--initial-speed', '1.0', '--max-accel', '0.5', *PUSH, listen=None)
         self.addCleanup(robot.stop)
         lines = []
         smoke = sim_smoke.Smoke(sim_smoke.parse_args(['udpout:127.0.0.1:{}'.format(robot.port)] + FAST),
@@ -44,7 +46,7 @@ class MovingStartTest(WatchdogTestCase):
         self.assertNotIn('neutral candidate x,y,z,r=(0, 0, 500, 0)', text)
 
     def test_vehicle_that_does_not_stop_fails_clearly(self):
-        robot = start_robot('--initial-speed', '1.0', '--max-accel', '0.01')
+        robot = start_robot('--initial-speed', '1.0', '--max-accel', '0.01', *PUSH, listen=None)
         self.addCleanup(robot.stop)
         lines = []
         code = sim_smoke.main(['udpout:127.0.0.1:{}'.format(robot.port)] + FAST + ['--stop-timeout', '1.5'],
@@ -54,7 +56,7 @@ class MovingStartTest(WatchdogTestCase):
         self.assertIn('FAIL: the vehicle did not stop within 1.5 s in HOLD', text)
 
     def test_stopped_disarmed_start_needs_no_hold(self):
-        robot = start_robot()
+        robot = start_robot(*PUSH, listen=None)
         self.addCleanup(robot.stop)
         smoke = sim_smoke.Smoke(sim_smoke.parse_args(['udpout:127.0.0.1:{}'.format(robot.port)] + FAST),
                                 out=lambda _l: None)

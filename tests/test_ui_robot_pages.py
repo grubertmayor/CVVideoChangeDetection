@@ -111,6 +111,44 @@ class ProfileControlTests(WatchdogTestCase):
             teleop.apply_profile_control(parser, parser.parse_args(['ctl2']), ['ctl2'], store)
 
 
+class ConnectionFormTests(WatchdogTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def test_only_selected_fields_and_explicit_forms(self):
+        dlg = robot_pages.ConnectionDialog()
+        self.addCleanup(dlg.close)
+        dlg.show()
+        self.assertFalse(dlg.save.isEnabled())
+        dlg.name.setText('bench')
+        self.assertTrue(dlg.save.isEnabled())
+        self.assertEqual(dlg.words(), ['udp', '14550'])
+        self.assertFalse(dlg.remote_port.isEnabled())
+        self.assertTrue(dlg.local_port.isVisible())
+        self.assertFalse(dlg.tcp_host.isVisible())
+        self.assertFalse(dlg.device.isVisible())
+        dlg.local_port.setValue(14781)
+        dlg.remote.setText('relay.local')
+        dlg.remote_port.setValue(15431)
+        self.assertTrue(dlg.remote_port.isEnabled())
+        self.assertEqual(dlg.words(), ['udp', '14781', 'relay.local', '15431'])
+        dlg.kind.setCurrentText('TCP')
+        self.assertFalse(dlg.local_port.isVisible())
+        self.assertFalse(dlg.remote.isVisible())
+        self.assertFalse(dlg.save.isEnabled())
+        self.assertTrue(dlg.tcp_host.isVisible())
+        dlg.tcp_host.setText('127.0.0.1')
+        self.assertEqual(dlg.words(), ['tcp_client', '127.0.0.1', '5760'])
+        dlg.kind.setCurrentText('COM-порт')
+        self.assertTrue(dlg.device.isVisible())
+        self.assertFalse(dlg.tcp_host.isVisible())
+        self.assertFalse(dlg.save.isEnabled())
+        dlg.device.setText('COM5')
+        self.assertTrue(dlg.save.isEnabled())
+        self.assertEqual(dlg.words(), ['serial', 'COM5', '57600'])
+
+
 class RobotPagesWindowTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
@@ -155,6 +193,16 @@ class RobotPagesWindowTests(WatchdogTestCase):
 
     def journal_text(self):
         return '\n'.join(entry.line() for entry in self.window.journal.entries())
+
+    def test_detected_udp_hidden_until_eye(self):
+        ProfileStore().add(RobotProfile('rob5', 'udp', 'bench-tunnel', 18347, local_port=15876,
+                                       detected=True, typed='bench-tunnel 18347'), overwrite=True)
+        self.open()
+        page = self.pages.profile_page
+        for value in ('18347', '15876', 'bench-tunnel 18347'):
+            self.assertNotIn(value, page.live.text())
+        page.eye.click()
+        self.assertIn('udp 15876 bench-tunnel 18347', page.live.text())
 
     def test_seven_pages_and_a_masked_address_with_the_eye(self):
         page = self.open()

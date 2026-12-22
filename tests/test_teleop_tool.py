@@ -41,8 +41,9 @@ class ToolRig:
             self.fake.set_axis(GUID, index, value)
         from tests.test_robot_link import free_port
         self.local_port = free_port()
-        self.robot = start_robot('--prearm-seconds', '0', *robot_args, '--push',
-                                 'udp:127.0.0.1:{}'.format(self.local_port), listen=None)
+        if '--listen' not in robot_args:
+            robot_args = (*robot_args, '--push', 'udp:127.0.0.1:{}'.format(self.local_port))
+        self.robot = start_robot('--prearm-seconds', '0', *robot_args, listen=None)
         case.addCleanup(self.robot.stop)
         self.output = []
         self._lock = threading.Lock()
