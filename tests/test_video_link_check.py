@@ -105,6 +105,19 @@ class ResolveCameraTest(WatchdogTestCase):
 
 
 class OverridesTest(WatchdogTestCase):
+    def test_analysis_and_raw_pyav_share_the_selected_open_timeout(self):
+        from unittest.mock import patch
+        from tools import video_link_check as check
+        for backend in ('pyav', 'pyav-raw'):
+            with self.subTest(backend=backend), patch('av.open', side_effect=TimeoutError()) as opened, \
+                    patch.object(check, 'run_app', return_value={}), patch.object(check, 'extra_checks'), \
+                    patch('builtins.print'), patch.object(check, 'install_ffmpeg_log_counters'):
+                with self.assertRaises(TimeoutError):
+                    check.main(['rtsp://camera.example/live', '--backend', backend, '--settings', 'defaults',
+                                '--set', 'rtsp_open_timeout_s=8.5'])
+                self.assertEqual(opened.call_args.kwargs['timeout'][0], 8.5)
+                self.assertEqual(opened.call_args.kwargs['options']['timeout'], '8500000')
+
     def test_set_takes_the_type_of_the_default(self):
         from tools.video_link_check import apply_overrides
         out = apply_overrides({'a': 1}, ['rtsp_latency_guard_ms=1000', 'rtsp_catchup_timeout_s=2.5'])

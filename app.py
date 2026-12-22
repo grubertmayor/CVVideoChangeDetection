@@ -91,6 +91,9 @@ from params import (
     LEGACY_SUBSENSE_MORPH_KEYS,
     migrate_min_area_settings,
     migrate_morphology_settings,
+    migrate_rtsp_timeout,
+    RTSP_TIMEOUT_MIGRATION,
+    rtsp_open_seconds,
     migrate_algorithm,
     migrate_warmup_settings,
     model_restart_keys,
@@ -283,6 +286,8 @@ def load_optimal_preset(name):
     meta = data.pop('meta', {}) or {}
     data = migrate_min_area_settings(data) if 'min_area' in data and 'min_area_px' not in data else data
     data = migrate_morphology_settings(data)
+    if not data.get(RTSP_TIMEOUT_MIGRATION):
+        migrate_rtsp_timeout(data)
     values = {key: value for key, value in data.items() if key in PARAM_SPECS}
     # every preset was tuned on gray SuBSENSE input (P2.2): applying one turns colour off
     values.setdefault('subsense_color_input', False)
@@ -652,18 +657,8 @@ def reconnect_delay_s(attempt, cap_s):
     return min(float(cap_s), 0.5 * 2 ** (attempt - 1))
 
 
-def _clamp_rtsp_open_timeout(value):
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):
-        return 5.0
-    return min(30.0, max(1.0, seconds))
-
-
 def _rtsp_open_timeout_ms(settings):
-    return int(round(_clamp_rtsp_open_timeout(
-        settings.get('rtsp_open_timeout_s', 5.0)
-    ) * 1000.0))
+    return int(round(rtsp_open_seconds(settings) * 1000.0))
 
 
 SETTINGS_ORGANIZATION = 'CVVideoChangeDetection'
@@ -1460,8 +1455,6 @@ class CaptureWorker(QThread):
         transport = normalize_rtsp_transport(self.rtsp_transport)
         self._rtsp_transport = transport
         self._active_rtsp_transport = transport
-        if report:
-            self.statusChanged.emit(rtsp_status(transport, 'підключення'))
         settings = self._settings_snapshot()
         timeout_ms = _rtsp_open_timeout_ms(settings)
         error_text = ''
@@ -1479,6 +1472,8 @@ class CaptureWorker(QThread):
         for attempt in range(attempts):
             if attempt and self._stop_event.is_set():
                 break
+            if report:
+                self.statusChanged.emit(rtsp_status(transport, 'підключаюсь… спроба {}'.format(attempt + 1)))
             error_text = ''
             try:
                 if backend == 'pyav':
@@ -1737,11 +1732,8 @@ class CaptureWorker(QThread):
 
     def _run_live_source(self):
         is_rtsp = self.source_type == 'rtsp'
-        self.statusChanged.emit(
-            rtsp_status(self.rtsp_transport, 'підключення')
-            if is_rtsp
-            else 'Підключення до камери'
-        )
+        if not is_rtsp:
+            self.statusChanged.emit('Підключення до камери')
         self._capture = (
             self._open_rtsp_capture()
             if is_rtsp
@@ -3310,6 +3302,11 @@ class MainWindow(QMainWindow):
             stored[key] = self.settings_store.value(key)
         if stored and 'capture_backend' not in stored:
             stored['capture_backend'] = 'ffmpeg'      # saved before the choice existed: they read with FFmpeg
+        if not self.settings_store.contains(RTSP_TIMEOUT_MIGRATION):
+            migrate_rtsp_timeout(stored)
+            if 'rtsp_open_timeout_s' in stored:
+                self.settings_store.setValue('rtsp_open_timeout_s', stored['rtsp_open_timeout_s'])
+            self.settings_store.setValue(RTSP_TIMEOUT_MIGRATION, True)
         stored = migrate_warmup_settings(stored)
         stored = migrate_morphology_settings(stored)
         stored = migrate_min_area_settings(stored)
@@ -4401,16 +4398,14 @@ class MainWindow(QMainWindow):
         timeout_label.setObjectName('sourceRtspTimeoutLabel')
         self.rtsp_open_timeout = NoWheelDoubleSpinBox()
         self.rtsp_open_timeout.setObjectName('sourceRtspOpenTimeout')
-        self.rtsp_open_timeout.setRange(1.0, 30.0)
-        self.rtsp_open_timeout.setSingleStep(0.5)
+        timeout_spec = PARAM_SPECS['rtsp_open_timeout_s']
+        self.rtsp_open_timeout.setRange(timeout_spec.min, timeout_spec.max)
+        self.rtsp_open_timeout.setSingleStep(timeout_spec.step)
         self.rtsp_open_timeout.setKeyboardTracking(False)
         self.rtsp_open_timeout.setValue(
             self.settings_values['rtsp_open_timeout_s']
         )
-        timeout_tooltip = (
-            'Час на одну спробу відкрити RTSP. Вибраний транспорт ніколи не змінюється '
-            'автоматично.\nДіапазон: 1.0-30.0'
-        )
+        timeout_tooltip = timeout_spec.tooltip
         self.rtsp_open_timeout.setToolTip(timeout_tooltip)
         timeout_label.setToolTip(timeout_tooltip)
         self.rtsp_open_timeout.valueChanged.connect(
@@ -5536,7 +5531,7 @@ class MainWindow(QMainWindow):
             return
         try:
             with open(path, 'w', encoding='utf-8') as handle:
-                json.dump(self._settings_snapshot(), handle, indent=2)
+                json.dump({**self._settings_snapshot(), RTSP_TIMEOUT_MIGRATION: True}, handle, indent=2)
         except OSError as error:
             QMessageBox.warning(self, S.SAVE_FAILED, str(error))
             return
@@ -5570,6 +5565,8 @@ class MainWindow(QMainWindow):
             for key in DEFAULT_SETTINGS
             if key in loaded
         }
+        if not loaded.get(RTSP_TIMEOUT_MIGRATION):
+            migrate_rtsp_timeout(stored)
         saved_algorithm = loaded.get('algorithm') or (loaded.get('meta') or {}).get('algorithm')
         algorithm_note = None
         if saved_algorithm:

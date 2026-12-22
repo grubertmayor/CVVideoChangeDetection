@@ -37,6 +37,8 @@ import time
 import mkl_compat  # noqa: F401  (before numpy)
 
 from robot.secret_arg import from_env
+from params import PARAM_SPECS, default_settings, rtsp_open_seconds
+from tools.rtsp_check import saved_settings
 from tools import video_clock
 from video_stats import FrameStats, PacketStats, install_ffmpeg_log_counters
 
@@ -74,7 +76,6 @@ def build_parser():
 
 def apply_overrides(settings, pairs):
     """--set key=value on top of the settings; the value takes the type of the parameter's default."""
-    from params import PARAM_SPECS
     out = dict(settings)
     for pair in pairs:
         key, sep, raw = pair.partition('=')
@@ -144,7 +145,7 @@ def _frame_sample(frames, image, now_s):
 
 
 # -- PyAV ---------------------------------------------------------------------------------------------------
-def pyav_options(transport, timeout_s=5.0):
+def pyav_options(transport, timeout_s=PARAM_SPECS['rtsp_open_timeout_s'].default):
     return {'rtsp_transport': transport, 'buffer_size': str(4 * 1024 * 1024), 'fflags': 'nobuffer',
             'flags': 'low_delay', 'max_delay': '500000', 'reorder_queue_size': '64',
             'timeout': str(int(timeout_s * 1_000_000)), 'probesize': '1000000', 'analyzeduration': '1000000'}
@@ -202,12 +203,13 @@ def advice_lines(result):
     return lines
 
 
-def run_pyav(url, transport, seconds, decode=True, say=print, stop=None):
+def run_pyav(url, transport, seconds, decode=True, say=print, stop=None, settings=None):
     import av
     counters = install_ffmpeg_log_counters()
     result = {'backend': 'pyav', 'transport': transport}
     try:
-        container = av.open(url, options=pyav_options(transport), timeout=(5.0, 5.0))
+        timeout = rtsp_open_seconds(settings or {})
+        container = av.open(url, options=pyav_options(transport, timeout), timeout=(timeout, timeout))
     except av.error.FFmpegError as exc:
         result['error'] = str(exc)
         return result
@@ -273,7 +275,6 @@ class _LogCount(logging.Handler):
 def run_app(url, transport, backend, seconds, say=print, settings=None, name=None, weak_link=False):
     import app
     from PySide6.QtCore import QCoreApplication
-    from tools.rtsp_check import saved_settings
     _qt = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841  (the worker is a QObject)
     settings = dict(settings if settings is not None else saved_settings(), capture_backend=backend)
     log_count = _LogCount()
@@ -380,22 +381,20 @@ def main(argv=None):
     say('{} · {} · {} · {:.0f} с'.format(args.url if args.show_addresses else args.name, args.backend,
                                          args.transport.upper(), args.seconds))
     result = {'label': args.label}
+    settings = default_settings() if args.settings == 'defaults' else saved_settings()
+    if args.set:
+        settings = apply_overrides(settings, args.set)
     if args.backend == 'pyav-raw':
-        result.update(run_pyav(args.url, args.transport, args.seconds, say=say))
+        result.update(run_pyav(args.url, args.transport, args.seconds, say=say, settings=settings))
     else:
         if args.analyze_s > 0:
             say('аналіз потоку (PyAV, {:.0f} с)…'.format(args.analyze_s))
-            analysis = run_pyav(args.url, args.transport, args.analyze_s, decode=False, say=lambda _t: None)
+            analysis = run_pyav(args.url, args.transport, args.analyze_s, decode=False, say=lambda _t: None,
+                                settings=settings)
             result['stream'], result['packets'] = analysis.get('stream', {}), analysis.get('packets', {})
             result['logs_analysis'] = analysis.get('logs')
             if analysis.get('error'):
                 say('аналіз не вдався: {}'.format(analysis['error']))
-        settings = None
-        if args.settings == 'defaults':
-            import app
-            settings = dict(app.DEFAULT_SETTINGS)
-        if args.set:
-            settings = apply_overrides(settings if settings is not None else saved_settings(), args.set)
         app_result = run_app(args.url, args.transport, args.backend, args.seconds, say=say, settings=settings,
                              name=args.name, weak_link=args.weak_link)
         result.update({k: v for k, v in app_result.items() if k not in ('stream', 'packets')})
