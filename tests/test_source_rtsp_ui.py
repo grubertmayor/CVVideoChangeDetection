@@ -107,7 +107,7 @@ class RtspSourceBlockTests(WatchdogTestCase):
         self.assertIn('rtsp://user:password@host:554/path', url.toolTip())
         self.assertEqual([transport.itemData(i) for i in range(transport.count())],
                          ['tcp', 'udp'])
-        self.assertEqual(timeout.value(), 5.0)
+        self.assertEqual(timeout.value(), 10.0)
 
     def test_typing_url_and_starting_passes_exact_url_to_factory(self):
         url = self.window.findChild(QLineEdit, 'sourceRtspUrl')

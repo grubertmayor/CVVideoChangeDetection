@@ -118,6 +118,7 @@ each item, full suite at the group boundary.
 | C6 Loaded detector | done | c7bcd63 | Measure both algorithms at 320 and 640. Fix a reproduced frame/timestamp race. 28 focused checks passed. All four pipeline p95s exceed budget. See measurements below. |
 | C7 HD / SD geometry | done | 4cb9cdf | On a 640×360 canvas, 704×576 was always 440 px wide. Now 640 at SAR 16:11, 480 at 12:11, 440 for square pixels. 1280×720 and 640×360 stay 16:9. 73 tests passed. |
 | C8 GStreamer color | done | 359c79b | GStreamer 1.28.9 reports full = 1 and limited = 2. Preserve BT.709 even without range, read full range even without matrix, log once per stream. 2 failed before, 24 passed after. |
+| C9 Alarm backend | done | f91b12d | Remember the working backend across restarts. If it fails, keep the next working fallback. Two failures before, 26 checks passed after. Actual audibility remains a hardware check. |
 
 ## S11 C video measurements
 
@@ -160,4 +161,13 @@ No growing reader queue or reopen observed. SuBSENSE 640 hit 18 PyAV catch-ups, 
 session including startup. Its PTS lag p95 by quarter was 586 / 601 / 565 / 620 ms, versus 23 / 28 / 26 / 29 ms
 for GSOC 640. All four exceed the budgets. Next options are profiling native model and blob costs and evaluating
 GIL release in pybgs or detector process isolation. Detector settings and frame selection are unchanged.
+
+## S11 C verification
+
+One full run at f91b12d, 2156 tests in 2277.554 s, 7 failures, 2 errors, 1 skipped. The six known failures in
+the S11 baseline passed individually. Three still failed alone. At 911899c the two busy-port checks also failed
+with PYTHONUTF8=1 (Windows tool output did not decode), and both passed individually on the branch with normal
+Windows decoding. The remaining source UI test passed at 911899c because it asserted the old 5 s default.
+Changed that expectation to 10 s. C2 rerun including the corrected test, 96 of 97 passed in 40.737 s.
+The Git token check passed alone in 0.371 s. No second full run for a test-only correction.
 
