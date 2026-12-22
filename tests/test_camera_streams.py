@@ -78,6 +78,27 @@ class ProcessingSizeTests(WatchdogTestCase):
 
 
 class SwitchTests(WatchdogTestCase):
+    def test_transport_change_can_recover_a_failed_switch_on_the_same_url(self):
+        first, last = SizedCapture(640, 360), SizedCapture(640, 360)
+        run = LiveRun([first, last])
+        opened = []
+
+        def record(report=True):
+            opened.append((run.worker.source, run.worker.rtsp_transport))
+            if len(opened) == 2:
+                raise RuntimeError('no UDP')
+            return run._open(report)
+
+        run.worker._open_rtsp_capture = record
+        with run:
+            self.assertTrue(run.wait_for(lambda: first.delivered >= 3, 5))
+            run.worker.switch_transport('udp')
+            self.assertTrue(run.wait_for(lambda: len(opened) >= 2, 5))
+            run.worker.switch_transport('tcp')
+            self.assertTrue(run.wait_for(lambda: last.delivered >= 3, 5), run.errors)
+            self.assertTrue(first.released.is_set())
+        self.assertEqual(opened, [('rtsp://camera.example/live', t) for t in ('tcp', 'udp', 'tcp')])
+
     def test_switch_reopens_the_other_url_and_keeps_the_model(self):
         opened = []
         hd = SizedCapture(1280, 720)

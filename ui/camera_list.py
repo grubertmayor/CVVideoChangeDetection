@@ -130,6 +130,14 @@ class CameraListEditor(QWidget):
         self.table.setCellWidget(row, 4, transport)
         self._shown[row] = camera.shown
 
+    def set_transport(self, name, transport):
+        """Reflect a tile choice without discarding edits to other fields."""
+        for row in range(self.table.rowCount()):
+            if self._cell(row, 0) == name:
+                combo = self.table.cellWidget(row, 4)
+                combo.setCurrentIndex(combo.findData(transport))
+                return
+
     def _render_row(self, row):
         show = self.show_button.isChecked()
         self._rendering = True

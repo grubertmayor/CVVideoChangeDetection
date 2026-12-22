@@ -1023,6 +1023,7 @@ class CaptureWorker(QThread):
         self.output_fps = output_fps
         self.screenshot_writer = screenshot_writer
         self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
+        self._requested_transport = None
         self._active_rtsp_transport = None
         self.camera_name = None          # S7 V3: a robot profile's camera name; errors show it instead of the URL
         self.native_processing = False   # S7 V6 / S10 U3: an SD stream: processed at no more than 640 px
@@ -1210,6 +1211,11 @@ class CaptureWorker(QThread):
     def switch_stream(self, url, stream):
         """S10 U3: show (and detect on) the camera's other stream: one reopen, the same detector model."""
         self.request(('switch_source', url, stream))
+
+    def switch_transport(self, transport):
+        """The worker reads the latest choice even inside a failed reopen loop."""
+        if transport in ('tcp', 'udp'):
+            self._requested_transport = transport
 
     def video_state_text(self):
         """S7 V2: the capture's own state text for the overlay ('' when it has none or all is well)."""
@@ -1776,16 +1782,17 @@ class CaptureWorker(QThread):
             while not self._stop_event.is_set():
                 self._drain_commands(processor)
                 settings_version, settings = self.settings_revision()
-                if self._pending_switch is not None and is_rtsp:
+                changing_transport = self._requested_transport not in (None, self.rtsp_transport)
+                if is_rtsp and (self._pending_switch is not None or changing_transport):
                     # S10 U3: the other stream of the same camera; the old one is closed first (never two at once)
-                    url, stream = self._pending_switch
+                    url, stream = self._pending_switch or (self.source, self.stream)
                     self._pending_switch = None
                     self._lock_processing_size()
                     self.source = url
                     self.stream = stream
                     self.native_processing = stream == 'sd'
                     self._small_frame_warned = False
-                    self._switching_to = stream
+                    self._switching_to = self._requested_transport.upper() if changing_transport else stream
                     try:
                         reader = self._reopen_rtsp(reader, 'switch',
                                                    self._active_rtsp_transport or self.rtsp_transport,
@@ -2185,6 +2192,9 @@ class CaptureWorker(QThread):
             if self._stop_event.wait(reconnect_delay_s(attempt, cap_s)):
                 return None
             attempt += 1
+            if self._requested_transport not in (None, self.rtsp_transport):
+                transport = self.rtsp_transport = self._requested_transport
+                self._switching_to = transport.upper() if not count else None
             self._reconnect_attempt = attempt
             if not count:                     # an HD/SD switch: the HUD says «перемикаю на …», no status
                 capture, error = self._open_rtsp_in_background()
@@ -3807,6 +3817,20 @@ class MainWindow(QMainWindow):
             self.worker.switch_stream(url, camera.url_role)
         self._show_camera_tiles()
 
+    def _camera_transport(self, name):
+        camera = self.cameras.setup.get(name) or self._form_camera()
+        return None if is_srt_url(camera.url) else camera.transport
+
+    def _camera_menu_transport(self, name, transport):
+        if self.cameras.setup.cameras:
+            if not self.cameras.set_transport(name, transport):
+                return
+            self.ip_page.camera_editor.set_transport(name, transport)
+        else:
+            self.rtsp_transport.setCurrentIndex(self.rtsp_transport.findData(transport))
+        if name == self._detector_camera().name and self.worker is not None and self.worker.isRunning():
+            self.worker.switch_transport(transport)
+
     def _camera_menu_main(self, name):
         if self.cameras.setup.get(name) is not None:           # the detector stays on its camera
             self.cameras.make_main(name)
@@ -4795,6 +4819,8 @@ class MainWindow(QMainWindow):
         self.ip_page.disconnect_video_button.clicked.connect(lambda: self._disconnect_cameras())
         view = self.ip_page.cameras_view
         view.toggleStream.connect(self._camera_menu_stream)
+        view.transport_for = self._camera_transport
+        view.changeTransport.connect(self._camera_menu_transport)
         view.makeMain.connect(self._camera_menu_main)
         view.reconnect.connect(self._camera_menu_reconnect)
         view.checkStream.connect(self._camera_menu_check)
