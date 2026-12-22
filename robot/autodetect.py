@@ -35,7 +35,7 @@ import threading
 import time
 
 from robot.link import _RateLimitedLog, enum_name, is_vehicle_heartbeat
-from robot.mavlink_v2 import disable_udp_connreset, mavlink
+from robot.mavlink_v2 import UdpParsers, disable_udp_connreset, mavlink
 from robot.settings import TRANSPORTS, AutodetectSettings, LinkSettings, settings_for
 
 log = logging.getLogger(__name__)
@@ -192,6 +192,7 @@ class _Frames:
     def __init__(self, ours=(LinkSettings.gcs_sysid, LinkSettings.gcs_compid)):
         self.parser = mavlink.MAVLink(None)
         self.parser.robust_parsing = True
+        self.udp = UdpParsers()
         self.ours = ours
         self.frames = 0
         self.vehicles = {}
@@ -199,12 +200,12 @@ class _Frames:
         self.rtt_ts1 = None
         self.rtt_s = None
 
-    def feed(self, data, now, datagram=False):
-        if datagram:
-            self.parser = mavlink.MAVLink(None)
-            self.parser.robust_parsing = True
+    def feed(self, data, now, source=None):
         try:
-            msgs = self.parser.parse_buffer(bytes(data)) or []
+            if source is None:
+                msgs = self.parser.parse_buffer(bytes(data)) or []
+            else:
+                msgs = self.udp.feed(source, data, now)
         except mavlink.MAVError as exc:        # not MAVLink at all: counted as nothing
             _errors('parse', 'parse error: %s', exc)
             return
@@ -481,7 +482,7 @@ def _probe_udp(run, probes, ip, bind_host):
                     data, src = sock.recvfrom(65535)
                 except (BlockingIOError, ConnectionResetError):
                     continue
-                state.feed(data, time.perf_counter(), datagram=True)
+                state.feed(data, time.perf_counter(), source=src)
                 if state.vehicles and probe.source is None:
                     probe.source = src
                     probe.other_source = bool(ip and src[0] != ip)

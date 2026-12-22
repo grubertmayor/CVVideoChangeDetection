@@ -57,7 +57,7 @@ import threading
 import time
 
 from robot import privacy, profiles
-from robot.mavlink_v2 import board_uid, disable_udp_connreset, mavlink
+from robot.mavlink_v2 import UdpParsers, board_uid, disable_udp_connreset, mavlink
 from robot.settings import LinkSettings
 
 log = logging.getLogger(__name__)
@@ -1084,8 +1084,11 @@ class MavLink:
 
     def _serve(self, transport):
         """Receive and run the timers until stopped (None) or the socket fails: (hint code, reason)."""
-        parser = mavlink.MAVLink(None)
-        parser.robust_parsing = True
+        if self.settings.transport == 'udp':
+            parser = UdpParsers()
+        else:
+            parser = mavlink.MAVLink(None)
+            parser.robust_parsing = True
         with self._lock:
             self._received_since_connect = False
         next_hb = time.perf_counter()                 # the first HEARTBEAT at once
@@ -1160,14 +1163,14 @@ class MavLink:
     def _parse(self, parser, chunks, now):
         for data in chunks:
             if self.settings.transport == 'udp':
-                # A partial or malformed datagram cannot be completed by a different sender.
                 data, self._transport.last_from = data
-                parser = mavlink.MAVLink(None)
-                parser.robust_parsing = True
             with self._lock:
                 self._count_traffic('rx', len(data), now)
             try:
-                msgs = parser.parse_buffer(data) or []
+                if self.settings.transport == 'udp':
+                    msgs = parser.feed(self._transport.last_from, data, now)
+                else:
+                    msgs = parser.parse_buffer(data) or []
             except mavlink.MAVError as exc:
                 msgs = []
                 self._count_bad(str(exc), now)

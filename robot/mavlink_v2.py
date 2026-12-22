@@ -15,6 +15,7 @@ import socket
 import sys
 import threading
 import types
+from collections import OrderedDict
 
 os.environ['MAVLINK20'] = '1'
 
@@ -33,6 +34,63 @@ def board_uid(msg):
     uid = getattr(msg, 'uid', 0)
     uid2 = bytes(getattr(msg, 'uid2', b'') or b'')
     return '{:016x}'.format(uid) if uid else (uid2.hex() if any(uid2) else None)
+
+
+class UdpParsers:
+    """One bounded set of independent MAVLink byte streams per local UDP socket."""
+    MAX_SOURCES = 32
+    IDLE_S = 30.0
+
+    def __init__(self):
+        self._sources = OrderedDict()
+
+    def feed(self, source, data, now):
+        while self._sources and now - next(iter(self._sources.values()))[0] >= self.IDLE_S:
+            self._sources.popitem(last=False)
+        entry = self._sources.pop(source, None)
+        if entry is None:
+            if len(self._sources) >= self.MAX_SOURCES:
+                self._sources.popitem(last=False)
+            parser = mavlink.MAVLink(None)
+            parser.robust_parsing = True
+        else:
+            parser = entry[1]
+        self._sources[source] = (now, parser)
+        # A damaged length can otherwise consume several good packets. A marker
+        # alone is common in payloads, so require a complete CRC-checked frame.
+        truncated = None
+        if (parser.buf and self._starts_with_frame(parser, data)
+                and not self._starts_with_frame(parser, parser.buf + data)):
+            truncated = mavlink.MAVLink_bad_data(parser.buf, 'Incomplete UDP frame')
+            parser.buf = bytearray()
+        messages = parser.parse_buffer(data) or []
+        # pymavlink only frees consumed bytes when the buffer empties. A bridge
+        # may end every datagram in the middle of a frame indefinitely.
+        if parser.buf_index:
+            del parser.buf[:parser.buf_index]
+            parser.buf_index = 0
+        if truncated is not None:
+            messages.insert(0, truncated)
+        return messages
+
+    @staticmethod
+    def _starts_with_frame(parser, data):
+        if len(data) < 3:
+            return False
+        if data[0] == mavlink.PROTOCOL_MARKER_V2:
+            size = mavlink.HEADER_LEN_V2 + data[1] + 2
+            if data[2] & mavlink.MAVLINK_IFLAG_SIGNED:
+                size += mavlink.MAVLINK_SIGNATURE_BLOCK_LEN
+        elif data[0] == mavlink.PROTOCOL_MARKER_V1:
+            size = mavlink.HEADER_LEN_V1 + data[1] + 2
+        else:
+            return False
+        if len(data) < size:
+            return False
+        try:
+            return not parser.decode(bytearray(data[:size])).get_type().startswith('UNKNOWN')
+        except mavlink.MAVError:
+            return False                    # ordinary continuation, let the stream parser decide
 
 
 def disable_udp_connreset(sock):
