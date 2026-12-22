@@ -202,3 +202,9 @@ logs/
 
 # S7 video bench: MediaMTX binary, run folders, results (tools/sim/bench_camera.py, video_bench.py)
 .bench/
+
+# Local ride data, ride recordings and review notes (stay on this PC)
+bucefal_try*.csv
+*.mkv
+*.mp4
+egm_review_s11/
