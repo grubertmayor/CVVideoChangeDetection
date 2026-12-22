@@ -39,7 +39,10 @@ class ToolRig:
         self.fake.plug(**TX12)
         for index, value in ((ARM, -1.0), (THR, 0.0), (STR, 0.0)):
             self.fake.set_axis(GUID, index, value)
-        self.robot = start_robot('--prearm-seconds', '0', *robot_args)
+        from tests.test_robot_link import free_port
+        self.local_port = free_port()
+        self.robot = start_robot('--prearm-seconds', '0', *robot_args, '--push',
+                                 'udp:127.0.0.1:{}'.format(self.local_port), listen=None)
         case.addCleanup(self.robot.stop)
         self.output = []
         self._lock = threading.Lock()
@@ -53,7 +56,7 @@ class ToolRig:
             return ''.join(self.output)
 
     def argv(self, *extra):
-        return ['udp_client', '127.0.0.1', str(self.robot.port), '--mapping-dir', self.folder] + list(extra)
+        return ['udp', str(self.local_port), '127.0.0.1', str(self.robot.port), '--mapping-dir', self.folder] + list(extra)
 
     def run(self, keys, *extra, in_place=False):
         from tools import teleop

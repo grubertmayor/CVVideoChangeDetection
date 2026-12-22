@@ -51,7 +51,7 @@ def parse_args(argv=None):
     add = sub.add_parser('add', help='додати профіль: НАЗВА АДРЕСА ПОРТ (решту програма визначить сама), НАЗВА serial '
                                      '[COM5], або явно НАЗВА ТРАНСПОРТ АДРЕСА ПОРТ / НАЗВА tcp:АДРЕСА:ПОРТ')
     add.add_argument('name', help='назва профілю, наприклад robot1 (літери, цифри, _ . -)')
-    add.add_argument('connection', nargs='+', help='АДРЕСА ПОРТ (визначити), serial [ПОРТ] (визначити), ТРАНСПОРТ '
+    add.add_argument('connection', nargs='*', help='udp ЛОКАЛЬНИЙ_ПОРТ [АДРЕСА ПОРТ] (без аргументів — udp 14550), АДРЕСА ПОРТ (визначити), serial [ПОРТ] (визначити), ТРАНСПОРТ '
                                                    'АДРЕСА ПОРТ або tcp:АДРЕСА:ПОРТ (як є)')
     add.add_argument('--sysid', type=int, default=0, help='sysid робота (типово 0 — перший, що відповість)')
     add.add_argument('--notes', default='', help='примітка')
@@ -91,7 +91,7 @@ def main(argv=None, say=print, ask=input):
     store = rp.ProfileStore(args.mapping_dir or None)
     try:
         return COMMANDS[args.command](args, store, say, ask)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         say('Не виконано: {}'.format(exc))
         return EXIT_NOT_DONE
     finally:
@@ -121,7 +121,7 @@ def _detect_words(words, sysid, say, ask):
 
 
 def _add(args, store, say, ask):
-    if autodetect.detection_words(args.connection) is not None:          # S9.2: HOST PORT / serial
+    if args.connection and autodetect.detection_words(args.connection) is not None:          # S9.2: HOST PORT / serial
         rp.check_name(args.name)
         if not args.force and args.name in store.all():
             raise ValueError('профіль «{}» уже є; щоб замінити: --force (або robot_profile detect {})'.format(
@@ -220,7 +220,7 @@ def _remove(args, store, say, ask):
     return EXIT_OK
 
 
-PROFILES_FORMAT, PROFILES_VERSION = 'frameguard-robot-profiles', 1
+PROFILES_FORMAT, PROFILES_VERSION = 'frameguard-robot-profiles', rp.FORMAT_VERSION
 
 
 def _export(args, store, say, ask):
@@ -237,6 +237,8 @@ def _export(args, store, say, ask):
         if not args.with_addresses:
             data.pop('host')
             data.pop('port')
+            for key in ('local_port', 'bind_host', 'typed'):
+                data.pop(key, None)
             data['cameras'] = [dict(c, url='', hd_url='', sd_url='') for c in data['cameras']]
         entries[name] = data
     if os.path.exists(args.file) and not loss_audit.confirmed(
@@ -268,7 +270,7 @@ def _import(args, store, say, _ask):
         raise ValueError('файл {} — не JSON: {}'.format(args.file, exc)) from None
     if not isinstance(data, dict) or data.get('format') != PROFILES_FORMAT:
         raise ValueError('файл {} — не профілі роботів (немає "format": "{}")'.format(args.file, PROFILES_FORMAT))
-    if data.get('version') != PROFILES_VERSION:
+    if data.get('version') not in (1, PROFILES_VERSION):
         raise ValueError('файл {}: версія формату {!r}, ця програма читає лише {}'.format(
             args.file, data.get('version'), PROFILES_VERSION))
     entries = data.get('profiles') if isinstance(data.get('profiles'), dict) else {}

@@ -5,6 +5,7 @@ import time
 import unittest
 
 from tests import WatchdogTestCase
+from robot.settings import LinkSettings
 from tests.robot_helpers import Gcs, speed_of, start_robot
 from tools.mavlink_v2 import mavlink
 
@@ -18,7 +19,7 @@ class FakeRobotCase(WatchdogTestCase):
         super().setUp()
         self.robot = start_robot(*self.robot_args)
         self.addCleanup(self.robot.stop)
-        self.gcs = Gcs('udpout:127.0.0.1:{}'.format(self.robot.port))
+        self.gcs = Gcs(LinkSettings('udp_client', '127.0.0.1', self.robot.port))
         self.addCleanup(self.gcs.close)
         self.hb = self.gcs.wait('HEARTBEAT', timeout=3)
 
@@ -283,7 +284,7 @@ class TransportTest(WatchdogTestCase):
     def test_udp_listen(self):
         robot = start_robot()
         self.addCleanup(robot.stop)
-        self.check_link(Gcs('udpout:127.0.0.1:{}'.format(robot.port)))
+        self.check_link(Gcs(LinkSettings('udp_client', '127.0.0.1', robot.port)))
 
     def test_udp_push(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:

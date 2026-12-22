@@ -171,6 +171,10 @@ def detection_words(words):
     auto = bool(words) and words[0] == 'auto'
     if auto:
         words = words[1:]
+    if len(words) == 1 and words[0].count(':') == 1:
+        host, port = words[0].split(':')
+        if host and host not in ('udp', 'tcp', 'udpin', 'udpout', 'serial') and port.isdigit():
+            words = [host, port]
     if words == ['serial']:
         return ('serial', None)
     if len(words) == 2 and words[0] == 'serial':

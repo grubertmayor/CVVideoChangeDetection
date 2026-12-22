@@ -24,7 +24,9 @@ class ProbeTelemetryTest(WatchdogTestCase):
         return code, lines
 
     def robot(self, *args):
-        robot = start_robot(*args)
+        from tests.test_robot_link import free_port
+        self.local_port = free_port()
+        robot = start_robot(*args, '--push', 'udp:127.0.0.1:{}'.format(self.local_port), listen=None)
         self.addCleanup(robot.stop)
         return robot
 
@@ -33,7 +35,7 @@ class ProbeTelemetryTest(WatchdogTestCase):
 
     def test_telemetry_line_and_summary(self):
         robot = self.robot('--initial-speed', '0.6')
-        code, lines = self.run_probe('udp_client', '127.0.0.1', str(robot.port), '--seconds', '5.2', '--telemetry')
+        code, lines = self.run_probe('udp', str(self.local_port), '127.0.0.1', str(robot.port), '--seconds', '5.2', '--telemetry')
         text = '\n'.join(lines)
         self.assertEqual(code, 0, text)
         found = [m for m in self.telemetry_lines(lines) if m]
@@ -53,7 +55,7 @@ class ProbeTelemetryTest(WatchdogTestCase):
 
     def test_estimated_cells_stale_values_and_missing(self):
         robot = self.robot('--no-battery-status', '--stop-message', 'ATTITUDE:2.5')
-        code, lines = self.run_probe('udp_client', '127.0.0.1', str(robot.port), '--seconds', '7.2', '--telemetry')
+        code, lines = self.run_probe('udp', str(self.local_port), '127.0.0.1', str(robot.port), '--seconds', '7.2', '--telemetry')
         text = '\n'.join(lines)
         self.assertEqual(code, 0, text)
         found = [m for m in self.telemetry_lines(lines) if m]
@@ -74,7 +76,7 @@ class ProbeTelemetryTest(WatchdogTestCase):
         self.addCleanup(shutil.rmtree, folder, True)
         robot = self.robot()
         path = os.path.join(folder, '{date}_{time}_{robot}.jsonl')
-        code, lines = self.run_probe('udp_client', '127.0.0.1', str(robot.port), '--seconds', '2.2',
+        code, lines = self.run_probe('udp', str(self.local_port), '127.0.0.1', str(robot.port), '--seconds', '2.2',
                                      '--journal', path)
         self.assertEqual(code, 0, '\n'.join(lines))
         files = os.listdir(folder)
@@ -87,7 +89,7 @@ class ProbeTelemetryTest(WatchdogTestCase):
 
     def test_without_telemetry_nothing_is_requested(self):
         robot = self.robot()
-        code, lines = self.run_probe('udp_client', '127.0.0.1', str(robot.port), '--seconds', '2.2')
+        code, lines = self.run_probe('udp', str(self.local_port), '127.0.0.1', str(robot.port), '--seconds', '2.2')
         self.assertEqual(code, 0)
         self.assertNotIn('BAT ', '\n'.join(lines))
         self.assertNotIn('COMMAND_LONG', robot.rx_counts)              # read-only: no stream requests
@@ -110,7 +112,7 @@ class ProbeTelemetryTest(WatchdogTestCase):
             real_journal_close(journal)
         with mock.patch.object(MavLink, 'close', link_close), mock.patch.object(Journal, 'close', journal_close),                 mock.patch.object(mav_probe.Probe, 'telemetry_summary', side_effect=RuntimeError('summary bug')):
             with self.assertRaises(RuntimeError):
-                self.run_probe('udp_client', '127.0.0.1', str(robot.port), '--seconds', '1.2', '--telemetry')
+                self.run_probe('udp', str(self.local_port), '127.0.0.1', str(robot.port), '--seconds', '1.2', '--telemetry')
         self.assertEqual(sorted(closed), ['journal', 'link'])
 
 

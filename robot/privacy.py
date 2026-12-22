@@ -101,9 +101,19 @@ def mask_port(_port):
     return PORT_MASK
 
 
-def connection_text(transport, host, port, show=False):
+def register_link(settings, name=None):
+    register(settings.host, settings.port, name)
+    if settings.transport == 'udp':
+        register(settings.bind_host, settings.local_port if settings.local_port != 14550 else None)
+
+
+def connection_text(transport, host, port, show=False, local_port=14550):
     """'tcp_client 100.64.*.* ****' (show=True: the real address, for the console of one run only). S9.1: a serial
     port and its baud are not secret: 'serial COM5 57600' (baud 0: 'serial COM5', the baud is detected)."""
+    if transport == 'udp':
+        local = str(local_port) if show or local_port == 14550 else PORT_MASK
+        remote = (host, port) if show else (mask_host(host), PORT_MASK)
+        return 'udp ' + local + (' {} {}'.format(*remote) if host else '')
     if transport == 'serial':
         return 'serial {}{}'.format(host, ' {}'.format(port) if port else '')
     if show:
@@ -115,7 +125,7 @@ def describe(settings, name=None, show=False):
     """How a tool names its connection: 'robot1 (tcp_client)' for a profile, else the masked connection."""
     if name:
         return '{} ({})'.format(name, settings.transport)
-    return connection_text(settings.transport, settings.host, settings.port, show=show)
+    return connection_text(settings.transport, settings.host, settings.port, show=show, local_port=getattr(settings, 'local_port', 14550))
 
 
 def redact(text):

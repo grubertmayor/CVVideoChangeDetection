@@ -111,9 +111,9 @@ class LinkSettings:
 
     @property
     def address(self):
-        if self.transport == 'udp':
-            local = '{}:{}'.format(self.bind_host, self.local_port)
-            return local + (' -> {}:{}'.format(self.host, self.port) if self.host else '')
+        # Preserve v1 address keys for cached identities and wheel mappings.
+        if self.transport == 'udp' and not self.host:
+            return '{}:{}'.format(self.bind_host, self.local_port)
         return '{}:{}'.format(self.host, self.port)
 
     @property
@@ -534,6 +534,10 @@ def parse_connection(spec, **overrides):
     `overrides` set other LinkSettings fields. Raises ValueError.
     """
     parts = spec.split()
+    if len(parts) in (2, 4) and parts[0] == 'udp':
+        local = int(parts[1])
+        host, port = parts[2:] if len(parts) == 4 else ('', 0)
+        return settings_for('udp', host, port, local_port=local, **overrides)
     if len(parts) == 2 and parts[0] == 'serial':
         return settings_for('serial', parts[1], 0, **overrides)
     if len(parts) == 3:
@@ -549,6 +553,12 @@ def parse_connection(spec, **overrides):
             host = '0.0.0.0' if transport == 'udp_listen' else ''
     else:
         raise ValueError('cannot parse connection {!r}'.format(spec))
+    if transport == 'udp_listen':
+        return settings_for('udp', '', 0, local_port=int(port_text), bind_host=host or '0.0.0.0', **overrides)
+    if transport == 'udp_client':
+        transport = 'udp'
+    elif transport == 'udp':
+        raise ValueError('UDP: udp ЛОКАЛЬНИЙ_ПОРТ [АДРЕСА ПОРТ]')
     return settings_for(transport, host, port_text, **overrides)
 
 

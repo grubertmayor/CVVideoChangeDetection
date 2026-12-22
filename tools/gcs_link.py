@@ -23,7 +23,8 @@ AckTimeout = MessageTimeout
 
 class GcsLink:
     def __init__(self, connection, heartbeat=True, sysid=GCS_SYSID, compid=GCS_COMPID, target=None):
-        self.settings = parse_connection(connection, gcs_sysid=sysid, gcs_compid=compid)
+        self.settings = (connection if isinstance(connection, LinkSettings)
+                         else parse_connection(connection, gcs_sysid=sysid, gcs_compid=compid))
         self.link = MavLink(self.settings)
         self.link.heartbeat_enabled = heartbeat
         self.log = MessageLog(self.link)

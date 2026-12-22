@@ -24,7 +24,7 @@ class ProbeTest(WatchdogTestCase):
     def test_connected_whole_run(self):
         robot = start_robot()
         self.addCleanup(robot.stop)
-        code, text = self.run_probe('udp_client', '127.0.0.1', str(robot.port), '--seconds', '3.2')
+        code, text = self.run_probe('udp_client', '127.0.0.1', str(robot.port), '--seconds', '6.2')
         self.assertEqual(code, 0, text)
         for needle in ('vehicle found', 'MAV_AUTOPILOT_GENERIC (profile Generic)', 'MAV_TYPE_GROUND_ROVER',
                        'sysid/compid  1/1', 'state CONNECTING -> WAITING_HEARTBEAT',
@@ -59,8 +59,8 @@ class ProbeTest(WatchdogTestCase):
     def test_lost_at_some_point(self):
         robot = start_robot()
         port = robot.port
-        threading.Timer(1.0, robot.stop).start()
-        code, text = self.run_probe('udp_client', '127.0.0.1', str(port), '--seconds', '5')
+        threading.Timer(4.0, robot.stop).start()  # Three seconds of passive UDP discovery first.
+        code, text = self.run_probe('udp_client', '127.0.0.1', str(port), '--seconds', '8')
         self.assertEqual(code, 3, text)
         self.assertIn('-> DEGRADED', text)
         self.assertIn('-> LOST', text)

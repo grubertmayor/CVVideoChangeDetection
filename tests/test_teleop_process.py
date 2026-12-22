@@ -10,7 +10,7 @@ import unittest
 
 from tests import WatchdogTestCase
 from tests.test_control_input import ARM, GUID, STR, THR, TX12, mapping
-from tests.test_robot_link import wait_for
+from tests.test_robot_link import free_port, wait_for
 
 
 class WhyNotMovingTests(unittest.TestCase):
@@ -88,7 +88,7 @@ class RunLockTests(WatchdogTestCase):
                     self.assertTrue(wait_for(lambda: rig.conflicts(messages), 15), of(messages, 'question'))
                     question = rig.conflicts(messages)[0]
                     self.assertTrue(question['hold'])
-                    self.assertTrue(self.held('udp_client_127.0.0.1_{}'.format(second.port)))
+                    self.assertTrue(self.held('udp_0.0.0.0_{}_127.0.0.1_{}'.format(peer.local_port, second.port)))
                     other.command({'cmd': 'answer', 'prompt': question['prompt'], 'text': ''})
                     thread.join(10)
                     self.assertFalse(thread.is_alive())
@@ -120,7 +120,7 @@ class RunLockTests(WatchdogTestCase):
 
     def test_sending_and_connection_lock_survive_slow_identity_lock(self):
         rig, _, _, identity, resume, finished = self.delay_identity_lock()
-        connection = 'udp_client_127.0.0.1_{}'.format(rig.robot.port)
+        connection = 'udp_0.0.0.0_{}_127.0.0.1_{}'.format(rig.local_port, rig.robot.port)
         self.assertTrue(self.held(connection))
         before = rig.robot.rx_counts.get('MANUAL_CONTROL', 0)
         self.assertTrue(wait_for(lambda: rig.robot.rx_counts.get('MANUAL_CONTROL', 0) >= before + 3, 5))
@@ -169,6 +169,7 @@ class Rig:
         self.fake.plug(**TX12)
         for index, value in ((ARM, -1.0), (THR, 0.0), (STR, 0.0)):
             self.fake.set_axis(GUID, index, value)
+        self.local_port = free_port()
         self.robot = robot
         if robot is None:
             self.robot = start_robot('--prearm-seconds', '0', *robot_args)
@@ -187,7 +188,7 @@ class Rig:
         return [q for q in of(events, 'question') if 'Frameguard' in q['prompt']]
 
     def argv(self, *extra):
-        return ['udp_client', '127.0.0.1', str(self.robot.port), '--mapping-dir', self.folder] + list(extra)
+        return ['udp', str(self.local_port), '127.0.0.1', str(self.robot.port), '--mapping-dir', self.folder] + list(extra)
 
     def start(self, *extra, port=None, wait_config=False, on_config=None):
         from robot.teleop_process import make_tool
@@ -199,7 +200,7 @@ class Rig:
                 events.append(json.loads(json.dumps(event, default=str)))    # what the channel can carry
         argv = self.argv(*extra)
         if port is not None:
-            argv[2] = str(port)
+            argv[3] = str(port)
         tool = make_tool(teleop.parse_args(argv), emit, joystick_factory=lambda: self.fake)
         if on_config:
             tool.vehicle.subscribe(on_config)
@@ -278,7 +279,7 @@ class ProcessTeleopTests(WatchdogTestCase):
     def test_a_second_program_for_the_same_robot_asks_first_and_quits_on_no(self):
         from robot.run_lock import RunLock
         rig = Rig(self)
-        holder = RunLock('udp_client_127.0.0.1_{}'.format(rig.robot.port), who='консольний teleop')
+        holder = RunLock('udp_0.0.0.0_{}_127.0.0.1_{}'.format(rig.local_port, rig.robot.port), who='консольний teleop')
         self.assertTrue(holder.acquire())
         self.addCleanup(holder.release)
         tool, events, thread, result = rig.start()
@@ -299,7 +300,7 @@ class ProcessTeleopTests(WatchdogTestCase):
     def test_yes_drives_beside_the_other_program(self):
         from robot.run_lock import RunLock
         rig = Rig(self)
-        holder = RunLock('udp_client_127.0.0.1_{}'.format(rig.robot.port))
+        holder = RunLock('udp_0.0.0.0_{}_127.0.0.1_{}'.format(rig.local_port, rig.robot.port))
         self.assertTrue(holder.acquire())
         self.addCleanup(holder.release)
         tool, events, thread, _result = rig.start()

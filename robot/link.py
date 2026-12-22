@@ -662,7 +662,7 @@ class MavLink:
     def __init__(self, settings=None):
         self.settings = (settings or LinkSettings()).validate()
         if self.settings.transport != 'serial':      # S9.1: a COM port and its baud are not secret
-            privacy.register(self.settings.host, self.settings.port)     # S6.10.2: never shown in full
+            privacy.register_link(self.settings)     # S6.10.2: never shown in full
         self.heartbeat_enabled = True         # tests turn our HEARTBEAT off (a GCS-lost check on the robot)
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()

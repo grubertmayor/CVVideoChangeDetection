@@ -360,6 +360,8 @@ class TeleopTool:
     # -- one program per robot (S10 U4) ------------------------------------------------------------------
     def _lock_key_connection(self):
         s = self.args.settings
+        if s.transport == 'udp':
+            return 'udp_{}_{}_{}_{}'.format(s.bind_host, s.local_port, s.host, s.port)
         return '{}_{}_{}'.format(s.transport, s.host, s.port)
 
     def _lock_key_robot(self, config):
