@@ -121,6 +121,7 @@ each item, full suite at the group boundary.
 | C9 Alarm backend | done | f91b12d | Remember the working backend across restarts. If it fails, keep the next working fallback. Two failures before, 26 checks passed after. Actual audibility remains a hardware check. |
 | D1 Output privacy | done | d6cfe96 | Mask tool output and status, register form endpoints and keep secrets hidden when revealing addresses. Three failures before, 46 passed after including rtsp_check on a closed local port. |
 | D2 Endpoint rules | done | 4adebe1 | Keep OpenCV stamps, local defaults and localhost visible. Mask other listener ports before probing. Seven failures before, 43/44 passed, busy port passed separately and all eight MaskTest cases passed. |
+| D3 Service arguments | done | 056c380 | Read-only mask with eye for editing, real arguments for launches and credential URLs via environment. One failure before, 20 passed after, six after review. Group D used targeted tests only. |
 
 ## S11 C video measurements
 
