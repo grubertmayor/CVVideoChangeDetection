@@ -69,6 +69,22 @@ class SourcesTest(WatchdogTestCase):
         self.assertGreater(others[(255, 190)].seq_gaps, 0)          # reported per source, not hidden
         self.assertEqual(others[(255, 190)].msg_types, {'HEARTBEAT': 10})
 
+    def test_remote_companion_is_counted_but_cannot_confirm_disarm(self):
+        from threading import Timer
+        from robot.link import CommandTimeout
+
+        self.robot.mute = True
+        command = mavlink.MAV_CMD_COMPONENT_ARM_DISARM
+        ack = mavlink.MAVLink_command_ack_message(command, mavlink.MAV_RESULT_ACCEPTED)
+        sender = Timer(0.1, self.inject.send, args=(ack, 1, 191, 0))
+        sender.start()
+        self.addCleanup(sender.join, 1)
+        with self.assertRaises(CommandTimeout):
+            self.gcs.link.command(command, 0, timeout=0.5, attempts=1)
+        others = self.gcs.other_sources()
+        self.assertIn((1, 191), others)
+        self.assertEqual(others[(1, 191)].msg_types, {'COMMAND_ACK': 1})
+
     def test_forwarded_packets_without_heartbeat_show_their_types(self):
         # ArduPilot does not forward another GCS's HEARTBEAT to a channel where its sysid is known
         # (both GCS 255), only its broadcasts: TIMESYNC requests, COMMAND_LONG to 0/0

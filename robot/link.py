@@ -1232,7 +1232,7 @@ class MavLink:
         self._events.append(('foreign_control', (pair[0], pair[1], kind, source)))
 
     def _accept_udp(self, msg, key, now):
-        """Only a verified sender reaches vehicle state, command waiters and message subscribers."""
+        """Gate packets claiming the vehicle's exact system and component IDs before counting them."""
         udp = self._transport
         addr = udp.last_from
         kind = msg.get_type()
@@ -1240,8 +1240,7 @@ class MavLink:
             if kind != 'HEARTBEAT' or not is_vehicle_heartbeat(msg) or self.settings.target_sysid not in (0, key[0]):
                 return True
         elif key != (self._target.sysid, self._target.compid):
-            # ACKs and some subscribers match just the system id.
-            return key[0] != self._target.sysid or addr == udp.peer
+            return True                         # keep other components visible in source statistics
         if kind == 'HEARTBEAT' and not is_vehicle_heartbeat(msg):
             return False
         uid = board_uid(msg) if kind == 'AUTOPILOT_VERSION' else None
@@ -1318,6 +1317,11 @@ class MavLink:
                 self._on_heartbeat(msg, key, stats, now)         # may choose this source as the target
             target = self._target
             is_target = target is not None and key == (target.sysid, target.compid)
+            # ACK waiters and some subscribers match only the system id. A companion
+            # on another UDP address is diagnostic only, even with the same sysid.
+            if (self.settings.transport == 'udp' and target is not None and not is_target
+                    and key[0] == target.sysid and self._transport.last_from != self._transport.peer):
+                return
             # to our robot (or to all): commands for another vehicle on the same port are not about us
             to_us = target is not None and getattr(msg, 'target_system', getattr(msg, 'target', 0)) in (0, target.sysid)
             if not is_target and to_us and msg.get_msgId() in FOREIGN_CONTROL:
