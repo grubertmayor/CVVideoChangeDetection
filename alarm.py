@@ -314,6 +314,7 @@ class AlarmPlayer:
         self.wav_path = Path(wav_path)
         self.active = None              # the backend playing now
         self.last_backend = ''
+        self._selected = 0              # survives stop() and volume changes
 
     @classmethod
     def default(cls, beep=None):
@@ -322,7 +323,8 @@ class AlarmPlayer:
     def start(self, volume=1.0):
         """(Re)start the alarm; returns the backend name, or '' if none could play."""
         self.stop()
-        for backend in self.backends:
+        for index in range(self._selected, len(self.backends)):
+            backend = self.backends[index]
             try:
                 backend.start(self.wav_path, volume)
             except BackendError as error:
@@ -330,10 +332,12 @@ class AlarmPlayer:
                                   'Alarm backend %s failed: %s', backend.name, error)
                 continue
             self.active = backend
+            self._selected = index
             if backend.name != self.last_backend:
                 LOG.info('Alarm sound via %s (%s)', backend.name, self.wav_path)
             self.last_backend = backend.name
             return backend.name
+        self._selected = 0              # no working choice left, allow recovery on the next alarm
         _log_rate_limited('backend-none', logging.ERROR, 'No alarm backend could play %s', self.wav_path)
         return ''
 

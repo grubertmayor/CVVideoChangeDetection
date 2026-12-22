@@ -117,6 +117,7 @@ each item, full suite at the group boundary.
 | C5 MKV recording | done | a9e78e2 | 60 s U10 wall vs MKV within 2% before and after. 7.96 to 10.21 fps. No change to timestamps. 13 tests passed. See measurements below. |
 | C6 Loaded detector | done | c7bcd63 | Measure both algorithms at 320 and 640. Fix a reproduced frame/timestamp race. 28 focused checks passed. All four pipeline p95s exceed budget. See measurements below. |
 | C7 HD / SD geometry | done | 4cb9cdf | On a 640×360 canvas, 704×576 was always 440 px wide. Now 640 at SAR 16:11, 480 at 12:11, 440 for square pixels. 1280×720 and 640×360 stay 16:9. 73 tests passed. |
+| C8 GStreamer color | done | 359c79b | GStreamer 1.28.9 reports full = 1 and limited = 2. Preserve BT.709 even without range, read full range even without matrix, log once per stream. 2 failed before, 24 passed after. |
 
 ## S11 C video measurements
 
