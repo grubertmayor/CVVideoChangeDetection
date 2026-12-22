@@ -6,11 +6,11 @@ import time
 from tests import WatchdogTestCase
 
 STATUS = json.dumps({
-    'Self': {'HostName': 'gcs-pc', 'DNSName': 'gcs-pc.tail1234.ts.net.', 'TailscaleIPs': ['100.64.1.73']},
+    'Self': {'HostName': 'gcs-pc', 'DNSName': 'gcs-pc.tail1234.ts.net.', 'TailscaleIPs': ['100.64.0.30']},
     'Peer': {'nodekey:1': {'HostName': 'bucefal2', 'DNSName': 'bucefal2.tail1234.ts.net.',
-                           'TailscaleIPs': ['100.64.0.218', 'fd7a:115c:a1e0::1'], 'Online': True}}})
-PONG_DIRECT = 'pong from bucefal2 (100.64.0.218) via 203.0.113.5:41641 in 35ms\n'
-PONG_RELAY = 'pong from bucefal2 (100.64.0.218) via DERP(fra) in 120ms\n'
+                           'TailscaleIPs': ['100.64.0.20', 'fd7a:115c:a1e0::1'], 'Online': True}}})
+PONG_DIRECT = 'pong from bucefal2 (100.64.0.20) via 203.0.113.5:41641 in 35ms\n'
+PONG_RELAY = 'pong from bucefal2 (100.64.0.20) via DERP(fra) in 120ms\n'
 NOW = 1_765_800_000
 WG_DUMP = ('wg0\tPRIVATE\tPUBLIC\t51820\toff\n'
            'wg0\tPEERKEY\t(none)\t198.51.100.7:51820\t10.8.0.2/32,192.168.88.0/24\t{}\t1288490188\t41943040\t25\n')
@@ -33,9 +33,9 @@ def runner(outputs):
 class FindPeerTest(WatchdogTestCase):
     def test_by_address_host_name_and_magicdns(self):
         from robot.tunnel import find_peer
-        for host in ('100.64.0.218', 'bucefal2', 'BUCEFAL2', 'bucefal2.tail1234.ts.net', 'bucefal2.tail1234.ts.net.'):
-            self.assertEqual(find_peer(STATUS, host), ('100.64.0.218', 'bucefal2', True), host)
-        self.assertIsNone(find_peer(STATUS, '192.168.1.64'))
+        for host in ('100.64.0.20', 'bucefal2', 'BUCEFAL2', 'bucefal2.tail1234.ts.net', 'bucefal2.tail1234.ts.net.'):
+            self.assertEqual(find_peer(STATUS, host), ('100.64.0.20', 'bucefal2', True), host)
+        self.assertIsNone(find_peer(STATUS, '192.0.2.64'))
 
 
 class WireGuardTest(WatchdogTestCase):
@@ -144,7 +144,7 @@ class ReviewFixesTest(WatchdogTestCase):
                 'wg1\tBAD\t(none)\t198.51.100.9:51820\t10.8.0.0/16\tnot-a-number\t5\t6\t0\n').format(NOW - 500, NOW - 9)
         path = parse_wg_dump(dump, '10.8.0.5', NOW)
         self.assertEqual((path.state, path.endpoint), ('ok', '198.51.100.7:51820'))
-        self.assertIsNone(parse_wg_dump(dump, '192.168.1.50', NOW))
+        self.assertIsNone(parse_wg_dump(dump, '192.0.2.50', NOW))
 
     def test_the_live_node_wins_over_an_old_one_with_the_same_host_name(self):
         from robot.tunnel import find_peer

@@ -7,7 +7,7 @@ import tempfile
 from tests import WatchdogTestCase
 from tests import robot_param_sets as sets
 
-HOST, PORT, UID = '100.64.1.204', 15760, '00000000c0ffee01'
+HOST, PORT, UID = '100.64.0.10', 15760, '00000000c0ffee01'
 
 
 class MappingExportTest(WatchdogTestCase):

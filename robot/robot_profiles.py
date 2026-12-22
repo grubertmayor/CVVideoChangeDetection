@@ -1,7 +1,7 @@
 """Robot profiles (S6.10.1): a human name instead of an address, `pixi run teleop robot1`.
 
     store = ProfileStore()                       # robot_profiles.json in the robot settings folder, never the repo
-    store.add('robot1', 'tcp_client', '100.64.1.204', 15760)
+    store.add('robot1', 'tcp_client', '100.64.0.10', 15760)
     resolved = resolve(['robot1'], store, target_sysid=0)     # or ['tcp_client', HOST, PORT] / ['tcp:HOST:PORT']
     resolved.settings                            # robot.settings.LinkSettings
     resolved.name                                # 'robot1', or None for a raw connection
@@ -20,7 +20,7 @@ with "detected": true, "detected_at" (local time) and "typed" (what was typed, f
 use the saved connection (no detection on every start). A raw `HOST PORT` on a tool's command line is detected each run.
 
 File: {"version": 2, "profiles": {"robot1": {"transport": ..., "host": ..., "port": ..., "sysid": 0, "notes": "",
-"cameras": [], ["detected": true, "detected_at": "2026-12-19 14:02", "typed": "100.64.1.204 14550"]}}}. A missing file is an empty store; an unreadable one too, with a warning (and it is copied to
+"cameras": [], ["detected": true, "detected_at": "2026-12-19 14:02", "typed": "100.64.0.10 14550"]}}}. A missing file is an empty store; an unreadable one too, with a warning (and it is copied to
 robot_profiles.json.bad-<time> before the next save, never silently overwritten).
 """
 import dataclasses

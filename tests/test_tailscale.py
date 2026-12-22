@@ -9,16 +9,16 @@ import threading
 
 from tests import WatchdogTestCase
 
-PONG_DIRECT = 'pong from robot-1 (100.64.0.218) via 203.0.113.5:41641 in 35ms\n'
-PONG_RELAY = 'pong from robot-1 (100.64.0.218) via DERP(fra) in 120ms\n'
-LOCAL = '100.64.1.73 is local Tailscale IP\n'
+PONG_DIRECT = 'pong from robot-1 (100.64.0.20) via 203.0.113.5:41641 in 35ms\n'
+PONG_RELAY = 'pong from robot-1 (100.64.0.20) via DERP(fra) in 120ms\n'
+LOCAL = '100.64.0.30 is local Tailscale IP\n'
 NO_PEER = 'no matching peer\n'
-TIMEOUT = 'ping "100.64.0.218" timed out\n'
+TIMEOUT = 'ping "100.64.0.20" timed out\n'
 STATUS = json.dumps({
-    'Self': {'HostName': 'gcs-pc', 'TailscaleIPs': ['100.64.1.73'], 'Online': True},
-    'Peer': {'nodekey:1': {'HostName': 'robot-1', 'TailscaleIPs': ['100.64.0.218', 'fd7a:115c:a1e0::1'],
+    'Self': {'HostName': 'gcs-pc', 'TailscaleIPs': ['100.64.0.30'], 'Online': True},
+    'Peer': {'nodekey:1': {'HostName': 'robot-1', 'TailscaleIPs': ['100.64.0.20', 'fd7a:115c:a1e0::1'],
                            'Online': True, 'Relay': 'fra', 'CurAddr': ''},
-             'nodekey:2': {'HostName': 'other', 'TailscaleIPs': ['100.64.1.13'], 'Online': False}}})
+             'nodekey:2': {'HostName': 'other', 'TailscaleIPs': ['100.64.0.31'], 'Online': False}}})
 
 
 class ParseTest(WatchdogTestCase):
@@ -43,13 +43,13 @@ class ParseTest(WatchdogTestCase):
 
     def test_tailnet_addresses_and_status(self):
         from robot.tailscale import is_tailnet_ip, parse_status
-        self.assertTrue(is_tailnet_ip('100.64.0.218'))
+        self.assertTrue(is_tailnet_ip('100.64.0.20'))
         self.assertTrue(is_tailnet_ip('100.127.255.1'))
         self.assertTrue(is_tailnet_ip('fd7a:115c:a1e0::1'))
-        for host in ('100.128.0.1', '192.168.1.5', '127.0.0.1', 'robot.local'):
+        for host in ('100.128.0.1', '192.0.2.5', '127.0.0.1', 'robot.local'):
             self.assertFalse(is_tailnet_ip(host), host)
-        self.assertEqual(parse_status(STATUS, '100.64.0.218'), ('robot-1', True))
-        self.assertEqual(parse_status(STATUS, '100.64.1.73'), ('gcs-pc', True))
+        self.assertEqual(parse_status(STATUS, '100.64.0.20'), ('robot-1', True))
+        self.assertEqual(parse_status(STATUS, '100.64.0.30'), ('gcs-pc', True))
         self.assertIsNone(parse_status(STATUS, '100.64.9.9'))
 
 
@@ -72,7 +72,7 @@ class WatchTest(WatchdogTestCase):
         changes = []
         run, calls = self.runner([PONG_RELAY, PONG_RELAY.replace('120ms', '140ms'), PONG_DIRECT,
                                   subprocess.TimeoutExpired('tailscale', 7), OSError('no cli')])
-        w = TailscaleWatch('100.64.0.218', on_change=lambda old, new: changes.append(new.kind), cli='ts',
+        w = TailscaleWatch('100.64.0.20', on_change=lambda old, new: changes.append(new.kind), cli='ts',
                            runner=run, timeout_s=5)
         self.assertTrue(w.available)
         for _ in range(5):
@@ -80,15 +80,15 @@ class WatchTest(WatchdogTestCase):
         self.assertEqual(changes, ['relay', 'direct', 'no_reply', 'unknown'])      # 120 -> 140 ms is not a change
         self.assertEqual(w.path().peer, 'robot-1')
         self.assertEqual(calls[0][0], ['ts', 'status', '--json'])                 # once
-        self.assertEqual(calls[1][0], ['ts', 'ping', '--c', '1', '--timeout', '5s', '100.64.0.218'])
+        self.assertEqual(calls[1][0], ['ts', 'ping', '--c', '1', '--timeout', '5s', '100.64.0.20'])
         self.assertEqual(sum(1 for c in calls if c[0][1] == 'status'), 1)
         self.assertTrue(all(c[1] <= 7 for c in calls))                          # always with a timeout
         self.assertEqual(w.errors, 1)
 
     def test_not_available_without_cli_or_for_a_lan_address(self):
         from robot.tailscale import TailscaleWatch
-        self.assertFalse(TailscaleWatch('100.64.0.218', cli=None, runner=None).available)
-        w = TailscaleWatch('192.168.1.5', cli='ts', runner=None).start()      # no thread, nothing to watch
+        self.assertFalse(TailscaleWatch('100.64.0.20', cli=None, runner=None).available)
+        w = TailscaleWatch('192.0.2.5', cli='ts', runner=None).start()      # no thread, nothing to watch
         self.assertIsNone(w._thread)
         self.assertIsNone(w.path())
 
@@ -101,7 +101,7 @@ class WatchTest(WatchdogTestCase):
             started.set()
             release.wait(5)
             return 0, STATUS if args[1] == 'status' else PONG_DIRECT
-        w = TailscaleWatch('100.64.0.218', cli='ts', runner=slow, interval_s=30).start()
+        w = TailscaleWatch('100.64.0.20', cli='ts', runner=slow, interval_s=30).start()
         self.addCleanup(w.close)
         self.assertTrue(started.wait(2))
         self.assertIsNone(w.path())                                              # the caller is not blocked
@@ -142,11 +142,11 @@ class TeleopToolTailscaleTest(WatchdogTestCase):
         from tests.test_teleop_tool import ToolRig
         from tools import teleop
         rig = ToolRig(self)
-        argv = ['udp_client', '100.64.0.218', '14550', '--mapping-dir', rig.folder]
+        argv = ['udp_client', '100.64.0.20', '14550', '--mapping-dir', rig.folder]
         tool = teleop.TeleopTool(teleop.parse_args(argv), write=rig.write, joystick_factory=lambda: rig.fake,
                                  tailscale_cli='ts')
         self.addCleanup(tool.journal.close)
-        self.assertEqual(tool.tailscale.host, '100.64.0.218')
+        self.assertEqual(tool.tailscale.host, '100.64.0.20')
         tool = teleop.TeleopTool(teleop.parse_args(argv + ['--no-tailscale']), write=rig.write,
                                  joystick_factory=lambda: rig.fake, tailscale_cli='ts')
         self.addCleanup(tool.journal.close)

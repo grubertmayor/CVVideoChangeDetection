@@ -1,7 +1,7 @@
 """Robot profiles (S6.10.1): a name instead of an address for teleop, mav_probe, robot_setup and robot_audit.
 
-    pixi run robot_profile add robot1 tcp_client 100.64.1.204 15760 [--sysid 1] [--notes "..."] [--force]
-    pixi run robot_profile add robot1 100.64.1.204 14550      # S9.2: the program finds tcp / udp / listen itself
+    pixi run robot_profile add robot1 tcp_client 100.64.0.10 15760 [--sysid 1] [--notes "..."] [--force]
+    pixi run robot_profile add robot1 100.64.0.10 14550      # S9.2: the program finds tcp / udp / listen itself
     pixi run robot_profile add fc serial                      # S9.2: scans the COM ports (listening only)
     pixi run robot_profile detect robot1                      # S9.2: detect again; «так» replaces the saved one
     pixi run robot_profile list

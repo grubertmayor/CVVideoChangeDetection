@@ -70,7 +70,7 @@ class GcsSender:
 class WordsTest(WatchdogTestCase):
     def test_forms(self):
         from robot.autodetect import detection_words
-        self.assertEqual(detection_words(['100.64.1.204', '14550']), ('network', '100.64.1.204', 14550))
+        self.assertEqual(detection_words(['100.64.0.10', '14550']), ('network', '100.64.0.10', 14550))
         self.assertEqual(detection_words(['auto', 'robot.tailnet.ts.net', '5760']),
                          ('network', 'robot.tailnet.ts.net', 5760))
         self.assertEqual(detection_words(['serial']), ('serial', None))

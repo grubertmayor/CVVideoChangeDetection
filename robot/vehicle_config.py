@@ -352,7 +352,7 @@ class ConfigCache:
 
 
 class IdentityStore:
-    """S6.9.1: {'sysid1@tcp 100.64.1.204:15760': {'uid': ..., 'saved': time}} in one JSON file plus an in-memory copy
+    """S6.9.1: {'sysid1@tcp 100.64.0.10:15760': {'uid': ..., 'saved': time}} in one JSON file plus an in-memory copy
     (a file that cannot be written still keeps the identity for this session); errors are logged, never raised."""
 
     def __init__(self, directory=None):

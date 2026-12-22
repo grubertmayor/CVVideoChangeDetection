@@ -28,18 +28,18 @@ class MaskTest(WatchdogTestCase):
         self.p = privacy
 
     def test_rules(self):
-        self.p.register('100.64.1.204', 15760, 'robot1')
+        self.p.register('100.64.0.10', 15760, 'robot1')
         self.p.register('robot-pi.tail1234.ts.net', 5760)
         cases = {
-            'TCP 100.64.1.204:15760: refused': 'TCP robot1: refused',
-            'tcp_client 100.64.1.204 15760': 'tcp_client robot1',
-            "[WinError 10054] ('100.64.1.204', 15760)": "[WinError 10054] ('robot1', ****)",
-            'direct (192.168.1.243:41641)': 'direct (192.168.*.*:****)',
+            'TCP 100.64.0.10:15760: refused': 'TCP robot1: refused',
+            'tcp_client 100.64.0.10 15760': 'tcp_client robot1',
+            "[WinError 10054] ('100.64.0.10', 15760)": "[WinError 10054] ('robot1', ****)",
+            'direct (192.0.2.43:41641)': 'direct (192.0.*.*:****)',
             'peer [fd7a:115c:a1e0::1]:41641 / fd7a:115c:a1e0::5': 'peer [fd7a:*]:**** / fd7a:*',
             'robot-pi.tail1234.ts.net:5760 via derp1f.tailscale.com': 'robot-pi.*:**** via derp1f.*',
             'udp_client admin:hunter2@10.0.0.5:14550': 'udp_client ***@10.0.*.*:****',
             'to port 15760, порт 5760': 'to port ****, порт ****',
-            'sysid1-100.64.1.204:15760': 'sysid1-robot1',
+            'sysid1-100.64.0.10:15760': 'sysid1-robot1',
             '10.1.2.3 15760': '10.1.*.* ****',
         }
         for raw, want in cases.items():
@@ -51,9 +51,9 @@ class MaskTest(WatchdogTestCase):
             self.assertEqual(self.p.mask(text), text)
 
     def test_two_profiles_on_one_host(self):
-        self.p.register('100.64.1.204', 15760, 'robot1')
-        self.p.register('100.64.1.204', 15761, 'robot2')
-        self.assertEqual(self.p.mask('100.64.1.204:15761 / 100.64.1.204:15760 / 100.64.1.204'),
+        self.p.register('100.64.0.10', 15760, 'robot1')
+        self.p.register('100.64.0.10', 15761, 'robot2')
+        self.assertEqual(self.p.mask('100.64.0.10:15761 / 100.64.0.10:15760 / 100.64.0.10'),
                          'robot2 / robot1 / 100.64.*.*')
 
     def test_show_keeps_addresses_but_not_credentials(self):
@@ -220,9 +220,9 @@ class ReviewFixesTest(WatchdogTestCase):
         journal = Journal(link)
         self.addCleanup(journal.close)
         entry = journal.command('ARM', 'DENIED')
-        link.feed(statustext('PreArm: GCS 100.64.1.204:15760 lost', 4))
+        link.feed(statustext('PreArm: GCS 100.64.0.10:15760 lost', 4))
         self.assertTrue(entry.related, entry)
-        self.assertNotIn('100.64.1.204', entry.line())
+        self.assertNotIn('100.64.0.10', entry.line())
         self.assertIn('100.64.*.*:****', entry.line())
 
     def test_a_short_host_name_in_a_bad_connection_is_masked(self):
@@ -236,19 +236,19 @@ class ReviewFixesTest(WatchdogTestCase):
 
     def test_tuple_ports_and_handler_errors(self):
         import logging
-        self.assertEqual(self.p.mask("('100.64.1.204', 443)"), "('100.64.*.*', ****)")
+        self.assertEqual(self.p.mask("('100.64.0.10', 443)"), "('100.64.*.*', ****)")
         out = []
         handler = self.p.MaskedHandler(write=out.append)
-        record = logging.LogRecord('robot.x', logging.WARNING, __file__, 1, 'peer %s:%d', ('100.64.1.204',), None)
+        record = logging.LogRecord('robot.x', logging.WARNING, __file__, 1, 'peer %s:%d', ('100.64.0.10',), None)
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             handler.emit(record)
-        self.assertNotIn('100.64.1.204', stderr.getvalue())
+        self.assertNotIn('100.64.0.10', stderr.getvalue())
         self.assertIn('not shown', stderr.getvalue())
 
     def test_status_block_is_masked_before_the_cut(self):
         from tools.teleop import Console
         out = []
         console = Console(out.append, in_place=True, width=30)
-        console.block(['x' * 14 + ' ping 100.64.1.204 more'])
+        console.block(['x' * 14 + ' ping 100.64.0.10 more'])
         self.assertNotIn('100.64.1', ''.join(out))

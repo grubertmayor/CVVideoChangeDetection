@@ -116,8 +116,8 @@ class BadDataSummaryTest(WatchdogTestCase):
         none = mav_probe.bad_data_line(LinkStatus())
         self.assertEqual(none, 'BAD_DATA summary: none')
         line = mav_probe.bad_data_line(LinkStatus(bad_data=7, bad_data_reason='invalid MAVLink CRC in msgID 30 0x1 '
-                                                  'should be 0x2', bad_data_source='100.64.0.218:14550'))
-        self.assertIn('7 from 100.64.0.218:14550, last: invalid MAVLink CRC in msgID 30', line)
+                                                  'should be 0x2', bad_data_source='100.64.0.20:14550'))
+        self.assertIn('7 from 100.64.0.20:14550, last: invalid MAVLink CRC in msgID 30', line)
         self.assertIn('likely: ', line)
         self.assertIn('MAVLink dialect', mav_probe.bad_data_line(LinkStatus(
             bad_data=1, bad_data_reason='invalid MAVLink CRC in msgID 30', bad_data_source='x:1')))

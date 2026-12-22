@@ -793,7 +793,7 @@ of docs/robot_params.md), so the runs above start 45 s after SITL.
 
 The link counts a packet pymavlink cannot decode as BAD_DATA, keeps pymavlink's reason and the address it came
 from (`LinkStatus.bad_data_reason`, `.bad_data_source`), journals the first one and then at most one per 30 s
-(«Пошкоджені дані MAVLink (BAD_DATA) від 100.64.0.218:14550: invalid MAVLink CRC in msgID 30 …; усього 7»), and
+(«Пошкоджені дані MAVLink (BAD_DATA) від 100.64.0.20:14550: invalid MAVLink CRC in msgID 30 …; усього 7»), and
 `mav_probe` prints one summary line with the likely cause. Likely causes by reason:
 
 | pymavlink reason | Likely cause |

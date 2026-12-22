@@ -2,11 +2,11 @@
 fd7a:*, host names -> robot1.*, ports -> ****, credentials -> ***@. The settings files keep the real address (the
 program needs it); only what is printed or written to a log / journal / record is masked.
 
-    register('100.64.1.204', 15760, name='robot1')    # a connection in use (robot_profiles.resolve, MavLink)
-    mask('TCP 100.64.1.204:15760: refused')            # 'TCP robot1: refused'
-    mask('from 192.168.1.243:41641')                   # 'from 192.168.*.*:****'
+    register('100.64.0.10', 15760, name='robot1')    # a connection in use (robot_profiles.resolve, MavLink)
+    mask('TCP 100.64.0.10:15760: refused')            # 'TCP robot1: refused'
+    mask('from 192.0.2.43:41641')                   # 'from 192.0.*.*:****'
     mask(text, show=True)                              # --show-addresses: the console of one run (credentials hidden)
-    connection_text('tcp_client', '100.64.1.204', 15760)     # 'tcp_client 100.64.*.* ****'
+    connection_text('tcp_client', '100.64.0.10', 15760)     # 'tcp_client 100.64.*.* ****'
 
 One function for every sink: the teleop console, mav_probe / robot_setup / robot_profile / robot_audit output, the
 journal (always masked, also its `related` texts), the --record CSV text columns, log records and the tracebacks the
