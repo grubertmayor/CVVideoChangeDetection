@@ -168,6 +168,7 @@ class BadDataReasonTest(WatchdogTestCase):
             time.sleep(0.01)
         inject = Injector(port)
         self.addCleanup(inject.close)
+        inject.sock.bind(('127.0.0.2', 0))   # exercise remote masking, not the localhost exception
         att = mavlink.MAVLink_attitude_message(0, 0, 0, 0, 0, 0, 0)
         for i in range(5):
             inject.send(att, 1, 1, seq=i, corrupt=True)
@@ -177,7 +178,7 @@ class BadDataReasonTest(WatchdogTestCase):
         status = link.status()
         self.assertEqual(status.bad_data, 5)
         self.assertIn('invalid MAVLink CRC in msgID 30', status.bad_data_reason)
-        source = '127.0.0.1:{}'.format(inject.sock.getsockname()[1])
+        source = '127.0.0.2:{}'.format(inject.sock.getsockname()[1])
         self.assertEqual(status.bad_data_source, source)
         self.assertEqual(len(events), 1)                           # rate-limited: the first, then 1 per 30 s
         count, reason, src = events[0]

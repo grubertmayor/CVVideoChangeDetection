@@ -11,7 +11,7 @@ from unittest import mock
 from tests import WatchdogTestCase
 from tests.test_robot_link import wait_for
 
-HOST = '127.0.0.1'
+HOST = '127.0.0.2'  # simulate a private remote, distinct from the public localhost endpoint
 
 
 def free_port():
@@ -26,6 +26,38 @@ class MaskTest(WatchdogTestCase):
         privacy.reset()
         self.addCleanup(privacy.reset)
         self.p = privacy
+
+    def test_public_local_endpoints_and_remote_ports_are_distinct(self):
+        self.p.register('localhost', 14560)
+        self.p.register('203.0.113.7', 14550)
+        for text in ('[ WARN:0@8.0]', '16:20:14', '0.0.0.0:14550', '127.0.0.1:14560', 'localhost', 'порт 14550'):
+            with self.subTest(text=text):
+                self.assertEqual(self.p.mask(text), text)
+        for text, expected in (
+                ('порт 14551', 'порт ****'), ('порт 15000', 'порт ****'),
+                ('203.0.113.7:14550', '203.0.*.*:****'), ('203.0.113.7 14550', '203.0.*.* ****'),
+                ('rtsp://203.0.113.7:554/x', 'rtsp://203.0.*.*:****/x'),
+                ('rtsp://user:pass@203.0.113.7/x', 'rtsp://***@203.0.*.*/x')):
+            with self.subTest(text=text):
+                self.assertEqual(self.p.mask(text), expected)
+                self.assertEqual(self.p.mask(expected), expected)
+        self.assertEqual(self.p.mask('rtsp://user:pass@203.0.113.7/x', show=True), 'rtsp://***@203.0.113.7/x')
+
+    def test_detect_registers_listen_ports_before_progress(self):
+        from robot.autodetect import detect_network
+        from robot.settings import AutodetectSettings
+        seen = []
+        with mock.patch('robot.autodetect._probe_udp'):
+            detect_network('', 15000, settings=AutodetectSettings(listen_ports=(14550, 14551, 15001)),
+                           on_progress=lambda *args: seen.append(self.p.mask('14550 14551 15000 15001')))
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {'14550 **** **** ****'})
+
+    def test_local_transport_and_listen_syntax(self):
+        words = ['--listen', 'udp:15000', '--public-host', 'standcam', '--rtsp-port=18554']
+        self.p.register_arguments(words)
+        self.assertEqual(self.p.mask(' '.join(words)), '--listen udp:**** --public-host *** --rtsp-port=****')
+        self.assertEqual(self.p.mask('udp:14550'), 'udp:14550')
 
     def test_rules(self):
         self.p.register('100.64.0.10', 15760, 'robot1')

@@ -119,6 +119,7 @@ each item, full suite at the group boundary.
 | C7 HD / SD geometry | done | 4cb9cdf | On a 640×360 canvas, 704×576 was always 440 px wide. Now 640 at SAR 16:11, 480 at 12:11, 440 for square pixels. 1280×720 and 640×360 stay 16:9. 73 tests passed. |
 | C8 GStreamer color | done | 359c79b | GStreamer 1.28.9 reports full = 1 and limited = 2. Preserve BT.709 even without range, read full range even without matrix, log once per stream. 2 failed before, 24 passed after. |
 | C9 Alarm backend | done | f91b12d | Remember the working backend across restarts. If it fails, keep the next working fallback. Two failures before, 26 checks passed after. Actual audibility remains a hardware check. |
+| D1 Output privacy | done | d6cfe96 | Mask tool output and status, register form endpoints and keep secrets hidden when revealing addresses. Three failures before, 46 passed after including rtsp_check on a closed local port. |
 
 ## S11 C video measurements
 

@@ -39,7 +39,8 @@ IPV6_BRACKET = re.compile(r'\[([0-9A-Fa-f:.]+(?:%\w+)?)\]' + _PORT)
 IPV6 = re.compile(r'(?<![\w:.])([0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%\w+)?)(?![\w:])')
 HOSTNAME = re.compile(r'(?<![\w.@/\\*-])([A-Za-z0-9][A-Za-z0-9-]*)(?:\.[A-Za-z0-9-]+)*\.(?:' + '|'.join(TLDS) +
                       r')(?![\w.-])' + _PORT, re.IGNORECASE)
-CREDENTIALS = re.compile(r'(?<![\w.-])[^\s@/:\'"(]+(?::[^\s@/]*)?@(?=[\w\[])')
+CREDENTIALS = re.compile(r'(\[\s*(?:WARN|ERROR|INFO|DEBUG|TRACE|FATAL):\d+@\d+(?:\.\d+)?\])'
+                         r'|(?<![\w.-])[^\s@/:\'"(]+(?::[^\s@/]*)?@(?=[\w\[])')
 SECRETS = (re.compile(r'tskey-[\w-]+'),
            re.compile(r'(?i)((?:token|key|password|passphrase|passwd|pwd|secret)=)[^\s&]+'))
 # S10 U3 review: the host of any URL (rtsp://cam.local, rtsp://mycam/1: no common TLD, single label); IPv6 in []
@@ -62,7 +63,7 @@ def register(host, port=None, name=None):
     address is shown as that name."""
     host = str(host or '').strip().lower()
     with _lock:
-        if host and host not in ('0.0.0.0', '::') and not _is_ip(host):
+        if host and host != 'localhost' and not _is_ip(host):
             _hosts.add(host)
         if host and name:
             _named[(host, str(int(port)) if port else '')] = str(name)
@@ -87,8 +88,11 @@ def register_arguments(words, targets=False):
             register('', value)
         elif not value.startswith(('-', 'env:')) and (
                 ':' in value or targets and not option.startswith('--')
-                or option in ('--host', '--server', '--bind', '--upstream', '--remote')):
+                or option.endswith('-host') or option in ('--host', '--server', '--bind', '--upstream', '--remote')):
             endpoint = re.sub(r'^(?:udp|tcp):(?=[^/])', '', value)
+            if endpoint.isdecimal() and endpoint != value:
+                register('', endpoint)
+                continue
             try:
                 parts = urlsplit(endpoint if '://' in endpoint else '//' + endpoint)
                 register(parts.hostname, parts.port)
@@ -159,7 +163,7 @@ def describe(settings, name=None, show=False):
 
 def redact(text):
     """Credentials only: user:password@ in addresses, Tailscale keys, token= values."""
-    text = CREDENTIALS.sub('***@', str(text))
+    text = CREDENTIALS.sub(lambda m: m.group(1) or '***@', str(text))
     text = SECRETS[0].sub('tskey-***', text)
     return SECRETS[1].sub(r'\1***', text)
 
@@ -169,6 +173,11 @@ def _port_suffix(port):
 
 
 def _ipv4(m):
+    host, _, port = m.group(0).partition(':')
+    if host == '127.0.0.1':
+        return m.group(0)
+    if host == '0.0.0.0':
+        return m.group(0) if port in ('', '14550') else host + ':' + PORT_MASK
     return '{}.{}.*.*{}'.format(m.group(1), m.group(2), _port_suffix(m.group(3)))
 
 
@@ -221,10 +230,14 @@ def mask(text, show=False):
     text = HOSTNAME.sub(lambda m: m.group(1) + '.*' + _port_suffix(m.group(2)), text)
     if port_alt:                          # 'tcp_client 100.64.*.* 15760': a port right after a masked address
         text = re.sub(r'(\*\]?)(\s+)(?:' + port_alt + r')(?![\w]|\.\d)', r'\1\2' + PORT_MASK, text)
-    bare = [p for p in ports if int(p) >= MIN_BARE_PORT]
+    bare = [p for p in ports if p != '14550' and int(p) >= MIN_BARE_PORT]
     if bare:
         text = re.sub(r'(?<![\w.:])(?:' + '|'.join(re.escape(p) for p in bare) + r')(?![\w]|\.\d)', PORT_MASK, text)
-    text = PORT_WORD.sub(lambda m: m.group(1) + PORT_MASK, text)
+    def local_port(m):
+        return m.group(0) if m.group(2) == '14550' else m.group(1) + PORT_MASK
+
+    text = re.sub(r'(?i)(\b(?:udp|tcp):)(\d{1,5})(?![\d.])', local_port, text)
+    text = PORT_WORD.sub(local_port, text)
     return TUPLE_PORT.sub(lambda m: m.group(1) + PORT_MASK, text)     # ('100.64.*.*', 443): any port
 
 

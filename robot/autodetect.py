@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 
+from robot import privacy
 from robot.link import _RateLimitedLog, enum_name, is_vehicle_heartbeat
 from robot.mavlink_v2 import UdpParsers, disable_udp_connreset, mavlink
 from robot.settings import TRANSPORTS, AutodetectSettings, LinkSettings, settings_for
@@ -550,6 +551,9 @@ def detect_network(host, port, settings=None, on_progress=None, listen_ports=Non
         notes.append('адресу {} не знайдено (DNS / MagicDNS): перевірено лише прослуховування портів'.format(host))
     extra = s.listen_ports if listen_ports is None else listen_ports
     ports = dict.fromkeys([local_port, *extra])
+    privacy.register(host, port)
+    for listen_port in ports:
+        privacy.register(bind_host, listen_port)
     udp = [ProbeResult('udp', host, port, local_port=p, bind_host=bind_host) for p in ports]
     probes = list(udp)
     tcp_thread = None

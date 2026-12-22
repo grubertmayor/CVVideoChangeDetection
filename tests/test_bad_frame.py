@@ -55,6 +55,7 @@ class ForeignHeartbeatTest(WatchdogTestCase):
         self.assertEqual(link.state, LinkState.CONNECTED)
         inject = Injector(port)
         self.addCleanup(inject.close)
+        inject.sock.bind(('127.0.0.2', 0))   # simulate a remote source, not the public localhost endpoint
         for i in range(6):
             inject.sock.sendto(frame(heartbeat(), 255, 190, i), inject.addr)
             time.sleep(0.05)
@@ -64,7 +65,7 @@ class ForeignHeartbeatTest(WatchdogTestCase):
         status = link.status()
         self.assertEqual(status.bad_data, 6)
         self.assertEqual(status.bad_data_header, 'MAVLink2 sysid 255 compid 190 seq 5 len 9 msgID 0 (HEARTBEAT)')
-        source = '127.0.0.1:{}'.format(inject.sock.getsockname()[1])
+        source = '127.0.0.2:{}'.format(inject.sock.getsockname()[1])
         deadline = time.perf_counter() + 2
         want = ('на цьому порту ще одна програма шле HEARTBEAT з неправильним CRC (sysid 255, compid 190), не '
                 'автопілот; на керування не впливає')
