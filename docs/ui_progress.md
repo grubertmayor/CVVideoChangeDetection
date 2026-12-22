@@ -113,4 +113,23 @@ each item, full suite at the group boundary.
 | B6.1 companion statistics regression | done | pending | 29 targeted tests passed in 136.144 s. One full run at 9c5c8de: 2136 tests in 2326.949 s, 5 failures, 2 errors, 1 skipped. Six passed alone. The missing companion (1, 191) reproduced alone and passed at 4ff9476. Count other components before filtering their messages, keeping a remote companion's ACK out of DISARM confirmation. |
 | C2 RTSP open | done | 4da51c0 | Single attempt on a loopback camera delayed by 7.2 s. The old 5 s limit failed at 5.524 s. With 10 s the open took 8.553 s and the first frame 8.724 s. Number initial attempts, migrate once and share the timeout with video_link_check. 92 passed together, one Git test passed alone. |
 | C3 Camera transport | done | e6a3778 | Per-camera TCP / UDP beside HD / SD. Save in the profile, retry only the selected camera, hide for SRT. 58 tests passed, then 5 focused checks including changes to the session form. |
+| C4 Link check | done | f7233a6 | Count PyAV decoder messages throughout the application check. Separate unavailable bench metrics and PTS estimates. Advise TCP on UDP decoder errors or freezes over 1 s. The menu checks the selected RTSP URL and transport. 4 checks failed before, 22 passed after. |
+
+## S11 C video measurements
+
+U10 load on this 4-core PC. Offscreen 1400×860, local MediaMTX, typical720 detector, typical480 and weak extras,
+PyAV TCP. The camera senders and fake_robot run outside the window process. Connected teleop, scripted neutral
+remote, HUD on, sound muted, recording all three canvases plus HUD to 1280×720 MKV, libx264, target 15 fps.
+CPU is process CPU time / elapsed wall time, one core = 100 %. One 60 s interval per row after warm-up.
+
+C5, SuBSENSE 320. Duration from PyAV container.duration, count from muxed packets with timestamps.
+
+    version       wall s   MKV s   error %  frames    fps  CPU %  drops  timer p95  compose p95  gap p95 (ms)
+    f7233a6      60.0643  59.411   -1.088      478   7.96  146.07     0     232.76        83.28        174.20
+    direct RGB   60.1145  59.145   -1.613      614  10.21  149.25     0     155.08        63.20        128.97
+
+Gap = time from the end of composition to the next timer callback. Queue depth before submit peaked at 0 in both
+runs. Both durations are within 2 %, so timestamps are unchanged. Paint directly into the queued buffer and use
+a precise timer. GUI scheduling still misses the 66.7 ms target. Profile GUI wake-ups and GIL contention next.
+Keep QWidget rendering on the GUI thread. These two samples include load variation.
 

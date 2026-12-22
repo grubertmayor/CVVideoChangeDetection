@@ -213,7 +213,10 @@ def compose(source, layers, out_size):
     """Render ``layers`` [(widget, offset in source, with_children)] of a ``source`` area (QSize) into an RGB
     numpy image of ``out_size`` (w, h), letterboxed on black."""
     width, height = out_size
-    image = QImage(width, height, QImage.Format.Format_RGB888)
+    # Paint directly into the buffer owned by the queued frame. A copy from
+    # QImage on every GUI tick also has to reacquire the GIL from pybgs.
+    rgb = np.empty((height, width, 3), dtype=np.uint8)
+    image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format.Format_RGB888)
     image.fill(Qt.GlobalColor.black)
     if source.width() > 0 and source.height() > 0:
         scale = min(width / source.width(), height / source.height())
@@ -228,10 +231,7 @@ def compose(source, layers, out_size):
                 widget.render(painter, offset, QRegion(), flags)
         finally:
             painter.end()
-    bits = image.constBits()
-    stride = image.bytesPerLine()
-    array = np.frombuffer(bits, dtype=np.uint8, count=stride * height).reshape(height, stride)
-    return array[:, :width * 3].reshape(height, width, 3).copy()
+    return rgb
 
 
 class VideoRecording(QObject):
@@ -248,6 +248,7 @@ class VideoRecording(QObject):
         self.writer = None
         self.compose_ms = []                 # the GUI-thread cost per frame (for the report)
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self._tick)
 
     @property
