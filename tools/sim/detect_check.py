@@ -6,7 +6,7 @@
 Three cases, each printed as the detection table:
 1. `127.0.0.1 5762` typed: SITL's TCP server -> tcp_client.
 2. The WireGuard case: a relay reads SITL on TCP 5763 and pushes its frames over UDP to this PC's listen port from
-   127.0.0.1, while the user typed another address (127.0.0.2, a port where nothing answers) -> udp_listen, «дані
+   127.0.0.1, while the user typed another address (127.0.0.2, a port where nothing answers) -> udp, «дані
    приходять не з введеної адреси». The relay forwards what the detection sends back to SITL.
 3. The parameters of the robot (read over the link the detection picked): robot.mapping_from_params candidates.
 Exit 0 when every case gave the expected pick, 1 otherwise.
@@ -112,8 +112,9 @@ def main(argv=None):
     try:
         t0 = time.perf_counter()
         det2 = show('2. WireGuard-подібний: робот штовхає на {} з 127.0.0.1, введено «127.0.0.2 5999»'.format(
-            args.listen_port), autodetect.detect(['127.0.0.2', '5999'], listen_ports=(args.listen_port,)))
-        ok &= det2.found and det2.chosen.method == 'udp_listen' and det2.chosen.other_source
+            args.listen_port), autodetect.detect(['127.0.0.2', '5999'], local_port=args.listen_port, listen_ports=()))
+        ok &= (det2.found and det2.chosen.method == 'udp' and det2.chosen.other_source
+               and det2.chosen.local_port == args.listen_port)
         print('  ({:.1f} с)'.format(time.perf_counter() - t0))
     finally:
         relay.close()

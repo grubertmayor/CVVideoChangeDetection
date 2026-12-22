@@ -72,13 +72,14 @@ def _host_port(spec, default_host=None):
 
 
 class LossyRelay:
-    def __init__(self, args):
+    def __init__(self, args, initial_client=None):
         self.args = args
         proto, _, rest = args.listen.partition(':')
         if proto not in ('udp', 'tcp'):
             raise ValueError('--listen supports udp:[HOST:]PORT or tcp:[HOST:]PORT')
         self.client_proto = proto
-        self.client_addr = None
+        self.client_addr = initial_client
+        self.target_switches = 0
         self.server_sock = None
         if proto == 'udp':
             self.client_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -172,6 +173,8 @@ class LossyRelay:
                 return
             except ConnectionResetError:
                 continue
+            if self.client_addr is not None and self.client_addr != addr:
+                self.target_switches += 1
             self.client_addr = addr
             for packet in MavlinkFramer().feed(data):
                 self.stats['up_in'] += 1
@@ -255,6 +258,8 @@ class LossyRelay:
         s = self.stats
         line = 'up {} in / {} out ({:.1%} dropped)   down {} in / {} out ({:.1%} dropped)'.format(
             s['up_in'], s['up_out'], self.up.measured_loss, s['down_in'], s['down_out'], self.down.measured_loss)
+        if self.client_proto == 'udp':
+            line += '   target switches {}'.format(self.target_switches)
         if self.down.competing_kbps > 0:
             line += '   video {:.0f} kB through, {} packets dropped'.format(
                 self.down.competing_bytes / 1000, self.down.competing_dropped)
