@@ -78,8 +78,46 @@ class ToolFormTests(WatchdogTestCase):
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
 
+    def test_tool_lines_and_questions_follow_the_eye_even_after_display(self):
+        import json
+        from unittest.mock import Mock
+        from robot import privacy
+        from ui.tool_runner import ToolRunner
+        self.addCleanup(privacy.reset)
+        runner = ToolRunner()
+        runner.process = Mock()
+        text = 'rtsp://admin:example@203.0.113.7:8554/x'
+        lines = []
+        runner.lineAdded.connect(lines.append)
+        runner.process.readAll.return_value = ('\n'.join((
+            json.dumps({'ev': 'say', 'text': text}),
+            json.dumps({'ev': 'ask', 'prompt': text}), text)) + '\n').encode()
+        runner._read()
+        runner.process = None
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all('203.0.*.*:****' in line for line in lines))
+        for on in (False, True, False):
+            runner.eye.setChecked(on)
+            for shown in (runner.output.toPlainText(), runner.prompt.text()):
+                self.assertEqual('203.0.113.7:8554' in shown, on)
+                self.assertNotIn('example', shown)
+
+    def test_form_registers_single_label_hosts_and_ports_before_start(self):
+        from unittest.mock import patch
+        from robot import privacy
+        self.addCleanup(privacy.reset)
+        form = self.form = ToolForm('rtsp_check', 'перевірка')
+        form.positional['url'].setText('rtsp://standcam:18654/test')
+        with patch('ui.tool_runner.QProcess.start') as start:
+            start.side_effect = lambda *_: self.assertEqual(privacy.mask('standcam 18654'), '*** ****')
+            dialog = form.run()
+            self.addCleanup(dialog.done, 0)
+            start.assert_called_once()
+
     def test_rtsp_check_runs_in_a_dialog_without_the_password_on_its_command_line(self):
-        form = self.form = ToolForm('rtsp_check', 'перевірка')      # kept: the dialog is its child
+        page = self.page = settings_pages.VideoCheckPage()
+        form = page.forms['rtsp_check']
+        page.tabs.setCurrentWidget(form)
         form.positional['url'].setText(SECRET_URL)
         form.options.set_values({'seconds': '1', 'open_timeout': '2'})
         dialog = form.run()
@@ -91,6 +129,7 @@ class ToolFormTests(WatchdogTestCase):
         self.assertTrue(wait(lambda: not runner.running, 60))
         text = runner.output.toPlainText()
         self.assertNotIn('Sekret42', text)
+        self.assertIn('OPEN FAILED', text)
         self.assertNotEqual(runner.exit_code, 0, text)                    # nothing listens on port 9
         self.assertIn('rtsp_check', text)
 
@@ -133,6 +172,11 @@ class WindowSettingsTests(WatchdogTestCase):
         self.window.close()
         QApplication.processEvents()
         self.window.settings_store.remove(settings_pages.PRIVACY_KEY)
+
+    def test_status_masks_addresses_in_both_labels(self):
+        self.window._set_status('Збій 203.0.113.7:18554')
+        for label in (self.window.live_status, self.window.event_label):
+            self.assertEqual(label.text(), 'Збій 203.0.*.*:****')
 
     def test_the_settings_tabs(self):
         tabs = self.window.ip_page.settings_tabs
@@ -188,6 +232,28 @@ class FilesAndServiceTests(WatchdogTestCase):
         self.assertRegex(page.list.item(0).text(), r'файлів \d+, \d+\.\d МБ')
         page.open_button.click()
         self.assertEqual(opened, [here])
+
+    def test_service_reveals_for_editing_but_always_launches_the_original(self):
+        from unittest.mock import patch
+        from robot import privacy
+        page = ServicePage()
+        self.addCleanup(privacy.reset)
+        self.assertTrue(page.args.isReadOnly())
+        page.tool.setCurrentIndex(page.tool.findData('rtsp_impair_proxy'))
+        page.eye.click()
+        self.assertFalse(page.args.isReadOnly())
+        url = 'rtsp://user:example@203.0.113.7:18554/stream'
+        words = '--upstream=' + url + ' --listen 18654'
+        page.args.setText(words)
+        page.eye.click()
+        self.assertTrue(page.args.isReadOnly())
+        self.assertEqual(page.args.text(), '--upstream=rtsp://***@203.0.*.*:****/stream --listen ****')
+        with patch.object(page.runner, 'run_program') as run:
+            page.start()
+            self.assertEqual(run.call_args.args[2][-3:], ['--upstream=env:FRAMEGUARD_TOOL_SECRET_1', '--listen', '18654'])
+            self.assertEqual(run.call_args.kwargs['env'], {'FRAMEGUARD_TOOL_SECRET_1': url})
+        page.eye.click()
+        self.assertEqual(page.args.text(), words)
 
     def test_a_simulator_runs_as_a_process_and_stop_ends_it(self):
         page = ServicePage()

@@ -147,7 +147,8 @@ Robot safety:
 
 Privacy:
 - IP addresses and ports are masked in journals, logs, CSV, tool output and the UI; an «око» button reveals them on
-  screen only.
+  screen only. Keep localhost, 127.0.0.1, the default bind address and standalone local 14550 visible. Remote ports
+  (including 14550), non-default local ports and credentials stay masked. The eye never reveals logged passwords.
 - Camera passwords are encrypted with DPAPI. Secrets never go on a child-process command line (`env:FRAMEGUARD_TOOL_SECRET_n`).
 
 ## Report format (forwarded to a reviewer)

@@ -3699,6 +3699,13 @@ class MainWindow(QMainWindow):
     def _show_addresses(self, on):
         """Конфіденційність: the eye buttons start open (this screen only)."""
         self.ip_page.camera_editor.show_button.setChecked(bool(on))
+        for form in self.video_check_page.forms.values():
+            form.show_addresses = bool(on)
+            if form.dialog is not None:
+                form.dialog.runner.eye.setChecked(bool(on))
+        self.service_page.eye.setChecked(bool(on))
+        for page in self.robot_pages.pages.values():
+            page.runner.eye.setChecked(bool(on))
         from ui.robot_view import STEP_PROFILE
         profile_page = self.robot_pages.pages.get(STEP_PROFILE)
         if profile_page is not None and hasattr(profile_page, 'eye'):
@@ -6111,6 +6118,8 @@ class MainWindow(QMainWindow):
         self.output_browse_button.setEnabled(not running)
 
     def _set_status(self, message):
+        from robot.privacy import mask
+        message = mask(message)
         self.event_label.setText(message)
         self.live_status.setText(message)
         lowered = message.lower()

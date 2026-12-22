@@ -14,7 +14,7 @@ import os
 import shlex
 import sys
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -27,10 +27,12 @@ from PySide6.QtWidgets import (
     QListWidget,
     QPushButton,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from robot import privacy
 from robot.secret_arg import by_env
 from ui.tool_runner import ArgForm, ToolRunner, parser_of
 
@@ -79,7 +81,8 @@ def _hint(text):
 
 def has_credentials(word):
     """A URL with a user / password in it (rtsp://user:pass@host/...)."""
-    return '://' in word and '@' in word.split('://', 1)[1].split('/', 1)[0]
+    return '://' in word and ('@' in word.split('://', 1)[1].split('/', 1)[0]
+                              or any(pattern.search(word) for pattern in privacy.SECRETS))
 
 
 def split_words(text):
@@ -106,7 +109,11 @@ def split_secrets(tool, positional, values):
     for dest, value in positional:
         for word in (value if isinstance(value, list) else [value]):
             if word:
-                words.append(secret(word) if dest in SECRET_DESTS or has_credentials(word) else word)
+                key, sep, value = word.partition('=')
+                if key.startswith('--') and sep and has_credentials(value):
+                    words.append(key + '=' + secret(value))
+                else:
+                    words.append(secret(word) if dest in SECRET_DESTS or has_credentials(word) else word)
     plain = {}
     for dest, value in values.items():
         if dest in SECRET_DESTS and isinstance(value, str) and value:
@@ -175,6 +182,7 @@ class ToolForm(QWidget):
         layout.addWidget(self.run_button)
         layout.addStretch(1)
         self.dialog = None
+        self.show_addresses = False
 
     def command(self):
         positional = [(dest, split_words(edit.text()) if dest in self.many else edit.text().strip())
@@ -187,6 +195,10 @@ class ToolForm(QWidget):
         if self.dialog is not None:
             self.dialog.done(0)                  # the previous run ends first: no process outlives its dialog
         self.dialog = ToolDialog('Перевірка: {}'.format(self.tool), self)
+        self.dialog.runner.eye.setChecked(self.show_addresses)
+        privacy.register_arguments(argv, targets=self.tool == 'path_mtu_check')
+        if self.tool == 'onvif_read':
+            privacy.register_arguments([self.positional['device'].text()], targets=True)
         self.dialog.runner.run(self.tool, argv, env=env)
         self.dialog.show()
         return self.dialog
@@ -340,12 +352,20 @@ class ServicePage(QWidget):
         self.args = QLineEdit()
         self.args.setObjectName('service:args')
         self.args.setPlaceholderText('ключі, як у консолі (напр. --listen udp:14560)')
-        self.args.setToolTip('Додаткові ключі інструмента, як у консолі (pixi run НАЗВА КЛЮЧІ).')
+        self.args.setToolTip('Додаткові ключі інструмента, як у консолі. Для редагування натисніть «око».')
+        self._arguments = ''
+        self.args.setReadOnly(True)
+        self.args.textChanged.connect(self._edited)
+        self.eye = QToolButton()
+        self.eye.setCheckable(True)
+        self.eye.setText('👁 Показати')
+        self.eye.setToolTip('Відкрити справжні аргументи для редагування, включно з паролем в адресі.')
+        self.eye.toggled.connect(self._display_arguments)
         self.start_button = QPushButton('Запустити')
         self.start_button.setObjectName('service:start')
         self.start_button.setToolTip('Запустити вибраний інструмент в окремому процесі.')
         self.start_button.clicked.connect(self.start)
-        for widget, stretch in ((self.tool, 0), (self.args, 1), (self.start_button, 0)):
+        for widget, stretch in ((self.tool, 0), (self.args, 1), (self.eye, 0), (self.start_button, 0)):
             row.addWidget(widget, stretch)
         layout.addLayout(row)
         self.about = _hint('')
@@ -354,6 +374,8 @@ class ServicePage(QWidget):
         self._about()
         self.runner = ToolRunner(self, source='Сервіс')
         self.runner.setObjectName('service:runner')
+        self.runner.eye.hide()
+        self.eye.toggled.connect(self.runner.eye.setChecked)
         layout.addWidget(self.runner, 1)
         sims = QHBoxLayout()
         self.sim_buttons = {}
@@ -368,6 +390,18 @@ class ServicePage(QWidget):
         sims.addStretch(1)
         layout.addLayout(sims)
 
+    def _edited(self, text):
+        self._arguments = text
+        if not self.eye.isChecked():
+            self._display_arguments(False)
+
+    def _display_arguments(self, show):
+        if not show:
+            privacy.register_arguments(split_words(self._arguments))
+        with QSignalBlocker(self.args):
+            self.args.setText(self._arguments if show else privacy.mask(self._arguments))
+            self.args.setReadOnly(not show)
+
     def _about(self, *_):
         name = self.tool.currentData()
         self.about.setText('{}  Консоль: pixi run {}'.format(SERVICE_COMMANDS[name][2], name))
@@ -376,12 +410,14 @@ class ServicePage(QWidget):
         """(name, program, args, env): a URL with credentials goes as env:NAME (the tools read it with from_env)."""
         name = self.tool.currentData()
         program, fixed, _about = SERVICE_COMMANDS[name]
-        words, _values, env = split_secrets(name, [('args', split_words(self.args.text()))], {})
+        arguments = split_words(self._arguments)
+        privacy.register_arguments(arguments)
+        words, _values, env = split_secrets(name, [('args', arguments)], {})
         return name, program, fixed + words, env
 
     def start(self):
         name, program, args, env = self.command()
-        return self.runner.run_program(name, program, args, env=env, shown_args=split_words(self.args.text()))
+        return self.runner.run_program(name, program, args, env=env, shown_args=split_words(self._arguments))
 
     def add_sim_profile(self, name):
         """A profile for the simulator; an existing one keeps its cameras, layout, macros and control options
@@ -398,7 +434,7 @@ class ServicePage(QWidget):
             store.add(profile, overwrite=True)
         except (OSError, ValueError) as error:
             log.warning('sim profile %s not saved: %s', name, error)
-            self.runner.output.appendPlainText('Профіль «{}» не збережено: {}'.format(name, error))
+            self.runner._line('Профіль «{}» не збережено: {}'.format(name, error))
             return None
         self.profile_added.emit(name)
         return name

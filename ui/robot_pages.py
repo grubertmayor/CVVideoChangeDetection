@@ -153,6 +153,7 @@ class Page(QScrollArea):
             return False
         form = self.forms.get(tool) if with_options else None
         argv = list(words) + (form.argv() if form is not None else [])
+        privacy.register_arguments(argv)
         pages.journal.operator(SOURCE_SCREEN, '{}: {}'.format(view.STEP_TITLES[self.step], privacy.mask(
             ' '.join([tool] + argv))))
         return self.runner.run(tool, argv, env=env) if env else self.runner.run(tool, argv)
@@ -272,7 +273,9 @@ class ProfilePage(Page):
         self.eye.setCheckable(True)
         self.eye.setToolTip('Показати справжню адресу й порт на цьому екрані (журнал і файли — завжди приховано).')
         self.eye.toggled.connect(lambda _on: self.refresh())
+        self.eye.toggled.connect(self.runner.eye.setChecked)
         self.layout_.insertWidget(3, self.eye, 0, Qt.AlignmentFlag.AlignLeft)
+        self.runner.eye.hide()
         name = lambda: self.pages.profile           # noqa: E731
         self.button('Визначити підключення знову', 'Знайти tcp / udp / порт ще раз (після зміни мережі); збережене '
                     'замінюється лише після «Так». Консоль: pixi run robot_profile detect НАЗВА',
