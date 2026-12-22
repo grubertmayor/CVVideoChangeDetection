@@ -208,3 +208,5 @@ bucefal_try*.csv
 *.mkv
 *.mp4
 egm_review_s11/
+docs/*.pdf
+frameguard_params2.json
