@@ -115,6 +115,7 @@ each item, full suite at the group boundary.
 | C3 Camera transport | done | e6a3778 | Per-camera TCP / UDP beside HD / SD. Save in the profile, retry only the selected camera, hide for SRT. 58 tests passed, then 5 focused checks including changes to the session form. |
 | C4 Link check | done | f7233a6 | Count PyAV decoder messages throughout the application check. Separate unavailable bench metrics and PTS estimates. Advise TCP on UDP decoder errors or freezes over 1 s. The menu checks the selected RTSP URL and transport. 4 checks failed before, 22 passed after. |
 | C5 MKV recording | done | a9e78e2 | 60 s U10 wall vs MKV within 2% before and after. 7.96 to 10.21 fps. No change to timestamps. 13 tests passed. See measurements below. |
+| C6 Loaded detector | done | c7bcd63 | Measure both algorithms at 320 and 640. Fix a reproduced frame/timestamp race. 28 focused checks passed. All four pipeline p95s exceed budget. See measurements below. |
 
 ## S11 C video measurements
 

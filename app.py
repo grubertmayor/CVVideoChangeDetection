@@ -793,11 +793,25 @@ class ScreenshotWriter(QThread):
             self.saved.emit(event_number, written)
 
 
+def _pixel_aspect(capture):
+    """Sample aspect ratio for this open only. Unspecified pixels are square."""
+    get = getattr(capture, 'get', None)
+    if get is not None:
+        try:
+            num, den = int(get(cv2.CAP_PROP_SAR_NUM)), int(get(cv2.CAP_PROP_SAR_DEN))
+            if 0 < num <= 65535 and 0 < den <= 65535:
+                return num, den
+        except (cv2.error, TypeError, ValueError, OverflowError) as error:
+            _log_rate_limited('video-sar', 'Cannot read sample aspect ratio: %s', error)
+    return 1, 1
+
+
 class LatestFrameReader:
     """Non-blocking frame grabber using grab()/retrieve() to minimize latency.
     Optionally drops frames to always process the latest one."""
     def __init__(self, capture, drop_stale=True):
         self.capture = capture
+        self._pixel_aspect = _pixel_aspect(capture)
         self._condition = threading.Condition()
         self._stop_event = threading.Event()
         self._latest_frame = None
@@ -940,6 +954,7 @@ class LatestFrameReader:
                 return {
                     'sequence': self._frame_sequence,
                     'frame': self._latest_frame,
+                    'pixel_aspect': self._pixel_aspect,
                     'captured_at': self._latest_captured_at,
                     'generation': self._generation,
                     'dropped_frames': self._dropped_frames,
@@ -2500,6 +2515,12 @@ def _compact_count(count):
     return '{}M'.format(min(count // 1000000, 999))
 
 
+def _display_size(width, height, pixel_aspect):
+    # Display aspect only. Overlay coordinates stay in the original camera pixels.
+    num, den = pixel_aspect
+    return QSize(width * num, height * den)
+
+
 class DisplayScaler:
     """Reduce the newest live frame to the canvas size on its own thread (INTER_AREA).
 
@@ -2538,11 +2559,13 @@ class DisplayScaler:
         self._thread.join(timeout)
 
     @staticmethod
-    def fit(frame, target):
+    def fit(frame, target, pixel_aspect=(1, 1)):
         height, width = frame.shape[:2]
         if target[0] <= 0 or target[1] <= 0:
             return frame
-        fitted = QSize(width, height).scaled(QSize(*target), Qt.AspectRatioMode.KeepAspectRatio)
+        fitted = _display_size(width, height, pixel_aspect).scaled(QSize(*target), Qt.AspectRatioMode.KeepAspectRatio)
+        if fitted.isEmpty():
+            return frame
         if fitted.width() >= width or fitted.height() >= height:
             return frame                                  # never upscale (no blur)
         return cv2.resize(frame, (fitted.width(), fitted.height()), interpolation=cv2.INTER_AREA)
@@ -2557,7 +2580,7 @@ class DisplayScaler:
                 with self._lock:
                     target = self._target
                 scaled = dict(display)
-                scaled['frame'] = self.fit(frame, target)
+                scaled['frame'] = self.fit(frame, target, display.get('pixel_aspect', (1, 1)))
                 scaled['source_size'] = (frame.shape[1], frame.shape[0])
             except (cv2.error, KeyError, AttributeError, ValueError) as error:
                 _log_rate_limited('display-scaler', 'Display scaling failed: %s', error)
@@ -2581,6 +2604,7 @@ class VideoCanvas(QWidget):
         self.stale_text = ''
         self.hud_text = ''                  # S7 V6: live video state / lag / kbit/s
         self._source_size = None            # (w, h) of the camera frame the overlays refer to
+        self._pixel_aspect = (1, 1)
         self.last_paint_scaled = False
         self.resized = None                 # callback: the display target size changed
         self.corrupted_indicator = False
@@ -2627,7 +2651,7 @@ class VideoCanvas(QWidget):
     def _image_geometry(self):
         if self._image.isNull():
             return None
-        image_size = QSize(*self.source_frame_size()).scaled(
+        image_size = _display_size(*self.source_frame_size(), self._pixel_aspect).scaled(
             self.size(), Qt.AspectRatioMode.KeepAspectRatio
         )
         if image_size.width() <= 0 or image_size.height() <= 0:
@@ -2679,12 +2703,14 @@ class VideoCanvas(QWidget):
         target = self._image_geometry()
         return target is not None and target.contains(position)
 
-    def set_frame(self, frame, overlay_boxes=None, overlay_age=0, corrupted=False, source_size=None):
+    def set_frame(self, frame, overlay_boxes=None, overlay_age=0, corrupted=False, source_size=None,
+                  pixel_aspect=(1, 1)):
         """Show ``frame``; ``source_size`` is the camera frame size when ``frame`` was reduced for display."""
         if not frame.flags['C_CONTIGUOUS']:
             frame = np.ascontiguousarray(frame)   # S11 C1: PyAV pads rows (non-C-contiguous): QImage rejects that buffer
         self._frame_reference = frame             # keep the buffer alive while the QImage uses it
         self._source_size = tuple(source_size) if source_size is not None else None
+        self._pixel_aspect = pixel_aspect
         self._overlay_boxes = [tuple(box) for box in (overlay_boxes or [])]
         self._overlay_age = int(overlay_age)
         self.corrupted_indicator = bool(corrupted)
@@ -6439,6 +6465,7 @@ class MainWindow(QMainWindow):
                             <= 1
                         ),
                         source_size=display.get('source_size'),
+                        pixel_aspect=display.get('pixel_aspect', (1, 1)),
                     )
                 except Exception as err:   # S11 C1: never leave a black canvas with a "connected" status
                     _log_rate_limited('frame-display', 'Frame display failed: %s', err)

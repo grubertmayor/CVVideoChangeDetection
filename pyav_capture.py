@@ -207,6 +207,8 @@ class PyAvRtspCapture:
         rate = stream.average_rate or getattr(stream, 'guessed_rate', None)
         self.fps = float(rate) if rate else 0.0
         ctx = stream.codec_context
+        sar = getattr(stream, 'sample_aspect_ratio', None) or getattr(ctx, 'sample_aspect_ratio', None)
+        self._sar = sar or 1
         self.width, self.height = int(ctx.width or 0), int(ctx.height or 0)
         self.codec = ctx.name
         self._thread = threading.Thread(target=self._run, name='pyav-capture', daemon=True)
@@ -436,6 +438,10 @@ class PyAvRtspCapture:
         return self.retrieve()
 
     def get(self, prop):
+        if prop == cv2.CAP_PROP_SAR_NUM:
+            return self._sar.numerator
+        if prop == cv2.CAP_PROP_SAR_DEN:
+            return self._sar.denominator
         if prop == cv2.CAP_PROP_FPS:
             return self.fps
         if prop == cv2.CAP_PROP_POS_MSEC:

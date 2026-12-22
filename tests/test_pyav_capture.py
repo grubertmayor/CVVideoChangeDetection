@@ -51,9 +51,10 @@ class FakeContainer:
 
 
 class CaptureTest(WatchdogTestCase):
-    def open(self, packets, end=None, **kw):
+    def open(self, packets, end=None, sar=None, **kw):
         from pyav_capture import PyAvRtspCapture
         container = FakeContainer(packets, end)
+        container.streams.video[0].sample_aspect_ratio = sar
         cap = PyAvRtspCapture('rtsp://cam/1', 'udp', opener=lambda *a: container, read_timeout_ms=200, **kw)
 
         def stop():
@@ -68,6 +69,13 @@ class CaptureTest(WatchdogTestCase):
         container.gate.release()
         ok = cap.grab()
         return cap.retrieve()[1][0, 0, 0] if ok else None
+
+    def test_non_square_pixel_metadata_is_available_to_the_display_reader(self):
+        import cv2
+        from fractions import Fraction
+        cap, _ = self.open([], sar=Fraction(16, 11))
+        self.assertEqual(cap.get(cv2.CAP_PROP_SAR_NUM), 16)
+        self.assertEqual(cap.get(cv2.CAP_PROP_SAR_DEN), 11)
 
     def test_damage_holds_frames_until_a_clean_key_frame(self):
         packets = [FakePacket(1, True), FakePacket(2, False),

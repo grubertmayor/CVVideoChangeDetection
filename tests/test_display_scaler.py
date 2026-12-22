@@ -69,6 +69,11 @@ class DisplayScalerTests(WatchdogTestCase):
         self.assertIs(result['frame'], frame)
         self.assertEqual(result['source_size'], (640, 360))
 
+    def test_widescreen_sd_uses_the_available_width_when_downscaled(self):
+        sd = textured(704, 576)
+        self.assertEqual(app.DisplayScaler.fit(sd, (640, 360), (16, 11)).shape, (360, 640, 3))
+        self.assertEqual(app.DisplayScaler.fit(sd, (640, 360)).shape, (360, 440, 3))
+
     def test_only_the_newest_frame_is_kept(self):
         frames = [textured(320, 180, seed) for seed in range(3)]
         source = Source(frames)
@@ -122,6 +127,50 @@ class WindowUsesScalerTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
+
+    def test_hd_sd_switch_uses_current_pixel_aspect_and_raw_overlay_coordinates(self):
+        from unittest.mock import Mock, patch
+        from tests.test_camera_streams import SizedCapture
+
+        class Camera(SizedCapture):
+            def get(self, prop):
+                if prop == cv2.CAP_PROP_SAR_NUM:
+                    return num
+                if prop == cv2.CAP_PROP_SAR_DEN:
+                    return den
+                return super().get(prop)
+
+        with patch.object(app.MainWindow, '_start_gstreamer_probe'):
+            window = app.MainWindow(None, None)
+        self.addCleanup(window.close)
+        window.worker_source_type = 'rtsp'
+        worker = Mock()
+        worker.take_overlay.return_value = {}
+        worker.take_latest_frame.return_value = None
+        worker.take_metrics.return_value = {}
+        worker.hud_state.return_value = ('ok', None)
+        worker.video_kbps.return_value = None
+        window.worker = worker
+        window.canvas.resize(640, 360)
+        for index, (width, height, num, den, expected) in enumerate((
+                (1280, 720, 1, 1, 640), (704, 576, 0, 0, 440), (640, 360, 1, 1, 640),
+                (704, 576, 16, 11, 640), (704, 576, 12, 11, 480), (640, 360, 0, 0, 640))):
+            with self.subTest(size=(width, height), sar=(num, den)):
+                reader = app.LatestFrameReader(Camera(width, height))
+                try:
+                    self.assertTrue(reader.read_latest_detailed(0, 0, 2)['ret'])
+                    display = reader.read_display()
+                finally:
+                    reader.stop()
+                display['sequence'] = index + 1
+                worker.take_display_frame.return_value = display
+                window._refresh_frame()
+                canvas = window.canvas
+                self.assertEqual(canvas.source_frame_size(), (width, height))
+                self.assertEqual(canvas._image_geometry().getRect(),
+                                 ((640 - expected) // 2, 0, expected, 360))
+                self.assertEqual(canvas._pixel_to_canvas(width // 4, height // 2), (320 - expected // 4, 180))
+                self.assertEqual(canvas._canvas_to_source(320 - expected // 4, 180), (0.25, 0.5))
 
     def test_live_refresh_takes_the_scaled_frame(self):
         import tempfile
