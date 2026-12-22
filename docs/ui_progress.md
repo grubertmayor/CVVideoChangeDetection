@@ -116,6 +116,7 @@ each item, full suite at the group boundary.
 | C4 Link check | done | f7233a6 | Count PyAV decoder messages throughout the application check. Separate unavailable bench metrics and PTS estimates. Advise TCP on UDP decoder errors or freezes over 1 s. The menu checks the selected RTSP URL and transport. 4 checks failed before, 22 passed after. |
 | C5 MKV recording | done | a9e78e2 | 60 s U10 wall vs MKV within 2% before and after. 7.96 to 10.21 fps. No change to timestamps. 13 tests passed. See measurements below. |
 | C6 Loaded detector | done | c7bcd63 | Measure both algorithms at 320 and 640. Fix a reproduced frame/timestamp race. 28 focused checks passed. All four pipeline p95s exceed budget. See measurements below. |
+| C7 HD / SD geometry | done | 4cb9cdf | On a 640×360 canvas, 704×576 was always 440 px wide. Now 640 at SAR 16:11, 480 at 12:11, 440 for square pixels. 1280×720 and 640×360 stay 16:9. 73 tests passed. |
 
 ## S11 C video measurements
 

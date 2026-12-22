@@ -280,6 +280,8 @@ def choose_decoder(codec, preference, decoders):
 class GstRtspCapture:
     """cv2.VideoCapture-like RTSP capture via a GStreamer appsink pipeline."""
 
+    _color_logged = False
+
     def __init__(self, url, transport='tcp', latency_ms=0, decoder='auto',
                  open_timeout_ms=5000, stall_timeout_ms=2000, drop_on_latency=True, retransmission=False):
         status = gst_support.gstreamer_status()
@@ -556,18 +558,26 @@ class GstRtspCapture:
 
     def _colorimetry(self, info):
         """(matrix, full_range) of the stream's caps; unknown -> None (to_bgr picks by size)."""
-        GstVideo = self._GstVideo
+        problems = []
         try:
-            colorimetry = info.colorimetry
-            matrix = {GstVideo.VideoColorMatrix.BT601: 'bt601', GstVideo.VideoColorMatrix.BT709: 'bt709',
-                      GstVideo.VideoColorMatrix.BT2020: 'bt2020'}.get(colorimetry.matrix)
-            full = colorimetry.range == GstVideo.VideoColorRange._0_255
-        except (AttributeError, TypeError) as error:
-            _log_rate_limited('colorimetry', 'GStreamer colorimetry unreadable, assuming BT.601 limited: %s',
-                              error)
-            return 'bt601', False
-        LOG.info('GStreamer frames: %s, %s %s range, converted by OpenCV', info.finfo.name,
-                 matrix or 'unknown matrix', 'full' if full else 'limited')
+            matrices = self._GstVideo.VideoColorMatrix
+            matrix = {matrices.BT601: 'bt601', matrices.BT709: 'bt709',
+                      matrices.BT2020: 'bt2020'}.get(info.colorimetry.matrix)
+        except (AttributeError, TypeError, ValueError, RuntimeError) as error:
+            matrix = None
+            problems.append('matrix: {}'.format(error))
+        try:
+            # GST_VIDEO_COLOR_RANGE_0_255 = 1. PyGObject may expose it as "0_255".
+            full = int(info.colorimetry.range) == 1
+        except (AttributeError, TypeError, ValueError, RuntimeError) as error:
+            full = False
+            problems.append('range: {}'.format(error))
+        if not self._color_logged:
+            self._color_logged = True
+            LOG.log(logging.WARNING if problems else logging.INFO,
+                    'GStreamer frames: %s, %s %s range, converted by OpenCV%s', info.finfo.name,
+                    matrix or 'auto matrix', 'full' if full else 'limited',
+                    ' (' + ', '.join(problems) + ')' if problems else '')
         return matrix, full
 
     def get(self, prop):
