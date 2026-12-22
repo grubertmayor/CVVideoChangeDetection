@@ -93,6 +93,37 @@ class LatencyTests(WatchdogTestCase):
         finally:
             self.assertTrue(reader.stop())
 
+    def test_a_new_arrival_cannot_change_the_timestamp_of_the_frame_being_returned(self):
+        capture = GatedCapture()
+        reader = LatestFrameReader(capture)
+        self.addCleanup(reader.stop)
+        self.addCleanup(capture.release)
+        capture.add(np.zeros((16, 16, 3), np.uint8))
+        condition = reader._condition
+        with condition:
+            self.assertTrue(condition.wait_for(lambda: reader.read_display() is not None, 2))
+        first = reader.read_display()
+
+        class YieldToNextFrame:
+            """Schedule one arrival the instant the consumer releases its lock."""
+            def __enter__(self):
+                return condition.__enter__()
+
+            def __exit__(self, *args):
+                reader._condition = condition
+                condition.__exit__(*args)
+                capture.add(np.ones((16, 16, 3), np.uint8))
+                with condition:
+                    condition.wait_for(lambda: reader.read_display(1) is not None, 2)
+
+        reader._condition = YieldToNextFrame()
+        result = reader.read_latest_detailed(0, 0, 0)
+        second = reader.read_display(1)
+        self.assertGreater(second['captured_at'], first['captured_at'])
+        self.assertIs(result['frame'], first['frame'])
+        self.assertEqual(result['sequence'], first['sequence'])
+        self.assertEqual(result['captured_at'], first['captured_at'])
+
     def test_worker_publishes_display_frame_overlay_and_metrics(self):
         worker = CaptureWorker('rtsp', 'rtsp://example', '', {})
         display = {

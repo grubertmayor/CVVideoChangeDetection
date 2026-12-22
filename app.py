@@ -901,44 +901,28 @@ class LatestFrameReader:
         return offset - self._lag_baseline_ms
 
     def read_latest(self, last_sequence, last_generation, timeout):
+        item = self.read_latest_detailed(last_sequence, last_generation, timeout)
+        return (item['ret'], item['frame'], item['sequence'], item['generation'],
+                item['failure_count'], item['error'])
+
+    def read_latest_detailed(self, last_sequence, last_generation, timeout):
+        """Snapshot the frame and its metadata before a newer arrival can overwrite either."""
         with self._condition:
             if self._generation <= last_generation and not self._stopped:
                 self._condition.wait_for(
                     lambda: self._generation > last_generation or self._stopped,
                     timeout,
                 )
-            if self._frame_sequence > last_sequence:
+            ret = self._frame_sequence > last_sequence
+            if ret:
                 self._last_processed_sequence = self._frame_sequence
-                return (
-                    True,
-                    self._latest_frame,
-                    self._frame_sequence,
-                    self._generation,
-                    self._failure_count,
-                    self._error,
-                )
-            return (
-                False,
-                None,
-                last_sequence,
-                self._generation,
-                self._failure_count,
-                self._error,
-            )
-
-    def read_latest_detailed(self, last_sequence, last_generation, timeout):
-        """Read the newest frame with its reader-thread capture timestamp."""
-        ret, frame, sequence, generation, failures, error = self.read_latest(
-            last_sequence, last_generation, timeout
-        )
-        with self._condition:
             return {
                 'ret': ret,
-                'frame': frame,
-                'sequence': sequence,
-                'generation': generation,
-                'failure_count': failures,
-                'error': error,
+                'frame': self._latest_frame if ret else None,
+                'sequence': self._frame_sequence if ret else last_sequence,
+                'generation': self._generation,
+                'failure_count': self._failure_count,
+                'error': self._error,
                 'captured_at': self._latest_captured_at if ret else 0.0,
                 'stream_lag_ms': self._stream_lag_ms if ret else None,
                 'dropped_frames': self._dropped_frames,
