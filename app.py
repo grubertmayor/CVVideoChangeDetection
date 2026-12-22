@@ -3846,12 +3846,14 @@ class MainWindow(QMainWindow):
 
     def _camera_menu_check(self, name):
         """«Перевірити потік…»: tools.video_link_check on this camera, its lines into the journal."""
-        camera = self.cameras.setup.get(name)
-        if camera is not None and self.cameras.profile:
+        camera = self.cameras.setup.get(name) or self._form_camera()
+        options = []
+        if camera.transport == 'srt' and self.cameras.profile and self.cameras.setup.get(name):
             target = '{}/{}'.format(self.cameras.profile, name)
         else:
-            camera = camera or self._form_camera()
             target = self.cameras.secrets.full_url(camera.url)
+            if camera.transport in ('tcp', 'udp'):
+                options = ['--transport', camera.transport]
         if not target:
             return
         process = QProcess(self)
@@ -3886,7 +3888,7 @@ class MainWindow(QMainWindow):
         process.errorOccurred.connect(failed)
         process.finished.connect(lambda *_a: (lines(True), process.deleteLater()))
         self.journal.operator(SOURCE_SCREEN, 'перевірити потік камери {}'.format(name))
-        process.start(sys.executable, ['-m', 'tools.video_link_check', target])
+        process.start(sys.executable, ['-m', 'tools.video_link_check', target, *options])
 
     def _camera_layout_chosen(self, _index=None):
         preset = self.ip_page.layout_combo.currentData()

@@ -164,6 +164,16 @@ class CameraWindowTests(WatchdogTestCase):
             combo.setCurrentIndex(combo.findData('tcp'))
             self.window.rtsp_url.clear()
 
+    def test_check_uses_the_shown_camera_stream_and_transport(self):
+        self.open_profile()
+        with patch.object(app.QProcess, 'start') as start:
+            self.window._camera_menu_check('rear')
+        args = start.call_args.args[1]
+        self.assertEqual(args[-2:], ['--transport', 'tcp'])
+        self.assertTrue(args[2].startswith('env:'))
+        process = self.window.findChildren(app.QProcess)[-1]
+        self.assertEqual(process.processEnvironment().value(args[2][4:]), REAR.sd_url)
+
     def test_a_custom_layout_is_saved_in_the_profile_and_reset(self):
         self.open_profile()
         page = self.window.ip_page
