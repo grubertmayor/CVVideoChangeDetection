@@ -276,6 +276,18 @@ class Teleop:
         # S8.4: user functions (robot.aux_functions): rc ones ride in our RC_CHANNELS_OVERRIDE, the rest on their thread
         self.aux = AuxSender(link, journal)
         self._aux_dropped = set()
+        self._new_arm_required = False
+        if getattr(getattr(link, 'settings', None), 'transport', None) == 'udp':
+            link.udp_replacement_allowed = self._can_replace_udp
+
+    def _can_replace_udp(self):
+        """The autopilot heartbeat cannot see a software ARM or a command still in flight."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not (self._software_armed or self._running_cmd or self._pending or self._disarm_intent)
+        finally:
+            self._lock.release()
 
     def set_plan(self, plan, robot=None):
         """S6.7.2: a robot.rc_override.ControlPlan (manual_control / rc_override / wait / blocked); thread-safe.
@@ -401,6 +413,11 @@ class Teleop:
             self._sending, self._not_sending = False, NOT_SENDING_CLOSED
 
     def _on_target(self, ident):
+        if getattr(ident, 'replacement_source', ''):
+            with self._lock:
+                self._new_arm_required = self._neutral = self._neutral_dropped()
+            self.set_plan(rc_override.WAIT_CONFIG)
+            self.aux.set_robot(None, {})
         self._target = ident
         self._unverified_since = None
 
@@ -505,7 +522,7 @@ class Teleop:
             self._ever_connected, self._joystick_lost_at = True, None
             self._lost_armed_noted = False
             with self._lock:
-                neutral = self._neutral = self._neutral and not c.arm_unusable    # see ControlInput
+                neutral = self._neutral = self._new_arm_required or (self._neutral and not c.arm_unusable)
             if neutral or reconfirm or question:
                 fields, note = self._neutral_out(profile, plan), QUESTION_NOTE if question else DISARMED_NOTE
             elif rc:
@@ -560,7 +577,7 @@ class Teleop:
         elif fields is not None:
             self._send_fields(fields, target, force=force)
             if aux:                                # S8.4: only the function channels, every other one «ignore»
-                self._link_send(rc_override.override_message(target.sysid, target.compid, aux), force)
+                self._link_send(rc_override.override_message(target.sysid, target.compid, aux), force, target)
             self._check_unverified(sent[0], profile, target, now)
         with self._lock:
             self._input = c
@@ -600,17 +617,19 @@ class Teleop:
         hold = getattr(self.link, 'control_hold', None)
         return bool(hold()) if hold is not None else False
 
-    def _link_send(self, msg, force):
+    def _link_send(self, msg, force, target):
         """S6.9.2: stick commands are held on TCP silence; a neutral (force) is never held or dropped."""
         if getattr(self.link, 'control_hold', None) is None:       # links without the hold (test doubles)
             return self.link.send(msg)
+        if getattr(self.link.settings, 'transport', None) == 'udp':
+            return self.link.send(msg, force=force, expected_target=target)
         return self.link.send(msg, force=True) if force else self.link.send(msg, hold=True)
 
     def _send_rc(self, pwms, target=None, stats=True, force=False, counted=None):
         """S6.7.2: one RC_CHANNELS_OVERRIDE: our channels from pwms, every other channel untouched. counted: the drive
         channels recorded as last_rc (S8.4 review: a lamp left on is not «driving» for the dropout watch)."""
         target = target or self._target
-        ok = self._link_send(rc_override.override_message(target.sysid, target.compid, pwms), force)
+        ok = self._link_send(rc_override.override_message(target.sysid, target.compid, pwms), force, target)
         return self._count_send(ok, rc=dict(pwms if counted is None else counted), stats=stats)
 
     def _send_fields(self, fields, target=None, stats=True, force=False):
@@ -618,7 +637,7 @@ class Teleop:
         target = target or self._target
         msg = mavlink.MAVLink_manual_control_message(target.sysid, fields['x'], fields['y'], fields['z'],
                                                      fields['r'], 0)
-        ok = self._link_send(msg, force)
+        ok = self._link_send(msg, force, target)
         return self._count_send(ok, fields=dict(fields), stats=stats)
 
     def _count_send(self, ok, fields=None, rc=None, stats=True):
@@ -873,6 +892,7 @@ class Teleop:
             elif self._software_arm():
                 with self._lock:              # S6.7.3: the autopilot is not armed; sticks go out from now on
                     self._neutral, self._disarm_result = False, None
+                    self._new_arm_required = False
                     self._software_armed = True
                     self._last_command, self._last_result = 'ARM (програмний)', 'ACCEPTED'
                 self.journal.add(INFO, 'teleop', 'керування дозволено (програмний ARM)')
@@ -880,6 +900,7 @@ class Teleop:
             elif self._ensure_manual(item[1]) and self._arm(True) == 'ACCEPTED':
                 with self._lock:
                     self._neutral, self._disarm_result = False, None
+                    self._new_arm_required = False
                 self._warn_unverified()
         elif kind == 'disarm':
             if self._software_arm():

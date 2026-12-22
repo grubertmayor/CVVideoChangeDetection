@@ -57,19 +57,21 @@ import threading
 import time
 
 from robot import privacy, profiles
-from robot.mavlink_v2 import disable_udp_connreset, mavlink
+from robot.mavlink_v2 import board_uid, disable_udp_connreset, mavlink
 from robot.settings import LinkSettings
 
 log = logging.getLogger(__name__)
 
 EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect', 'bad_data', 'foreign_heartbeat',
-          'foreign_control')
+          'foreign_control', 'udp_conflict')
 # S6.9.3: control messages another program may send to the robot (by msgid, also read from a bad frame's header);
 # COMMAND_LONG only as ARM/DISARM (other commands, e.g. stream requests, are not control)
 FOREIGN_CONTROL = {mavlink.MAVLINK_MSG_ID_RC_CHANNELS_OVERRIDE: 'RC_CHANNELS_OVERRIDE',
                    mavlink.MAVLINK_MSG_ID_MANUAL_CONTROL: 'MANUAL_CONTROL'}
 BAD_DATA_EVENT_S = 30.0       # S6.7.6: 'bad_data' (count, reason, source) at most once per this, the first at once
 _TICK_S = 0.05
+UDP_CANDIDATE_LIMIT = 32       # bound outstanding probes and session exclusions, fail closed when full
+UDP_PROBE_INTERVAL_S = 1.0
 HOLD_GAP_FACTOR = 2.0        # S6.9.2: control_hold waits at least this many usual gaps between vehicle messages
 TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
 # struct linger {l_onoff, l_linger}: u_short pair on Windows, int pair elsewhere; (1, 0) = close with RST
@@ -196,6 +198,7 @@ class Identity:
     mav_type: int
     mavlink_version: int
     profile: profiles.Profile
+    replacement_source: str = ''    # unverified UDP replacement: never use the previous address's mapping
 
     @property
     def autopilot_name(self):
@@ -382,6 +385,10 @@ class _Udp:
         self.unified = settings.transport == 'udp'
         self.remote = None
         self.last_vehicle = None
+        self.uid = None
+        self.probes = {}
+        self.rejected = set()
+        self.arm_unconfirmed = False
         self.lost_after_s = settings.lost_after_s
         self.listen = listen
         self.peer = None
@@ -428,11 +435,34 @@ class _Udp:
             self.rx_packets += 1
             chunks.append((data, addr) if self.unified else data)
 
-    def accept_vehicle(self, now):
-        if self.peer != self.last_from and self.last_vehicle is not None and now - self.last_vehicle <= 1:
-            return False
+    def accept_vehicle(self, now, uid):
         self.peer, self.last_vehicle = self.last_from, now
-        return True
+        self.uid = uid or self.uid
+        self.probes.clear()            # a reply from a previous outage is no longer proof
+
+    def candidate(self, addr, now, uid, probe):
+        """True for a matching board, False while pending or refused, None for an unknown board."""
+        if addr in self.rejected or len(self.rejected) >= UDP_CANDIDATE_LIMIT:
+            return False
+        # Even an unsolicited mismatch rules out this address. Only a solicited match can authorize it.
+        if uid and self.uid and uid != self.uid:
+            self.rejected.add(addr)
+            self.probes.pop(addr, None)
+            return False
+        if now - self.last_vehicle <= 1:
+            return False
+        asked = self.probes.get(addr)
+        if asked and uid and self.uid:
+            return True
+        if not asked or now - asked[1] >= UDP_PROBE_INTERVAL_S:
+            if not asked and len(self.probes) >= UDP_CANDIDATE_LIMIT:
+                del self.probes[min(self.probes, key=lambda a: self.probes[a][1])]
+            self.probes[addr] = (asked[0] if asked else now, now)
+            probe()
+        # Give a board that may match time to answer, even if it appeared after LOST.
+        if self.uid and (not asked or now - asked[0] < UDP_PROBE_INTERVAL_S):
+            return False
+        return None
 
     def send(self, data, droppable=False, heartbeat=False):
         if self.unified:
@@ -664,6 +694,7 @@ class MavLink:
         if self.settings.transport != 'serial':      # S9.1: a COM port and its baud are not secret
             privacy.register_link(self.settings)     # S6.10.2: never shown in full
         self.heartbeat_enabled = True         # tests turn our HEARTBEAT off (a GCS-lost check on the robot)
+        self.udp_replacement_allowed = None   # optional nonblocking veto (software ARM / pending commands)
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()
         self._ack_cond = threading.Condition(self._lock)
@@ -753,7 +784,7 @@ class MavLink:
         return unsubscribe
 
     # -- sending ----------------------------------------------------------------------------------
-    def send(self, msg, hold=False, force=False):
+    def send(self, msg, hold=False, force=False, expected_target=None):
         """Send a MAVLink message; never raises: False when it could not be sent (counted, logged). S6.9.2: with
         hold (teleop's stick commands) a droppable message (MANUAL_CONTROL / RC override) is not sent on TCP while
         control_hold() (it would only wait in the TCP buffers); force (a neutral: the hold starting, close()) is
@@ -765,6 +796,8 @@ class MavLink:
             return False
         try:
             with self._send_lock:
+                if expected_target is not None and self._target is not expected_target:
+                    return False                     # prepared for a different robot before LOST
                 data = msg.pack(self._tx)
                 self._tx.seq = (self._tx.seq + 1) % 256
                 transport = self._transport
@@ -772,6 +805,9 @@ class MavLink:
                     return False
                 if self.settings.transport == 'udp':
                     sent = transport.send(data, heartbeat=msg.get_type() == 'HEARTBEAT')
+                    if (sent and msg.get_type() == 'COMMAND_LONG'
+                            and msg.command == mavlink.MAV_CMD_COMPONENT_ARM_DISARM and msg.param1 >= 0.5):
+                        transport.arm_unconfirmed = True
                 else:
                     sent = transport.send(data, droppable=droppable)
             if sent:
@@ -822,10 +858,15 @@ class MavLink:
         timeout = self.settings.command_timeout_s if timeout is None else timeout
         attempts = self.settings.command_attempts if attempts is None else attempts
         sysid, compid = target or self.target_ids()
+        vehicle = self._target if self.settings.transport == 'udp' else None
         values = list(params) + [0] * (7 - len(params))
         for attempt in range(attempts):
             t0 = time.perf_counter()
-            self.send(mavlink.MAVLink_command_long_message(sysid, compid, cmd, attempt, *values))
+            msg = mavlink.MAVLink_command_long_message(sysid, compid, cmd, attempt, *values)
+            if vehicle is None:
+                self.send(msg)
+            else:
+                self.send(msg, expected_target=vehicle)
             ack = self._wait_ack(cmd, sysid, t0, timeout)
             if ack is not None:
                 if attempt == 0:          # a later attempt's ACK may answer an earlier send: no RTT from it
@@ -1187,6 +1228,61 @@ class MavLink:
         self._foreign_control.add((pair[0], pair[1], kind))
         self._events.append(('foreign_control', (pair[0], pair[1], kind, source)))
 
+    def _accept_udp(self, msg, key, now):
+        """Only a verified sender reaches vehicle state, command waiters and message subscribers."""
+        udp = self._transport
+        addr = udp.last_from
+        kind = msg.get_type()
+        if self._target is None:
+            if kind != 'HEARTBEAT' or not is_vehicle_heartbeat(msg) or self.settings.target_sysid not in (0, key[0]):
+                return True
+        elif key != (self._target.sysid, self._target.compid):
+            # ACKs and some subscribers match just the system id.
+            return key[0] != self._target.sysid or addr == udp.peer
+        if kind == 'HEARTBEAT' and not is_vehicle_heartbeat(msg):
+            return False
+        uid = board_uid(msg) if kind == 'AUTOPILOT_VERSION' else None
+        replacement = False
+        if udp.peer is not None and addr != udp.peer:
+            conflicts = len(udp.rejected)
+            match = udp.candidate(addr, now, uid, lambda: self._probe_udp_board(udp, key, addr))
+            if not conflicts and udp.rejected:
+                self._events.append(('udp_conflict', ()))
+            if match is False:
+                return False
+            if match is None:
+                if (self._state != LinkState.LOST or kind != 'HEARTBEAT' or self._last_hb is None
+                        or profiles.is_armed(self._last_hb[1].base_mode) or profiles.is_armed(msg.base_mode)
+                        or (self.udp_replacement_allowed and not self.udp_replacement_allowed())):
+                    return False
+                replacement = True
+        with self._send_lock:
+            if replacement:
+                if udp.arm_unconfirmed:
+                    return False
+                self._target = None
+                self._vehicles.pop(key)
+                self._acks.clear()
+                self._timesync_pending.clear()
+                udp.uid = None
+            if kind == 'HEARTBEAT' and profiles.is_armed(msg.base_mode):
+                udp.arm_unconfirmed = False          # the heartbeat now accounts for this ARM
+            udp.accept_vehicle(now, uid)
+        return True
+
+    def _probe_udp_board(self, udp, key, addr):
+        """One nonblocking request to the candidate only. Never change the command destination."""
+        msg = mavlink.MAVLink_command_long_message(
+            *key, mavlink.MAV_CMD_REQUEST_MESSAGE, 0, mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0, 0, 0, 0, 0, 0)
+        try:
+            with self._send_lock:
+                data = msg.pack(self._tx)
+                self._tx.seq = (self._tx.seq + 1) % 256
+                udp.sock.sendto(data, addr)
+            self._count_traffic('tx', len(data), time.perf_counter())
+        except OSError as exc:
+            self._send_error('UDP board request failed: %s', exc)
+
     def _handle(self, msg, now):
         mtype = msg.get_type()
         if mtype == 'BAD_DATA':
@@ -1194,18 +1290,8 @@ class MavLink:
             return
         key = (msg.get_srcSystem(), msg.get_srcComponent())
         with self._lock:
-            if self.settings.transport == 'udp':
-                if self._target is None:
-                    selected = (mtype == 'HEARTBEAT' and is_vehicle_heartbeat(msg)
-                                and self.settings.target_sysid in (0, key[0]))
-                else:
-                    selected = key == (self._target.sysid, self._target.compid)
-                if selected:
-                    if mtype == 'HEARTBEAT' and not is_vehicle_heartbeat(msg):
-                        return
-                    with self._send_lock:
-                        if not self._transport.accept_vehicle(now):
-                            return
+            if self.settings.transport == 'udp' and not self._accept_udp(msg, key, now):
+                return
             self._received_since_connect = True
             self._count_traffic('msgs', 1, now)
             stats = self._sources.get(key)
@@ -1261,8 +1347,10 @@ class MavLink:
             return
         if key not in self._vehicles:
             version = 2 if msg.get_msgbuf()[:1] == bytes([mavlink.PROTOCOL_MARKER_V2]) else 1
+            replaced = self._target is None and self._last_hb is not None and self.settings.transport == 'udp'
             self._vehicles[key] = Identity(key[0], key[1], msg.autopilot, msg.type, version,
-                                           profiles.identify(msg.autopilot, msg.type))
+                                           profiles.identify(msg.autopilot, msg.type),
+                                           self._source_text() if replaced else '')
         if self._target is None and self.settings.target_sysid in (0, key[0]):
             self._target = self._vehicles[key]
             self._events.append(('target', (self._target,)))

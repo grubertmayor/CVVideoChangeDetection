@@ -28,6 +28,13 @@ mavlink = mavutil.mavlink
 _PATCH_LOCK = threading.Lock()
 
 
+def board_uid(msg):
+    """Stable board key from AUTOPILOT_VERSION, including boards with only uid2."""
+    uid = getattr(msg, 'uid', 0)
+    uid2 = bytes(getattr(msg, 'uid2', b'') or b'')
+    return '{:016x}'.format(uid) if uid else (uid2.hex() if any(uid2) else None)
+
+
 def disable_udp_connreset(sock):
     """Windows: an ICMP port-unreachable for an earlier sendto makes the next recvfrom raise
     ConnectionResetError (WSAECONNRESET), e.g. while the robot is not started yet. Turn it off."""

@@ -164,6 +164,8 @@ class Journal:
             self._unsubscribe.append(link.subscribe('bad_data', self._on_bad_data))
             self._unsubscribe.append(link.subscribe('foreign_heartbeat', self._on_foreign_heartbeat))
             self._unsubscribe.append(link.subscribe('foreign_control', self._on_foreign_control))
+            self._unsubscribe.append(link.subscribe('udp_conflict', lambda: self.add(
+                WARNING, 'link', 'На цьому порту є інший робот з таким самим sysid')))
         except ValueError:
             pass
         if streams is not None:

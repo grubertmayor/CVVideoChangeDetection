@@ -38,7 +38,7 @@ import time
 
 from robot.journal import INFO, WARNING
 from robot.link import LinkState, _RateLimitedLog
-from robot.mavlink_v2 import mavlink
+from robot.mavlink_v2 import board_uid, mavlink
 from robot.settings import default_robot_settings_dir
 
 log = logging.getLogger(__name__)
@@ -490,9 +490,7 @@ class VehicleConfigWatch:
         if msg.get_type() == 'AUTOPILOT_VERSION':
             with self._lock:
                 self._version = msg.flight_sw_version
-                uid = getattr(msg, 'uid', 0) or 0
-                uid2 = bytes(getattr(msg, 'uid2', b'') or b'')
-                self._board = '{:016x}'.format(uid) if uid else (uid2.hex() if any(uid2) else None)
+                self._board = board_uid(msg)
 
     def _on_text(self, severity, text, src):
         hint = prearm_hint(text)
@@ -528,7 +526,8 @@ class VehicleConfigWatch:
         ('remembered', S6.9.1), else the address ('address')."""
         with self._lock:
             board = self._board
-        address = self.link.status().address
+        replacement = getattr(target, 'replacement_source', '')
+        address = replacement or self.link.status().address
         if board:
             old = self.identity.remember(address, target.sysid, board)
             if old and old != board and self.journal is not None:
@@ -536,7 +535,7 @@ class VehicleConfigWatch:
                                                      'це інший робот, його власні налаштування'.format(
                                                          address, target.sysid, board, old))
             return 'sysid{}-{}'.format(target.sysid, board), 'read'
-        known = self.identity.known(address, target.sysid)
+        known = None if replacement else self.identity.known(address, target.sysid)
         if known:
             if self.journal is not None:
                 self.journal.add(INFO, 'vehicle', 'uid плати не прочитано, використовую відомий для цієї адреси '
@@ -575,7 +574,7 @@ class VehicleConfigWatch:
             version = self._version
         firmware = firmware_text(target.profile.name, target.mav_type, version)
         known = self.cache.load(key)
-        cached = known if reason != 'reboot' else None
+        cached = known if reason != 'reboot' and not getattr(target, 'replacement_source', '') else None
         reader = self._reader_factory(self.link)
         try:
             if ardupilot:
@@ -621,6 +620,8 @@ class VehicleConfigWatch:
                 # Missing because the param does not exist is normal (firmware differs); no answer = partial read.
                 partial = any(failed.get(n) != 'не існує' for n in missing)
                 doubt = self._identity_doubt(key, identity, known, params)
+                if self.link.status().target is not target:
+                    return
                 if doubt is None and not partial:        # S11 A4: never cache an incomplete read as the robot's config
                     self.cache.save(key, params, firmware)
                 config = VehicleConfig(key, firmware, params, missing, classify(params),
@@ -628,6 +629,8 @@ class VehicleConfigWatch:
                                        identity=identity, identity_doubt=doubt, partial=partial)
         finally:
             reader.close()
+        if self.link.status().target is not target:
+            return
         self._kept_once = False
         self._publish(config)
 
