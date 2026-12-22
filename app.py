@@ -3703,7 +3703,7 @@ class MainWindow(QMainWindow):
             form.show_addresses = bool(on)
             if form.dialog is not None:
                 form.dialog.runner.eye.setChecked(bool(on))
-        self.service_page.runner.eye.setChecked(bool(on))
+        self.service_page.eye.setChecked(bool(on))
         for page in self.robot_pages.pages.values():
             page.runner.eye.setChecked(bool(on))
         from ui.robot_view import STEP_PROFILE

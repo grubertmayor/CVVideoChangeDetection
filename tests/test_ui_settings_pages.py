@@ -233,6 +233,28 @@ class FilesAndServiceTests(WatchdogTestCase):
         page.open_button.click()
         self.assertEqual(opened, [here])
 
+    def test_service_reveals_for_editing_but_always_launches_the_original(self):
+        from unittest.mock import patch
+        from robot import privacy
+        page = ServicePage()
+        self.addCleanup(privacy.reset)
+        self.assertTrue(page.args.isReadOnly())
+        page.tool.setCurrentIndex(page.tool.findData('rtsp_impair_proxy'))
+        page.eye.click()
+        self.assertFalse(page.args.isReadOnly())
+        url = 'rtsp://user:example@203.0.113.7:18554/stream'
+        words = '--upstream=' + url + ' --listen 18654'
+        page.args.setText(words)
+        page.eye.click()
+        self.assertTrue(page.args.isReadOnly())
+        self.assertEqual(page.args.text(), '--upstream=rtsp://***@203.0.*.*:****/stream --listen ****')
+        with patch.object(page.runner, 'run_program') as run:
+            page.start()
+            self.assertEqual(run.call_args.args[2][-3:], ['--upstream=env:FRAMEGUARD_TOOL_SECRET_1', '--listen', '18654'])
+            self.assertEqual(run.call_args.kwargs['env'], {'FRAMEGUARD_TOOL_SECRET_1': url})
+        page.eye.click()
+        self.assertEqual(page.args.text(), words)
+
     def test_a_simulator_runs_as_a_process_and_stop_ends_it(self):
         page = ServicePage()
         self.addCleanup(page.shutdown)
