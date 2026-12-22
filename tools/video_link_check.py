@@ -1,0 +1,427 @@
+"""Що відео камери робить на поганому зв'язку: виміри за 60 с (S7 N0).
+
+    pixi run video_link_check rtsp://user:pass@camera/stream --backend ffmpeg --transport udp
+    pixi run video_link_check rtsp://127.0.0.1:8654/weak --backend pyav --transport udp --seconds 60 --json out.json
+    pixi run video_link_check robot1/передня --onvif --mtu        # a camera of a robot profile, by name (S7 V1)
+
+Prints every 10 s and at the end:
+- received / shown fps, bitrate, codec / profile / resolution, B-frames;
+- measured GOP (s and frames), the average key frame size (KB and ~packets);
+- RTP losses / late packets and decode errors (PyAV only: FFmpeg's own messages, counted, not printed);
+- smeared frames (bench: compared with the frame the bench camera drew), freezes (picture held > 0.5 s);
+- delay: with the bench camera's burnt-in clock the real delay of every shown frame (p50 / p95 / max);
+  with a real camera an estimate: arrival vs the stream's pts, relative to the best frame of the last minute
+  (it does not include the fixed path delay: for glass-to-glass film a phone stopwatch next to the screen).
+
+Backends:
+- ffmpeg / gstreamer: the app's own CaptureWorker (its saved settings, open code, reader, reconnect guards,
+  detector) with frames taken as the display takes them: what the operator sees, reopens included;
+- pyav: a direct PyAV read (packets and frames), the stream analysis. With ffmpeg / gstreamer,
+  --analyze-s N first reads N s with PyAV for the stream numbers (default 10; 0 = off).
+
+S7 V1, what to change outside (video_advice: GOP, key frame size, bitrate against what the link carried,
+B-frames, H.265, resolution; each with its section of docs/weak_link_setup.md); --onvif reads the camera's
+encoder profiles (read only) and suggests the main / sub profile; --mtu measures the path MTU to the camera;
+the tunnel to the camera (Tailscale / WireGuard / none) is shown when it can be read.
+
+Addresses are masked (robot.privacy: the camera is shown by --name); --show-addresses shows them on this
+console only. Exit codes: 0 frames received, 1 no frame, 2 open failed, 3 bad arguments.
+"""
+import argparse
+import json
+import logging
+import sys
+import threading
+import time
+
+import mkl_compat  # noqa: F401  (before numpy)
+
+from robot.secret_arg import from_env
+from tools import video_clock
+from video_stats import FrameStats, PacketStats, install_ffmpeg_log_counters
+
+REPORT_EVERY_S = 10.0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="Виміри відеопотоку на поганому зв'язку (S7).")
+    parser.add_argument('url', help='rtsp:// URL камери, або робот/камера чи назва робота з профілю (його '
+                                     'основна камера), або env:НАЗВА — URL у цій змінній оточення '
+                                     '(пароль не в командному рядку)')
+    parser.add_argument('--onvif', action='store_true', help='прочитати профілі кодування камери через ONVIF '
+                                                             '(лише читання)')
+    parser.add_argument('--mtu', action='store_true', help='виміряти MTU шляху до камери (ping з DF)')
+    parser.add_argument('--backend', choices=('pyav', 'ffmpeg', 'gstreamer', 'pyav-raw'), default='pyav',
+                        help='бекенд застосунку (pyav — типовий, ffmpeg = OpenCV, gstreamer); pyav-raw — пряме '
+                             'читання PyAV без застосунку (кожен декодований кадр, і битий теж)')
+    parser.add_argument('--transport', choices=('udp', 'tcp'), default='udp')
+    parser.add_argument('--seconds', type=float, default=60.0)
+    parser.add_argument('--analyze-s', type=float, default=10.0,
+                        help='для ffmpeg / gstreamer: спершу стільки секунд аналізу потоку через PyAV (0 = ні)')
+    parser.add_argument('--name', default='камера', help='як показувати камеру замість адреси')
+    parser.add_argument('--show-addresses', action='store_true', help='показати адресу в цій консолі')
+    parser.add_argument('--json', default=None, help='записати підсумок у JSON-файл')
+    parser.add_argument('--label', default='', help='позначка рядка підсумку (для таблиць стенду)')
+    parser.add_argument('--settings', choices=('saved', 'defaults'), default='saved',
+                        help='налаштування застосунку: збережені (типово) або типові (стенд)')
+    parser.add_argument('--weak-link', action='store_true',
+                        help="«слабкий зв'язок»: камера профілю з роллю sub (під-потік), детектор у її розмірі")
+    parser.add_argument('--set', action='append', default=[], metavar='КЛЮЧ=ЗНАЧЕННЯ',
+                        help='змінити одне налаштування для цієї перевірки (можна кілька разів), '
+                             'напр. --set rtsp_latency_guard_ms=1000')
+    return parser
+
+
+def apply_overrides(settings, pairs):
+    """--set key=value on top of the settings; the value takes the type of the parameter's default."""
+    from params import PARAM_SPECS
+    out = dict(settings)
+    for pair in pairs:
+        key, sep, raw = pair.partition('=')
+        if not sep or key not in PARAM_SPECS:
+            raise SystemExit('--set: невідомий параметр або немає «=»: {}'.format(pair))
+        default = PARAM_SPECS[key].default
+        if isinstance(default, bool):
+            out[key] = raw.strip().lower() in ('1', 'true', 'так', 'yes', 'on')
+        elif isinstance(default, (int, float)):
+            out[key] = type(default)(float(raw)) if isinstance(default, int) else float(raw)
+        else:
+            out[key] = raw
+    return out
+
+
+class Masker:
+    def __init__(self, url, name, show):
+        from urllib.parse import urlsplit
+        from robot import privacy
+        from rtsp_secrets import mask_rtsp_text
+        self.show = show
+        self._privacy, self._rtsp = privacy, mask_rtsp_text
+        parts = urlsplit(url)
+        if parts.hostname:
+            privacy.register(parts.hostname, parts.port or 554, name=name)
+
+    def __call__(self, text):
+        return self._privacy.mask(self._rtsp(str(text)), show=self.show)
+
+
+def _fmt(value, pattern='{:.0f}', missing='н/д'):
+    return missing if value is None else pattern.format(value)
+
+
+def describe(result):
+    """Ukrainian lines for a result dict (stream / packets / frames)."""
+    s, p, f, logs = result.get('stream', {}), result.get('packets', {}), result.get('frames', {}), result.get('logs')
+    lines = []
+    if s:
+        lines.append('потік: {} {} {}x{}{}'.format(s.get('codec', '?'), s.get('profile') or '', s.get('width', '?'),
+                                                   s.get('height', '?'), ', B-кадри' if p.get('b_frames') else ''))
+    if p:
+        lines.append('надходить {} кадр/с · {} кбіт/с · GOP {} с ({} кадрів) · ключовий кадр {} КБ ≈ {} пакетів'.format(
+            _fmt(p.get('fps_in'), '{:.1f}'), _fmt(p.get('bitrate_kbps')), _fmt(p.get('gop_s'), '{:.2f}'),
+            _fmt(p.get('gop_frames')), _fmt(p.get('iframe_kb'), '{:.1f}'), _fmt(p.get('iframe_packets'))))
+    if logs is not None:
+        lines.append('втрачено RTP-пакетів {} · запізнілих {} · помилок декодування {} · таймаутів {}'.format(
+            logs.get('rtp_missed', 0), logs.get('rtp_late', 0), logs.get('decode_error', 0), logs.get('timeout', 0)))
+    if f:
+        delay = ('затримка (годинник стенду) p50 {} · p95 {} · макс {} мс'.format(
+            _fmt(f.get('delay_p50_ms')), _fmt(f.get('delay_p95_ms')), _fmt(f.get('delay_max_ms')))
+            if f.get('coded') else 'затримка (оцінка за pts) {} мс'.format(_fmt(p.get('delay_estimate_ms'))))
+        lines.append('показано {} кадрів ({} кадр/с) · розмазаних {} · завмирань {} (разом {:.1f} с, найдовше {:.1f} с)'
+                     .format(f.get('frames', 0), _fmt(f.get('fps_shown'), '{:.1f}'), f.get('smeared', 0),
+                             f.get('freezes', 0), f.get('frozen_s', 0.0), f.get('longest_freeze_s', 0.0)))
+        lines.append(delay)
+    if result.get('reopens') is not None:
+        lines.append('перепідключень {} · перевищень затримки (behind) {}'.format(result['reopens'],
+                                                                                 result.get('behind', 0)))
+    return lines
+
+
+def _frame_sample(frames, image, now_s):
+    code = video_clock.read_code(image)
+    delay = video_clock.delay_ms(code[0], time.time() * 1000.0) if code else None
+    frames.add(now_s, delay, video_clock.is_smeared(image, code) if code or frames.coded else False)
+
+
+# -- PyAV ---------------------------------------------------------------------------------------------------
+def pyav_options(transport, timeout_s=5.0):
+    return {'rtsp_transport': transport, 'buffer_size': str(4 * 1024 * 1024), 'fflags': 'nobuffer',
+            'flags': 'low_delay', 'max_delay': '500000', 'reorder_queue_size': '64',
+            'timeout': str(int(timeout_s * 1_000_000)), 'probesize': '1000000', 'analyzeduration': '1000000'}
+
+
+def resolve_camera(word, store=None, weak_link=False):
+    """(url, name): an rtsp:// URL as given (named by --name), or 'robot/camera' / 'robot' (its main camera) from
+    the robot profiles. Raises ValueError (Ukrainian) for a name it cannot find."""
+    if '://' in word:
+        if weak_link:
+            raise ValueError("--weak-link бере SD-потік основної камери з профілю робота; для URL під-потоку "
+                             'дайте його самого без --weak-link')
+        return word, None
+    from robot.robot_profiles import ProfileStore
+    robot, _, camera = word.partition('/')
+    try:
+        profile = (store or ProfileStore()).get(robot)
+    except (KeyError, ValueError):
+        raise ValueError('немає профілю робота «{}» (pixi run robot_profile list)'.format(robot)) from None
+    cameras = list(profile.cameras)
+    if camera and weak_link:
+        raise ValueError('--weak-link з іменем камери: дайте лише робота («{}»), під-потік — SD основної камери'
+                         .format(robot))
+    if camera:
+        cameras = [c for c in cameras if c.name == camera]
+    else:
+        cameras = sorted(cameras, key=lambda c: c.role != 'main')
+    if not cameras:
+        raise ValueError('у профілі «{}» немає камери{}'.format(robot, ' «{}»'.format(camera) if camera else ''))
+    chosen = cameras[0]
+    from robot.camera_secrets import CameraSecrets
+    secrets = CameraSecrets()                # S10 U3: the profile keeps the URL, the password is in DPAPI
+    if weak_link:                            # S7 V6 / S10 U3: the main camera's SD stream, strictly
+        if not chosen.sd_url:
+            raise ValueError("у профілі «{}» в основної камери немає SD-потоку для «слабкого зв'язку»".format(robot))
+        return secrets.full_url(chosen.sd_url), '{}/{} SD'.format(profile.name, chosen.name)
+    return secrets.full_url(chosen.hd_url or chosen.sd_url), '{}/{}'.format(profile.name, chosen.name)
+
+
+def advice_lines(result):
+    """What to change outside (video_advice), from the stream numbers and the RTP loss."""
+    import video_advice
+    packets, logs = result.get('packets') or {}, result.get('logs') or result.get('logs_analysis') or {}
+    loss = video_advice.rtp_loss_ratio(logs.get('rtp_missed', 0), packets.get('bytes', 0)) if packets else None
+    link = video_advice.link_estimate_kbps(packets.get('bitrate_kbps'), loss)
+    lines = []
+    if loss:
+        lines.append('втрати RTP ≈{:.1%}{}'.format(loss, '' if link is None else
+                                                    "; зв'язок доніс ≈{:.0f} кбіт/с відео".format(link)))
+    warnings = video_advice.stream_warnings(result.get('stream'), packets, link_kbps=link)
+    result['warnings'] = [w.code for w in warnings]
+    lines += ['! ' + w.text for w in warnings]
+    if packets and not warnings:
+        lines.append('потік підходить для слабкого зв\'язку (за docs/weak_link_setup.md, розділ 1)')
+    return lines
+
+
+def run_pyav(url, transport, seconds, decode=True, say=print, stop=None):
+    import av
+    counters = install_ffmpeg_log_counters()
+    result = {'backend': 'pyav', 'transport': transport}
+    try:
+        container = av.open(url, options=pyav_options(transport), timeout=(5.0, 5.0))
+    except av.error.FFmpegError as exc:
+        result['error'] = str(exc)
+        return result
+    packets, frames = PacketStats(window_s=max(10.0, seconds)), FrameStats()
+    try:
+        stream = container.streams.video[0]
+        stream.thread_type = 'SLICE'
+        ctx = stream.codec_context
+        result['stream'] = {'codec': ctx.name, 'profile': ctx.profile, 'width': ctx.width, 'height': ctx.height}
+        tb = float(stream.time_base) if stream.time_base else None
+        start = last_report = time.perf_counter()
+        try:
+            for packet in container.demux(stream):
+                now = time.perf_counter()
+                if now - start >= seconds or (stop is not None and stop.is_set()):
+                    break
+                if packet.size:
+                    pts = packet.pts * tb if packet.pts is not None and tb else None
+                    packets.add(now, packet.size, packet.is_keyframe, pts)
+                if decode:
+                    try:
+                        decoded = packet.decode()
+                    except av.error.FFmpegError:
+                        decoded = []
+                    for frame in decoded:
+                        _frame_sample(frames, frame.to_ndarray(format='bgr24'), time.perf_counter())
+                if now - last_report >= REPORT_EVERY_S:
+                    last_report = now
+                    partial = dict(result, packets=packets.snapshot(), frames=frames.snapshot(),
+                                   logs=counters.snapshot())
+                    for line in describe(partial):
+                        say('  ' + line)
+                    say('')
+        except (av.error.FFmpegError, OSError) as exc:
+            # a read timeout or a reset on a bad link ends the run, not the report: keep what was measured
+            result['error'] = 'потік обірвався: {}'.format(exc)
+        frames.close(time.perf_counter())
+    finally:
+        container.close()
+    result.update(packets=packets.snapshot(), logs=counters.snapshot())
+    if decode:
+        result['frames'] = frames.snapshot()
+    return result
+
+
+# -- the app's CaptureWorker ----------------------------------------------------------------------------------
+class _LogCount(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.behind = 0
+        self.reopen_failed = 0
+        self.lines = []
+
+    def emit(self, record):
+        message = record.getMessage()
+        if 'behind; reopening' in message:
+            self.behind += 1
+        if 'reopen attempt' in message:
+            self.reopen_failed += 1
+        self.lines.append(message)
+
+
+def run_app(url, transport, backend, seconds, say=print, settings=None, name=None, weak_link=False):
+    import app
+    from PySide6.QtCore import QCoreApplication
+    from tools.rtsp_check import saved_settings
+    _qt = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841  (the worker is a QObject)
+    settings = dict(settings if settings is not None else saved_settings(), capture_backend=backend)
+    log_count = _LogCount()
+    logging.getLogger('app').addHandler(log_count)
+    worker = app.CaptureWorker('rtsp', url, None, settings, rtsp_transport=transport)
+    worker.camera_name = name                # S7 V3: errors name the camera instead of showing its URL
+    worker.native_processing = weak_link     # S7 V6: as the app's «слабкий зв'язок»
+    statuses = []
+    worker.statusChanged.connect(lambda text: statuses.append(text))
+    errors = []
+    worker.errorOccurred.connect(lambda text: errors.append(text))
+    frames = FrameStats()
+    result = {'backend': backend, 'transport': transport}
+    start = time.perf_counter()
+    worker.start()
+    first = None
+    last_report = start
+    try:
+        while time.perf_counter() - start < seconds and worker.isRunning():
+            display = worker.take_display_frame()
+            now = time.perf_counter()
+            if display is not None and display.get('frame') is not None:
+                if first is None:
+                    first = now - start
+                _frame_sample(frames, display['frame'], now)
+            else:
+                time.sleep(1.0 / 60.0)
+            if now - last_report >= REPORT_EVERY_S:
+                last_report = now
+                partial = dict(result, frames=frames.snapshot(), reopens=worker.take_metrics().get('reconnects', 0),
+                               behind=log_count.behind)
+                for line in describe(partial):
+                    say('  ' + line)
+                say('')
+        frames.close(time.perf_counter())
+        stats = getattr(getattr(worker, '_capture', None), 'stats', None)
+        if callable(stats):
+            result['capture'] = stats()          # PyAV: frames held back after a loss, waits for a key frame
+        pipeline = getattr(getattr(worker, '_capture', None), 'pipeline', '')
+        if pipeline:
+            result['pipeline'] = pipeline        # GStreamer: the exact running pipeline (S7 V5)
+            say('конвеєр GStreamer: ' + pipeline)
+    finally:
+        worker.request('stop')
+        worker.wait(15000)
+        logging.getLogger('app').removeHandler(log_count)
+    result.update(frames=frames.snapshot(), reopens=worker.take_metrics().get('reconnects', 0),
+                  behind=log_count.behind, reopen_failed=log_count.reopen_failed, first_frame_s=first,
+                  errors=errors, statuses=statuses[-20:])
+    return result
+
+
+def extra_checks(args, result, say):
+    """S7 V1: the tunnel to the camera, ONVIF (--onvif) and the path MTU (--mtu); each optional, read only."""
+    from urllib.parse import urlsplit
+    host = urlsplit(args.url).hostname
+    if not host:
+        return
+    from robot.tunnel import TunnelWatch
+    watch = TunnelWatch(host)
+    if watch.available:
+        path = watch.check()
+        result['tunnel'] = path.short() or path.kind
+        say('тунель: ' + path.journal_text())
+    if args.mtu:
+        from tools.path_mtu_check import measure
+        measured = measure(host, args.name)
+        result['path_mtu'] = measured.mtu
+        say(measured.text())
+    if args.onvif:
+        from tools import onvif_read
+        user, password = onvif_read.credentials_from(args.url)
+        try:
+            profiles, mtu = onvif_read.OnvifReader(onvif_read.device_url_for(args.url), user, password).read_all()
+        except onvif_read.OnvifError as exc:
+            say('ONVIF недоступний: {} — лишається аналіз самого потоку.'.format(exc))
+            return
+        result['onvif'] = [vars(p) for p in profiles]
+        for line in onvif_read.report_lines(profiles, mtu):
+            say(line)
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')      # a cp1251 console or a pipe: no crash on '≈'
+    if args.seconds <= 0:
+        print('--seconds має бути більше 0', file=sys.stderr)
+        return 3
+    if args.backend in ('pyav', 'pyav-raw') or args.analyze_s > 0:
+        from tools.robot_deps import require_av
+        require_av()
+    try:
+        args.url, profile_name = resolve_camera(from_env(args.url), weak_link=args.weak_link)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 3
+    args.name = profile_name or args.name
+    mask = Masker(args.url, args.name, args.show_addresses)
+
+    def say(text):
+        print(mask(text), flush=True)
+
+    say('{} · {} · {} · {:.0f} с'.format(args.url if args.show_addresses else args.name, args.backend,
+                                         args.transport.upper(), args.seconds))
+    result = {'label': args.label}
+    if args.backend == 'pyav-raw':
+        result.update(run_pyav(args.url, args.transport, args.seconds, say=say))
+    else:
+        if args.analyze_s > 0:
+            say('аналіз потоку (PyAV, {:.0f} с)…'.format(args.analyze_s))
+            analysis = run_pyav(args.url, args.transport, args.analyze_s, decode=False, say=lambda _t: None)
+            result['stream'], result['packets'] = analysis.get('stream', {}), analysis.get('packets', {})
+            result['logs_analysis'] = analysis.get('logs')
+            if analysis.get('error'):
+                say('аналіз не вдався: {}'.format(analysis['error']))
+        settings = None
+        if args.settings == 'defaults':
+            import app
+            settings = dict(app.DEFAULT_SETTINGS)
+        if args.set:
+            settings = apply_overrides(settings if settings is not None else saved_settings(), args.set)
+        app_result = run_app(args.url, args.transport, args.backend, args.seconds, say=say, settings=settings,
+                             name=args.name, weak_link=args.weak_link)
+        result.update({k: v for k, v in app_result.items() if k not in ('stream', 'packets')})
+    say('— підсумок —')
+    for line in describe(result):
+        say(line)
+    for line in advice_lines(result):
+        say(line)
+    try:
+        extra_checks(args, result, say)
+    except Exception as exc:          # an optional check must not lose the measurement and its JSON
+        result['extra_error'] = str(exc)
+        say('додаткова перевірка не вдалася: {}'.format(exc))
+    if result.get('error'):
+        say('помилка відкриття: {}'.format(result['error']))
+    for text in result.get('errors') or ():
+        say('помилка: {}'.format(text))
+    if args.json:
+        with open(args.json, 'w', encoding='utf-8') as handle:
+            json.dump(json.loads(mask(json.dumps(result, ensure_ascii=False, default=str))), handle,
+                      ensure_ascii=False, indent=1)
+    if result.get('error'):
+        return 2
+    return 0 if (result.get('frames') or {}).get('frames') or (result.get('packets') or {}).get('packets') else 1
+
+
+if __name__ == '__main__':
+    threading.current_thread().name = 'video_link_check'
+    sys.exit(main())

@@ -1,14 +1,16 @@
 import os
 import unittest
 
+from tests import WatchdogTestCase
+
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from app import MainWindow
 
 
-class SourceSelectionTests(unittest.TestCase):
+class SourceSelectionTests(WatchdogTestCase):
     @classmethod
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
@@ -24,7 +26,7 @@ class SourceSelectionTests(unittest.TestCase):
             self.window.page_stack.currentWidget(),
             self.window.selection_page,
         )
-        self.assertEqual(self.window.algorithm_combo.currentData(), 'gsoc')
+        self.assertEqual(self.window.algorithm_combo.currentData(), 'subsense')
 
         source_controls = {
             'camera': self.window.camera_controls,
@@ -38,9 +40,10 @@ class SourceSelectionTests(unittest.TestCase):
                 )
                 self.window._confirm_selection()
 
+                # S10 U2: IP cameras open the tabbed IP-camera page (RTSP settings in Налаштування → Відео)
                 self.assertIs(
                     self.window.page_stack.currentWidget(),
-                    self.window.configuration_page,
+                    self.window.ip_page if source_type == 'rtsp' else self.window.configuration_page,
                 )
                 self.assertFalse(active_controls.isHidden())
                 self.assertEqual(
@@ -57,18 +60,13 @@ class SourceSelectionTests(unittest.TestCase):
     def test_numeric_fields_explain_usage_and_include_value_bounds(self):
         fields = (
             (self.window.camera_index, 0, 32),
-            (self.window.background_frames, 1, 100000),
-            (self.window.signal_frames, 1, 100000),
-            (self.window.artifact_sensitivity, 0, 100),
-            (self.window.artifact_stable_frames, 1, 100000),
-            (self.window.threshold, 0, 255),
             (self.window.min_area, 0, 1000),
-            (self.window.background_adaptation, 0, 100),
         )
         for field, minimum, maximum in fields:
             with self.subTest(field=field.objectName() or type(field).__name__):
-                self.assertIn('Minimum: {}'.format(minimum), field.toolTip())
-                self.assertIn('Maximum: {}'.format(maximum), field.toolTip())
+                self.assertIn(
+                    'Діапазон: {}-{}'.format(minimum, maximum), field.toolTip()
+                )
                 self.assertTrue(field.toolTip())
 
         self.assertTrue(self.window.rtsp_url.toolTip())
@@ -80,11 +78,10 @@ class SourceSelectionTests(unittest.TestCase):
         )
         self.window._confirm_selection()
 
-        self.assertTrue(self.window.artifact_card.isHidden())
-        self.assertTrue(self.window.background_frames_control.isHidden())
-        self.assertTrue(self.window.cvvideochange_processing_controls.isHidden())
-        self.assertFalse(self.window.mog2_card.isHidden())
-        self.assertFalse(self.window.signal_frames.isHidden())
+        self.assertIsNone(self.window.findChild(QWidget, 'legacyCard:mog2'))
+        self.assertFalse(
+            self.window.params_panel.findChild(QWidget, 'paramSubsection:MOG2').isHidden()
+        )
         self.assertFalse(self.window.min_area.isHidden())
         self.assertTrue(self.window.mog2_detect_shadows.toolTip())
 
@@ -104,8 +101,9 @@ class SourceSelectionTests(unittest.TestCase):
         )
         for field, minimum, maximum in parameters:
             with self.subTest(field=field.objectName() or type(field).__name__):
-                self.assertIn('Minimum: {}'.format(minimum), field.toolTip())
-                self.assertIn('Maximum: {}'.format(maximum), field.toolTip())
+                self.assertIn(
+                    'Діапазон: {}-{}'.format(minimum, maximum), field.toolTip()
+                )
 
     def test_mog2_variance_fields_stay_in_valid_order(self):
         self.window.algorithm_combo.setCurrentIndex(
@@ -139,14 +137,16 @@ class SourceSelectionTests(unittest.TestCase):
         )
         self.window._confirm_selection()
 
-        self.assertTrue(self.window.background_frames_control.isHidden())
-        self.assertTrue(self.window.artifact_card.isHidden())
-        self.assertTrue(self.window.cvvideochange_processing_controls.isHidden())
-        self.assertTrue(self.window.mog2_card.isHidden())
-        self.assertFalse(self.window.gsoc_card.isHidden())
-        self.assertFalse(self.window.signal_frames.isHidden())
+        self.assertIsNone(self.window.findChild(QWidget, 'legacyCard:mog2'))
+        self.assertIsNone(self.window.findChild(QWidget, 'legacyCard:gsoc'))
+        self.assertTrue(
+            self.window.params_panel.findChild(QWidget, 'paramSubsection:MOG2').isHidden()
+        )
+        self.assertFalse(
+            self.window.params_panel.findChild(QWidget, 'paramSubsection:GSOC').isHidden()
+        )
         self.assertFalse(self.window.min_area.isHidden())
-        self.assertIn('Lucas-Kanade', self.window.gsoc_motion_compensation.toolTip())
+        self.assertIn('Лукас–Канаде', self.window.gsoc_motion_compensation.toolTip())
         self.assertEqual(self.window.gsoc_noise_removal_background.value(), 0.0004)
 
         parameters = (
@@ -164,8 +164,9 @@ class SourceSelectionTests(unittest.TestCase):
         )
         for field, minimum, maximum in parameters:
             with self.subTest(field=field.objectName() or type(field).__name__):
-                self.assertIn('Minimum: {}'.format(minimum), field.toolTip())
-                self.assertIn('Maximum: {}'.format(maximum), field.toolTip())
+                self.assertIn(
+                    'Діапазон: {}-{}'.format(minimum, maximum), field.toolTip()
+                )
 
 
 if __name__ == '__main__':

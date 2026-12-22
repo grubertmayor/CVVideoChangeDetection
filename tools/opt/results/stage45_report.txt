@@ -1,0 +1,195 @@
+Stages 4-5 report (2026-12-04T23:43:34 -> 2026-12-05T03:51:15)
+
+====================================================================================================
+subsense_day
+final: logical_open7_close0_d16_f0.3_simple|tracker_max_age=10|tracker_min_displacement_bodies=0.4|tracker_stat_window=[4, 8]|morph_open_size=5|blob_merge_distance=12|full|subsense_required_bg_samples=1|subsense_samples_for_moving_avgs=75  p95 29.1 ms (limit 50.0 ms, remaining 20.9 ms)
+split               req  miss strict  miss group  miss short  birds w  appr. birds  bird TTA p50  FA/h   dup/event  TTA p50  TTA p90
+------------------  ---  -----------  ----------  ----------  -------  -----------  ------------  -----  ---------  -------  -------
+tune                36   9            9           2/3         0/10     0/2          -             51.2   0.33       467      1453   
+validation          16   6            2           2/6         0/4      0/2          -             72.0   0.40       333      1267   
+holdout             42   11           2           5/12        4/14     2/6          1133          83.3   0.18       400      1933   
+pre-opt tune        36   15           15          3/3         0/10     0/2          -             46.5   0.52       667      4800   
+pre-opt validation  16   6            2           3/6         0/4      0/2          -             13.1   0.20       267      1073   
+pre-opt holdout     42   20           8           6/12        8/14     4/6          700           276.4  0.15       300      1853   
+stage-3 combinations, measured whole-pipeline p95:
+combination                     p95 ms
+------------------------------  ------
+search_open5_close11_d16_f0.3   39.3  
+search_open5_close13_d16_f0.3   43.9  
+defaults_open7_close0_d16_f0.0  48.1  
+logical_open7_close0_d16_f0.3   39.3  
+chosen values vs pre_optimization:
+key                                pre_optimization  final 
+---------------------------------  ----------------  ------
+blob_merge_distance                16                12    
+fill_ratio                         0.0000            0.3000
+min_area_px                        10                80    
+morph_close_size                   7                 0     
+morph_open_size                    3                 5     
+preprocessing_blur_size            5                 3     
+subsense_min_color_dist_threshold  30                25    
+subsense_morph_close_size          7                 0     
+subsense_morph_open_size           3                 5     
+subsense_required_bg_samples       2                 1     
+subsense_samples_for_moving_avgs   50                75    
+tracker_max_age                    15                10    
+tracker_min_displacement_bodies    0.2500            0.4000
+tracker_stat_window_max            24                8     
+edge: defaults_open7_close0_d16_f0.0_simple tracker_min_displacement_bodies=0.4 (high) -> kept 0.55
+edge: defaults_open7_close0_d16_f0.0_simple tracker_stat_window=[4, 16] (low) -> tried [4, 8], not better
+edge: defaults_open7_close0_d16_f0.0_simple tracker_max_age=10 (low) -> tried 5, not better
+edge: logical_open7_close0_d16_f0.3_simple tracker_min_displacement_bodies=0.4 (high) -> tried 0.55, not better
+edge: logical_open7_close0_d16_f0.3_simple tracker_stat_window=[4, 16] (low) -> kept [4, 8]
+edge: logical_open7_close0_d16_f0.3_simple tracker_max_age=10 (low) -> tried 5, not better
+stage 5 change: defaults_open7_close0_d16_f0.0_simple morph_open_size: 7 -> 5
+stage 5 change: defaults_open7_close0_d16_f0.0_simple subsense_samples_for_moving_avgs: 50 -> 75
+stage 5 change: logical_open7_close0_d16_f0.3_simple morph_open_size: 7 -> 5
+stage 5 change: logical_open7_close0_d16_f0.3_simple blob_merge_distance: 16 -> 12
+stage 5 change: logical_open7_close0_d16_f0.3_simple subsense_required_bg_samples: 2 -> 1
+stage 5 change: logical_open7_close0_d16_f0.3_simple subsense_samples_for_moving_avgs: 100 -> 75
+note: confirmation: grid 81 configs x 2 estimated 2558 s > share 1342 s -> coordinate-wise, 2 rounds
+note: stage 5: model keys per round reduced to 2 (estimate)
+
+====================================================================================================
+subsense_night
+final: logical_open5_close13_d16_f0.2_simple|tracker_stat_window=[4, 16]|tracker_t_stat_min=7.0|tracker_min_displacement_bodies=0.55|tracker_max_age=5|morph_open_size=7|morph_close_size=11|blob_merge_distance=12|fill_ratio=0.0  p95 33.7 ms (limit 50.0 ms, remaining 16.3 ms)
+split               req  miss strict  miss group  miss short  birds w  appr. birds  bird TTA p50  FA/h   dup/event  TTA p50  TTA p90
+------------------  ---  -----------  ----------  ----------  -------  -----------  ------------  -----  ---------  -------  -------
+tune                129  64           60          39/55       2/30     1/12         533           47.9   0.16       533      1933   
+validation          66   33           28          11/12       0/8      0/4          -             113.4  0.30       667      1800   
+holdout             113  60           57          9/12        2/14     1/7          182           14.0   0.11       636      1545   
+pre-opt tune        129  78           74          47/55       0/30     0/12         -             215.7  0.35       733      2067   
+pre-opt validation  66   46           42          11/12       0/8      0/4          -             340.2  0.75       733      2087   
+pre-opt holdout     113  74           70          8/12        0/14     0/7          -             87.2   0.21       364      2147   
+stage-3 combinations, measured whole-pipeline p95:
+combination                     p95 ms
+------------------------------  ------
+search_open0_close11_d18_f0.0   40.8  
+search_open0_close13_d18_f0.0   40.7  
+logical_open5_close13_d16_f0.2  34.1  
+chosen values vs pre_optimization:
+key                                pre_optimization  final 
+---------------------------------  ----------------  ------
+blob_merge_distance                16                12    
+min_area_px                        10                80    
+morph_close_size                   7                 11    
+morph_open_size                    3                 7     
+preprocessing_blur_size            5                 3     
+subsense_min_color_dist_threshold  30                25    
+subsense_morph_close_size          7                 11    
+subsense_morph_open_size           3                 7     
+subsense_samples_for_moving_avgs   50                100   
+tracker_max_age                    15                5     
+tracker_min_displacement_bodies    0.2500            0.5500
+tracker_stat_window_max            24                16    
+tracker_t_stat_min                 5.0000            7.0000
+edge: logical_open5_close13_d16_f0.2_simple tracker_min_displacement_bodies=0.4 (high) -> kept 0.55
+edge: logical_open5_close13_d16_f0.2_simple tracker_t_stat_min=7.0 (high) -> tried 9.0, not better
+edge: logical_open5_close13_d16_f0.2_simple tracker_stat_window=[4, 16] (low) -> tried [4, 8], not better
+edge: logical_open5_close13_d16_f0.2_simple tracker_max_age=10 (low) -> kept 5
+edge: search_open0_close11_d18_f0.0_simple tracker_min_displacement_bodies=0.4 (high) -> kept 0.55
+edge: search_open0_close11_d18_f0.0_simple tracker_t_stat_min=3.0 (low) -> tried 1.0, not better
+edge: search_open0_close11_d18_f0.0_simple tracker_max_age=10 (low) -> kept 5
+stage 5 change: search_open0_close11_d18_f0.0_simple morph_open_size: 0 -> 3
+stage 5 change: search_open0_close11_d18_f0.0_simple morph_close_size: 11 -> 13
+stage 5 change: search_open0_close11_d18_f0.0_simple fill_ratio: 0.0 -> 0.2
+stage 5 change: search_open0_close11_d18_f0.0_simple subsense_desc_dist_threshold_offset: 1 -> 2
+stage 5 change: logical_open5_close13_d16_f0.2_simple morph_open_size: 5 -> 7
+stage 5 change: logical_open5_close13_d16_f0.2_simple morph_close_size: 13 -> 11
+stage 5 change: logical_open5_close13_d16_f0.2_simple blob_merge_distance: 16 -> 12
+stage 5 change: logical_open5_close13_d16_f0.2_simple fill_ratio: 0.2 -> 0.0
+note: confirmation: grid 81 configs x 2 estimated 3877 s > share 1695 s -> coordinate-wise, 2 rounds
+note: stage 5: model keys per round reduced to 2 (estimate)
+note: stage 5: model keys per round reduced to 1 (estimate)
+
+====================================================================================================
+gsoc_day
+final: defaults_open5_close9_d16_f0.2|pre_opt_tracking  p95 14.2 ms (limit 40.0 ms, remaining 25.8 ms)  FALLBACK
+split               req  miss strict  miss group  miss short  birds w  appr. birds  bird TTA p50  FA/h   dup/event  TTA p50  TTA p90
+------------------  ---  -----------  ----------  ----------  -------  -----------  ------------  -----  ---------  -------  -------
+tune                36   14           14          3/3         0/10     0/2          -             65.1   0.23       367      1493   
+validation          16   6            2           3/6         0/4      0/2          -             45.8   0.10       733      1367   
+holdout             42   22           9           9/12        4/14     2/6          1067          307.1  0.00       333      1833   
+pre-opt tune        36   15           15          3/3         0/10     0/2          -             46.5   0.52       667      4800   
+pre-opt validation  16   6            2           3/6         0/4      0/2          -             13.1   0.20       267      1073   
+pre-opt holdout     42   20           8           6/12        8/14     4/6          700           276.4  0.15       300      1853   
+stage-3 combinations, measured whole-pipeline p95:
+combination                     p95 ms
+------------------------------  ------
+search_open5_close11_d18_f0.2   15.1  
+search_open5_close13_d18_f0.2   15.3  
+defaults_open5_close9_d16_f0.2  14.4  
+logical_open3_close13_d16_f0.3  14.3  
+chosen values vs pre_optimization:
+key                        pre_optimization  final 
+-------------------------  ----------------  ------
+fill_ratio                 0.0000            0.2000
+min_area_px                10                80    
+morph_close_size           7                 9     
+morph_open_size            3                 5     
+subsense_morph_close_size  7                 9     
+subsense_morph_open_size   3                 5     
+edge: search_open5_close13_d18_f0.2_ocsort tracker_min_displacement_bodies=0.15 (low) -> tried 0.05, not better
+edge: search_open5_close13_d18_f0.2_ocsort tracker_t_stat_min=3.0 (low) -> tried 1.0, not better
+edge: search_open5_close13_d18_f0.2_ocsort tracker_stat_window=[6, 32] (high) -> tried [8, 40], not better
+edge: search_open5_close11_d18_f0.2_ocsort tracker_min_displacement_bodies=0.15 (low) -> tried 0.05, not better
+edge: search_open5_close11_d18_f0.2_ocsort tracker_stat_window=[6, 32] (high) -> tried [8, 40], not better
+edge: search_open5_close11_d18_f0.2_ocsort tracker_max_age=25 (high) -> tried 35, not better
+stage 5 change: search_open5_close13_d18_f0.2_ocsort blob_merge_distance: 18 -> 16
+stage 5 change: search_open5_close13_d18_f0.2_ocsort fill_ratio: 0.2 -> 0.3
+stage 5 change: search_open5_close11_d18_f0.2_ocsort morph_open_size: 5 -> 7
+stage 5 change: search_open5_close11_d18_f0.2_ocsort fill_ratio: 0.2 -> 0.3
+stage 5 change: search_open5_close11_d18_f0.2_ocsort gsoc_blinking_suppression_multiplier: 0.2642517566746676 -> 0.17616783778311174
+note: SAFETY GUARD: search_open5_close13_d18_f0.2_ocsort|tracker_min_displacement_bodies=0.15|tracker_t_stat_min=3.0|tracker_stat_window=[6, 32]|tracker_max_age=15|blob_merge_distance=16|fill_ratio=0.3 has 5 GROUP misses on VALIDATION vs 2 of pre-optimization -> fallback
+note: fallback chosen: defaults_open5_close9_d16_f0.2|pre_opt_tracking
+
+====================================================================================================
+gsoc_night
+final: search_open0_close13_d16_f0.2_simple|tracker_max_age=5|morph_open_size=3|morph_close_size=11|blob_merge_distance=18|full|gsoc_blinking_suppression_multiplier=0.04626808017538583|gsoc_replace_rate=0.0019087542981765058  p95 14.9 ms (limit 40.0 ms, remaining 25.1 ms)  HOLDOUT REGRESSION
+split               req  miss strict  miss group  miss short  birds w  appr. birds  bird TTA p50  FA/h   dup/event  TTA p50  TTA p90
+------------------  ---  -----------  ----------  ----------  -------  -----------  ------------  -----  ---------  -------  -------
+tune                129  74           68          46/55       0/30     0/12         -             105.5  0.27       333      1307   
+validation          66   46           39          9/12        0/8      0/4          -             81.0   0.10       733      1420   
+holdout             113  81           76          9/12        0/14     0/7          -             27.9   0.28       636      3418   
+pre-opt tune        129  78           74          47/55       0/30     0/12         -             215.7  0.35       733      2067   
+pre-opt validation  66   46           42          11/12       0/8      0/4          -             340.2  0.75       733      2087   
+pre-opt holdout     113  74           70          8/12        0/14     0/7          -             87.2   0.21       364      2147   
+stage-3 combinations, measured whole-pipeline p95:
+combination                    p95 ms
+-----------------------------  ------
+search_open0_close13_d16_f0.2  14.7  
+search_open0_close13_d12_f0.2  15.8  
+chosen values vs pre_optimization:
+key                                   pre_optimization  final 
+------------------------------------  ----------------  ------
+blob_merge_distance                   16                18    
+fill_ratio                            0.0000            0.2000
+gsoc_alpha                            0.0100            0.0124
+gsoc_beta                             0.0022            0.0010
+gsoc_blinking_suppression_decay       0.1000            0.1129
+gsoc_blinking_suppression_multiplier  0.1000            0.0463
+gsoc_hits_threshold                   32                56    
+gsoc_learning_rate                    -1.0000           0.0050
+gsoc_noise_removal_background         0.0004            0.0003
+gsoc_noise_removal_foreground         0.0008            0.0003
+gsoc_propagation_rate                 0.0100            0.0033
+gsoc_replace_rate                     0.0030            0.0019
+min_area_px                           10                80    
+morph_close_size                      7                 11    
+preprocessing_blur_size               5                 7     
+subsense_morph_close_size             7                 11    
+tracker_max_age                       15                5     
+edge: search_open0_close13_d16_f0.2_simple tracker_max_age=10 (low) -> kept 5
+edge: search_open0_close13_d12_f0.2_simple tracker_min_displacement_bodies=0.4 (high) -> kept 0.55
+edge: search_open0_close13_d12_f0.2_simple tracker_t_stat_min=3.0 (low) -> kept 1.0
+stage 5 change: search_open0_close13_d16_f0.2_simple morph_open_size: 0 -> 3
+stage 5 change: search_open0_close13_d16_f0.2_simple morph_close_size: 13 -> 11
+stage 5 change: search_open0_close13_d16_f0.2_simple blob_merge_distance: 16 -> 18
+stage 5 change: search_open0_close13_d16_f0.2_simple gsoc_blinking_suppression_multiplier: 0.030845386783590552 -> 0.04626808017538583
+stage 5 change: search_open0_close13_d16_f0.2_simple gsoc_replace_rate: 0.0012725028654510038 -> 0.0019087542981765058
+stage 5 change: search_open0_close13_d12_f0.2_simple gsoc_beta: 0.0010039491126796456 -> 0.0015059236690194685
+stage 5 change: search_open0_close13_d12_f0.2_simple gsoc_blinking_suppression_multiplier: 0.030845386783590552 -> 0.04626808017538583
+stage 5 change: search_open0_close13_d12_f0.2_simple gsoc_replace_rate: 0.0012725028654510038 -> 0.0019087542981765058
+note: confirmation: grid 81 configs x 2 estimated 3614 s > share 2710 s -> coordinate-wise, 2 rounds
+note: HOLDOUT REGRESSION: 76 GROUP misses vs 70 of pre-optimization (not changed)
+

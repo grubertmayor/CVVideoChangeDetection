@@ -1,29 +1,26 @@
+import mkl_compat  # noqa: F401  (must precede numpy import)
 import argparse
 import gc
 import json
 import os
 import queue
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
+from collections import deque, namedtuple
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
-
-try:
-    import winsound
-except ImportError:
-    winsound = None
-
-os.environ.setdefault(
-    'OPENCV_FFMPEG_CAPTURE_OPTIONS',
-    'rtsp_transport=tcp;fflags=nobuffer+discardcorrupt+fastseek;flags=low_delay;max_delay=500000;probesize=32768;analyzeduration=0;buffer_size=65536;threads=0',
-)
+from urllib.parse import parse_qsl, urlsplit
 
 import cv2
+import logging
 import numpy as np
 from PySide6.QtCore import (
+    QProcess,
+    QProcessEnvironment,
     QEvent,
     QLocale,
     QSettings,
@@ -32,16 +29,31 @@ from PySide6.QtCore import (
     Qt,
     QThread,
     QTimer,
+    QUrl,
     Signal,
 )
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QFontDatabase,
+    QFontMetrics,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -52,55 +64,242 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QSpinBox,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from analysis_stride import AnalysisStride
 from frame_processor import (
-    DEFAULT_GSOC_SETTINGS,
-    DEFAULT_MOG2_SETTINGS,
-    DEFAULT_OCSORT_SETTINGS,
-    DEFAULT_SUBSense_SETTINGS,
-    FrameProcessor,
     GSOCFrameProcessor,
     MOG2FrameProcessor,
     OCSortTracker,
     SubsenseFrameProcessor,
 )
+from motion_confirmer import (
+    REFERENCE_FPS,
+    minimum_confirmed_speed_bodies_per_second,
+)
+from params import (
+    DEFAULT_ALGORITHM,
+    INTERNAL_KEYS,
+    PARAM_SPECS,
+    PIPELINE_ORDER,
+    SHOW_NEW_BADGE,
+    default_settings,
+    LEGACY_MIN_AREA_KEY,
+    LEGACY_SUBSENSE_MORPH_KEYS,
+    migrate_min_area_settings,
+    migrate_morphology_settings,
+    migrate_algorithm,
+    migrate_warmup_settings,
+    model_restart_keys,
+    option_label,
+    sanitize_settings,
+    SUBSECTION_LABELS,
+)
+from roi import RoiState, normalize_rects, _clamp
+from exposure_guard import WARMUP_REASON_EXPOSURE
+import gst_support
+from rtsp_secrets import mask_rtsp_text, mask_rtsp_url  # noqa: F401  (re-exported)
+from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
+from gst_capture import GstreamerOpenError, GstRtspCapture
+from pyav_capture import PyAvOpenError, PyAvRtspCapture, srt_url
+from event_snapshots import EventSnapshots, annotate, crop_rect, event_file_names
+import alarm
+from stabilizer import FrameStabilizer
+from robot.journal import WARNING as JOURNAL_WARNING
+from robot.secret_arg import by_env
+from robot.cameras import Camera, Layout
+from robot.journal import INFO as JOURNAL_INFO
+from robot.robot_profiles import ProfileStore
+from ui import strings as S
+from ui.actions import Actions, STOP_PAUSE
+from ui.camera_session import CameraSession
+from ui.extra_camera import ExtraCamera
+from ui.global_hotkey import GlobalHotkey
+from ui.journal_model import SOURCE_SCREEN, UiJournal
+from ui.main_window import TAB_ROBOT, IpPage
+from ui.panels import PanelMover
+from ui.robot_control import RobotControl
+from ui.robot_pages import RobotPages
+from ui.action_bindings import ActionBindings, BindingsSection
+from ui.recording import VideoRecordControl
+from ui.settings_pages import FilesPage, PrivacyPage, ServicePage, VideoCheckPage
+from ui.detector_panels import DetectorCameraChoice, EventsGallery, StageTable
+from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
+
+# Source-block controls are hand-written because this registry has no text type.
+# They must never be hidden by the generated-row cleanup.
+SOURCE_WIDGET_KEYS = frozenset({
+    'rtsp_url',
+    'rtsp_transport',
+    'rtsp_open_timeout_s',
+    'rtsp_stall_timeout_ms',
+    'rtsp_reconnect_backoff_max_s',
+    'rtsp_latency_guard_ms',
+    'rtsp_catchup_timeout_s',
+    'rtsp_gap_hold',
+    'capture_backend',
+    'rtsp_udp_buffer_kb',
+    'gst_latency_ms',
+    'gst_decoder',
+    'gst_drop_on_latency',
+    'gst_retransmission',
+    'weak_link_mode',
+    'srt_latency_ms',
+})
+
+LOG = logging.getLogger('app')
+_LOG_INTERVAL_S = 10.0
+_last_logged = {}
+_last_logged_lock = threading.Lock()
+_hud_problems = {}
+
+
+def worker_hud_state(worker, key):
+    """``worker.hud_state()`` as (state, detail), or None when the worker gives none (an empty or broken
+    state: a stand-in or a worker being replaced). The problem is logged once per change for ``key``,
+    never every frame; a good state clears it, so the next problem is logged again."""
+    try:
+        state, detail = worker.hud_state()
+    except (TypeError, ValueError) as error:
+        problem = '{}: {}'.format(type(error).__name__, error)
+        if _hud_problems.get(key) != problem:
+            _hud_problems[key] = problem
+            LOG.warning('Video HUD (%s): no state from the worker: %s', key, problem)
+        return None
+    if _hud_problems.pop(key, None) is not None:
+        LOG.info('Video HUD (%s): the worker state is back', key)
+    return state, detail
+
+
+# Latency guard: the lag must stay above the setting this long (a catch-up burst
+# after a short hiccup is cleared by the reader's newest-frame drop on its own).
+LATENCY_GUARD_HOLD_S = 0.5
+# The lag baseline may creep up this fast to follow camera/PC clock drift; a
+# real backlog grows hundreds of ms per second.
+LAG_BASELINE_DRIFT_MS_PER_S = 10.0
+
+
+def _log_rate_limited(key, message, *args):
+    """LOG.warning at most once per _LOG_INTERVAL_S for ``key``."""
+    now = time.monotonic()
+    with _last_logged_lock:
+        if now - _last_logged.get(key, -_LOG_INTERVAL_S) < _LOG_INTERVAL_S:
+            return
+        _last_logged[key] = now
+    LOG.warning(message, *args)
+
+# FFmpeg options the RTSP open passes (OpenCV format: key;value|key;value). Names checked
+# against this OpenCV build's libavformat (>= 59: 'timeout' is the RTSP socket I/O timeout,
+# 'stimeout' no longer exists).
+FFMPEG_RTSP_OPTION_NAMES = frozenset({
+    'rtsp_transport', 'fflags', 'flags', 'max_delay', 'reorder_queue_size', 'buffer_size',
+    'timeout', 'rw_timeout', 'probesize', 'analyzeduration',
+})
+_FFMPEG_OPTION_WARNINGS = set()
+
+
+def _opencv_avformat_major():
+    match = re.search(r'avformat:\s+YES \((\d+)\.', cv2.getBuildInformation())
+    return int(match.group(1)) if match else None
+
+
+def supported_ffmpeg_options(options, avformat_major=None):
+    """``options`` without names this libavformat does not know; each unknown name is logged once."""
+    if avformat_major is None:
+        avformat_major = _opencv_avformat_major()
+    known = set(FFMPEG_RTSP_OPTION_NAMES)
+    if avformat_major is not None and avformat_major < 59:
+        # before FFmpeg 5 'timeout' meant the listen timeout; the socket I/O timeout was 'stimeout'
+        known.discard('timeout')
+        known.add('stimeout')
+        if 'timeout' in options:
+            options = dict(options)
+            options['stimeout'] = options.pop('timeout')
+    kept = {}
+    for name, value in options.items():
+        if name in known:
+            kept[name] = value
+        elif name not in _FFMPEG_OPTION_WARNINGS:
+            _FFMPEG_OPTION_WARNINGS.add(name)
+            LOG.warning('FFmpeg option %r is not supported by libavformat %s; skipped', name, avformat_major)
+    return kept
+
+
 WATCHDOG_TIMEOUT = 5.0
 REFERENCE_FRAME_INTERVAL = 25
+DEBUG_PERF = os.environ.get('FRAMEGUARD_DEBUG_PERF', '').strip().lower() in (
+    '1', 'true', 'yes', 'on'
+)
 
-DEFAULT_SETTINGS = {
-    'background_frames': 100,
-    'signal_frames': 10,
-    'artifact_sensitivity': 50,
-    'artifact_stable_frames': 3,
-    'threshold': 40,
-    'min_area': 10,
-    'background_adaptation': 100,
-    'processing_max_dimension': FAST_PROCESSING_MAX_DIMENSION,
-    'rtsp_transport': 'tcp',
-    'corruption_laplacian_threshold': 0.0,
-    'corruption_gradient_std_threshold': 0.0,
-    'wind_stabilization': False,
-    'morph_open_size': 3,
-    'morph_close_size': 11,
-    'max_area': 0,
-    'fill_ratio': 0.0,
-    'tracker_iou_threshold': 0.3,
-    'tracker_ioumin_threshold': 0.2,
-    'tracker_confirm_n': 3,
-    'tracker_confirm_m': 5,
-    'tracker_displacement_pct': 10.0,
-    'tracker_type': 'simple',
-}
-DEFAULT_SETTINGS.update(DEFAULT_MOG2_SETTINGS)
-DEFAULT_SETTINGS.update(DEFAULT_GSOC_SETTINGS)
-DEFAULT_SETTINGS.update(DEFAULT_SUBSense_SETTINGS)
-DEFAULT_SETTINGS.update(DEFAULT_OCSORT_SETTINGS)
+
+class ScaledBlob:
+    """Lightweight box holder for drawing on the original-resolution frame."""
+
+    __slots__ = ('minX', 'minY', 'maxX', 'maxY', 'width', 'height', 'id')
+
+    def __init__(self, source, scale_x=1.0, scale_y=1.0, track_id=None):
+        self.minX = int(source.minX * scale_x)
+        self.minY = int(source.minY * scale_y)
+        self.maxX = int(source.maxX * scale_x)
+        self.maxY = int(source.maxY * scale_y)
+        self.width = self.maxX - self.minX
+        self.height = self.maxY - self.minY
+        self.id = getattr(source, 'id', 0) if track_id is None else track_id
+
+
+class BoxBlob:
+    """Adapter from a confirmed box tuple to the blob-shaped drawing API."""
+
+    __slots__ = ('minX', 'minY', 'maxX', 'maxY', 'width', 'height', 'id')
+
+    def __init__(self, box):
+        self.minX, self.minY, self.maxX, self.maxY = (int(value) for value in box[:4])
+        self.width = self.maxX - self.minX
+        self.height = self.maxY - self.minY
+        self.id = 0
+
+# The registry is the single source of truth for defaults and limits.
+DEFAULT_SETTINGS = default_settings()
+# Optimised presets (tools/opt/stage6_final.py): presets/<name>.json, values + meta.
+ROOT_DIR = Path(__file__).resolve().parent
+PRESETS_DIR = ROOT_DIR / 'presets'
+OPTIMAL_PRESETS = (
+    ('subsense_day', 'SuBSENSE — день'),
+    ('subsense_night', 'SuBSENSE — ніч'),
+    ('gsoc_day', 'GSOC — день'),
+    ('gsoc_night', 'GSOC — ніч'),
+)
+
+
+def load_optimal_preset(name):
+    """(algorithm, {key: value}) of presets/<name>.json, registry keys only."""
+    data = json.loads((PRESETS_DIR / '{}.json'.format(name)).read_text(encoding='utf-8'))
+    meta = data.pop('meta', {}) or {}
+    data = migrate_min_area_settings(data) if 'min_area' in data and 'min_area_px' not in data else data
+    data = migrate_morphology_settings(data)
+    values = {key: value for key, value in data.items() if key in PARAM_SPECS}
+    # every preset was tuned on gray SuBSENSE input (P2.2): applying one turns colour off
+    values.setdefault('subsense_color_input', False)
+    algorithm = meta.get('algorithm')
+    return (migrate_algorithm(algorithm)[0] if algorithm else None), values
+
+# Changes to registry 'restarts_model' keys reach a running worker only after
+# this long without another such change, so one burst of edits costs one
+# model reset (and one warm-up) instead of one per keystroke or arrow click.
+MODEL_APPLY_DELAY_MS = 500
+MODEL_PENDING_STATUS = 'Зміни параметрів моделі буде застосовано…'
+
+# Output of CaptureWorker._stabilized_detection_frame.  ``frame`` is None when
+# the frame was corrupted (``corruption_reason`` then says why).
+DetectionFrame = namedtuple(
+    'DetectionFrame', ('frame', 'shift', 'corruption_reason', 'rereferenced')
+)
 
 
 def is_valid_rtsp_url(value):
@@ -114,7 +313,371 @@ def is_valid_rtsp_url(value):
         parsed.port
     except ValueError:
         return False
-    return parsed.scheme.lower() in ('rtsp', 'rtsps') and bool(parsed.hostname)
+    return parsed.scheme.lower() in ('rtsp', 'rtsps', 'srt') and bool(parsed.hostname)    # srt: S7 V7
+
+
+def is_srt_url(value):
+    return isinstance(value, str) and value.strip().lower().startswith('srt://')
+
+
+SRT_NO_BACKEND = ('SRT ({}) у цій програмі читає лише PyAV, і лише якщо його FFmpeg має libsrt. Оберіть PyAV або '
+                  'візьміть SRT через локальний шлюз: pixi run srt_gateway <srt-URL> — і підключайтесь до '
+                  'rtsp://127.0.0.1:8564/robot (docs/weak_link_video.md)')
+SRT_NO_LIBSRT = ('у FFmpeg цього PyAV немає SRT (libsrt). Візьміть SRT через локальний шлюз: pixi run srt_gateway '
+                 '<srt-URL> — і підключайтесь до rtsp://127.0.0.1:8564/robot (docs/weak_link_video.md)')
+
+
+def normalize_rtsp_transport(value):
+    """Return the single transport selected by the user."""
+    transport = str(value or 'tcp').lower()
+    return transport if transport in ('tcp', 'udp') else 'tcp'
+
+
+# Operator-facing frame states (CaptureWorker._frame_info).
+STATE_WARMING_UP = 'ПРОГРІВАННЯ'
+STATE_DETECTING = 'ДЕТЕКЦІЯ АКТИВНА'
+STATE_PREVIEW = 'ПЕРЕГЛЯД НАЖИВО'
+
+# rtsp_status accepts these internal keys (and any ready Ukrainian text).
+RTSP_STATE_TEXT = {
+    'connecting': 'підключення',
+    'connected': 'підключено',
+    'connection failed': 'не вдалося підключитися',
+    'stream lost': 'потік втрачено',
+    'restored': 'потік відновлено',
+}
+
+
+def _with_ids(boxes, ids):
+    """Boxes as (x1, y1, x2, y2, track_id): the id rides along to the canvas label (None if unknown)."""
+    ids = list(ids or [])
+    if len(ids) != len(boxes):
+        ids = [None] * len(boxes)
+    return [tuple(box[:4]) + (track_id,) for box, track_id in zip(boxes, ids)]
+
+
+def track_label_text(track_id):
+    return S.NEW_OBJECT_LABEL if track_id is None else '{} #{}'.format(S.NEW_OBJECT_LABEL, track_id)
+
+
+LAST_SOURCE_KEY = 'ui/last_source'        # S10 U2: the start window's last choice
+HUD_KBPS_KEY = 'ui/hud_kbps'              # S10 U3: kbit/s on the video (display only)
+ROI_HINT_CLASSIC = ('R або подвійний клік - режим редагування · ЛКМ+перетягування - додати · ПКМ - видалити · '
+                    'потім «Ігнорувати вибрані зони»')
+ROI_HINT_IP = ('Подвійний клік - режим редагування зон · ЛКМ+перетягування - додати · ПКМ - видалити · потім '
+               '«Ігнорувати вибрані зони» (R тут - «Готовність»)')
+CHECK_URL_VARIABLE = 'FRAMEGUARD_CAMERA_URL'     # «Перевірити потік…»: the URL goes to the child by the environment
+LAST_PROFILE_KEY = 'ui/last_profile'
+
+
+def last_choice_text(source, profile, names):
+    """«Останній: IP-камери і робот · robot2» (a profile that is gone says so)."""
+    words = {'camera': S.SOURCE_WEBCAM, 'video': S.SOURCE_VIDEO, 'rtsp': S.SOURCE_IP}.get(source, source)
+    if source == 'rtsp':
+        if not profile:
+            words += ' · ' + S.NO_ROBOT
+        elif profile in names:
+            words += ' · ' + profile
+        else:
+            words += ' · {} (профілю вже немає)'.format(profile)
+    return S.LAST_CHOICE.format(words)
+
+
+def new_object_alert_text(track_id):
+    """The alert line of a new confirmed track (event line, journal)."""
+    return S.NEW_OBJECT_ALERT.format(track_id)
+
+
+def regions_text(count):
+    """«1 регіон», «3 регіони», «5 регіонів» (Ukrainian plural)."""
+    count = int(count)
+    if count % 10 == 1 and count % 100 != 11:
+        form = S.REGIONS[1]
+    elif 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        form = S.REGIONS[2]
+    else:
+        form = S.REGIONS[5]
+    return form.format(count)
+
+
+def track_label_rect(box, width, height, image):
+    """Where a box label goes (all QRect, canvas px): on top of the box, or inside it at the image's top edge.
+
+    Shifted left when it would leave the image on the right.
+    """
+    top = box.top() - height - 1          # clear of the 2 px box line
+    if top < image.top():
+        top = max(box.top(), image.top())
+    left = min(box.left(), image.right() + 1 - width)
+    left = max(left, image.left())
+    return QRect(left, top, width, height)
+
+
+def rtsp_status(transport, state):
+    if str(transport).lower() == 'srt':
+        return 'SRT · {}'.format(RTSP_STATE_TEXT.get(state, state))
+    return 'RTSP · {} · {}'.format(
+        normalize_rtsp_transport(transport).upper(),
+        RTSP_STATE_TEXT.get(state, state),
+    )
+
+
+_NOT_RESPONDING = re.compile(r'timed out|timeout|\b(?:-138|10060|10061|10065|10051)\b|connection refused'
+                             r'|no route to host|network is unreachable|failed to resolve|could not resolve'
+                             r'|host is down|i/o error')
+
+
+def camera_label(source, name=None):
+    """How a camera is shown: «its name», else its URL with the host masked (203.0.*.*), the port as ****, the
+    path and every credential or token left out (S7 V3)."""
+    if name:
+        return '«{}»'.format(name)
+    try:
+        parsed = urlsplit(str(source))
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        try:
+            host, port = urlsplit(str(source)).hostname, True     # a bad port: still mask it
+        except ValueError:
+            return 'rtsp://…'
+    if not host:
+        return 'rtsp://…'
+    from robot.privacy import mask_host
+    return '{}://{}{}/…'.format(parsed.scheme or 'rtsp', mask_host(host), ':****' if port else '')
+
+
+def mask_camera_text(text, source, name=None):
+    """`text` with everything of `source` that identifies the camera replaced: the URL itself (any form),
+    host, port, path, user, password and query values; other URLs and addresses masked as usual."""
+    out = mask_rtsp_text(str(text or ''))
+    label = camera_label(source, name)
+    try:
+        parsed = urlsplit(str(source))
+        port = parsed.port               # raises for a typo such as ':70000' or ':554a'
+    except ValueError:
+        parsed, port = urlsplit(''), None
+        _log_rate_limited('camera-mask', 'Camera URL does not parse; masking it as text only')
+    if parsed is not None and parsed.hostname:
+        out = re.sub(r'rtsps?://[^\s\'"()<>]*' + re.escape(parsed.hostname) + r'[^\s\'"()<>]*', label, out,
+                     flags=re.I)
+        secrets = [parsed.password, parsed.username, parsed.path.strip('/') if len(parsed.path) > 1 else None]
+        secrets += [value for _key, value in parse_qsl(parsed.query) if value]
+        for secret in sorted({x for x in secrets if x and len(x) >= 3}, key=len, reverse=True):
+            out = out.replace(secret, '***')
+        out = re.sub(re.escape(parsed.hostname) + (r':\d+' if port else ''), label, out, flags=re.I)
+        if port:
+            out = re.sub(r'(?<![\d.]){}(?!\d)'.format(port), '****', out)
+    from robot.privacy import mask
+    return mask(out)
+
+
+def rtsp_connection_error(transport, error_text='', source='', name=None):
+    """User-facing reason for a failed RTSP open (Ukrainian); the camera shown by name or masked (S7 V3).
+
+    FFmpeg via OpenCV never passes the RTSP status (the app asks ffprobe, see
+    ffmpeg_rtsp_failure_text); GStreamer reports a 461 as "No supported stream
+    was found ... allow more transport protocols". Only a 461 suggests the other transport: a timeout or a
+    refusal is the link, the tunnel or the address, and the other transport would fail the same way.
+    """
+    transport = normalize_rtsp_transport(transport)
+    other = 'UDP' if transport == 'tcp' else 'TCP'
+    text = str(error_text or '')
+    lowered = text.lower()
+    timeout = re.search(r'no frame within (\d+) ms', lowered)
+    # status codes as whole numbers only: debug lines carry 'gstrtspsrc.c(6401)', ports, IPs
+    if re.search(r'\b401\b|unauthorized', lowered):
+        hint = ('Сервер відхилив доступ (RTSP 401 Unauthorized): перевірте логін, пароль '
+                'або токен у URL.')
+    elif re.search(r'\b461\b|unsupported transport|allow more transport protocols', lowered):
+        hint = ('Камера не підтримує {0}: використайте {1} '
+                '(відповідь RTSP 461 Unsupported Transport).').format(transport.upper(), other)
+    elif re.search(r'\b404\b', lowered):
+        hint = ('Камера не знає такого шляху (RTSP 404 Not Found): перевірте шлях після адреси в URL '
+                '(наприклад, /Streaming/Channels/102 для другого потоку).')
+    elif 'udp packets' in lowered or ('firewall' in lowered and transport == 'udp'):
+        hint = ('UDP-пакети не надходять після PLAY (брандмауер або NAT). Спробуйте TCP або дозвольте '
+                'вхідний UDP для {} у брандмауері Windows.').format(sys.executable)
+    elif FFPROBE_OPENED_TEXT in text:
+        hint = ('З’єднання з сервером нестабільне: дві спроби не вклалися в таймаут відкриття, а '
+                'одразу після них потік відкрився. Запустіть ще раз; якщо повторюється, перевірте '
+                'мережу або збільште «Таймаут відкриття RTSP».')
+    elif timeout is not None:
+        hint = ('Кадр не надійшов за {} мс. Таймаут відкриття має покривати з’єднання і один GOP '
+                'камери (інтервал ключових кадрів): збільште «Таймаут відкриття RTSP» або зменште '
+                'GOP у налаштуваннях камери.').format(timeout.group(1))
+    elif _NOT_RESPONDING.search(lowered):
+        hint = ("Не вдалося підключитися по {0}: камера не відповідає на RTSP ({0}) — перевірте зв'язок / "
+                'тунель / адресу.').format(transport.upper())
+    else:
+        hint = "Не вдалося підключитися по {}: перевірте зв'язок / тунель / адресу.".format(transport.upper())
+    if text:
+        hint += ' Текст помилки: {}'.format(mask_camera_text(text.strip(), source, name)[:300])
+    if source or name:
+        hint += ' Камера: {}'.format(camera_label(source, name))
+    return hint
+
+
+FFPROBE_OPENED_TEXT = 'ffprobe opened the stream right after: the connection is unstable'
+
+
+def _is_definite_rtsp_refusal(error_text):
+    """The server answered with a final status (wrong login, transport, path): retrying cannot help."""
+    return re.search(r'\b(401|403|404|461)\b|unauthorized|forbidden|not found|unsupported transport'
+                     r'|allow more transport protocols', str(error_text).lower()) is not None
+
+
+def _ffprobe_path():
+    """ffprobe of the same environment (the FFmpeg that OpenCV uses), else from PATH."""
+    bundled = Path(sys.executable).resolve().parent / 'Library' / 'bin' / 'ffprobe.exe'
+    if bundled.is_file():
+        return str(bundled)
+    found = shutil.which('ffprobe')
+    return found
+
+
+def ffmpeg_rtsp_failure_text(url, transport, timeout_s):
+    """Why FFmpeg could not open ``url``: ffprobe's error lines (masked), or '' if unknown.
+
+    OpenCV hides the RTSP status (401, 461 ...); one ffprobe run with the same
+    transport shows it. Used only for an open the user started.
+    """
+    probe = _ffprobe_path()
+    if probe is None:
+        return ''
+    command = [probe, '-hide_banner', '-v', 'error', '-rtsp_transport', normalize_rtsp_transport(transport),
+               '-timeout', str(int(timeout_s * 1_000_000)), '-show_entries', 'stream=codec_name', '-of', 'csv=p=0',
+               url]
+    try:
+        completed = subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace',
+                                   timeout=timeout_s + 5,
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        _log_rate_limited('ffprobe', 'ffprobe diagnosis failed: %s', error)
+        return ''
+    lines = [line.strip() for line in (completed.stderr or '').splitlines() if line.strip()]
+    if completed.returncode == 0 and not lines:
+        return FFPROBE_OPENED_TEXT
+    return mask_rtsp_text(' '.join(lines[-3:]))
+
+
+def video_overlay_text(age_s, stall_s, capture_state_text=''):
+    """S7 V2: the text over the last good frame: the capture's own state (PyAV: «втрата пакетів · чекаю
+    ключовий кадр», «немає сигналу N с»), else «немає сигналу N с» once no new frame came for the stall
+    timeout; '' while frames flow."""
+    if capture_state_text:
+        return capture_state_text
+    return stale_signal_text(age_s, stall_s)
+
+
+MTU_HINT_EMPTY_SESSIONS = 2    # S7 V4: TCP sessions in a row that opened but brought no frame
+MTU_HINT = ('підключалось, але відео не надходило ({} сесії поспіль): схоже на «чорну діру» MTU — '
+            'виміряйте: pixi run path_mtu_check <робот>, див. docs/weak_link_setup.md, розділ 2')
+NO_CLEAN_FRAME_FACTOR = 5      # PyAV: reopen after 5 x the stall timeout with packets but no clean frame
+PYAV_MISSING = ('PyAV (av) не встановлено в цьому Python: бекенд PyAV недоступний. Встановіть: pixi run '
+                'robot_deps, або виберіть інший бекенд захоплення у формі.')
+
+
+def pyav_available():
+    import importlib.util
+    return PyAvRtspCapture is not None and importlib.util.find_spec('av') is not None
+
+
+def _capture_state(capture):
+    """(state, text) of a capture that reports its own state (PyAV), else None."""
+    state = getattr(capture, 'state', None)
+    if state is None:
+        return None
+    try:
+        return state()
+    except (RuntimeError, ValueError) as error:
+        _log_rate_limited('capture-state', 'Capture state unavailable: %s', error)
+        return None
+
+
+def _rtsp_stalled(capture, frame_age_s, stall_s):
+    """S7 V2/V3: when to reopen. A capture that sees its packets (PyAV) reopens only when its session died or
+    no packet came for the stall timeout: waiting for a clean key frame after a loss is not a stall. Others
+    (OpenCV, GStreamer) reopen when no frame came for the stall timeout."""
+    reason = getattr(capture, 'stall_reason', None)
+    packet_age = getattr(capture, 'packet_age_s', None)
+    if reason is None or packet_age is None:
+        return frame_age_s >= stall_s
+    if reason() in ('dead', 'catchup') or packet_age() >= stall_s:
+        return True
+    # packets come but no clean frame for this long: a fresh session (a new key frame) is the last resort
+    return frame_age_s >= NO_CLEAN_FRAME_FACTOR * stall_s
+
+
+WEAK_LINK_MAX_DIMENSION = 640       # S7 V6 / S10 U3: an SD stream is processed at no more than 640 px
+SMALL_FRAME_WARNING = ('кадр менший за розмір обробки: параметри в пікселях діють інакше — перемкніть обробку на '
+                       'менший розмір')
+STREAM_LABELS = {'hd': 'HD', 'sd': 'SD'}
+HUD_KBPS_STALE_S = 2.0               # no packet for this long: the HUD hides kbit/s
+HUD_STATES = {'ok': 'OK', 'loss': 'втрата пакетів', 'catchup': 'наздоганяю', 'no_signal': 'немає сигналу',
+              'dead': 'з’єднання втрачено', 'reconnect': 'перепідключення'}
+
+
+def video_hud_text(state, lag_ms, kbps, stream, attempt=None):
+    """S7 V6: the line over the live video: state, how far behind (ms), the video kbit/s, the shown stream (S10 U3:
+    'SD' / 'HD' when the camera has both, '' otherwise). While switching, attempt is the stream switched to.
+
+    The lag is measured against the best frame of the session (PTS vs arrival): the network's constant delay is
+    not in it, a backlog or a stall is."""
+    if state == 'switch':
+        return 'відео: перемикаю на {}'.format(attempt)
+    words = [HUD_STATES.get(state, state)]
+    if state == 'reconnect' and attempt:
+        words[0] += ' · спроба {}'.format(attempt)
+    parts = ['відео: ' + words[0]]
+    if lag_ms is not None and state != 'reconnect':
+        parts.append('відставання {:.0f} мс'.format(lag_ms))
+    if kbps is not None:
+        parts.append('{:.0f} кбіт/с'.format(kbps))
+    if stream:
+        parts.append(stream)
+    return ' · '.join(parts)
+
+
+def stale_signal_text(age_s, stall_s):
+    """Overlay text once no new frame arrived for the stall timeout ('' before that)."""
+    if age_s < stall_s:
+        return ''
+    return 'немає сигналу {} с'.format(int(age_s))
+
+
+def reconnect_delay_s(attempt, cap_s):
+    """Pause before reopen attempt ``attempt`` (0-based): 0, then 0.5, 1, 2, 4 ... capped."""
+    if attempt <= 0:
+        return 0.0
+    return min(float(cap_s), 0.5 * 2 ** (attempt - 1))
+
+
+def _clamp_rtsp_open_timeout(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 5.0
+    return min(30.0, max(1.0, seconds))
+
+
+def _rtsp_open_timeout_ms(settings):
+    return int(round(_clamp_rtsp_open_timeout(
+        settings.get('rtsp_open_timeout_s', 5.0)
+    ) * 1000.0))
+
+
+SETTINGS_ORGANIZATION = 'CVVideoChangeDetection'
+SETTINGS_APPLICATION = 'Frameguard'
+SETTINGS_FILE_ENV = 'FRAMEGUARD_SETTINGS_FILE'
+
+
+def open_settings_store():
+    """The settings store: the native one (the registry on Windows), or the INI file named by
+    FRAMEGUARD_SETTINGS_FILE (the test suite sets it so tests never touch the user's settings)."""
+    path = os.environ.get(SETTINGS_FILE_ENV, '').strip()
+    if path:
+        return QSettings(path, QSettings.Format.IniFormat)
+    return QSettings(SETTINGS_ORGANIZATION, SETTINGS_APPLICATION)
 
 
 def create_session_directory(root=None):
@@ -142,118 +705,97 @@ def create_session_directory(root=None):
 
 
 class ScreenshotWriter(QThread):
-    saved = Signal(int, int)
-    errorOccurred = Signal(str)
+    """Saves one set of JPEG files per new track (event_snapshots.TrackEvent), off the processing thread.
 
-    def __init__(self, session_dir):
+    Bounded queue: when full, the oldest job is dropped and counted (``dropped``), so a
+    burst of new objects never blocks or grows the processing loop. Copies (annotated
+    frame), crops and JPEG encoding happen only here.
+    """
+
+    saved = Signal(int, int)            # event number, files written
+    errorOccurred = Signal(str)
+    droppedChanged = Signal(int)        # total jobs dropped because the queue was full
+
+    def __init__(self, session_dir, max_jobs=32):
         super().__init__()
         self.session_dir = Path(session_dir)
-        self._queue = queue.Queue(maxsize=200)
-        self._event_lock = threading.Lock()
+        self._jobs = deque()
+        self._max_jobs = self.max_jobs = max(1, int(max_jobs))
+        self._condition = threading.Condition()
+        self._stopping = False
         self._next_event_number = 1
-        self._stop_enqueued = False
+        self.dropped = 0
 
-    def enqueue_event(self, frames):
-        if not frames:
-            return None
-        with self._event_lock:
-            if self._stop_enqueued:
+    def enqueue_track_event(self, event):
+        with self._condition:
+            if self._stopping:
                 raise RuntimeError('Screenshot writer is already shutting down.')
-            event_number = self._next_event_number
-            self._next_event_number += 1
-            try:
-                self._queue.put_nowait((event_number, tuple(frames)))
-            except queue.Full:
-                return None
-        return event_number
+            dropped = None
+            if len(self._jobs) >= self._max_jobs:
+                dropped = self._jobs.popleft()
+                self.dropped += 1
+            self._jobs.append(event)
+            self._condition.notify()
+            total = self.dropped
+        if dropped is not None:
+            _log_rate_limited('screenshot-queue-full',
+                              'Event screenshot queue full (%d jobs): dropped the oldest (track %s), %d in total',
+                              self._max_jobs, dropped.track_id, total)
+            self.droppedChanged.emit(total)
 
-    def enqueue_frame(self, frame, timestamp):
-        with self._event_lock:
-            if self._stop_enqueued:
-                raise RuntimeError('Screenshot writer is already shutting down.')
-            try:
-                self._queue.put_nowait(('single', frame, timestamp))
-            except queue.Full:
-                pass
+    def pending_jobs(self):
+        with self._condition:
+            return list(self._jobs)
 
     def stop_saving(self, timeout=5000):
-        with self._event_lock:
-            if not self._stop_enqueued:
-                self._stop_enqueued = True
-                self._queue.put(None)
+        """Write what is queued, then end; waits at most ``timeout`` ms."""
+        with self._condition:
+            self._stopping = True
+            self._condition.notify()
+        if not self.isRunning():
+            return True
         return self.wait(timeout)
 
     def run(self):
         while True:
-            event = self._queue.get()
-            if event is None:
-                self._queue.task_done()
-                return
+            with self._condition:
+                while not self._jobs and not self._stopping:
+                    self._condition.wait()
+                if not self._jobs:
+                    return
+                event = self._jobs.popleft()
+            self._write_event(event)
 
-            if event[0] == 'single':
-                _, frame, timestamp = event
-                path = self.session_dir / 'event_{}.png'.format(timestamp)
-                try:
-                    saved = cv2.imwrite(str(path), frame)
-                except (cv2.error, OSError) as exc:
-                    self.errorOccurred.emit(
-                        'Could not save event screenshot {}: {}'.format(path, exc)
-                    )
-                    self._queue.task_done()
-                    continue
-                if saved:
-                    self.saved.emit(0, 1)
-                else:
-                    self.errorOccurred.emit(
-                        'OpenCV could not save event screenshot: {}'.format(path)
-                    )
-                self._queue.task_done()
+    def _write_event(self, event):
+        names = event_file_names(event.stamp, event.track_id)
+        quality = [cv2.IMWRITE_JPEG_QUALITY, int(event.jpeg_quality)]
+        height, width = event.best_frame.shape[:2]
+        x1, y1, x2, y2 = crop_rect(event.best_box, width, height, event.crop_margin, event.crop_min_px)
+        images = [('full', event.best_frame),
+                  ('annotated', None),
+                  ('crop', event.best_frame[y1:y2, x1:x2])]
+        if event.first_frame is not None:
+            images.append(('first', event.first_frame))
+        event_number = self._next_event_number
+        self._next_event_number += 1
+        written = 0
+        for kind, image in images:
+            path = self.session_dir / names[kind]
+            try:
+                if image is None:
+                    image = annotate(event.best_frame, event.best_box, event.track_id, event.stamp)
+                ok = cv2.imwrite(str(path), image, quality)
+            except (cv2.error, OSError, ValueError) as error:
+                _log_rate_limited('screenshot-write', 'Could not save event screenshot %s: %s', path, error)
+                self.errorOccurred.emit('Не вдалося зберегти знімок події {}: {}'.format(path, error))
                 continue
-
-            event_number, frames = event
-            saved_count = 0
-            for frame_number, frame in enumerate(frames, start=1):
-                path = self.session_dir / 'event_{:03d}_frame_{:02d}.png'.format(
-                    event_number,
-                    frame_number,
-                )
-                try:
-                    saved = cv2.imwrite(str(path), frame)
-                except (cv2.error, OSError) as exc:
-                    self.errorOccurred.emit(
-                        'Could not save event screenshot {}: {}'.format(path, exc)
-                    )
-                    continue
-                if not saved:
-                    self.errorOccurred.emit(
-                        'OpenCV could not save event screenshot: {}'.format(path)
-                    )
-                    continue
-                saved_count += 1
-
-            if saved_count:
-                self.saved.emit(event_number, saved_count)
-            self._queue.task_done()
-
-
-class EventScreenshotCapture:
-    def __init__(self, writer, frame_interval=5):
-        self.writer = writer
-        self.frame_interval = frame_interval
-        self._counter = 0
-
-    def update(self, frame, detected, alert_confirmed):
-        if not detected or not alert_confirmed:
-            self._counter = 0
-            return None
-        self._counter += 1
-        if self._counter % self.frame_interval == 0:
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-            self.writer.enqueue_frame(frame, timestamp)
-        return None
-
-    def finish(self):
-        self._counter = 0
+            if not ok:
+                _log_rate_limited('screenshot-write', 'OpenCV could not save event screenshot %s', path)
+                self.errorOccurred.emit('OpenCV не зміг зберегти знімок події: {}'.format(path))
+                continue
+            written += 1
+        if written:
+            self.saved.emit(event_number, written)
 
 
 class LatestFrameReader:
@@ -271,6 +813,14 @@ class LatestFrameReader:
         self._stopped = False
         self.last_read_ms = 0.0
         self._drop_stale = drop_stale
+        self._latest_captured_at = 0.0
+        self._last_processed_sequence = 0
+        self._last_display_sequence = 0
+        self._dropped_frames = 0
+        self._dropped_display_frames = 0
+        self._lag_baseline_ms = None
+        self._lag_last = None              # (arrival ms, pts ms) of the previous frame
+        self._stream_lag_ms = None
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
 
@@ -291,13 +841,27 @@ class LatestFrameReader:
                 except cv2.error as exc:
                     ret, frame = False, None
                     error = exc
+                captured_at = time.perf_counter() if ret else 0.0
                 self.last_read_ms = (time.perf_counter() - _t0) * 1000.0
+                stream_lag_ms = self._measure_stream_lag(captured_at) if ret else None
 
                 with self._condition:
                     self._generation += 1
                     if ret:
+                        if (
+                            self._latest_frame is not None
+                            and self._frame_sequence > self._last_processed_sequence
+                        ):
+                            self._dropped_frames += 1
+                        if (
+                            self._latest_frame is not None
+                            and self._frame_sequence > self._last_display_sequence
+                        ):
+                            self._dropped_display_frames += 1
                         self._frame_sequence += 1
                         self._latest_frame = frame
+                        self._latest_captured_at = captured_at
+                        self._stream_lag_ms = stream_lag_ms
                         self._failure_count = 0
                         self._error = None
                     else:
@@ -312,6 +876,35 @@ class LatestFrameReader:
                 self._stopped = True
                 self._condition.notify_all()
 
+    def _measure_stream_lag(self, captured_at):
+        """How far arrival has run ahead of the stream's own clock since the open, in ms.
+
+        offset = arrival - PTS; its minimum since the open is the network + decode
+        floor; anything above it is queued delay. None when the backend has no PTS.
+        """
+        get = getattr(self.capture, 'get', None)      # optional in the backend contract
+        if get is None:
+            return None
+        try:
+            pts_ms = float(get(cv2.CAP_PROP_POS_MSEC))
+        except (cv2.error, TypeError, ValueError) as error:
+            _log_rate_limited('pts', 'Capture position unavailable: %s', error)
+            return None
+        if not pts_ms > 0.0:
+            return None
+        arrival_ms = captured_at * 1000.0
+        offset = arrival_ms - pts_ms
+        previous, self._lag_last = self._lag_last, (arrival_ms, pts_ms)
+        if previous is not None and pts_ms < previous[1]:
+            self._lag_baseline_ms = None          # PTS went back (rebase / camera restart): start over
+        if self._lag_baseline_ms is None or offset < self._lag_baseline_ms:
+            self._lag_baseline_ms = offset
+        elif previous is not None:
+            # follow slow clock drift without hiding a real backlog
+            creep = LAG_BASELINE_DRIFT_MS_PER_S * max(0.0, arrival_ms - previous[0]) / 1000.0
+            self._lag_baseline_ms = min(offset, self._lag_baseline_ms + creep)
+        return offset - self._lag_baseline_ms
+
     def read_latest(self, last_sequence, last_generation, timeout):
         with self._condition:
             if self._generation <= last_generation and not self._stopped:
@@ -320,6 +913,7 @@ class LatestFrameReader:
                     timeout,
                 )
             if self._frame_sequence > last_sequence:
+                self._last_processed_sequence = self._frame_sequence
                 return (
                     True,
                     self._latest_frame,
@@ -337,6 +931,43 @@ class LatestFrameReader:
                 self._error,
             )
 
+    def read_latest_detailed(self, last_sequence, last_generation, timeout):
+        """Read the newest frame with its reader-thread capture timestamp."""
+        ret, frame, sequence, generation, failures, error = self.read_latest(
+            last_sequence, last_generation, timeout
+        )
+        with self._condition:
+            return {
+                'ret': ret,
+                'frame': frame,
+                'sequence': sequence,
+                'generation': generation,
+                'failure_count': failures,
+                'error': error,
+                'captured_at': self._latest_captured_at if ret else 0.0,
+                'stream_lag_ms': self._stream_lag_ms if ret else None,
+                'dropped_frames': self._dropped_frames,
+                'dropped_display_frames': self._dropped_display_frames,
+            }
+
+    def read_display(self, last_sequence=0):
+        """Return the newest full-res frame for display without blocking."""
+        with self._condition:
+            if (
+                self._latest_frame is not None
+                and self._frame_sequence > last_sequence
+            ):
+                self._last_display_sequence = self._frame_sequence
+                return {
+                    'sequence': self._frame_sequence,
+                    'frame': self._latest_frame,
+                    'captured_at': self._latest_captured_at,
+                    'generation': self._generation,
+                    'dropped_frames': self._dropped_frames,
+                    'display_dropped_frames': self._dropped_display_frames,
+                }
+        return None
+
     def stop(self, timeout=5.0):
         self._stop_event.set()
         with self._condition:
@@ -346,6 +977,30 @@ class LatestFrameReader:
             self.capture.release()
             self._thread.join(1.0)
         return not self._thread.is_alive()
+
+
+class _NoDetector:
+    """S10 U3: the processor of a display-only worker (an extra camera): the loop's calls do nothing."""
+
+    detection_enabled = False
+
+    def __init__(self):
+        self.settings = {}
+
+    def update_settings(self, _settings):
+        pass
+
+    def reset_alerts(self):
+        pass
+
+    def cancel_warmup(self):
+        pass
+
+    def set_roi_zones(self, _zones):
+        pass
+
+    def start_detection(self):
+        pass
 
 
 class CaptureWorker(QThread):
@@ -361,9 +1016,9 @@ class CaptureWorker(QThread):
         settings,
         output_fps=None,
         screenshot_writer=None,
-        algorithm='cvvideochange',
+        algorithm=DEFAULT_ALGORITHM,
         rtsp_transport='tcp',
-        ignore_regions=None,
+        roi_zones=None,
     ):
         super().__init__()
         self.source_type = source_type
@@ -372,28 +1027,101 @@ class CaptureWorker(QThread):
         self.output_path = output_path
         self.output_fps = output_fps
         self.screenshot_writer = screenshot_writer
-        self.rtsp_transport = rtsp_transport
-        self.ignore_regions = ignore_regions if ignore_regions is not None else []
-        self._previous_gray = None
-        self._last_nconfirmed = 0
-        self._screenshot_capture = (
-            EventScreenshotCapture(screenshot_writer)
-            if source_type in ('camera', 'rtsp') and screenshot_writer is not None
-            else None
-        )
+        self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
+        self._active_rtsp_transport = None
+        self.camera_name = None          # S7 V3: a robot profile's camera name; errors show it instead of the URL
+        self.native_processing = False   # S7 V6 / S10 U3: an SD stream: processed at no more than 640 px
+        self.stream = 'hd'               # S10 U3: the stream of the camera this worker shows: 'hd' | 'sd'
+        self.display_only = False        # S10 U3: an extra camera: frames for the screen, no detector
+        self._pending_switch = None      # S10 U3: (url, stream) asked by switch_stream
+        self._switching_to = None        # S10 U3: the HUD says «перемикаю на SD» meanwhile
+        self._locked_size = None         # S10 U3: (w, h) kept across an HD/SD switch, so the model stays
+        self._last_processing_size = None
+        self._small_frame_warned = False
+        self._processors_created = 0
+        self._reconnect_attempt = None   # S7 V6: the HUD says «перепідключення · спроба K» meanwhile
+        self.roi_zones = normalize_rects(roi_zones)
+        self.stabilizer = FrameStabilizer(settings)
+        self.corruption_filter = CorruptionFilter(settings)
+        # one set of event files per new track, live sources and video files alike
+        self._snapshots = EventSnapshots(screenshot_writer) if screenshot_writer is not None else None
         self._settings_lock = threading.Lock()
         self._settings = dict(settings)
+        self._settings_version = 0
         self._frame_lock = threading.Lock()
         self._latest_frame = None
+        self._reader = None
+        self._last_processor_fps = None
+        self._last_display_sequence = 0
+        self._display_cursor_lock = threading.Lock()
+        self._display_cursor_reader = None
+        self._metrics_lock = threading.Lock()
+        self._metrics = {
+            'processing_fps': 0.0,
+            'dropped_frames': 0,
+            'corrupted_frames': 0,
+            'alert_latency_ms': 0.0,
+            'stage_timings': {},
+            'capture_sequence': 0,
+            'captured_at': 0.0,
+            'reconnects': 0,
+            'last_recover_s': 0.0,
+            'stream_lag_ms': 0.0,
+            'video_state': '',          # S7 V2: the capture's own state text (PyAV), '' when fine
+        }
+        self._processing_buffer = None
+        self._overlay_lock = threading.Lock()
+        self._overlay = {
+            'boxes': [],
+            'sequence': 0,
+            'captured_at': 0.0,
+            'corrupted': False,
+        }
         self._commands = queue.Queue()
         self._stop_event = threading.Event()
         self._capture = None
+        self._capture_timestamps = deque(maxlen=30)
+        self._timestamp_fps = REFERENCE_FPS
         self._writer = None
         self._paused = False
 
     def update_settings(self, settings):
         with self._settings_lock:
-            self._settings = dict(settings)
+            updated = dict(settings)
+            if updated == self._settings:
+                return
+            if updated.get('processing_max_dimension') != self._settings.get('processing_max_dimension'):
+                self._locked_size = None             # the user chose a size: it replaces the switch's lock
+            self._settings = updated
+            self._settings_version += 1
+
+    def settings_version(self):
+        """Return the monotonically increasing settings revision."""
+        with self._settings_lock:
+            return self._settings_version
+
+    def settings_revision(self):
+        """Return a matching ``(version, settings)`` pair atomically."""
+        with self._settings_lock:
+            return self._settings_version, dict(self._settings)
+
+    def _log_perf(self, frame_index, read_ms, timings, total_ms):
+        if not DEBUG_PERF:
+            return
+        print(
+            '[PERF] #{:04d} | read {:.1f} | blur {:.1f} | apply {:.1f} | morph {:.1f} | blobs {:.1f} | filter {:.1f} | track {:.1f} | mask {:.1f} | total {:.1f} ms'.format(
+                frame_index,
+                read_ms,
+                timings.get('blur', 0.0),
+                timings.get('apply', 0.0),
+                timings.get('morph', 0.0),
+                timings.get('blobs', 0.0),
+                timings.get('filter', 0.0),
+                timings.get('track', 0.0),
+                timings.get('mask', 0.0),
+                total_ms,
+            )
+        )
 
     def request(self, command):
         if command == 'stop':
@@ -401,13 +1129,180 @@ class CaptureWorker(QThread):
         else:
             self._commands.put(command)
 
+    def set_roi_zones(self, zones):
+        self._commands.put(('roi_zones', normalize_rects(zones)))
+
     def take_latest_frame(self):
         with self._frame_lock:
             return self._latest_frame
 
+    def take_display_frame(self):
+        """Newest unseen frame for display (called from the display scaler thread).
+
+        The cursor belongs to one reader: after a reconnect the new reader's
+        sequence starts again at 1, so a cursor from the old reader is ignored.
+        """
+        reader = self._reader
+        if reader is None:
+            return None
+        with self._display_cursor_lock:
+            last = self._last_display_sequence if self._display_cursor_reader is reader else 0
+            display = reader.read_display(last)
+            if display is not None:
+                self._display_cursor_reader = reader
+                self._last_display_sequence = display['sequence']
+        return display
+
+    def take_overlay(self):
+        with self._overlay_lock:
+            return dict(self._overlay)
+
+    def take_metrics(self):
+        with self._metrics_lock:
+            return dict(self._metrics)
+
+    def hud_state(self):
+        """S7 V6: ('reconnect', K) while reopening, else (state, text) of the capture; OpenCV/GStreamer: 'ok'.
+        S10 U3: ('switch', 'SD') while switching to the other stream."""
+        if self._switching_to is not None:
+            return 'switch', STREAM_LABELS.get(self._switching_to, self._switching_to)
+        if self._reconnect_attempt is not None:
+            return 'reconnect', self._reconnect_attempt
+        state = _capture_state(getattr(self, '_capture', None))
+        return state if state is not None else ('ok', '')
+
+    def video_kbps(self):
+        """Received video kbit/s (PyAV counts its packets); None when the capture does not count them."""
+        capture = getattr(self, '_capture', None)
+        snapshot = getattr(getattr(capture, 'packets', None), 'snapshot', None)
+        if not callable(snapshot):
+            return None
+        age = getattr(capture, 'packet_age_s', None)
+        if callable(age) and age() >= HUD_KBPS_STALE_S:
+            return None                      # no packets: an old rate would say data still flows
+        return snapshot().get('bitrate_kbps')
+
+    def _processing_dimension(self, settings):
+        """The largest side the detector gets (0 = the frame's own size). After an HD/SD switch the size of the
+        last processed frame is kept, so the model stays; an SD stream never above 640 px (SuBSENSE budget)."""
+        dimension = settings['processing_max_dimension']
+        if self.native_processing:
+            return min(dimension, WEAK_LINK_MAX_DIMENSION) if dimension else WEAK_LINK_MAX_DIMENSION
+        return dimension
+
+    def _lock_processing_size(self):
+        """Before a switch: the model's (w, h) is kept (once locked it stays: a second switch keeps the first
+        stream's size, not a capped SD size)."""
+        if self._locked_size is None and self._last_processing_size:
+            self._locked_size = self._last_processing_size
+
+    def _locked_frame(self, frame, processing_frame):
+        """The processing frame at the locked size: the new stream resized to the model's (w, h) (its aspect may
+        differ by a few per cent). Never upscaled: a stream smaller than the lock drops it and the model restarts
+        at this stream's own size (logged and shown once)."""
+        size = self._locked_size
+        if size is None or (processing_frame.shape[1], processing_frame.shape[0]) == size:
+            return processing_frame
+        if frame.shape[1] < size[0] or frame.shape[0] < size[1]:
+            self._locked_size = None
+            message = ('модель перезапущено: кадр {}x{} менший за розмір обробки {}x{}'
+                       .format(frame.shape[1], frame.shape[0], size[0], size[1]))
+            LOG.warning('%s', message)
+            self.statusChanged.emit(message)
+            return processing_frame
+        return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+
+    def switch_stream(self, url, stream):
+        """S10 U3: show (and detect on) the camera's other stream: one reopen, the same detector model."""
+        self.request(('switch_source', url, stream))
+
+    def video_state_text(self):
+        """S7 V2: the capture's own state text for the overlay ('' when it has none or all is well)."""
+        state = _capture_state(getattr(self, '_capture', None))
+        return state[1] if state is not None else ''
+
+    def publish_processing_result(
+        self,
+        result,
+        capture_info,
+        processing_fps,
+        alert_latency_ms=None,
+        overlay_boxes=None,
+    ):
+        if overlay_boxes is None:
+            overlay_boxes = _with_ids(result.get('confirmed_boxes', []), result.get('confirmed_ids'))
+        with self._overlay_lock:
+            self._overlay = {
+                'boxes': [tuple(box) for box in overlay_boxes],
+                'sequence': int(capture_info.get('sequence', 0)),
+                'captured_at': float(capture_info.get('captured_at', 0.0)),
+                'corrupted': False,
+            }
+        with self._metrics_lock:
+            self._metrics['processing_fps'] = float(processing_fps)
+            self._metrics['stage_timings'] = dict(result.get('timings') or {})
+            self._metrics['capture_sequence'] = int(capture_info.get('sequence', 0))
+            self._metrics['captured_at'] = float(capture_info.get('captured_at', 0.0))
+            self._metrics['dropped_frames'] = int(
+                capture_info.get('dropped_frames', self._metrics['dropped_frames'])
+            )
+            if alert_latency_ms is not None:
+                self._metrics['alert_latency_ms'] = max(0.0, float(alert_latency_ms))
+
     def _settings_snapshot(self):
         with self._settings_lock:
             return dict(self._settings)
+
+    @staticmethod
+    def _valid_source_fps(value):
+        try:
+            fps = float(value)
+        except (TypeError, ValueError):
+            return None
+        return fps if 1.0 <= fps <= 240.0 else None
+
+    def _record_capture_timestamp(self, captured_at):
+        """Estimate source FPS from capture times when metadata is missing."""
+        timestamp = float(captured_at)
+        if timestamp <= 0.0:
+            return
+        self._capture_timestamps.append(timestamp)
+        if len(self._capture_timestamps) < 8:
+            return
+        ordered = sorted(self._capture_timestamps)
+        intervals = [
+            later - earlier
+            for earlier, later in zip(ordered, ordered[1:])
+            if later > earlier
+        ]
+        if not intervals:
+            return
+        median = intervals[len(intervals) // 2]
+        estimated = self._valid_source_fps(1.0 / median)
+        if estimated is not None:
+            self._timestamp_fps = round(estimated, 3)
+
+    def _capture_property(self, property_id, default=None):
+        """Read an OpenCV capture property, tolerating lightweight test fakes."""
+        getter = getattr(self._capture, 'get', None)
+        if getter is None:
+            return default
+        try:
+            value = getter(property_id)
+        except (cv2.error, TypeError, ValueError, AttributeError):
+            return default
+        return default if value is None else value
+
+    def _capture_fps(self):
+        """Return the capture/video FPS used to scale motion confirmation."""
+        metadata = self._capture_property(cv2.CAP_PROP_FPS)
+        valid = self._valid_source_fps(metadata)
+        return round(valid, 3) if valid is not None else self._timestamp_fps
+
+    def _processor_settings(self, settings):
+        worker_settings = dict(settings)
+        worker_settings['_capture_fps'] = self._capture_fps()
+        return worker_settings
 
     def _publish_frame(self, frame, info):
         with self._frame_lock:
@@ -420,16 +1315,19 @@ class CaptureWorker(QThread):
                 'info': info,
             }
 
-    @staticmethod
-    def _is_frame_corrupted(frame, laplacian_threshold, gradient_std_threshold):
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        gradient_std = float(np.std(gray))
-        if laplacian_var < laplacian_threshold:
-            return True, 'low sharpness (laplacian {:.1f})'.format(laplacian_var)
-        if gradient_std < gradient_std_threshold:
-            return True, 'gradient loss (std {:.1f})'.format(gradient_std)
-        return False, None
+    def _sync_model_restart_settings(self, processor):
+        """Give the processor the latest 'restarts_model' values right away.
+
+        Commands are drained before settings are applied, so without this
+        start_detection would build the model from the old values and the
+        next settings update would rebuild it (a second warm-up).
+        """
+        latest = self._settings_snapshot()
+        keys = [key for key in model_restart_keys(self.algorithm) if key in latest]
+        if any(processor.settings.get(key) != latest[key] for key in keys):
+            processor.update_settings(
+                dict(processor.settings, **{key: latest[key] for key in keys})
+            )
 
     def _drain_commands(self, processor):
         while True:
@@ -438,28 +1336,22 @@ class CaptureWorker(QThread):
             except queue.Empty:
                 break
 
-            if command == 'start_detection':
-                if self.algorithm in ('mog2', 'gsoc', 'subsense'):
-                    processor.start_detection()
-                    self.statusChanged.emit('Detection active')
-                else:
-                    settings = self._settings_snapshot()
-                    processor.start_calibration(settings['background_frames'])
-                    self.statusChanged.emit('Calibrating background')
-            elif command == 'cancel_calibration':
-                processor.cancel_calibration()
-                processor.detection_enabled = False
-                self.statusChanged.emit('Background setup cancelled')
+            if isinstance(command, tuple) and command[0] == 'switch_source':
+                self._pending_switch = (command[1], command[2])
+            elif isinstance(command, tuple) and command[0] == 'roi_zones':
+                processor.set_roi_zones(command[1])
+            elif command == 'start_detection':
+                self._sync_model_restart_settings(processor)
+                processor.start_detection()
+                self.statusChanged.emit('Детекція активна')
             elif command == 'disable_detection':
-                processor.cancel_calibration()
+                processor.cancel_warmup()
                 processor.detection_enabled = False
                 processor.reset_alerts()
-                self.statusChanged.emit('Detection disabled')
-            elif command == 'merge':
-                processor.merge_requested = True
+                self.statusChanged.emit('Детекцію вимкнено')
             elif command == 'pause':
                 self._paused = not self._paused
-                self.statusChanged.emit('Paused' if self._paused else 'Processing')
+                self.statusChanged.emit('Пауза' if self._paused else 'Обробка')
 
     def run(self):
         gc.disable()
@@ -472,63 +1364,194 @@ class CaptureWorker(QThread):
             self.errorOccurred.emit(str(exc))
         finally:
             gc.enable()
-            if self._screenshot_capture is not None:
-                self._screenshot_capture.finish()
+            if self._snapshots is not None:
+                self._snapshots.flush()          # events still collecting their best frame
             if self._capture is not None:
                 self._capture.release()
             if self._writer is not None:
                 self._writer.release()
             if self._stop_event.is_set():
                 if self.source_type == 'video':
-                    self.statusChanged.emit('Stopped · partial video saved')
+                    self.statusChanged.emit('Зупинено · частину відео збережено')
                 else:
-                    self.statusChanged.emit('Stopped')
+                    self.statusChanged.emit('Зупинено')
 
-    def _open_rtsp_capture(self):
-        transport = getattr(self, 'rtsp_transport', 'tcp') or 'tcp'
-        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = (
-            'rtsp_transport={};'
-            'fflags=nobuffer+discardcorrupt+fastseek+flush_packets+skip_initial_bytes;'
-            'flags=low_delay;'
-            'max_delay=200000;'
-            'probesize=32768;'
-            'analyzeduration=0;'
-            'buffer_size=65536;'
-            'threads=0;'
-            'stimeout=5000000;'
-            'rw_timeout=5000000;'
-            'rtsp_flags=prefer_tcp+filter_src;'
-            'rtp_reorder_queue_size=0;'
-            'skip_initial_bytes=1024'
-        ).format(transport)
+    @staticmethod
+    def _rtsp_capture_options(transport, stall_timeout_ms=2000, open_timeout_ms=5000):
+        """FFmpeg options for an RTSP open, in OpenCV's ``key;value|key;value`` format.
+
+        Chosen for the lowest latency on an unstable link (no measured search):
+        - rtsp_transport: exactly the GUI choice (no fallback);
+        - fflags nobuffer: no demuxer buffering; discardcorrupt: drop packets
+          the demuxer flags corrupt (RTP rarely flags them);
+        - flags low_delay: the decoder outputs each frame as soon as it can;
+        - reorder_queue_size 0 / max_delay 0.2 s: no RTP reordering wait (a late
+          packet costs a broken frame, never added delay);
+        - buffer_size 2 MB: UDP receive buffer big enough for a 4K keyframe
+          burst; it never adds delay because the reader drains it continuously;
+        - probesize 1 MB / analyzeduration 1 s: start-up probing ends after at
+          most 1 s instead of FFmpeg's 5 s (the camera SDP carries the codec
+          parameters; the app measures FPS itself);
+        - timeout = open timeout: the RTSP socket I/O timeout is also the TCP
+          connect timeout, and one lost SYN costs ~3 s on Windows (measured on a
+          relay: 1 of 5 opens failed with 2 s, 0 of 5 with 10 s). Stalls are
+          still caught after the stall timeout by CAP_PROP_READ_TIMEOUT_MSEC;
+        - rw_timeout: kept with the same value, but RTSP opens its sockets
+          without the options dict, so only 'timeout' takes effect.
+        Removed: skip_initial_bytes (drops the start of the stream), stimeout
+        (gone since FFmpeg 5), fastseek / flush_packets (file seek and muxer
+        flags), rtsp_flags filter_src (can only drop packets), threads (codec
+        threads are set with CAP_PROP_N_THREADS).
+        """
+        transport = normalize_rtsp_transport(transport)
+        timeout_us = str(int(max(open_timeout_ms, stall_timeout_ms)) * 1000)
+        options = supported_ffmpeg_options({
+            'rtsp_transport': transport,
+            'fflags': 'nobuffer+discardcorrupt',
+            'flags': 'low_delay',
+            'max_delay': '200000',
+            'reorder_queue_size': '0',
+            'buffer_size': '2097152',
+            'probesize': '1000000',
+            'analyzeduration': '1000000',
+            'timeout': timeout_us,
+            'rw_timeout': timeout_us,
+        })
+        return '|'.join('{};{}'.format(name, value) for name, value in options.items())
+
+    @staticmethod
+    def _rtsp_gstreamer_options(transport):
+        """GStreamer pipelines use the same user-selected transport only."""
+        return 'protocols={}'.format(normalize_rtsp_transport(transport))
+
+    def _open_rtsp_once(self, transport, timeout_ms):
+        stall_ms = int(self._settings_snapshot().get('rtsp_stall_timeout_ms', 2000))
         parameters = []
         if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
-            parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 15000))
+            parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_ms))
         if hasattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC'):
-            parameters.extend((cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000))
-        last_error = None
-        while not self._stop_event.is_set():
+            parameters.extend((cv2.CAP_PROP_READ_TIMEOUT_MSEC, stall_ms))
+        if hasattr(cv2, 'CAP_PROP_N_THREADS'):
+            # one decoder thread: frame threading holds N-1 frames back
+            # (7 frames = 0.47 s at 15 FPS with 8 threads); one thread decodes
+            # 1080p H.264 well within a 66 ms frame period
+            parameters.extend((cv2.CAP_PROP_N_THREADS, 1))
+        # The options apply to this open only; other FFmpeg captures (video
+        # files) must not inherit them.
+        previous = os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS')
+        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = self._rtsp_capture_options(transport, stall_ms, timeout_ms)
+        try:
+            capture = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
+        finally:
+            if previous is None:
+                os.environ.pop('OPENCV_FFMPEG_CAPTURE_OPTIONS', None)
+            else:
+                os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = previous
+        if capture is not None and capture.isOpened():
+            if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
+                capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            return capture
+        if capture is not None:
+            capture.release()
+        return None
+
+    def _open_rtsp_capture(self, report=True):
+        """Open the stream; ``report=False`` (background reopen) emits no status."""
+        transport = normalize_rtsp_transport(self.rtsp_transport)
+        self._rtsp_transport = transport
+        self._active_rtsp_transport = transport
+        if report:
+            self.statusChanged.emit(rtsp_status(transport, 'підключення'))
+        settings = self._settings_snapshot()
+        timeout_ms = _rtsp_open_timeout_ms(settings)
+        error_text = ''
+        # settings without the key (callers and tools from before S7) keep FFmpeg; the form's defaults and every
+        # saved form carry the key (PyAV for new settings)
+        backend = settings.get('capture_backend', 'ffmpeg')
+        if is_srt_url(self.source):
+            return self._open_srt_capture(backend, settings, timeout_ms, report)
+        # A user-started open gets one more attempt on a new connection, same backend and
+        # transport (no fallback): a relay ignored ~1 in 10 TCP connects for >10 s while the
+        # next connect worked in ~2 s. A definite refusal (401, 461 ...) is not retried.
+        # Background reopens have their own retry loop.
+        attempts = 2 if report else 1
+        capture = None
+        for attempt in range(attempts):
+            if attempt and self._stop_event.is_set():
+                break
+            error_text = ''
             try:
-                cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
-                if cap.isOpened():
-                    if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
-                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                    return cap
-                cap.release()
-            except cv2.error as exc:
-                last_error = exc
-            self.statusChanged.emit('RTSP stream lost · retrying in 1s')
-            time.sleep(1.0)
-        raise RuntimeError('RTSP capture stopped by user.')
+                if backend == 'pyav':
+                    # strictly the chosen backend and transport: no fallback to OpenCV or the other transport
+                    if not pyav_available():
+                        raise PyAvOpenError(PYAV_MISSING)      # the usual failure path: status, log, hint
+                    capture = PyAvRtspCapture(
+                        self.source,
+                        transport=transport,
+                        open_timeout_ms=timeout_ms,
+                        silence_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
+                        udp_buffer_kb=int(settings.get('rtsp_udp_buffer_kb', 4096)),
+                        latency_guard_ms=int(settings.get('rtsp_latency_guard_ms', 600)),
+                        catchup_timeout_ms=int(1000 * float(settings.get('rtsp_catchup_timeout_s', 5.0))),
+                        gap_hold=bool(settings.get('rtsp_gap_hold', True)),
+                    )
+                elif backend == 'gstreamer':
+                    # strictly the chosen backend and transport: no fallback to FFmpeg or the other transport
+                    capture = GstRtspCapture(
+                        self.source,
+                        transport=transport,
+                        latency_ms=int(settings.get('gst_latency_ms', 0)),
+                        decoder=settings.get('gst_decoder', 'auto'),
+                        drop_on_latency=bool(settings.get('gst_drop_on_latency', True)),
+                        retransmission=bool(settings.get('gst_retransmission', False)),
+                        open_timeout_ms=timeout_ms,
+                        stall_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
+                    )
+                else:
+                    capture = self._open_rtsp_once(transport, timeout_ms)
+            except (cv2.error, OSError, GstreamerOpenError, PyAvOpenError) as error:
+                error_text = str(error)
+                capture = None
+            if capture is not None or _is_definite_rtsp_refusal(error_text):
+                break
+            if attempt + 1 < attempts:
+                _log_rate_limited('rtsp-open-retry', 'RTSP open failed (%s, %s), retrying once: %s',
+                                  backend, transport,
+                                  mask_camera_text(error_text, self.source, self.camera_name) or 'no reason given')
+        if capture is None and backend == 'ffmpeg' and report and not error_text:
+            # OpenCV hides the RTSP status: ask ffprobe once, for an open the user started
+            error_text = ffmpeg_rtsp_failure_text(self.source, transport, timeout_ms / 1000.0)
+        if capture is None and error_text:
+            _log_rate_limited('rtsp-open-failed', 'RTSP open failed (%s, %s): %s', backend, transport,
+                              mask_camera_text(error_text, self.source, self.camera_name))
+        if capture is not None:
+            status = rtsp_status(transport, 'підключено')
+            if backend == 'gstreamer':
+                status += ' · GStreamer · {}'.format(getattr(capture, 'decoder_name', '') or '?')
+            elif backend == 'pyav':
+                status += ' · PyAV'
+            if report:
+                self.statusChanged.emit(status)
+            return capture
+        if report:
+            self.statusChanged.emit(rtsp_status(transport, 'не вдалося підключитися'))
+        raise RuntimeError(
+            rtsp_connection_error(transport, error_text, self.source, name=self.camera_name)
+        )
 
     def _create_processor(self, settings):
+        self._processors_created += 1
+        settings = self._processor_settings(settings)
         if self.algorithm == 'mog2':
-            return MOG2FrameProcessor(settings)
-        if self.algorithm == 'gsoc':
-            return GSOCFrameProcessor(settings)
-        if self.algorithm == 'subsense':
-            return SubsenseFrameProcessor(settings)
-        return FrameProcessor(settings)
+            processor = MOG2FrameProcessor(settings)
+        elif self.algorithm == 'gsoc':
+            processor = GSOCFrameProcessor(settings)
+        elif self.algorithm == 'subsense':
+            processor = SubsenseFrameProcessor(settings)
+        else:
+            raise ValueError('Unknown detection algorithm: {!r}'.format(self.algorithm))
+        processor.set_roi_zones(self.roi_zones)
+        return processor
 
     @staticmethod
     def _prepare_processing_frame(
@@ -547,88 +1570,153 @@ class CaptureWorker(QThread):
         )
         return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
 
-    def _stabilize_frame(self, frame, enabled):
-        if not enabled:
-            self._previous_gray = None
-            return frame
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        gray = np.float32(gray)
-        if self._previous_gray is None or self._previous_gray.shape != gray.shape:
-            self._previous_gray = gray
-            return frame
-        try:
-            (dx, dy), response = cv2.phaseCorrelate(self._previous_gray, gray)
-        except cv2.error:
-            self._previous_gray = gray
-            return frame
-        self._previous_gray = gray
-        max_shift = 10.0
-        if (
-            response > 0.1
-            and abs(dx) <= max_shift
-            and abs(dy) <= max_shift
-            and (abs(dx) >= 1.0 or abs(dy) >= 1.0)
-        ):
-            h, w = frame.shape[:2]
-            M = np.float32([[1, 0, -dx], [0, 1, -dy]])
-            frame = cv2.warpAffine(
-                frame, M, (w, h), borderMode=cv2.BORDER_REPLICATE
+    def _corruption_reason(self, processing_frame, settings):
+        """Run the corrupted-frame filter; None when the frame is accepted.
+
+        Status is emitted only when the filter state changes, never per frame.
+        """
+        self.corruption_filter.update_settings(settings)
+        check = self.corruption_filter.process(processing_frame)
+        if check.event == CORRUPTED:
+            self.statusChanged.emit('Биті кадри · пропускаю ({})'.format(check.reason))
+        elif check.event == RECOVERED:
+            self.statusChanged.emit('Сигнал відновлено')
+        elif check.event == DEGRADED:
+            self.statusChanged.emit('Сигнал погіршено · прийнято як нову норму')
+        if check.accepted:
+            return None
+        with self._metrics_lock:
+            self._metrics['corrupted_frames'] += 1
+        with self._overlay_lock:
+            # Keep the last boxes (and their sequence/age); the display is
+            # never held, it only shows a corrupted-frame marker.
+            self._overlay['corrupted'] = True
+        return check.reason
+
+    def _stabilized_detection_frame(self, processing_frame, settings, processor):
+        """Corrupted-frame check first, then stabilization.
+
+        Returns a ``DetectionFrame``.  A corrupted frame never reaches the
+        stabilizer, so it cannot move or update the reference.  When the
+        stabilizer re-takes its reference (camera bumped or re-aimed) the
+        processor relearns its background and warms up again.
+
+        ROI zones are applied by the processor to the stabilized frame, i.e.
+        in reference (scene) coordinates, so a zone stays on the scene region
+        it was drawn over while the camera shakes.
+        """
+        reason = self._corruption_reason(processing_frame, settings)
+        if reason is not None:
+            return DetectionFrame(None, (0.0, 0.0), reason, False)
+        self.stabilizer.update_settings(settings)
+        result = self.stabilizer.process(processing_frame, processor.roi_zones)
+        if result.rereferenced and processor.reset_for_scene_change():
+            self.statusChanged.emit(
+                'Камеру зміщено · новий еталон стабілізації, прогрівання'
             )
-        return frame
+        return DetectionFrame(result.frame, result.shift, None, result.rereferenced)
 
-    def _apply_ignore_mask(self, processing_frame, source_frame):
-        regions = list(self.ignore_regions)
-        if not regions:
-            return processing_frame
-        h, w = processing_frame.shape[:2]
-        src_h, src_w = source_frame.shape[:2]
-        if src_w <= 0 or src_h <= 0:
-            return processing_frame
-        sx = w / src_w
-        sy = h / src_h
-        for x1, y1, x2, y2 in regions:
-            rx1 = max(0, int(x1 * sx))
-            ry1 = max(0, int(y1 * sy))
-            rx2 = min(w, int(x2 * sx))
-            ry2 = min(h, int(y2 * sy))
-            if rx2 > rx1 and ry2 > ry1:
-                processing_frame[ry1:ry2, rx1:rx2] = 0
-        return processing_frame
+    def _corrupted_frame_info(self, processor, frame_index, total_frames, fps):
+        return {
+            'frame_index': frame_index,
+            'total_frames': total_frames,
+            'fps': fps,
+            'nblobs': 0,
+            'state': 'Битий кадр · пропущено',
+            'alert_confirmed': bool(processor.active_ids),
+            'artifact_suspicious': False,
+            'corrupted': True,
+            'active_ids': sorted(int(track_id) for track_id in processor.active_ids),
+            'metrics': self.take_metrics(),
+        }
 
-    def _restore_ignore_regions(self, frame, original_frame, source_frame):
-        regions = list(self.ignore_regions)
-        if not regions:
-            return frame
-        h, w = frame.shape[:2]
-        src_h, src_w = source_frame.shape[:2]
-        if src_w <= 0 or src_h <= 0:
-            return frame
-        sx = w / src_w
-        sy = h / src_h
-        for x1, y1, x2, y2 in regions:
-            rx1 = max(0, int(x1 * sx))
-            ry1 = max(0, int(y1 * sy))
-            rx2 = min(w, int(x2 * sx))
-            ry2 = min(h, int(y2 * sy))
-            if rx2 > rx1 and ry2 > ry1:
-                frame[ry1:ry2, rx1:rx2] = original_frame[ry1:ry2, rx1:rx2]
-        return frame
+    def _overlay_boxes_for(self, boxes, source_frame, processing_frame, shift, ids=None):
+        """Map processing-frame boxes onto the raw source frame.
+
+        Detection runs on the stabilized (reference-aligned) frame while the
+        raw frame is displayed, so each box is moved back by the applied
+        ``shift`` before scaling to source pixels. ``ids`` (track id per box)
+        ride along as a fifth value for the canvas labels.
+        """
+        return _with_ids(self._mapped_boxes(boxes, source_frame, processing_frame, shift), ids)
+
+    def _record_event_frame(self, result, frame, processing_frame, shift, sequence, t, settings=None):
+        """Hand an analysed frame (by reference) and its track boxes to the event screenshots.
+
+        ``t`` is stream time in seconds (capture time live, frame time for files).
+        """
+        if self._snapshots is None:
+            return
+        if settings is not None:
+            options = tuple(settings.get(key, default) for key, default in (
+                ('event_ring_frames', 15), ('event_best_window_ms', 300), ('event_jpeg_quality', 90),
+                ('event_crop_margin', 0.15), ('event_crop_min_px', 160)))
+            if options != getattr(self, '_snapshot_options', None):
+                self._snapshot_options = options
+                self._snapshots.configure(*options)
+        tracks = dict(result.get('track_boxes') or {})
+        # a new track always has its confirmed box in the buffer (a miss is worse than a duplicate)
+        for track_id, box in zip(result.get('confirmed_ids') or [], result.get('confirmed_boxes') or []):
+            if track_id is not None and track_id not in tracks:
+                tracks[track_id] = box
+        ids = list(tracks)
+        mapped = self._mapped_boxes([tracks[i] for i in ids], frame, processing_frame, shift) if ids else []
+        self._snapshots.push(frame, sequence, t, dict(zip(ids, mapped)), result.get('alert_generation'))
+        if result.get('new_tracks'):
+            self._snapshots.new_tracks(result['new_tracks'])
+
+    def _mapped_boxes(self, boxes, source_frame, processing_frame, shift):
+        dx, dy = shift
+        proc_h, proc_w = processing_frame.shape[:2]
+        orig_h, orig_w = source_frame.shape[:2]
+        if dx or dy:
+            # Shift and scale in floating point, round once in source pixels.
+            scale_x = orig_w / proc_w
+            scale_y = orig_h / proc_h
+            return [
+                (
+                    int(round((box[0] + dx) * scale_x)),
+                    int(round((box[1] + dy) * scale_y)),
+                    int(round((box[2] + dx) * scale_x)),
+                    int(round((box[3] + dy) * scale_y)),
+                )
+                for box in boxes
+            ]
+        scaled_blobs = self._scale_blobs(
+            self._boxes_as_blobs(boxes), orig_w, orig_h, proc_w, proc_h
+        )
+        return [
+            (blob.minX, blob.minY, blob.maxX, blob.maxY) for blob in scaled_blobs
+        ]
 
     @staticmethod
     def _processing_settings(settings, source_frame, processing_frame):
-        min_area = settings['min_area']
-        if min_area <= 0:
-            return settings
-        if source_frame.shape[:2] == processing_frame.shape[:2]:
-            return settings
-        processing_settings = dict(settings)
-        source_area = source_frame.shape[0] * source_frame.shape[1]
-        processing_area = processing_frame.shape[0] * processing_frame.shape[1]
-        processing_settings['min_area'] = max(
-            1,
-            round(min_area * processing_area / source_area),
-        )
-        return processing_settings
+        """A copy of ``settings`` for the processor.
+
+        Every size setting is already in processing pixels (``min_area_px``
+        included), so nothing is rescaled for the source size.
+        """
+        return dict(settings)
+
+    @staticmethod
+    def _reusable_buffer(buffer, frame):
+        if (
+            buffer is None
+            or buffer.shape != frame.shape
+            or buffer.dtype != frame.dtype
+        ):
+            buffer = np.empty_like(frame)
+        np.copyto(buffer, frame)
+        return buffer
+
+    def _processing_frame_for(self, frame, max_dimension):
+        prepared = self._prepare_processing_frame(frame, max_dimension)
+        if prepared is frame:
+            self._processing_buffer = self._reusable_buffer(
+                self._processing_buffer, frame
+            )
+            return self._processing_buffer
+        return prepared
 
     @staticmethod
     def _scale_blobs(blobs, src_width, src_height, dst_width, dst_height):
@@ -637,32 +1725,22 @@ class CaptureWorker(QThread):
             return blobs
         scale_x = src_width / dst_width
         scale_y = src_height / dst_height
-        scaled = []
-        for blob in blobs:
-            # Create a copy with scaled coordinates
-            class ScaledBlob:
-                def __init__(self, b, sx, sy):
-                    self.minX = int(b.minX * sx)
-                    self.minY = int(b.minY * sy)
-                    self.maxX = int(b.maxX * sx)
-                    self.maxY = int(b.maxY * sy)
-                    self.width = self.maxX - self.minX
-                    self.height = self.maxY - self.minY
-                    self.id = getattr(b, 'id', 0)
-            scaled.append(ScaledBlob(blob, scale_x, scale_y))
-        return scaled
+        return [
+            ScaledBlob(blob, scale_x, scale_y)
+            for blob in blobs
+        ]
 
     @staticmethod
-    def _draw_blobs_on_frame(frame, blobs, color=(100, 255, 100), thickness=2):
-        """Draw blob rectangles on frame."""
-        for blob in blobs:
-            cv2.rectangle(frame, (blob.minX, blob.minY), (blob.maxX, blob.maxY), color, thickness)
-        return frame
+    def _boxes_as_blobs(boxes):
+        """Represent confirmed boxes in the shape expected by _scale_blobs."""
+        return [BoxBlob(box) for box in boxes]
 
     def _run_live_source(self):
         is_rtsp = self.source_type == 'rtsp'
         self.statusChanged.emit(
-            'Connecting to RTSP stream' if is_rtsp else 'Connecting to camera'
+            rtsp_status(self.rtsp_transport, 'підключення')
+            if is_rtsp
+            else 'Підключення до камери'
         )
         self._capture = (
             self._open_rtsp_capture()
@@ -672,72 +1750,139 @@ class CaptureWorker(QThread):
         if not self._capture.isOpened():
             if is_rtsp:
                 raise RuntimeError(
-                    'Could not open RTSP stream. Check the URL, camera credentials, '
-                    'network connection, and OpenCV FFmpeg support.'
+                    'Не вдалося відкрити RTSP-потік. Перевірте URL, логін і пароль камери, '
+                    'мережу та підтримку FFmpeg в OpenCV.'
                 )
-            raise RuntimeError('Could not open webcam {}.'.format(self.source))
+            raise RuntimeError('Не вдалося відкрити веб-камеру {}.'.format(self.source))
 
-        processor = self._create_processor(self._settings_snapshot())
-        self.statusChanged.emit('Live preview')
+        # an extra camera (display only) has no detector: nothing to build, nothing to warm up
+        processor = _NoDetector() if self.display_only else self._create_processor(self._settings_snapshot())
+        self.statusChanged.emit(
+            rtsp_status(self._active_rtsp_transport, 'підключено')
+            if is_rtsp and self._active_rtsp_transport
+            else 'Перегляд наживо'
+        )
         frame_index = 0
         last_frame_time = time.perf_counter()
         smoothed_fps = 0.0
         signal_lost = False
         reader = LatestFrameReader(self._capture)
+        self._reader = reader
         last_sequence = 0
         last_generation = 0
         last_good_frame_time = time.perf_counter()
         frames_since_good = 0
-        last_settings_hash = None
+        recover_from = None
+        lag_over_since = None
+        session_frames = 0           # S7 V4: frames of the current session; TCP sessions with none: MTU hint
+        self._empty_tcp_sessions = 0
+        last_settings_version = -1
+        stride = AnalysisStride(self._settings_snapshot().get(
+            'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
+        last_analysed_sequence = 0
         try:
             while not self._stop_event.is_set():
                 self._drain_commands(processor)
-                settings = self._settings_snapshot()
-                background_frames_changed = (
-                    self.algorithm not in ('mog2', 'gsoc')
-                    and settings['background_frames']
-                    != processor.settings.get('background_frames')
-                )
-                if (
-                    background_frames_changed
-                    and (processor.calibration_active or processor.detection_enabled)
-                ):
-                    processor.start_calibration(settings['background_frames'])
+                settings_version, settings = self.settings_revision()
+                if self._pending_switch is not None and is_rtsp:
+                    # S10 U3: the other stream of the same camera; the old one is closed first (never two at once)
+                    url, stream = self._pending_switch
+                    self._pending_switch = None
+                    self._lock_processing_size()
+                    self.source = url
+                    self.stream = stream
+                    self.native_processing = stream == 'sd'
+                    self._small_frame_warned = False
+                    self._switching_to = stream
+                    try:
+                        reader = self._reopen_rtsp(reader, 'switch',
+                                                   self._active_rtsp_transport or self.rtsp_transport,
+                                                   count=False)
+                    finally:
+                        self._switching_to = None
+                        self._reconnect_attempt = None        # a switch is not a reconnect: the HUD clears
+                    if reader is None:
+                        break
+                    # the same reset as after a reconnect: tracks of the old stream, a running lag hold
+                    processor.reset_alerts()
+                    lag_over_since = None
+                    recover_from = None
+                    signal_lost = False
+                    self.statusChanged.emit(rtsp_status(self._active_rtsp_transport or self.rtsp_transport,
+                                                        'показую {}'.format(STREAM_LABELS.get(stream, stream))))
+                    last_sequence = 0
+                    last_generation = 0
+                    last_good_frame_time = time.perf_counter()
+                    frames_since_good = 0
+                    session_frames = 0
+                    continue
 
-                (
-                    ret,
-                    frame,
-                    last_sequence,
-                    last_generation,
-                    failure_count,
-                    read_error,
-                ) = reader.read_latest(last_sequence, last_generation, 0.1)
+                frame_details = reader.read_latest_detailed(
+                    last_sequence, last_generation, 0.1
+                )
+                ret = frame_details['ret']
+                frame = frame_details['frame']
+                last_sequence = frame_details['sequence']
+                last_generation = frame_details['generation']
+                failure_count = frame_details['failure_count']
+                read_error = frame_details['error']
+                self._record_capture_timestamp(frame_details['captured_at'])
                 now = time.perf_counter()
+                capture_state = _capture_state(self._capture)
+                if capture_state is not None:
+                    with self._metrics_lock:
+                        self._metrics['video_state'] = capture_state[1]
                 if not ret:
                     frames_since_good += 1
-                    if failure_count == 0:
+                    stall_s = max(0.1, float(settings.get('rtsp_stall_timeout_ms', 2000)) / 1000.0)
+                    stalled = is_rtsp and _rtsp_stalled(self._capture, now - last_good_frame_time, stall_s)
+                    if failure_count == 0 and not stalled:
                         continue
-                    if self._screenshot_capture is not None:
-                        self._screenshot_capture.finish()
+                    if self._snapshots is not None:
+                        self._snapshots.flush()      # no more frames for now: write what was collected
                     if not signal_lost:
                         self.statusChanged.emit(
-                            'RTSP stream lost · reconnecting'
+                            rtsp_status(
+                                self._active_rtsp_transport or self.rtsp_transport,
+                                'потік втрачено',
+                            )
                             if is_rtsp
-                            else 'Camera signal lost · retrying'
+                            else 'Сигнал камери втрачено · повторна спроба'
                         )
                         signal_lost = True
-                    processor.reset_alerts()
-                    if processor.calibration_active:
-                        processor.calibration_count = 0
-                        processor.calibration_sum = None
-                        processor.calibration_samples.clear()
+                    # Keep the previous tracker state (and banner ids) while the
+                    # signal is down. State is cleared only on reconnect.
                     if read_error is not None and not is_rtsp:
                         raise RuntimeError(
-                            'Could not read from webcam {}: {}'.format(
+                            'Не вдалося прочитати кадр із веб-камери {}: {}'.format(
                                 self.source,
                                 read_error,
                             )
                         ) from read_error
+                    if is_rtsp:
+                        if stalled:
+                            # watchdog: reopen in the background; the tracker state
+                            # stays while the signal is down and is cleared once the
+                            # new connection is open
+                            recover_from = last_good_frame_time
+                            on_tcp = (self._active_rtsp_transport or self.rtsp_transport) == 'tcp'
+                            self._empty_tcp_sessions = (self._empty_tcp_sessions + 1
+                                                        if on_tcp and session_frames == 0 else 0)
+                            if self._empty_tcp_sessions >= MTU_HINT_EMPTY_SESSIONS:
+                                _log_rate_limited('mtu-hint', 'RTSP over TCP: %d sessions opened but brought no '
+                                                  'video; a path MTU black hole is likely',
+                                                  self._empty_tcp_sessions)
+                            session_frames = 0
+                            reader = self._reconnect_rtsp(reader, 'stall')
+                            if reader is None:
+                                break
+                            processor.reset_alerts()
+                            last_sequence = 0
+                            last_generation = 0
+                            last_good_frame_time = time.perf_counter()
+                            frames_since_good = 0
+                            signal_lost = False
+                        continue
                     should_reconnect = (
                         frames_since_good >= REFERENCE_FRAME_INTERVAL
                         or (now - last_good_frame_time) >= WATCHDOG_TIMEOUT
@@ -754,17 +1899,53 @@ class CaptureWorker(QThread):
                         else:
                             self._capture = cv2.VideoCapture(self.source)
                         if not self._capture.isOpened():
-                            raise RuntimeError('Could not reopen video source.')
+                            raise RuntimeError('Не вдалося знову відкрити джерело відео.')
                         reader = LatestFrameReader(self._capture)
+                        self._reader = reader
+                        self._last_display_sequence = 0
                         last_sequence = 0
                         last_generation = 0
                         last_good_frame_time = time.perf_counter()
                         frames_since_good = 0
                         signal_lost = False
+                        processor.reset_alerts()
                     continue
 
                 frames_since_good = 0
                 last_good_frame_time = now
+                session_frames += 1
+                self._empty_tcp_sessions = 0
+                if recover_from is not None:
+                    with self._metrics_lock:
+                        self._metrics['last_recover_s'] = now - recover_from
+                    recover_from = None
+                stream_lag_ms = frame_details.get('stream_lag_ms')
+                if stream_lag_ms is not None:
+                    with self._metrics_lock:
+                        self._metrics['stream_lag_ms'] = float(stream_lag_ms)
+                    # S7 V3: never on UDP. A UDP stream has no queue to drain (late packets are dropped, not
+                    # held), and a reopen there costs seconds of picture for nothing; on TCP the guard stays
+                    # SRT drops late packets like UDP (its own latency window): no queue to drain either
+                    on_udp = (self._active_rtsp_transport or self.rtsp_transport) in ('udp', 'srt')
+                    if not (is_rtsp and not on_udp
+                            and stream_lag_ms > float(settings.get('rtsp_latency_guard_ms', 600))):
+                        lag_over_since = None
+                    elif lag_over_since is None:
+                        lag_over_since = now
+                    elif now - lag_over_since >= self._latency_guard_hold_s(settings):
+                        # a backlog built up and stayed: reopen at the newest frame
+                        LOG.warning('RTSP stream %.0f ms behind; reopening', stream_lag_ms)
+                        lag_over_since = None
+                        recover_from = now      # the last good frame, as for a stall
+                        session_frames = 0
+                        reader = self._reconnect_rtsp(reader, 'latency')
+                        if reader is None:
+                            break
+                        processor.reset_alerts()
+                        last_sequence = 0
+                        last_generation = 0
+                        last_good_frame_time = time.perf_counter()
+                        continue
 
                 if (
                     not isinstance(frame, np.ndarray)
@@ -773,113 +1954,131 @@ class CaptureWorker(QThread):
                     or frame.shape[2] != 3
                     or frame.size == 0
                 ):
-                    if self._screenshot_capture is not None:
-                        self._screenshot_capture.finish()
-                    processor.reset_alerts()
+                    # Skip the invalid frame without aging or clearing tracks.
                     continue
 
                 if signal_lost:
                     self.statusChanged.emit(
-                        'RTSP stream restored' if is_rtsp else 'Camera signal restored'
+                        rtsp_status(self._active_rtsp_transport, 'потік відновлено')
+                        if is_rtsp and self._active_rtsp_transport
+                        else 'RTSP-потік відновлено'
+                        if is_rtsp
+                        else 'Сигнал камери відновлено'
                     )
                     signal_lost = False
 
-                # Save original full-res frame for display BEFORE any processing
-                original_frame = frame.copy()
+                if self.display_only:
+                    continue                 # S10 U3: the reader keeps the newest frame for the screen
+                stride.set_max_stride(settings.get(
+                    'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
+                # over budget: analyse every Nth frame (display is not affected);
+                # a reader restarted by a reconnect counts from 1 again
+                if 0 < frame_details['sequence'] - last_analysed_sequence < stride.stride:
+                    continue
+                pipeline_started = time.perf_counter()
 
-                frame = self._prepare_processing_frame(
-                    frame,
-                    settings['processing_max_dimension'],
-                )
-                frame = self._stabilize_frame(
-                    frame, settings.get('wind_stabilization', False)
-                )
-                original_processing = frame.copy()
-                processing_frame = self._apply_ignore_mask(frame, frame)
+                # Process a reusable buffer; the reader frame stays untouched
+                # for immediate display in the UI thread.
+                dimension = self._processing_dimension(settings)
+                processing_frame = self._locked_frame(frame, self._processing_frame_for(frame, dimension))
+                self._last_processing_size = (processing_frame.shape[1], processing_frame.shape[0])
+                if dimension and max(frame.shape[:2]) < dimension and not self._small_frame_warned:
+                    # never upscaled: pixel-sized parameters act differently on a smaller frame (S10 U3)
+                    self._small_frame_warned = True
+                    LOG.warning('Frame %dx%d is smaller than the processing size %d: not upscaled',
+                                frame.shape[1], frame.shape[0], dimension)
+                    self.statusChanged.emit(SMALL_FRAME_WARNING)
 
-                # Only update processor settings when they actually change
-                processing_settings = self._processing_settings(settings, frame, processing_frame)
-                settings_hash = hash(str(sorted(processing_settings.items())))
-                if settings_hash != last_settings_hash:
-                    processor.update_settings(processing_settings)
-                    last_settings_hash = settings_hash
-
-                # Corruption check on processing resolution (after resize)
-                laplacian_threshold = settings.get(
-                    'corruption_laplacian_threshold', 0.0
+                # Update on user edits and once the source FPS is known from
+                # capture metadata or measured frame timestamps.
+                capture_fps = self._capture_fps()
+                # the tracker and motion confirmation see the analysed rate
+                stride.set_capture_fps(capture_fps)
+                capture_fps = round(stride.analysis_fps, 3)
+                fps_changed = capture_fps != processor.settings.get(
+                    '_capture_fps', REFERENCE_FPS
                 )
-                gradient_std_threshold = settings.get(
-                    'corruption_gradient_std_threshold', 0.0
-                )
-                if laplacian_threshold > 0 or gradient_std_threshold > 0:
-                    corrupted, corruption_reason = self._is_frame_corrupted(
-                        processing_frame,
-                        laplacian_threshold,
-                        gradient_std_threshold,
+                if settings_version != last_settings_version or fps_changed:
+                    processor_settings = self._processing_settings(
+                        settings, frame, processing_frame
                     )
-                    if corrupted:
-                        if self._screenshot_capture is not None:
-                            self._screenshot_capture.finish()
-                        self.statusChanged.emit(
-                            'Corrupted frame skipped · {}'.format(corruption_reason)
+                    processor_settings['_capture_fps'] = capture_fps
+                    processor.update_settings(processor_settings)
+                    self._last_processor_fps = capture_fps
+                    last_settings_version = settings_version
+                max_age = int(settings.get('tracker_max_age', settings.get('ocsort_max_age', 15)))
+                with self._metrics_lock:
+                    self._metrics['analysis_stride'] = stride.stride
+                    self._metrics['analysis_fps'] = float(capture_fps)
+                    self._metrics['max_age_s'] = max_age / max(float(capture_fps), 1e-6)
+
+                # Corruption check on processing resolution (after resize),
+                # then stabilization: a corrupted frame never reaches the
+                # stabilizer or its reference.
+                detection = self._stabilized_detection_frame(
+                    processing_frame, settings, processor
+                )
+                stabilized_frame = detection.frame
+                stabilization_shift = detection.shift
+                if detection.corruption_reason is None:
+                    # a rejected frame does not use up the analysis slot
+                    last_analysed_sequence = int(frame_details.get('sequence', 0))
+                if detection.corruption_reason is not None:
+                    # Screenshot capture is left as is: a skipped frame must
+                    # not end an event's screenshot series.
+                    with self._overlay_lock:
+                        self._overlay['corrupted_sequence'] = int(
+                            frame_details.get('sequence', 0)
                         )
-                        output = frame
-                        info = {
-                            'frame_index': frame_index,
-                            'total_frames': None,
-                            'fps': smoothed_fps,
-                            'nblobs': 0,
-                            'state': 'CORRUPTED FRAME',
-                            'alert_confirmed': False,
-                            'artifact_suspicious': True,
-                        }
-                        self._publish_frame(output, info)
-                        frame_index += 1
-                        now = time.perf_counter()
-                        elapsed = max(now - last_frame_time, 1e-6)
-                        instantaneous_fps = 1.0 / elapsed
-                        smoothed_fps = (
-                            instantaneous_fps
-                            if smoothed_fps == 0
-                            else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
-                        )
-                        last_frame_time = now
-                        continue
+                    self._publish_frame(
+                        frame,
+                        self._corrupted_frame_info(
+                            processor, frame_index, None, smoothed_fps
+                        ),
+                    )
+                    frame_index += 1
+                    now = time.perf_counter()
+                    elapsed = max(now - last_frame_time, 1e-6)
+                    instantaneous_fps = 1.0 / elapsed
+                    smoothed_fps = (
+                        instantaneous_fps
+                        if smoothed_fps == 0
+                        else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
+                    )
+                    last_frame_time = now
+                    continue
 
                 _t0 = time.perf_counter()
                 result = processor.process_frame(
-                    processing_frame,
+                    stabilized_frame,
                     use_artifact_filter=True,
+                    frame_idx=frame_index,
                 )
+                model_notice = result.get('model_error')     # once per burst of model errors
+                if model_notice:
+                    self.statusChanged.emit(model_notice)
+                result['stabilization_shift'] = stabilization_shift
                 _t1 = time.perf_counter()
                 if frame_index % 5 == 0 and 'timings' in result:
-                    t = result['timings']
-                    print(
-                        '[PERF] #{:04d} | read {:.1f} | blur {:.1f} | apply {:.1f} | morph {:.1f} | blobs {:.1f} | filter {:.1f} | track {:.1f} | mask {:.1f} | total {:.1f} ms'.format(
-                            frame_index,
-                            reader.last_read_ms,
-                            t.get('blur', 0.0),
-                            t.get('apply', 0.0),
-                            t.get('morph', 0.0),
-                            t.get('blobs', 0.0),
-                            t.get('filter', 0.0),
-                            t.get('track', 0.0),
-                            t.get('mask', 0.0),
-                            (_t1 - _t0) * 1000,
-                        )
+                    self._log_perf(
+                        frame_index,
+                        reader.last_read_ms,
+                        result['timings'],
+                        (_t1 - _t0) * 1000.0,
                     )
-                # Draw boxes on ORIGINAL resolution frame for maximum quality
-                display_frame = original_frame.copy()
-                display_frame = self._restore_ignore_regions(
-                    display_frame, original_processing, original_frame
+                # The reader frame itself (retrieve() allocates a new array per
+                # frame, so it is never overwritten): no full-res copy per frame.
+                # Confirmed boxes are QPainter overlays, never painted into it.
+                display_frame = frame
+                # Boxes come from the stabilized frame; map them back onto the
+                # raw display frame (undo the shift, then scale).
+                overlay_boxes = self._overlay_boxes_for(
+                    result.get('confirmed_boxes', []),
+                    frame,
+                    stabilized_frame,
+                    stabilization_shift,
+                    ids=result.get('confirmed_ids'),
                 )
-                # Scale blobs from processing resolution to original
-                proc_h, proc_w = processing_frame.shape[:2]
-                orig_h, orig_w = original_frame.shape[:2]
-                scaled_blobs = self._scale_blobs(
-                    processor.blobs, orig_w, orig_h, proc_w, proc_h
-                )
-                display_frame = self._draw_blobs_on_frame(display_frame, scaled_blobs)
                 frame_index += 1
                 if frame_index % 500 == 0:
                     gc.collect()
@@ -892,97 +2091,195 @@ class CaptureWorker(QThread):
                     else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
                 )
                 last_frame_time = now
-                info = self._frame_info(result, frame_index, None, smoothed_fps)
+                alert_latency_ms = None
+                if result.get('new_tracks') and frame_details['captured_at']:
+                    alert_latency_ms = (
+                        time.perf_counter() - frame_details['captured_at']
+                    ) * 1000.0
+                self.publish_processing_result(
+                    result,
+                    frame_details,
+                    smoothed_fps,
+                    alert_latency_ms,
+                    overlay_boxes=overlay_boxes,
+                )
+                info = self._frame_info(
+                    result,
+                    frame_index,
+                    None,
+                    smoothed_fps,
+                    self.take_metrics(),
+                    (processing_frame.shape[1], processing_frame.shape[0]),
+                    source_fps=self._capture_fps(),
+                )
                 self._publish_frame(display_frame, info)
-                if self._screenshot_capture is not None:
-                    self._screenshot_capture.update(
-                        display_frame,
-                        result['detected'],
-                        result['alert_confirmed'],
-                    )
-                if result['alert_confirmed']:
-                    nconfirmed = result.get('nconfirmed', 0)
-                    if nconfirmed > 0 and nconfirmed != self._last_nconfirmed:
-                        self.alertRaised.emit(
-                            'Scene change confirmed in {} region(s).'.format(
-                                nconfirmed
-                            )
-                        )
-                        self._last_nconfirmed = nconfirmed
-                else:
-                    self._last_nconfirmed = 0
+                self._record_event_frame(
+                    result, frame, stabilized_frame, stabilization_shift,
+                    frame_details.get('sequence', frame_index), frame_details.get('captured_at', 0.0), settings,
+                )
+                for track_id in result.get('new_tracks', []):
+                    self.alertRaised.emit(new_object_alert_text(track_id))
+                # whole pipeline: model, morphology, blobs, tracker, publishing, alerts
+                stride.record((time.perf_counter() - pipeline_started) * 1000.0)
         finally:
-            if not reader.stop():
+            # reader is None when stop came during a reopen (the old one is stopped)
+            if reader is not None and not reader.stop():
                 raise RuntimeError('Could not stop the live video reader thread.')
+            self._reader = None
+
+    def _open_srt_capture(self, backend, settings, timeout_ms, report):
+        """S7 V7: srt:// strictly through PyAV (its FFmpeg needs libsrt); no fallback to another backend."""
+        def fail(text):
+            if report:
+                self.statusChanged.emit('SRT · не вдалося підключитися')
+            _log_rate_limited('srt-open-failed', 'SRT open failed (%s): %s', backend,
+                              mask_camera_text(text, self.source, self.camera_name))
+            raise RuntimeError('{} Камера: {}'.format(text, camera_label(self.source, self.camera_name)))
+        if backend != 'pyav':
+            fail(SRT_NO_BACKEND.format(backend))
+        if not pyav_available():
+            fail(PYAV_MISSING)
+        self._active_rtsp_transport = 'srt'
+        if report:
+            self.statusChanged.emit('SRT · підключення')
+        latency_ms = int(settings.get('srt_latency_ms', PARAM_SPECS['srt_latency_ms'].default))
+        try:
+            capture = PyAvRtspCapture(
+                srt_url(self.source, latency_ms),
+                transport='srt',
+                open_timeout_ms=timeout_ms,
+                silence_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
+                gap_hold=bool(settings.get('rtsp_gap_hold', True)),
+            )
+        except (PyAvOpenError, OSError) as error:
+            text = str(error)
+            fail(SRT_NO_LIBSRT if 'protocol not found' in text.lower() else
+                 'SRT: не вдалося відкрити потік ({}) — перевірте адресу, порт, streamid і зв’язок'.format(
+                     mask_camera_text(text, self.source, self.camera_name)))
+        if report:
+            self.statusChanged.emit('SRT · підключено · PyAV')
+        return capture
+
+    def _latency_guard_hold_s(self, settings):
+        """How long the stream may stay behind before a reopen: a capture that catches up itself (PyAV on TCP:
+        it skips to the newest key frame) gets rtsp_catchup_timeout_s; others the short hold."""
+        if getattr(self._capture, 'latency_guard_s', 0) > 0:
+            return float(settings.get('rtsp_catchup_timeout_s', PARAM_SPECS['rtsp_catchup_timeout_s'].default))
+        return LATENCY_GUARD_HOLD_S
+
+    def _reconnect_rtsp(self, reader, reason):
+        """Reopen the RTSP stream: first retry at once, then back off; never ends the worker.
+
+        Returns the new reader, or None when stop was requested. The open runs on
+        a helper thread so a stop request never waits for an open timeout.
+        """
+        transport = self._active_rtsp_transport or self.rtsp_transport
+        self.statusChanged.emit(rtsp_status(transport, 'перепідключення'))
+        self._reconnect_attempt = 0
+        try:
+            return self._reopen_rtsp(reader, reason, transport)
+        finally:
+            self._reconnect_attempt = None
+
+    def _reopen_rtsp(self, reader, reason, transport, count=True):
+        if not reader.stop():
+            raise RuntimeError('Could not stop the reader thread.')
+        self._reader = None
+        self._capture.release()
+        self._capture = None
+        attempt = 0
+        while not self._stop_event.is_set():
+            cap_s = float(self._settings_snapshot().get('rtsp_reconnect_backoff_max_s', 4.0))
+            if self._stop_event.wait(reconnect_delay_s(attempt, cap_s)):
+                return None
+            attempt += 1
+            self._reconnect_attempt = attempt
+            if not count:                     # an HD/SD switch: the HUD says «перемикаю на …», no status
+                capture, error = self._open_rtsp_in_background()
+                if self._stop_event.is_set():
+                    return None
+                if capture is None or not capture.isOpened():
+                    _log_rate_limited('rtsp-switch', 'RTSP switch attempt %d failed: %s', attempt,
+                                      mask_camera_text(error, self.source, self.camera_name) if error else 'not opened')
+                    if capture is not None:
+                        capture.release()
+                    continue
+                return self._new_reader(capture, attempt, reason, count)
+            status = rtsp_status(transport, 'перепідключення · спроба {}'.format(attempt))
+            if getattr(self, '_empty_tcp_sessions', 0) >= MTU_HINT_EMPTY_SESSIONS:
+                status += ' · ' + MTU_HINT.format(self._empty_tcp_sessions)    # shown for every attempt
+            self.statusChanged.emit(status)
+            capture, error = self._open_rtsp_in_background()
+            if self._stop_event.is_set():
+                return None
+            if capture is None or not capture.isOpened():
+                _log_rate_limited('rtsp-reopen', 'RTSP reopen attempt %d (%s) failed: %s',
+                                  attempt, reason,
+                                  mask_camera_text(error, self.source, self.camera_name) if error else 'not opened')
+                if capture is not None:
+                    capture.release()
+                continue
+            return self._new_reader(capture, attempt, reason, count)
+        return None
+
+    def _new_reader(self, capture, attempt, reason, count):
+        self._capture = capture
+        new_reader = LatestFrameReader(capture)
+        self._reader = new_reader
+        self._last_display_sequence = 0
+        if count:
+            with self._metrics_lock:
+                self._metrics['reconnects'] += 1
+        LOG.info('RTSP reopened after %d attempt(s) (%s)', attempt, reason)
+        return new_reader
+
+    def _open_rtsp_in_background(self):
+        """(capture, None) on success, (None, error) on failure, (None, None) on stop."""
+        result = {'abandoned': False}
+        lock = threading.Lock()
+
+        def open_capture():
+            try:
+                capture = self._open_rtsp_capture(report=False)
+            except Exception as error:   # any failure is one failed attempt, logged by the caller
+                with lock:
+                    result['error'] = error
+                return
+            with lock:
+                if not result['abandoned']:
+                    result['capture'] = capture
+                    return
+            capture.release()                                 # stop came first: nobody will use it
+
+        opener = threading.Thread(target=open_capture, name='rtsp-reopen', daemon=True)
+        opener.start()
+        while opener.is_alive() and not self._stop_event.is_set():
+            opener.join(0.05)
+        with lock:
+            if self._stop_event.is_set():
+                result['abandoned'] = True
+                capture = result.pop('capture', None)
+                if capture is not None:
+                    capture.release()
+                return None, None
+            return result.get('capture'), result.get('error')
 
     def _run_video(self):
-        self.statusChanged.emit('Opening video')
+        self.statusChanged.emit('Відкриття відео')
+        self._reader = None
         self._capture = cv2.VideoCapture(str(self.source))
         if not self._capture.isOpened():
-            raise RuntimeError('Could not open video file: {}'.format(self.source))
+            raise RuntimeError('Не вдалося відкрити відеофайл: {}'.format(self.source))
 
         settings = self._settings_snapshot()
         processor = self._create_processor(settings)
         total_frames = int(self._capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        is_online_subtractor = self.algorithm in ('mog2', 'gsoc', 'subsense')
-        if is_online_subtractor:
-            processor.start_detection()
-        else:
-            target_count = settings['background_frames']
-            if total_frames > 0:
-                target_count = min(target_count, total_frames)
-            sample_count = min(target_count, 100)
-            sample_indices = set(
-                np.linspace(0, target_count - 1, sample_count, dtype=int).tolist()
-            )
-            frame_sum = None
-            samples = []
-            frames_read = 0
-            self.statusChanged.emit(
-                'Building background · 0/{}'.format(target_count)
-            )
-
-            while frames_read < target_count and not self._stop_event.is_set():
-                ret, frame = self._capture.read()
-                if not ret:
-                    break
-                self._validate_frame(frame)
-                processing_frame = self._prepare_processing_frame(
-                    frame,
-                    settings['processing_max_dimension'],
-                )
-                processing_frame = self._stabilize_frame(
-                    processing_frame, settings.get('wind_stabilization', False)
-                )
-                gray = cv2.cvtColor(processing_frame, cv2.COLOR_BGR2GRAY)
-                if frame_sum is None:
-                    frame_sum = np.zeros(gray.shape, dtype=np.float32)
-                frame_sum += gray
-                if frames_read in sample_indices:
-                    samples.append(gray.copy())
-                frames_read += 1
-                if frames_read % 10 == 0 or frames_read == target_count:
-                    self.statusChanged.emit(
-                        'Building background · {}/{}'.format(
-                            frames_read,
-                            target_count,
-                        )
-                    )
-
-            if self._stop_event.is_set():
-                return
-            if frames_read == 0 or frame_sum is None:
-                raise RuntimeError('The selected video contains no readable frames.')
-            processor.initialize_background(frame_sum, samples, frames_read)
-            if not self._capture.set(cv2.CAP_PROP_POS_FRAMES, 0):
-                raise RuntimeError(
-                    'Could not rewind the video after background setup.'
-                )
+        processor.start_detection()
 
         source_fps = self._capture.get(cv2.CAP_PROP_FPS)
         video_fps = self.output_fps or (source_fps if source_fps > 0 else 30.0)
         if video_fps <= 0:
-            raise ValueError('Output frame rate must be greater than zero.')
+            raise ValueError('Частота кадрів результату має бути більшою за нуль.')
         output_path = Path(self.output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         fourcc = cv2.VideoWriter_fourcc(*'MJPG')
@@ -995,13 +2292,13 @@ class CaptureWorker(QThread):
             (width, height),
         )
         if not self._writer.isOpened():
-            raise RuntimeError('Could not create output video: {}'.format(output_path))
+            raise RuntimeError('Не вдалося створити відео результату: {}'.format(output_path))
 
-        self.statusChanged.emit('Processing video')
+        self.statusChanged.emit('Обробка відео')
         frame_index = 0
         last_frame_time = time.perf_counter()
         smoothed_fps = 0.0
-        last_settings_hash = None
+        last_settings_version = -1
         while not self._stop_event.is_set():
             self._drain_commands(processor)
             while self._paused and not self._stop_event.is_set():
@@ -1012,60 +2309,92 @@ class CaptureWorker(QThread):
 
             _read_t0 = time.perf_counter()
             ret, frame = self._capture.read()
+            captured_at = time.perf_counter() if ret else 0.0
             read_ms = (time.perf_counter() - _read_t0) * 1000.0
             if not ret:
                 break
             self._validate_frame(frame)
-            settings = self._settings_snapshot()
-
-            # Save original full-res frame for display BEFORE any processing
-            original_frame = frame.copy()
-
-            processing_frame = self._prepare_processing_frame(frame)
-            processing_frame = self._stabilize_frame(
-                processing_frame, settings.get('wind_stabilization', False)
+            position_ms = self._capture_property(cv2.CAP_PROP_POS_MSEC, 0.0)
+            self._record_capture_timestamp(
+                position_ms / 1000.0 if position_ms > 0 else captured_at
             )
-            original_processing = processing_frame.copy()
-            processing_frame = self._apply_ignore_mask(processing_frame, frame)
+            settings_version, settings = self.settings_revision()
 
-            # Only update processor settings when they actually change
-            processing_settings = self._processing_settings(settings, frame, processing_frame)
-            settings_hash = hash(str(sorted(processing_settings.items())))
-            if settings_hash != last_settings_hash:
-                processor.update_settings(processing_settings)
-                last_settings_hash = settings_hash
+            # Process a reusable buffer and keep the source frame intact.
+            processing_frame = self._processing_frame_for(
+                frame, self._processing_dimension(settings)
+            )
+
+            # Keep the confirmation window scaled to the video FPS even when
+            # the user changes unrelated settings mid-run.
+            capture_fps = self._capture_fps()
+            fps_changed = capture_fps != processor.settings.get(
+                '_capture_fps', REFERENCE_FPS
+            )
+            if settings_version != last_settings_version or fps_changed:
+                processor_settings = self._processing_settings(
+                    settings, frame, processing_frame
+                )
+                processor_settings['_capture_fps'] = capture_fps
+                processor.update_settings(processor_settings)
+                last_settings_version = settings_version
+
+            # Same order as live mode: corrupted-frame check, then
+            # stabilization.
+            detection = self._stabilized_detection_frame(
+                processing_frame, settings, processor
+            )
+            stabilized_frame = detection.frame
+            stabilization_shift = detection.shift
+            if detection.corruption_reason is not None:
+                # read() allocates a new array per frame: the canvas QImage can
+                # wrap it without tearing and without a copy.
+                display_frame = frame
+                self._writer.write(display_frame)
+                self._publish_frame(
+                    display_frame,
+                    self._corrupted_frame_info(
+                        processor, frame_index, total_frames, smoothed_fps
+                    ),
+                )
+                frame_index += 1
+                now = time.perf_counter()
+                instantaneous_fps = 1.0 / max(now - last_frame_time, 1e-6)
+                smoothed_fps = (
+                    instantaneous_fps
+                    if smoothed_fps == 0
+                    else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
+                )
+                last_frame_time = now
+                continue
 
             _t0 = time.perf_counter()
-            result = processor.process_frame(processing_frame)
+            result = processor.process_frame(stabilized_frame, frame_idx=frame_index)
+            model_notice = result.get('model_error')     # once per burst of model errors
+            if model_notice:
+                self.statusChanged.emit(model_notice)
+            result['stabilization_shift'] = stabilization_shift
             _t1 = time.perf_counter()
             if frame_index % 5 == 0 and 'timings' in result:
-                t = result['timings']
-                print(
-                    '[PERF] #{:04d} | read {:.1f} | blur {:.1f} | apply {:.1f} | morph {:.1f} | blobs {:.1f} | filter {:.1f} | track {:.1f} | mask {:.1f} | total {:.1f} ms'.format(
-                        frame_index,
-                        read_ms,
-                        t.get('blur', 0.0),
-                        t.get('apply', 0.0),
-                        t.get('morph', 0.0),
-                        t.get('blobs', 0.0),
-                        t.get('filter', 0.0),
-                        t.get('track', 0.0),
-                        t.get('mask', 0.0),
-                        (_t1 - _t0) * 1000,
-                    )
+                self._log_perf(
+                    frame_index,
+                    read_ms,
+                    result['timings'],
+                    (_t1 - _t0) * 1000.0,
                 )
-            # Draw boxes on ORIGINAL resolution frame for maximum quality
-            display_frame = original_frame.copy()
-            display_frame = self._restore_ignore_regions(
-                display_frame, original_processing, original_frame
+            # Keep the display frame clean: confirmed boxes are QPainter
+            # overlays on VideoCanvas, never painted into the frame buffer.
+            # The decoded frame itself (a new array per read()): no tearing.
+            display_frame = frame
+            # Boxes come from the stabilized frame; map them back onto the
+            # raw display frame (undo the shift, then scale).
+            overlay_boxes = self._overlay_boxes_for(
+                result.get('confirmed_boxes', []),
+                frame,
+                stabilized_frame,
+                stabilization_shift,
+                ids=result.get('confirmed_ids'),
             )
-            # Scale blobs from processing resolution to original
-            proc_h, proc_w = processing_frame.shape[:2]
-            orig_h, orig_w = original_frame.shape[:2]
-            scaled_blobs = self._scale_blobs(
-                processor.blobs, orig_w, orig_h, proc_w, proc_h
-            )
-            display_frame = self._draw_blobs_on_frame(display_frame, scaled_blobs)
             self._writer.write(display_frame)
             frame_index += 1
             if frame_index % 500 == 0:
@@ -1079,26 +2408,42 @@ class CaptureWorker(QThread):
                 else 0.9 * smoothed_fps + 0.1 * instantaneous_fps
             )
             last_frame_time = now
-            self._publish_frame(
-                display_frame,
-                self._frame_info(result, frame_index, total_frames, smoothed_fps),
+            alert_latency_ms = None
+            if result.get('new_tracks') and captured_at:
+                alert_latency_ms = (time.perf_counter() - captured_at) * 1000.0
+            capture_info = {
+                'sequence': frame_index,
+                'captured_at': captured_at,
+                'dropped_frames': 0,
+            }
+            self.publish_processing_result(
+                result,
+                capture_info,
+                smoothed_fps,
+                alert_latency_ms,
+                overlay_boxes=overlay_boxes,
             )
-            if result['alert_confirmed']:
-                nconfirmed = result.get('nconfirmed', 0)
-                if nconfirmed > 0 and nconfirmed != self._last_nconfirmed:
-                    self.alertRaised.emit(
-                        'Scene change confirmed in {} region(s).'.format(
-                            nconfirmed
-                        )
-                    )
-                    self._last_nconfirmed = nconfirmed
-            else:
-                self._last_nconfirmed = 0
+            info = self._frame_info(
+                result,
+                frame_index,
+                total_frames,
+                smoothed_fps,
+                self.take_metrics(),
+                (processing_frame.shape[1], processing_frame.shape[0]),
+                source_fps=self._capture_fps(),
+            )
+            # the boxes travel with their own frame: the UI never pairs a frame with another's boxes
+            info['overlay_boxes'] = overlay_boxes
+            self._publish_frame(display_frame, info)
+            self._record_event_frame(result, frame, stabilized_frame, stabilization_shift, frame_index,
+                                     frame_index / max(self._capture_fps(), 1e-6), settings)
+            for track_id in result.get('new_tracks', []):
+                self.alertRaised.emit(new_object_alert_text(track_id))
 
         if frame_index == 0 and not self._stop_event.is_set():
-            raise RuntimeError('The selected video contains no readable frames.')
+            raise RuntimeError('У вибраному відео немає жодного кадру, який можна прочитати.')
         if not self._stop_event.is_set():
-            self.statusChanged.emit('Finished · saved {}'.format(output_path))
+            self.statusChanged.emit('Завершено · збережено {}'.format(output_path))
 
     @staticmethod
     def _validate_frame(frame):
@@ -1109,28 +2454,130 @@ class CaptureWorker(QThread):
             or frame.shape[2] != 3
             or frame.size == 0
         ):
-            raise ValueError('The source returned a frame with an invalid format.')
+            raise ValueError('Джерело повернуло кадр неправильного формату.')
 
     @staticmethod
-    def _frame_info(result, frame_index, total_frames, fps):
-        if result['calibrating']:
-            state = 'BUILDING BACKGROUND · {}/{}'.format(
+    def _frame_info(
+        result,
+        frame_index,
+        total_frames,
+        fps,
+        metrics=None,
+        processing_size=None,
+        source_fps=None,
+    ):
+        if (
+            result['calibrating']
+            and result.get('warmup_reason') == WARMUP_REASON_EXPOSURE
+        ):
+            state = 'Зміна експозиції · прогрівання {}/{}'.format(
                 result['calibration_count'],
                 result['calibration_target'],
             )
+        elif result['calibrating']:
+            state = STATE_WARMING_UP + ' {}/{}'.format(
+                result['calibration_count'],
+                result['calibration_target'],
+            )
+        elif result['detection_enabled'] and result.get('exposure_guard_suspended'):
+            state = STATE_DETECTING + ' · Мерехтіння освітлення · захист призупинено'
         elif result['detection_enabled']:
-            state = 'DETECTION ACTIVE'
+            state = STATE_DETECTING
         else:
-            state = 'LIVE PREVIEW'
-        return {
+            state = STATE_PREVIEW
+        info = {
             'frame_index': frame_index,
             'total_frames': total_frames,
             'fps': fps,
+            'source_fps': (
+                REFERENCE_FPS if source_fps is None else float(source_fps)
+            ),
             'nblobs': result['nblobs'],
             'state': state,
             'alert_confirmed': result['alert_confirmed'],
             'artifact_suspicious': result['artifact_suspicious'],
+            'active_ids': sorted(int(track_id) for track_id in result.get('active_ids', [])),
         }
+        if metrics is not None:
+            info['metrics'] = dict(metrics)
+        if processing_size is not None:
+            info['processing_size'] = tuple(int(value) for value in processing_size)
+        return info
+
+
+def _compact_count(count):
+    """At most 4 characters: 0-9999, then 10k-999k, then 1M+."""
+    if count < 10000:
+        return str(count)
+    if count < 1000000:
+        return '{}k'.format(count // 1000)
+    return '{}M'.format(min(count // 1000000, 999))
+
+
+class DisplayScaler:
+    """Reduce the newest live frame to the canvas size on its own thread (INTER_AREA).
+
+    ``source()`` returns the newest display frame dict or None (the worker's
+    take_display_frame). The UI thread only wraps the result in a QImage and
+    draws it 1:1. Frames that already fit are passed through (never upscaled).
+    """
+
+    POLL_S = 0.004
+
+    def __init__(self, source):
+        self._source = source
+        self._lock = threading.Lock()
+        self._target = (0, 0)
+        self._latest = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name='display-scaler', daemon=True)
+        self._thread.start()
+
+    def set_target(self, width, height):
+        """Canvas size in physical pixels."""
+        with self._lock:
+            self._target = (max(0, int(width)), max(0, int(height)))
+
+    def take(self):
+        """The newest scaled frame dict (with 'source_size'), or None if nothing new."""
+        with self._lock:
+            latest, self._latest = self._latest, None
+        return latest
+
+    def is_alive(self):
+        return self._thread.is_alive()
+
+    def stop(self, timeout=2.0):
+        self._stop.set()
+        self._thread.join(timeout)
+
+    @staticmethod
+    def fit(frame, target):
+        height, width = frame.shape[:2]
+        if target[0] <= 0 or target[1] <= 0:
+            return frame
+        fitted = QSize(width, height).scaled(QSize(*target), Qt.AspectRatioMode.KeepAspectRatio)
+        if fitted.width() >= width or fitted.height() >= height:
+            return frame                                  # never upscale (no blur)
+        return cv2.resize(frame, (fitted.width(), fitted.height()), interpolation=cv2.INTER_AREA)
+
+    def _run(self):
+        while not self._stop.wait(self.POLL_S):
+            try:
+                display = self._source()
+                if display is None:
+                    continue
+                frame = display['frame']
+                with self._lock:
+                    target = self._target
+                scaled = dict(display)
+                scaled['frame'] = self.fit(frame, target)
+                scaled['source_size'] = (frame.shape[1], frame.shape[0])
+            except (cv2.error, KeyError, AttributeError, ValueError) as error:
+                _log_rate_limited('display-scaler', 'Display scaling failed: %s', error)
+                continue
+            with self._lock:
+                self._latest = scaled
 
 
 class VideoCanvas(QWidget):
@@ -1138,18 +2585,32 @@ class VideoCanvas(QWidget):
         super().__init__()
         self.setMinimumSize(520, 360)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
         self._frame_reference = None
         self._image = QImage()
+        self._overlay_boxes = []
+        self._overlay_age = 0
+        self.last_overlay_labels = []          # what the last paint wrote on the boxes (for tests)
+        self.last_overlay_label_rects = []     # and where (canvas QRect per label)
+        self.stale_text = ''
+        self.hud_text = ''                  # S7 V6: live video state / lag / kbit/s
+        self._source_size = None            # (w, h) of the camera frame the overlays refer to
+        self.last_paint_scaled = False
+        self.resized = None                 # callback: the display target size changed
+        self.corrupted_indicator = False
         self.draw_mode = False
-        self.ignore_regions = []
+        self.roi_allowed = True            # S10 U3: False on an extra camera: ROI is the detector camera's
+        self.roi_state = RoiState()
         self.show_regions = True
+        self.roi_changed = None
         self._drawing = False
         self._draw_start = None
         self._draw_current = None
+        self._hover_position = (2.0, 2.0)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         self._empty_label = QLabel(
-            'Choose a webcam, RTSP stream, or video file to begin',
+            S.EMPTY_CANVAS,
             self,
         )
         self._empty_label.setObjectName('mutedLabel')
@@ -1158,57 +2619,96 @@ class VideoCanvas(QWidget):
         layout.addWidget(self._empty_label)
 
     def set_draw_mode(self, enabled):
-        self.draw_mode = enabled
+        self.draw_mode = bool(enabled)
         self.setCursor(
-            Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor
+            Qt.CursorShape.CrossCursor
+            if self.draw_mode
+            else Qt.CursorShape.ArrowCursor
         )
         self.update()
 
     def clear_ignore_regions(self):
-        self.ignore_regions.clear()
+        self.roi_state.clear()
+        self._notify_roi_changed()
         self.update()
 
-    def _canvas_to_source(self, canvas_x, canvas_y):
+    def source_frame_size(self):
+        """(w, h) of the source frame shown (the displayed image may be reduced)."""
+        if self._source_size is not None:
+            return self._source_size
+        return (self._image.width(), self._image.height())
+
+    def _image_geometry(self):
         if self._image.isNull():
-            return canvas_x, canvas_y
-        image_size = self._image.size().scaled(
+            return None
+        image_size = QSize(*self.source_frame_size()).scaled(
             self.size(), Qt.AspectRatioMode.KeepAspectRatio
         )
-        offset_x = (self.width() - image_size.width()) // 2
-        offset_y = (self.height() - image_size.height()) // 2
         if image_size.width() <= 0 or image_size.height() <= 0:
-            return canvas_x, canvas_y
-        src_x = int(
-            (canvas_x - offset_x) / image_size.width() * self._image.width()
+            return None
+        return QRect(
+            (self.width() - image_size.width()) // 2,
+            (self.height() - image_size.height()) // 2,
+            image_size.width(),
+            image_size.height(),
         )
-        src_y = int(
-            (canvas_y - offset_y) / image_size.height() * self._image.height()
-        )
-        return src_x, src_y
 
-    def _source_to_canvas(self, src_x, src_y):
-        if self._image.isNull():
-            return src_x, src_y
-        image_size = self._image.size().scaled(
-            self.size(), Qt.AspectRatioMode.KeepAspectRatio
-        )
-        offset_x = (self.width() - image_size.width()) // 2
-        offset_y = (self.height() - image_size.height()) // 2
-        if self._image.width() <= 0 or self._image.height() <= 0:
-            return src_x, src_y
-        cx = offset_x + int(src_x / self._image.width() * image_size.width())
-        cy = offset_y + int(src_y / self._image.height() * image_size.height())
-        return cx, cy
+    def _canvas_to_source(self, canvas_x, canvas_y):
+        target = self._image_geometry()
+        if target is None:
+            return 0.0, 0.0
+        x = _clamp((canvas_x - target.left()) / target.width(), 0.0, 1.0)
+        y = _clamp((canvas_y - target.top()) / target.height(), 0.0, 1.0)
+        return x, y
 
-    def set_frame(self, frame):
-        self._frame_reference = frame
+    def _norm_to_canvas(self, nx, ny):
+        """Convert normalized (0..1) image coordinates to canvas pixels."""
+        target = self._image_geometry()
+        if target is None:
+            return int(nx), int(ny)
+        return (
+            target.left() + int(round(float(nx) * target.width())),
+            target.top() + int(round(float(ny) * target.height())),
+        )
+
+    def _pixel_to_canvas(self, px, py):
+        """Convert source-pixel coordinates to canvas pixels.
+
+        Overlay boxes arrive in current frame pixels; dividing by the current
+        QImage size is what makes them land on the displayed image for every
+        source resolution and letterbox layout.
+        """
+        target = self._image_geometry()
+        image_width, image_height = self.source_frame_size()
+        if target is None or image_width <= 0 or image_height <= 0:
+            return int(px), int(py)
+        return (
+            target.left()
+            + int(round(float(px) * target.width() / image_width)),
+            target.top()
+            + int(round(float(py) * target.height() / image_height)),
+        )
+
+    def _is_in_image(self, position):
+        target = self._image_geometry()
+        return target is not None and target.contains(position)
+
+    def set_frame(self, frame, overlay_boxes=None, overlay_age=0, corrupted=False, source_size=None):
+        """Show ``frame``; ``source_size`` is the camera frame size when ``frame`` was reduced for display."""
+        if not frame.flags['C_CONTIGUOUS']:
+            frame = np.ascontiguousarray(frame)   # S11 C1: PyAV pads rows (non-C-contiguous): QImage rejects that buffer
+        self._frame_reference = frame             # keep the buffer alive while the QImage uses it
+        self._source_size = tuple(source_size) if source_size is not None else None
+        self._overlay_boxes = [tuple(box) for box in (overlay_boxes or [])]
+        self._overlay_age = int(overlay_age)
+        self.corrupted_indicator = bool(corrupted)
         self._empty_label.hide()
         height, width = frame.shape[:2]
         self._image = QImage(
             frame.data,
             width,
             height,
-            frame.strides[0],
+            int(frame.strides[0]),
             QImage.Format.Format_BGR888,
         )
         self.update()
@@ -1220,84 +2720,270 @@ class VideoCanvas(QWidget):
         if self._image.isNull():
             return
 
-        image_size = self._image.size().scaled(
-            self.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-        )
-        target = QRect(
-            (self.width() - image_size.width()) // 2,
-            (self.height() - image_size.height()) // 2,
-            image_size.width(),
-            image_size.height(),
-        )
+        target = self._image_geometry()
+        if target is None:
+            return
+        ratio = self.devicePixelRatioF()
+        fitted = (abs(self._image.width() - target.width() * ratio) <= 1
+                  and abs(self._image.height() - target.height() * ratio) <= 1)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        painter.drawImage(target, self._image)
+        if fitted:
+            # already reduced off the UI thread (DisplayScaler): draw 1:1, no scaling here
+            self._image.setDevicePixelRatio(ratio)
+            painter.drawImage(target.topLeft(), self._image)
+        else:
+            # video files, or a source smaller than the canvas: nearest-neighbour, never blurred
+            self._image.setDevicePixelRatio(1.0)
+            painter.drawImage(target, self._image)
+        self.last_paint_scaled = not fitted
+
+        self._paint_overlay_boxes(painter, target)
+        self._paint_roi_overlay(painter)
+        if self.corrupted_indicator:
+            self._paint_corrupted_marker(painter, target)
+        if self.stale_text:
+            self._paint_stale_banner(painter, target)
+        if self.hud_text:
+            self._paint_hud(painter, target)
+
+    def _paint_hud(self, painter, target):
+        """S7 V6: state, lag and kbit/s of the live video in the bottom-left corner of the picture."""
+        font = QFont(painter.font())
+        font.setPixelSize(max(12, self._label_font_px() - 2))
+        metrics = QFontMetrics(font)
+        pad = max(3, font.pixelSize() // 4)
+        height = metrics.height() + pad          # bottom-left: the top-left is the БИТИЙ КАДР badge's
+        plate = QRect(target.left() + pad, target.bottom() - pad - height,
+                      metrics.horizontalAdvance(self.hud_text) + 2 * pad, height)
+        warn = not self.hud_text.startswith('відео: OK')
+        painter.fillRect(plate, QColor(120, 20, 20, 200) if warn else QColor(8, 13, 22, 190))
+        painter.setFont(font)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(plate, Qt.AlignmentFlag.AlignCenter, self.hud_text)
+
+    def set_hud_text(self, text):
+        if text != self.hud_text:
+            self.hud_text = text
+            self.update()
+
+    def _label_font_px(self):
+        """Label font follows the shown image height (~3 %), readable from 13 to 28 px."""
+        target = self._image_geometry()
+        height = target.height() if target is not None else self.height()
+        return int(min(28, max(13, round(height * 0.03))))
+
+    def _paint_overlay_boxes(self, painter, target):
+        """Confirmed boxes with 'НОВИЙ ОБ’ЄКТ #<id>' on a dark plate, in the box colour."""
+        labels = []
+        plates = []
+        if self._overlay_boxes:
+            colour = QColor(100, 255, 100)
+            font = QFont(painter.font())
+            font.setPixelSize(self._label_font_px())
+            font.setBold(True)
+            age_font = QFont(font)
+            age_font.setBold(False)
+            age_font.setPixelSize(max(10, int(font.pixelSize() * 0.7)))
+            metrics = QFontMetrics(font)
+            age_metrics = QFontMetrics(age_font)
+            pad = max(2, font.pixelSize() // 5)
+            for box_px in self._overlay_boxes:
+                if len(box_px) < 4:
+                    continue
+                x1_px, y1_px, x2_px, y2_px = box_px[:4]
+                cx1, cy1 = self._pixel_to_canvas(x1_px, y1_px)
+                cx2, cy2 = self._pixel_to_canvas(x2_px, y2_px)
+                rect = QRect(min(cx1, cx2), min(cy1, cy2), abs(cx2 - cx1), abs(cy2 - cy1))
+                painter.setPen(QPen(colour, 2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(rect)
+
+                text = track_label_text(box_px[4] if len(box_px) > 4 else None)
+                # the age marker: only when the box comes from an older processed frame
+                age = '{}к'.format(self._overlay_age) if self._overlay_age > 0 else ''   # кадрів тому
+                text_w = metrics.horizontalAdvance(text)
+                age_w = age_metrics.horizontalAdvance(' ' + age) if age else 0
+                plate = track_label_rect(rect, text_w + age_w + 2 * pad, metrics.height() + pad, target)
+                painter.fillRect(plate, QColor(8, 13, 22, 220))
+                painter.setPen(colour)
+                painter.setFont(font)
+                baseline = plate.top() + pad // 2 + metrics.ascent()
+                painter.drawText(plate.left() + pad, baseline, text)
+                if age:
+                    painter.setFont(age_font)
+                    painter.drawText(plate.left() + pad + text_w, baseline, ' ' + age)
+                labels.append(text + (' ' + age if age else ''))
+                plates.append(plate)
+        self.last_overlay_labels = labels
+        self.last_overlay_label_rects = plates
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.resized is not None:
+            self.resized()
+
+    def set_stale_text(self, text):
+        """Show 'немає сигналу N с' over the last frame ('' hides it)."""
+        if text != self.stale_text:
+            self.stale_text = text
+            self.update()
+
+    def _paint_stale_banner(self, painter, target):
+        """S10 U3: the last good frame stays as it is (no darkening); the state is small, top right."""
+        font = QFont(painter.font())
+        font.setPixelSize(max(11, self._label_font_px() - 3))
+        metrics = QFontMetrics(font)
+        pad = max(3, font.pixelSize() // 4)
+        width = min(target.width(), metrics.horizontalAdvance(self.stale_text) + 2 * pad)
+        plate = QRect(target.right() - width + 1, target.top(), width, metrics.height() + pad)
+        painter.fillRect(plate, QColor(8, 13, 22, 210))
+        painter.setFont(font)
+        painter.setPen(QColor(255, 200, 60))
+        painter.drawText(plate, Qt.AlignmentFlag.AlignCenter, self.stale_text)
+
+    @staticmethod
+    def _paint_corrupted_marker(painter, target):
+        """Small marker in the image corner: the processor skipped this frame."""
+        badge = QRect(target.left() + 8, target.top() + 8, 132, 22)
+        painter.fillRect(badge, QColor(200, 30, 30))
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, 'БИТИЙ КАДР')
+
+    def _rect_to_canvas(self, rect_norm):
+        x1, y1, x2, y2 = rect_norm
+        cx1, cy1 = self._norm_to_canvas(x1, y1)
+        cx2, cy2 = self._norm_to_canvas(x2, y2)
+        return QRect(
+            min(cx1, cx2),
+            min(cy1, cy2),
+            max(1, abs(cx2 - cx1)),
+            max(1, abs(cy2 - cy1)),
+        )
+
+    def _paint_roi_overlay(self, painter):
+        if not self.show_regions:
+            return
+        for index, rect in enumerate(self.roi_state.working):
+            target = self._rect_to_canvas(rect)
+            applied = rect in self.roi_state.committed
+            painter.fillRect(
+                target,
+                QColor(255, 70, 70, 80)
+                if applied
+                else QColor(255, 220, 70, 80),
+            )
+            if applied:
+                pen = QPen(QColor(255, 80, 80, 230), 2)
+            else:
+                pen = QPen(QColor(255, 210, 60, 240), 2, Qt.PenStyle.DashLine)
+            if (
+                self.draw_mode
+                and index == self.roi_state.index_at(self._hover_position)
+            ):
+                pen.setColor(QColor(255, 255, 255, 255))
+                pen.setWidth(3)
+            painter.setPen(pen)
+            painter.drawRect(target)
 
         if self._drawing and self._draw_start and self._draw_current:
-            x1, y1 = self._draw_start
-            x2, y2 = self._draw_current
-            cx1, cy1 = self._source_to_canvas(x1, y1)
-            cx2, cy2 = self._source_to_canvas(x2, y2)
-            rx = min(cx1, cx2)
-            ry = min(cy1, cy2)
-            rw = abs(cx2 - cx1)
-            rh = abs(cy2 - cy1)
-            painter.fillRect(rx, ry, rw, rh, QColor(255, 0, 0, 80))
-            painter.setPen(QPen(QColor(255, 0, 0, 220), 2, Qt.PenStyle.DashLine))
-            painter.drawRect(rx, ry, rw, rh)
+            start_x, start_y = self._draw_start
+            current_x, current_y = self._draw_current
+            preview = self._rect_to_canvas(
+                (
+                    min(start_x, current_x),
+                    min(start_y, current_y),
+                    max(start_x, current_x),
+                    max(start_y, current_y),
+                )
+            )
+            painter.fillRect(preview, QColor(255, 220, 70, 70))
+            painter.setPen(QPen(QColor(255, 220, 70, 240), 2, Qt.PenStyle.DashLine))
+            painter.drawRect(preview)
 
-        if self.show_regions:
-            for region in self.ignore_regions:
-                x1, y1, x2, y2 = region
-                cx1, cy1 = self._source_to_canvas(x1, y1)
-                cx2, cy2 = self._source_to_canvas(x2, y2)
-                rx = min(cx1, cx2)
-                ry = min(cy1, cy2)
-                rw = abs(cx2 - cx1)
-                rh = abs(cy2 - cy1)
-                painter.fillRect(rx, ry, rw, rh, QColor(255, 0, 0, 60))
-                painter.setPen(QPen(QColor(255, 0, 0, 180), 1))
-                painter.drawRect(rx, ry, rw, rh)
+    def _notify_roi_changed(self):
+        if self.roi_changed is not None:
+            self.roi_changed()
 
     def mousePressEvent(self, event):
-        if not self.draw_mode or event.button() != Qt.MouseButton.LeftButton:
-            super().mousePressEvent(event)
+        if not self.draw_mode:
+            event.ignore()
             return
-        pos = event.position().toPoint()
-        self._drawing = True
-        self._draw_start = self._canvas_to_source(pos.x(), pos.y())
-        self._draw_current = self._draw_start
-        self.update()
+        position = event.position().toPoint()
+        if not self._is_in_image(position):
+            event.ignore()
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            point = self._canvas_to_source(position.x(), position.y())
+            if self.roi_state.remove_at(point) is not None:
+                self._notify_roi_changed()
+                self.update()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drawing = True
+            self._draw_start = self._canvas_to_source(position.x(), position.y())
+            self._draw_current = self._draw_start
+            self.update()
+            event.accept()
+            return
+        event.ignore()
 
     def mouseMoveEvent(self, event):
-        if not self._drawing:
-            super().mouseMoveEvent(event)
+        position = event.position().toPoint()
+        self._hover_position = self._canvas_to_source(position.x(), position.y())
+        if self.draw_mode:
+            self.update()
+        if self._drawing:
+            self._draw_current = self._canvas_to_source(position.x(), position.y())
+            self.update()
+            event.accept()
             return
-        pos = event.position().toPoint()
-        self._draw_current = self._canvas_to_source(pos.x(), pos.y())
-        self.update()
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if not self._drawing or event.button() != Qt.MouseButton.LeftButton:
-            super().mouseReleaseEvent(event)
+            event.ignore()
             return
         self._drawing = False
         if self._draw_start and self._draw_current:
-            x1, y1 = self._draw_start
-            x2, y2 = self._draw_current
-            x_min, x_max = min(x1, x2), max(x1, x2)
-            y_min, y_max = min(y1, y2), max(y1, y2)
-            if x_max - x_min > 5 and y_max - y_min > 5:
-                self.ignore_regions.append((x_min, y_min, x_max, y_max))
+            start_x, start_y = self._draw_start
+            current_x, current_y = self._draw_current
+            target = self._image_geometry()
+            if target is not None and target.width() > 0 and target.height() > 0:
+                width = abs(current_x - start_x) * target.width()
+                height = abs(current_y - start_y) * target.height()
+                if width >= 6.0 and height >= 6.0:
+                    self.roi_state.add(
+                        (
+                            min(start_x, current_x),
+                            min(start_y, current_y),
+                            max(start_x, current_x),
+                            max(current_y, start_y),
+                        )
+                    )
+                    self._notify_roi_changed()
         self._draw_start = None
         self._draw_current = None
         self.update()
+        event.accept()
 
     def mouseDoubleClickEvent(self, event):
-        if event.button() != Qt.MouseButton.LeftButton:
-            super().mouseDoubleClickEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton and self.roi_allowed:
+            if self._draw_start is not None or self._drawing:
+                self._drawing = False
+                self._draw_start = None
+                self._draw_current = None
+            else:
+                self.set_draw_mode(not self.draw_mode)
+            event.accept()
             return
-        self.set_draw_mode(not self.draw_mode)
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):
+        if self.draw_mode:
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     def toggle_show_regions(self):
         self.show_regions = not self.show_regions
@@ -1306,6 +2992,10 @@ class VideoCanvas(QWidget):
     def clear_frame(self):
         self._frame_reference = None
         self._image = QImage()
+        self._overlay_boxes = []
+        self._overlay_age = 0
+        self.stale_text = ''
+        self.hud_text = ''
         self._empty_label.show()
         self.update()
 
@@ -1333,39 +3023,74 @@ class NoWheelDoubleSpinBox(QDoubleSpinBox):
 
 
 class MainWindow(QMainWindow):
+    gstreamerProbed = Signal(object)
+
     def __init__(self, initial_args=None, session_dir=None):
         super().__init__()
-        self.setWindowTitle('Frameguard · Change Detection')
+        self._gstreamer_status = None
+        self.gstreamerProbed.connect(self._apply_gstreamer_status)
+        self.setWindowTitle(S.APP_TITLE)
         self.setMinimumSize(QSize(1100, 720))
         self.resize(1500, 920)
         self.selected_source_type = None
-        self.selected_algorithm = 'cvvideochange'
+        self.selected_algorithm = DEFAULT_ALGORITHM
         if initial_args and initial_args.webcam is not None:
             self.selected_source_type = 'camera'
         elif initial_args and initial_args.input:
             self.selected_source_type = 'video'
+        elif initial_args and getattr(initial_args, 'rtsp', None):
+            self.selected_source_type = 'rtsp'
         self.session_dir = Path(session_dir) if session_dir is not None else None
         self.screenshot_writer = (
             ScreenshotWriter(self.session_dir)
             if self.session_dir is not None
             else None
         )
-        self.settings_store = QSettings('CVVideoChangeDetection', 'Frameguard')
+        self.settings_store = open_settings_store()
         self.settings_values = self._load_settings()
+        # --transport of a --rtsp session: shown instead of the saved choice until the user
+        # picks a transport in the form (Reset / Load keep it); never saved
+        self._session_rtsp_transport = None
         self.worker = None
         self.worker_source_type = None
         self.last_frame_sequence = 0
+        self._file_overlay_boxes = []          # last boxes of a video file frame
         self.current_source = None
         self.output_path_custom = False
         self._last_error = None
-        self._alarm_active = False
+        self._alarm_active = False             # an alert is sounding until acknowledged
+        self._alarm_testing = False            # the 'Тест звуку' button is playing
+        self._alert_events = 0                 # new-object alerts this session
+        self._alarm = alarm.AlarmPlayer.default(beep=QApplication.beep)
+        self._alarm_test_timer = QTimer(self)
+        self._alarm_test_timer.setSingleShot(True)
+        self._alarm_test_timer.setInterval(2000)
+        self._alarm_test_timer.timeout.connect(self._end_alarm_test)
         self._copy_selection_items = []
         self._copy_drag_origin = None
         self._copy_drag_start = None
         self._copy_drag_end = None
         self._copy_drag_active = False
         self._copy_selected_text = None
+        self._display_fps = 0.0
+        self._last_display_refresh = None
+        self._last_display_sequence = 0
+        self._last_info_sequence = 0
+        # S10 U2: the window's journal, STOP and its global key (Pause)
+        self.journal = UiJournal()
+        self.actions = Actions(self.journal, self)
+        self.global_hotkey = GlobalHotkey(lambda: self.actions.stop(*STOP_PAUSE))
+        # FRAMEGUARD_GLOBAL_HOTKEY=0 (the tests): never take the system-wide Pause key
+        self._global_hotkey_enabled = os.environ.get('FRAMEGUARD_GLOBAL_HOTKEY', '1') != '0'
+        self.ip_profile = ''
+        # S10 U3: the cameras of the IP window (profile / «без робота»), extra cameras display only
+        self.cameras = CameraSession(self.journal, self._make_extra_camera,
+                                     srt_latency_ms=lambda: self.settings_values.get('srt_latency_ms', 400))
+        # the camera typed in Налаштування → Відео (no list): its shown stream, kept in the old weak_link_mode key
+        self._form_stream = 'sd' if self.settings_values.get('weak_link_mode') else 'hd'
         self._build_ui()
+        self._start_gstreamer_probe()
+        self._refresh_roi_controls()
         self._install_copy_selection_filters()
         self._enable_label_text_selection()
         self._restore_controls()
@@ -1373,10 +3098,25 @@ class MainWindow(QMainWindow):
         if self.screenshot_writer is not None:
             self.screenshot_writer.saved.connect(self._screenshots_saved)
             self.screenshot_writer.errorOccurred.connect(self._show_screenshot_error)
+            self.screenshot_writer.droppedChanged.connect(self._screenshots_dropped)
             self.screenshot_writer.start()
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self._refresh_frame)
         self.refresh_timer.start(16)
+        self.top_bar_timer = QTimer(self)
+        self.top_bar_timer.timeout.connect(self._update_top_bar)
+        self.top_bar_timer.start(500)
+        # Debounced 'restarts_model' changes: key -> latest value not yet sent.
+        self._pending_model_settings = {}
+        self._worker_settings = {}
+        self._status_before_pending = ''
+        self._model_apply_timer = QTimer(self)
+        self._model_apply_timer.setSingleShot(True)
+        self._model_apply_timer.setInterval(MODEL_APPLY_DELAY_MS)
+        self._model_apply_timer.timeout.connect(self._apply_pending_model_settings)
+        note = self._restore_algorithm_choice()
+        if note:
+            self._set_status(note)
         if initial_args and initial_args.webcam is not None:
             QTimer.singleShot(0, lambda: self._start_camera(initial_args.webcam))
         elif initial_args and initial_args.input:
@@ -1385,6 +3125,11 @@ class MainWindow(QMainWindow):
                 initial_args.output,
                 initial_args.fps,
             ))
+        elif initial_args and getattr(initial_args, 'rtsp', None):
+            QTimer.singleShot(0, lambda: self._start_rtsp_from_arguments(
+                initial_args.rtsp, getattr(initial_args, 'transport', None),
+                weak_link=bool(getattr(initial_args, 'weak_link', False)),
+                sub_url=getattr(initial_args, 'sub_url', None)))
 
     def _enable_label_text_selection(self):
         selectable = Qt.TextInteractionFlag.TextSelectableByMouse
@@ -1399,7 +3144,10 @@ class MainWindow(QMainWindow):
             widget.installEventFilter(self)
 
     def _register_copyable_row(self, row, label, value_getter):
-        row.setObjectName('copySelectableRow')
+        if not row.objectName().startswith(
+            ('legacyRow:', 'sourceWidget:', 'paramRow:')
+        ):
+            row.setObjectName('copySelectableRow')
         row.setProperty('copySelected', False)
         self._copy_selection_items.append(
             {
@@ -1542,189 +3290,51 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _load_settings(self):
+        stored = {
+            key: self.settings_store.value(key, default)
+            for key, default in DEFAULT_SETTINGS.items()
+            if self.settings_store.contains(key)
+        }
+        if (
+            self.settings_store.contains('ocsort_max_age')
+            and not self.settings_store.contains('tracker_max_age')
+        ):
+            stored['tracker_max_age'] = self.settings_store.value(
+                'ocsort_max_age', DEFAULT_SETTINGS['tracker_max_age']
+            )
+        if self.settings_store.contains(LEGACY_MIN_AREA_KEY):
+            stored[LEGACY_MIN_AREA_KEY] = self.settings_store.value(LEGACY_MIN_AREA_KEY)
+        old_morph_keys = [key for key in LEGACY_SUBSENSE_MORPH_KEYS.values()
+                          if self.settings_store.contains(key)]
+        for key in old_morph_keys:
+            stored[key] = self.settings_store.value(key)
+        if stored and 'capture_backend' not in stored:
+            stored['capture_backend'] = 'ffmpeg'      # saved before the choice existed: they read with FFmpeg
+        stored = migrate_warmup_settings(stored)
+        stored = migrate_morphology_settings(stored)
+        stored = migrate_min_area_settings(stored)
+        if self.settings_store.contains(LEGACY_MIN_AREA_KEY):
+            # Converted once: store the new key and drop the old one.
+            self.settings_store.setValue('min_area_px', stored.get(
+                'min_area_px', DEFAULT_SETTINGS['min_area_px']))
+            self.settings_store.remove(LEGACY_MIN_AREA_KEY)
         settings = dict(DEFAULT_SETTINGS)
-        for key, default in DEFAULT_SETTINGS.items():
-            try:
-                stored_value = self.settings_store.value(key, default)
-                if isinstance(default, bool):
-                    if isinstance(stored_value, str):
-                        settings[key] = stored_value.strip().lower() in (
-                            '1',
-                            'true',
-                            'yes',
-                        )
-                    else:
-                        settings[key] = bool(stored_value)
-                elif isinstance(default, float):
-                    settings[key] = float(stored_value)
-                else:
-                    settings[key] = int(stored_value)
-            except (TypeError, ValueError):
-                settings[key] = default
-        settings['background_frames'] = max(1, settings['background_frames'])
-        settings['signal_frames'] = max(1, settings['signal_frames'])
-        if settings['processing_max_dimension'] not in (0, 320, 640):
-            settings['processing_max_dimension'] = FAST_PROCESSING_MAX_DIMENSION
-        settings['artifact_sensitivity'] = min(100, max(0, settings['artifact_sensitivity']))
-        settings['artifact_stable_frames'] = max(1, settings['artifact_stable_frames'])
-        settings['threshold'] = min(255, max(0, settings['threshold']))
-        settings['min_area'] = min(1000, max(0, settings['min_area']))
-        settings['max_area'] = min(100, max(0, settings['max_area']))
-        settings['fill_ratio'] = min(1.0, max(0.0, settings['fill_ratio']))
-        settings['tracker_iou_threshold'] = min(1.0, max(0.0, settings['tracker_iou_threshold']))
-        settings['tracker_ioumin_threshold'] = min(1.0, max(0.0, settings['tracker_ioumin_threshold']))
-        settings['tracker_confirm_n'] = min(100, max(1, settings['tracker_confirm_n']))
-        settings['tracker_confirm_m'] = min(100, max(1, settings['tracker_confirm_m']))
-        settings['tracker_displacement_pct'] = min(100.0, max(0.0, settings['tracker_displacement_pct']))
-        settings['background_adaptation'] = min(
-            100,
-            max(0, settings['background_adaptation']),
-        )
-        for key in ('mog2_history',):
-            settings[key] = min(100000, max(1, settings[key]))
-        settings['mog2_mixtures'] = min(10, max(1, settings['mog2_mixtures']))
-        for key in (
-            'mog2_background_ratio',
-            'mog2_complexity_reduction',
-            'mog2_shadow_threshold',
+        settings.update(stored)
+        settings = self._sanitize_settings(settings)
+        if old_morph_keys:
+            # P2.2, converted once: the shared keys hold the values, the SuBSENSE copies go.
+            for key in LEGACY_SUBSENSE_MORPH_KEYS:
+                self.settings_store.setValue(key, settings[key])
+            for key in old_morph_keys:
+                self.settings_store.remove(key)
+        if 'warmup_frames' in stored and any(
+            key in stored for key in ('gsoc_warmup_frames', 'background_frames')
         ):
-            settings[key] = min(1.0, max(0.0, settings[key]))
-        for key in (
-            'mog2_var_threshold',
-            'mog2_var_threshold_gen',
-            'mog2_var_init',
-            'mog2_var_min',
-            'mog2_var_max',
-        ):
-            settings[key] = min(1000.0, max(0.1, settings[key]))
-        settings['mog2_var_max'] = max(
-            settings['mog2_var_min'],
-            settings['mog2_var_max'],
-        )
-        settings['mog2_var_init'] = min(
-            settings['mog2_var_max'],
-            max(settings['mog2_var_min'], settings['mog2_var_init']),
-        )
-        settings['mog2_shadow_value'] = min(255, max(0, settings['mog2_shadow_value']))
-        settings['mog2_learning_rate'] = min(
-            1.0,
-            max(-1.0, settings['mog2_learning_rate']),
-        )
-        settings['gsoc_motion_compensation'] = min(
-            1,
-            max(0, settings['gsoc_motion_compensation']),
-        )
-        settings['gsoc_samples'] = min(1000, max(1, settings['gsoc_samples']))
-        settings['gsoc_hits_threshold'] = min(
-            10000,
-            max(1, settings['gsoc_hits_threshold']),
-        )
-        for key in (
-            'gsoc_replace_rate',
-            'gsoc_propagation_rate',
-            'gsoc_alpha',
-            'gsoc_beta',
-            'gsoc_blinking_suppression_decay',
-            'gsoc_blinking_suppression_multiplier',
-            'gsoc_noise_removal_background',
-            'gsoc_noise_removal_foreground',
-        ):
-            settings[key] = min(1.0, max(0.0, settings[key]))
-        settings['gsoc_learning_rate'] = min(
-            1.0,
-            max(-1.0, settings['gsoc_learning_rate']),
-        )
-        settings['gsoc_warmup_frames'] = min(
-            300,
-            max(0, settings['gsoc_warmup_frames']),
-        )
-        settings['morph_open_size'] = min(30, max(1, settings['morph_open_size']))
-        settings['morph_close_size'] = min(50, max(1, settings['morph_close_size']))
-        settings['subsense_morph_open_size'] = min(30, max(0, settings['subsense_morph_open_size']))
-        settings['subsense_morph_close_size'] = min(50, max(0, settings['subsense_morph_close_size']))
+            self.settings_store.setValue('warmup_frames', settings['warmup_frames'])
         return settings
 
     def _sanitize_settings(self, settings):
-        settings['background_frames'] = max(1, settings['background_frames'])
-        settings['signal_frames'] = max(1, settings['signal_frames'])
-        if settings['processing_max_dimension'] not in (0, 320, 640):
-            settings['processing_max_dimension'] = FAST_PROCESSING_MAX_DIMENSION
-        settings['artifact_sensitivity'] = min(100, max(0, settings['artifact_sensitivity']))
-        settings['artifact_stable_frames'] = max(1, settings['artifact_stable_frames'])
-        settings['threshold'] = min(255, max(0, settings['threshold']))
-        settings['min_area'] = min(1000, max(0, settings['min_area']))
-        settings['max_area'] = min(100, max(0, settings['max_area']))
-        settings['fill_ratio'] = min(1.0, max(0.0, settings['fill_ratio']))
-        settings['tracker_iou_threshold'] = min(1.0, max(0.0, settings['tracker_iou_threshold']))
-        settings['tracker_ioumin_threshold'] = min(1.0, max(0.0, settings['tracker_ioumin_threshold']))
-        settings['tracker_confirm_n'] = min(100, max(1, settings['tracker_confirm_n']))
-        settings['tracker_confirm_m'] = min(100, max(1, settings['tracker_confirm_m']))
-        settings['tracker_displacement_pct'] = min(100.0, max(0.0, settings['tracker_displacement_pct']))
-        settings['background_adaptation'] = min(
-            100,
-            max(0, settings['background_adaptation']),
-        )
-        for key in ('mog2_history',):
-            settings[key] = min(100000, max(1, settings[key]))
-        settings['mog2_mixtures'] = min(10, max(1, settings['mog2_mixtures']))
-        for key in (
-            'mog2_background_ratio',
-            'mog2_complexity_reduction',
-            'mog2_shadow_threshold',
-        ):
-            settings[key] = min(1.0, max(0.0, settings[key]))
-        for key in (
-            'mog2_var_threshold',
-            'mog2_var_threshold_gen',
-            'mog2_var_init',
-            'mog2_var_min',
-            'mog2_var_max',
-        ):
-            settings[key] = min(1000.0, max(0.1, settings[key]))
-        settings['mog2_var_max'] = max(
-            settings['mog2_var_min'],
-            settings['mog2_var_max'],
-        )
-        settings['mog2_var_init'] = min(
-            settings['mog2_var_max'],
-            max(settings['mog2_var_min'], settings['mog2_var_init']),
-        )
-        settings['mog2_shadow_value'] = min(255, max(0, settings['mog2_shadow_value']))
-        settings['mog2_learning_rate'] = min(
-            1.0,
-            max(-1.0, settings['mog2_learning_rate']),
-        )
-        settings['gsoc_motion_compensation'] = min(
-            1,
-            max(0, settings['gsoc_motion_compensation']),
-        )
-        settings['gsoc_samples'] = min(1000, max(1, settings['gsoc_samples']))
-        settings['gsoc_hits_threshold'] = min(
-            10000,
-            max(1, settings['gsoc_hits_threshold']),
-        )
-        for key in (
-            'gsoc_replace_rate',
-            'gsoc_propagation_rate',
-            'gsoc_alpha',
-            'gsoc_beta',
-            'gsoc_blinking_suppression_decay',
-            'gsoc_blinking_suppression_multiplier',
-            'gsoc_noise_removal_background',
-            'gsoc_noise_removal_foreground',
-        ):
-            settings[key] = min(1.0, max(0.0, settings[key]))
-        settings['gsoc_learning_rate'] = min(
-            1.0,
-            max(-1.0, settings['gsoc_learning_rate']),
-        )
-        settings['gsoc_warmup_frames'] = min(
-            300,
-            max(0, settings['gsoc_warmup_frames']),
-        )
-        settings['morph_open_size'] = min(30, max(1, settings['morph_open_size']))
-        settings['morph_close_size'] = min(50, max(1, settings['morph_close_size']))
-        return settings
+        return sanitize_settings(settings)
 
     def _build_selection_page(self):
         page = QWidget()
@@ -1732,29 +3342,29 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(40, 32, 40, 32)
         layout.addStretch(1)
 
-        title = QLabel('FRAMEGUARD')
+        title = QLabel(S.BRAND)
         title.setObjectName('brandTitle')
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        subtitle = QLabel('CHOOSE INPUT SOURCE AND DETECTION ALGORITHM')
+        subtitle = QLabel(S.BRAND_SUBTITLE_START)
         subtitle.setObjectName('brandSubtitle')
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
         layout.addWidget(subtitle)
         layout.addSpacing(24)
 
-        card, card_layout = self._make_card('NEW DETECTION SESSION')
+        card, card_layout = self._make_card(S.CARD_NEW_SESSION)
         source_row_widget = QWidget()
         source_row = QHBoxLayout(source_row_widget)
-        source_label = QLabel('Input source')
+        source_label = QLabel(S.INPUT_SOURCE)
         source_row.addWidget(source_label)
         self.source_type_combo = QComboBox()
-        self.source_type_combo.addItem('Webcam', 'camera')
-        self.source_type_combo.addItem('Video file', 'video')
-        self.source_type_combo.addItem('IP camera (RTSP)', 'rtsp')
+        self.source_type_combo.addItem(S.SOURCE_WEBCAM, 'camera')
+        self.source_type_combo.addItem(S.SOURCE_VIDEO, 'video')
+        self.source_type_combo.addItem(S.SOURCE_IP, 'rtsp')
         self.source_type_combo.setCurrentIndex(2)
         self.source_type_combo.setToolTip(
-            'Choose the input source for this session. Its matching connection controls '
-            'will appear on the next screen.'
+            'Джерело для цього сеансу. Веб-камера і відеофайл відкривають звичне вікно; «{}» — вікно '
+            'з вкладками для IP-камер і робота.'.format(S.SOURCE_IP)
         )
         source_row.addWidget(self.source_type_combo, 1)
         card_layout.addWidget(source_row_widget)
@@ -1763,19 +3373,39 @@ class MainWindow(QMainWindow):
             source_label,
             lambda field=self.source_type_combo: field.currentText(),
         )
+        # S10 U2: IP mode: which robot (its cameras, link, parameters), or cameras only
+        self.ip_profile_row = QWidget()
+        self.ip_profile_row.setObjectName('ipProfileRow')
+        ip_row = QHBoxLayout(self.ip_profile_row)
+        ip_label = QLabel(S.ROBOT)
+        ip_row.addWidget(ip_label)
+        self.ip_profile_combo = QComboBox()
+        self.ip_profile_combo.setObjectName('ipProfileCombo')
+        self.ip_profile_combo.setToolTip(
+            'Профіль робота: його камери, зв’язок і параметри керування. «{}» — лише камери, зі своїм '
+            'списком камер. Профілі створює «pixi run robot_profile add» (у вкладці Робот — згодом).'.format(
+                S.NO_ROBOT))
+        ip_row.addWidget(self.ip_profile_combo, 1)
+        card_layout.addWidget(self.ip_profile_row)
+        self.last_choice_label = QLabel('')
+        self.last_choice_label.setObjectName('hintLabel')
+        card_layout.addWidget(self.last_choice_label)
+        self._fill_start_choices()
+        self.source_type_combo.currentIndexChanged.connect(self._update_start_choices)
+        self._update_start_choices()
 
         algorithm_row_widget = QWidget()
         algorithm_row = QHBoxLayout(algorithm_row_widget)
-        algorithm_label = QLabel('Detection algorithm')
+        algorithm_label = QLabel(S.DETECTION_ALGORITHM)
         algorithm_row.addWidget(algorithm_label)
         self.algorithm_combo = QComboBox()
         self.algorithm_combo.addItem('MOG2', 'mog2')
         self.algorithm_combo.addItem('GSOC', 'gsoc')
         self.algorithm_combo.addItem('SuBSENSE', 'subsense')
-        self.algorithm_combo.setCurrentIndex(1)  # GSOC default
+        # P2.1: SuBSENSE is the default (CLAUDE.md priority); before, GSOC was preselected
+        self.algorithm_combo.setCurrentIndex(self.algorithm_combo.findData(DEFAULT_ALGORITHM))
         self.algorithm_combo.setToolTip(
-            'Select the background-subtraction algorithm. MOG2, GSOC, and '
-            'SuBSENSE are available.'
+            'Алгоритм віднімання фону: MOG2, GSOC або SuBSENSE.'
         )
         algorithm_row.addWidget(self.algorithm_combo, 1)
         card_layout.addWidget(algorithm_row_widget)
@@ -1787,27 +3417,26 @@ class MainWindow(QMainWindow):
 
         self.processing_mode_combo = self._add_combo(
             card_layout,
-            'Processing detail',
+            S.PROCESSING_DETAIL,
             'processing_max_dimension',
             (
-                ('Fast · max 320 px', 320),
-                ('Balanced · max 640 px', 640),
-                ('Full source resolution', 0),
+                (S.PROCESSING_FAST, 320),
+                (S.PROCESSING_BALANCED, 640),
+                (S.PROCESSING_FULL, 0),
             ),
-            'Limit the longest processed-frame dimension for better speed. Preview '
-            'and video output keep the source dimensions; small details may be lost '
-            'at lower processing resolutions.',
+            'Обмежує найбільшу сторону кадру, який обробляє детектор: менше — швидше. Показ і вихідне '
+            'відео лишаються в розмірі джерела; на меншому розмірі дрібні деталі можуть губитися.',
         )
 
         algorithm_hint = QLabel(
-            'More detection algorithms can be added here later.'
+            S.MORE_ALGORITHMS
         )
         algorithm_hint.setObjectName('hintLabel')
         algorithm_hint.setWordWrap(True)
         card_layout.addWidget(algorithm_hint)
         layout.addWidget(card, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        self.choose_setup_button = QPushButton('Choose')
+        self.choose_setup_button = QPushButton(S.CHOOSE)
         self.choose_setup_button.setObjectName('primaryButton')
         self.choose_setup_button.clicked.connect(self._confirm_selection)
         layout.addWidget(
@@ -1817,93 +3446,782 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
+    def _select_algorithm(self, algorithm):
+        index = self.algorithm_combo.findData(algorithm)
+        if index >= 0:
+            self.algorithm_combo.setCurrentIndex(index)
+            self.selected_algorithm = algorithm
+
+    def _restore_algorithm_choice(self):
+        """Select a saved algorithm; the removed CVVideoChange becomes SuBSENSE once (P2.1).
+
+        Returns the one-time status message, or None.
+        """
+        if not self.settings_store.contains('algorithm'):
+            return None
+        algorithm, note = migrate_algorithm(str(self.settings_store.value('algorithm') or ''))
+        if note:
+            LOG.info('%s', note)
+            self.settings_store.setValue('algorithm', algorithm)
+        self._select_algorithm(algorithm)
+        return note
+
     def _confirm_selection(self):
         self.selected_source_type = self.source_type_combo.currentData()
         self.selected_algorithm = self.algorithm_combo.currentData()
         self._update_source_controls()
         self.current_source = None
         self._last_error = None
-        self.source_label.setText('No source selected')
-        self.live_status.setText('Waiting for input')
-        self.region_count.setText('0 regions')
-        self.frame_label.setText('Frame —')
-        self.fps_chip.setText('-- FPS')
-        self.event_label.setText('Ready')
-        self.status_chip.setText('READY')
-        self.start_detection_button.setText('Enable detection')
-        self.alert_banner.setText('No active alerts')
+        self.source_label.setText(S.NO_SOURCE)
+        self.live_status.setText(S.WAITING_FOR_INPUT)
+        self.region_count.setText(regions_text(0))
+        self.frame_label.setText(S.FRAME_NONE)
+        self._set_metric_text(self.fps_chip, S.FPS_NONE)
+        self._set_metric_text(self.display_fps_chip, S.FPS_NONE)
+        self._set_metric_text(self.processing_fps_label, S.FPS_NONE)
+        self._set_metric_text(self.latency_label, S.MS_NONE)
+        self._set_metric_text(self.dropped_frames_label, '--')
+        self._set_metric_text(self.corrupted_frames_label, '--')
+        self._set_metric_text(self.display_latency_label, S.MS_NONE)
+        self._set_metric_text(self.stage_timing_label, '—')
+        self._display_fps = 0.0
+        self._last_display_refresh = None
+        self._last_display_sequence = 0
+        self._last_info_sequence = 0
+        self.event_label.setText(S.READY)
+        self.status_chip.setText(S.CHIP_READY)
+        self.start_detection_button.setText(S.ENABLE_DETECTION)
+        self.alert_banner.setText(S.NO_ACTIVE_ALERTS)
         self.alert_banner.setProperty('alert', False)
         self.alert_banner.style().unpolish(self.alert_banner)
         self.alert_banner.style().polish(self.alert_banner)
         self.canvas.clear_frame()
+        if self.selected_source_type == 'rtsp':
+            profile = self.ip_profile_combo.currentData() or ''
+            self._remember_start_choice('rtsp', profile)
+            self._enter_ip_mode(profile)
+        else:
+            self._remember_start_choice(self.selected_source_type, '')
+            self._enter_classic_mode()
+
+    # -- S10 U2: start choices and the two windows ------------------------------------------------------------
+    def _fill_start_choices(self):
+        """The robot list of the start window and the last choice («Останній: …»)."""
+        store = ProfileStore()
+        names = store.names()
+        if store.warning:
+            LOG.warning('%s', store.warning)
+        self.ip_profile_combo.clear()
+        self.ip_profile_combo.addItem(S.NO_ROBOT, '')
+        for name in names:
+            self.ip_profile_combo.addItem(name, name)
+        source = str(self.settings_store.value(LAST_SOURCE_KEY, '') or '')
+        profile = str(self.settings_store.value(LAST_PROFILE_KEY, '') or '')
+        if source and self.selected_source_type is None:
+            index = self.source_type_combo.findData(source)
+            if index >= 0:
+                self.source_type_combo.setCurrentIndex(index)
+        index = self.ip_profile_combo.findData(profile)
+        if index >= 0:
+            self.ip_profile_combo.setCurrentIndex(index)
+        self.last_choice_label.setText(last_choice_text(source, profile, names) if source else '')
+
+    def _update_start_choices(self, *_args):
+        self.ip_profile_row.setVisible(self.source_type_combo.currentData() == 'rtsp')
+
+    def _remember_start_choice(self, source, profile):
+        self.settings_store.setValue(LAST_SOURCE_KEY, source)
+        self.settings_store.setValue(LAST_PROFILE_KEY, profile)
+
+    def _enter_ip_mode(self, profile):
+        """The tabbed IP-camera / robot window; the shared panels move into its tabs."""
+        page = self.ip_page
+        panels = self._panels
+        panels.move('status', page.detector_header)
+        panels.move('metrics', page.detector_header, 1)
+        for name in ('detection', 'parameter_buttons', 'screenshots'):
+            panels.move(name, page.detector_left)
+        panels.move('parameters', page.detector_right)
+        page.detector_left.addWidget(self.stage_table)         # S10 U8: after the moved panels
+        page.detector_left.addWidget(self.events_gallery)
+        panels.move('video', page.camera_area, 1)
+        self.connect_rtsp_button.hide()        # Керування's «Підключити відео» does it
+        self.rtsp_controls.show()
+        self.ip_profile = profile
+        page.top_bar.set_profiles(self.ip_profile_combo_names(), profile)
+        self.robot_pages.set_profile(profile)
+        self.canvas.setMinimumSize(160, 90)    # S10 U3: a tile of any layout; the classic window keeps 520x360
+        self._load_cameras(profile)
+        self.page_stack.setCurrentWidget(page)
+        self._apply_param_level()
+        self._register_global_hotkey()
+        self.roi_shortcut.setEnabled(False)    # S10 U4: R = «Готовність» here; ROI: its button, double-click
+        self.roi_hint.setText(ROI_HINT_IP)
+        self.robot_ui.update_buttons()
+
+    # -- S10 U3: cameras --------------------------------------------------------------------------------------
+    def _build_settings_pages(self):
+        """S10 U8: Налаштування → Вивід, Перевірка відео, Конфіденційність, Файли, Сервіс."""
+        page = self.ip_page
+        output = QWidget()
+        output_layout = QVBoxLayout(output)
+        output_layout.setContentsMargins(0, 0, 0, 0)
+        output_layout.setSpacing(14)
+        output_layout.addWidget(self.video_record.settings_widget)
+        snapshots_title = QLabel('Знімки подій')
+        snapshots_title.setObjectName('sectionTitle')
+        output_layout.addWidget(snapshots_title)
+        snapshots_dir = str(self.session_dir) if self.session_dir is not None else str(ROOT_DIR / 'screenshots')
+        snapshots_hint = QLabel('Знімки кожної тривоги (кадр, кадр з позначками, маска) — у теці сеансу: {}. '
+                                'Відео з позначками для відеофайлів — у вікні «Відеофайл», як і раніше.'
+                                .format(snapshots_dir))
+        snapshots_hint.setObjectName('hintLabel')
+        snapshots_hint.setWordWrap(True)
+        output_layout.addWidget(snapshots_hint)
+        open_snapshots = QPushButton('Відкрити теку знімків')
+        open_snapshots.setObjectName('output:openSnapshots')
+        open_snapshots.setToolTip('Відкрити теку знімків цього сеансу у Провіднику.')
+        open_snapshots.clicked.connect(lambda: self._open_folder(snapshots_dir))
+        output_layout.addWidget(open_snapshots, 0, Qt.AlignmentFlag.AlignLeft)
+        page.add_settings_tab('Вивід', output)
+        self.video_check_page = VideoCheckPage()
+        page.add_settings_tab('Перевірка відео', self.video_check_page)
+        self.privacy_page = PrivacyPage(self.settings_store)
+        self.privacy_page.changed.connect(self._show_addresses)
+        page.add_settings_tab('Конфіденційність', self.privacy_page)
+        from robot.settings import default_robot_settings_dir
+        self.files_page = FilesPage([
+            ('Журнали, поїздки, відео', str(ROOT_DIR / 'logs')),
+            ('Знімки подій', snapshots_dir),
+            ('Налаштування робота (профілі, пульт, прив’язки)', default_robot_settings_dir()),
+            ('Тека програми (параметри JSON)', str(ROOT_DIR), False),
+        ], open_url=self._open_folder)
+        page.add_settings_tab('Файли', self.files_page)
+        self.service_page = ServicePage()
+        self.service_page.profile_added.connect(lambda _name: self._service_profile_added())
+        page.add_settings_tab('Сервіс', self.service_page)
+        self._show_addresses(self.privacy_page.show_addresses.isChecked())
+
+    def _build_detector_panels(self):
+        """S10 U8: Детектор → camera for detection, stage table with the budget, events gallery, advanced toggle."""
+        page = self.ip_page
+        self.detector_camera_choice = DetectorCameraChoice()
+        self.detector_camera_choice.chosen.connect(self._detector_camera_chosen)
+        page.detector_left.addWidget(self.detector_camera_choice)
+        self.stage_table = StageTable()            # placed after the moved panels (_enter_ip_mode)
+        snapshots = self.session_dir if self.session_dir is not None else ROOT_DIR / 'screenshots'
+        self.events_gallery = EventsGallery(snapshots, open_url=self._open_folder)
+        self.show_advanced_params = QCheckBox('Показати розширені параметри')
+        self.show_advanced_params.setObjectName('showAdvancedParams')
+        self.show_advanced_params.setToolTip('[NEW] Розширені параметри (ті, що рідко треба міняти) у вкладці '
+                                             'Детектор. Вимкнено — лише основні. Вікно веб-камери / файлу показує '
+                                             'всі, як і раніше. Типово: вимкнено.')
+        self.show_advanced_params.toggled.connect(self._apply_param_level)
+        page.detector_right.addWidget(self.show_advanced_params)
+
+    def _apply_param_level(self, *_):
+        """Advanced rows hidden in the IP window unless «Показати розширені»; the classic window shows all."""
+        show_all = self.show_advanced_params.isChecked() or self.page_stack.currentWidget() is not self.ip_page
+        algorithm_subsections = {(section, name) for section, names in self._param_algorithm_sections.items()
+                                 for name in names}
+        with_basic = {(s.section, s.subsection) for k, s in PARAM_SPECS.items()
+                      if k in self._param_labels and s.group != 'Advanced'}
+        # an algorithm's own subsection with no basic row (MOG2, OC-SORT) shows whole: choosing it shows its knobs
+        whole = algorithm_subsections - with_basic
+        shown_sections, shown_subsections = set(), set()
+        for key, label in self._param_labels.items():
+            row = label.parentWidget()
+            spec = PARAM_SPECS.get(key)
+            if row is not None and spec is not None:
+                shown = show_all or spec.group != 'Advanced' or (spec.section, spec.subsection) in whole
+                row.setVisible(shown)
+                if shown:
+                    shown_sections.add(spec.section)
+                    shown_subsections.add((spec.section, spec.subsection))
+        for section, widgets in self._param_section_widgets.items():     # no empty headings
+            for widget in widgets:
+                widget.setVisible(section in shown_sections)
+        algorithm_wrappers = {id(w) for sections in self._param_algorithm_sections.values() for w in sections.values()}
+        for key, title in self._param_subsection_titles.items():
+            wrapper = title.parentWidget()
+            wrapper.setProperty('levelEmpty', key not in shown_subsections)
+            if id(wrapper) not in algorithm_wrappers:
+                wrapper.setVisible(key in shown_subsections)
+        self._update_algorithm_controls()                       # the algorithm's subsections, now with the level
+
+    def _detector_camera_chosen(self, name):
+        if not name or self.cameras.setup.get(name) is None:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            self._pending_detector = (self.cameras.profile, name)      # the running video stays as it is
+            self._set_status('Детектор перейде на камеру {} після «Підключити відео».'.format(name))
+            return
+        self._pending_detector = None
+        self.cameras.set_detector(name)
+        self._show_camera_tiles()
+
+    def _apply_pending_detector(self):
+        pending, self._pending_detector = getattr(self, '_pending_detector', None), None
+        if pending and pending[0] == self.cameras.profile and self.cameras.setup.get(pending[1]) is not None:
+            self.cameras.set_detector(pending[1])
+
+    def _fill_detector_cameras(self):
+        setup = self.cameras.setup
+        detector = setup.detector()
+        self.detector_camera_choice.set_cameras([c.name for c in setup.cameras],
+                                                detector.name if detector is not None else '')
+
+    @staticmethod
+    def _open_folder(path):
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError as error:
+            LOG.warning('folder %s not created: %s', path, error)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _show_addresses(self, on):
+        """Конфіденційність: the eye buttons start open (this screen only)."""
+        self.ip_page.camera_editor.show_button.setChecked(bool(on))
+        from ui.robot_view import STEP_PROFILE
+        profile_page = self.robot_pages.pages.get(STEP_PROFILE)
+        if profile_page is not None and hasattr(profile_page, 'eye'):
+            profile_page.eye.setChecked(bool(on))
+
+    def _apply_privacy(self):
+        if hasattr(self, 'privacy_page'):       # built after the first camera list
+            self._show_addresses(self.privacy_page.show_addresses.isChecked())
+
+    def _service_profile_added(self):
+        self._fill_start_choices()
+        self.ip_page.top_bar.set_profiles(self.ip_profile_combo_names(), self.ip_profile)
+        self.robot_pages.profiles_changed()
+
+    def _make_extra_camera(self, camera, url, transport):
+        return ExtraCamera(
+            camera, url, transport,
+            lambda source, rtsp_transport: CaptureWorker('rtsp', source, '', self._settings_snapshot(), None, None,
+                                                         self.selected_algorithm, rtsp_transport),
+            VideoCanvas, DisplayScaler, self._extra_state_text,
+            lambda text, name=camera.name: self.journal.add(JOURNAL_WARNING, 'камера {}'.format(name), text))
+
+    @staticmethod
+    def _extra_state_text(worker):
+        """An extra camera's state ('' when fine): the same words as the detector camera's HUD."""
+        pair = worker_hud_state(worker, 'камера')
+        if pair is None or pair[0] == 'ok':
+            return ''
+        state, detail = pair
+        return video_hud_text(state, None, None, '', attempt=detail).replace('відео: ', '')
+
+    def _load_cameras(self, profile):
+        migrated = self.cameras.load(profile, weak_link_mode=bool(self.settings_values.get('weak_link_mode')))
+        if migrated:
+            self._form_stream = 'hd'
+            self._setting_changed('weak_link_mode', False)       # moved into the cameras: once
+        setup = self.cameras.setup
+        page = self.ip_page
+        page.camera_editor.set_cameras(setup.cameras, 'Камери · {}'.format(self.cameras.where()))
+        self._apply_privacy()                   # a new list starts masked unless Конфіденційність says otherwise
+        blocked = page.layout_combo.blockSignals(True)
+        page.layout_combo.setCurrentIndex(max(0, page.layout_combo.findData(setup.layout.preset)))
+        page.layout_combo.blockSignals(blocked)
+        blocked = page.pause_extras_box.blockSignals(True)
+        page.pause_extras_box.setChecked(setup.extra_paused)
+        page.pause_extras_box.blockSignals(blocked)
+        self._show_camera_tiles()
+        if hasattr(self, 'detector_camera_choice'):          # S10 U8: Детектор → «Камера для детекції»
+            self._fill_detector_cameras()
+
+    def _form_camera(self):
+        """The camera typed in Налаштування → Відео when the list is empty (this session only, not saved)."""
+        return Camera('камера', hd_url=self.rtsp_url.text().strip(), sd_url=self.rtsp_sub_url.text().strip(),
+                      transport=self.rtsp_transport.currentData() or 'tcp',
+                      shown=self._form_stream)
+
+    def _detector_camera(self):
+        return self.cameras.setup.detector() or self._form_camera()
+
+    def _show_camera_tiles(self):
+        setup = self.cameras.setup
+        detector = self._detector_camera()
+        video = self._panels.widget('video')
+        tiles = [(detector.name, video)] + [(name, extra.canvas) for name, extra in self.cameras.extras.items()]
+        main = setup.main().name if setup.main() is not None else detector.name
+        view = self.ip_page.cameras_view
+        view.set_cameras(tiles, main)
+        view.set_layout(setup.layout)
+        for name, tile in view.tiles.items():
+            camera = setup.get(name) or detector
+            tile.set_info(stream=camera.url_role, main=name == main, detector=name == detector.name)
+        self.robot_ui.attach_hud()
+
+    def _connect_cameras(self):
+        """«Підключити відео»: the detector camera (and the extra cameras unless paused)."""
+        if self.cameras.profile != self.ip_profile and (self.worker is None or not self.worker.isRunning()):
+            self._load_cameras(self.ip_profile)                  # a profile chosen while the video ran
+        self._apply_pending_detector()                          # «Камера для детекції» chosen while it ran
+        setup = self.cameras.setup
+        if not setup.cameras:
+            self._start_rtsp(stream=self._form_stream)          # the camera typed in Налаштування → Відео
+            return
+        camera = setup.detector()
+        if not camera.url:
+            QMessageBox.warning(self, 'Немає URL камери',
+                                'У камери «{}» немає {} URL. Задайте його в Налаштування → Камери.'
+                                .format(camera.name, camera.url_role.upper()))
+            return
+        url, transport = self.cameras.source(camera)
+        if url is None:
+            return
+        if not self._capture_backend_ready():
+            return
+        if self._ensure_stopped():
+            self._start_worker('rtsp', url, '', None, transport, weak_link=camera.url_role == 'sd',
+                               both_streams=camera.has_both())
+            self.cameras.connect_extras()
+            self._show_camera_tiles()
+
+    def _disconnect_cameras(self):
+        self.cameras.stop_all()                # extra cameras and every SRT gateway
+        self._stop_source()
+        if self.cameras.profile != self.ip_profile:
+            self._load_cameras(self.ip_profile)                  # a profile chosen while the video ran
+
+    def _camera_menu_stream(self, name):
+        detector = self._detector_camera()
+        if not self.cameras.setup.cameras:                       # the typed camera: this session only
+            camera = self._form_camera()
+            if not camera.has_both():
+                self.journal.add(JOURNAL_WARNING, 'камери', 'у камери один потік: задайте і HD, і SD URL')
+                return
+            camera = camera.switched()
+            self._form_stream = camera.url_role
+            self._setting_changed('weak_link_mode', camera.url_role == 'sd')    # kept for the next session
+            url = camera.url
+        else:
+            camera = self.cameras.toggle(name)
+            if camera is None:
+                self.journal.add(JOURNAL_WARNING, 'камери', 'у камери {} один потік: задайте і HD, і SD URL'
+                                 .format(name))
+                return
+            url, _transport = self.cameras.source(camera) if name == detector.name else (None, None)
+        if name == detector.name and self.worker is not None and self.worker.isRunning() and url:
+            self._show_stream_label = True
+            self.worker.switch_stream(url, camera.url_role)
+        self._show_camera_tiles()
+
+    def _camera_menu_main(self, name):
+        if self.cameras.setup.get(name) is not None:           # the detector stays on its camera
+            self.cameras.make_main(name)
+            self._show_camera_tiles()
+
+    def _camera_menu_reconnect(self, name):
+        if name == self._detector_camera().name:
+            if self.worker is not None and self.worker.isRunning():
+                self.worker.switch_stream(self.worker.source, getattr(self.worker, 'stream', 'hd'))
+        elif name in self.cameras.extras:
+            self.cameras.extras[name].reconnect()
+        self.journal.operator(SOURCE_SCREEN, 'перепідключити камеру {}'.format(name))
+
+    def _camera_menu_check(self, name):
+        """«Перевірити потік…»: tools.video_link_check on this camera, its lines into the journal."""
+        camera = self.cameras.setup.get(name)
+        if camera is not None and self.cameras.profile:
+            target = '{}/{}'.format(self.cameras.profile, name)
+        else:
+            camera = camera or self._form_camera()
+            target = self.cameras.secrets.full_url(camera.url)
+        if not target:
+            return
+        process = QProcess(self)
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        process.setWorkingDirectory(str(Path(__file__).resolve().parent))
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert('PYTHONIOENCODING', 'utf-8')      # the child's Ukrainian lines, not the ANSI page
+        target, secret = by_env(target, CHECK_URL_VARIABLE)     # the password never on the command line
+        for key, value in secret.items():
+            environment.insert(key, value)
+        process.setProcessEnvironment(environment)
+        pending = bytearray()
+        source = 'перевірка {}'.format(name)
+
+        def lines(final=False):
+            pending.extend(bytes(process.readAll()))
+            *complete, rest = bytes(pending).split(b'\n')
+            if final:
+                complete.append(rest)
+                rest = b''
+            pending[:] = rest
+            for line in complete:
+                text = line.decode('utf-8', 'replace').strip()
+                if text:
+                    self.journal.add(JOURNAL_INFO, source, text)
+
+        def failed(error):
+            self.journal.add(JOURNAL_WARNING, source, 'перевірку не запущено: {}'.format(process.errorString()))
+            process.deleteLater()
+
+        process.readyRead.connect(lines)
+        process.errorOccurred.connect(failed)
+        process.finished.connect(lambda *_a: (lines(True), process.deleteLater()))
+        self.journal.operator(SOURCE_SCREEN, 'перевірити потік камери {}'.format(name))
+        process.start(sys.executable, ['-m', 'tools.video_link_check', target])
+
+    def _camera_layout_chosen(self, _index=None):
+        preset = self.ip_page.layout_combo.currentData()
+        self.cameras.set_layout(Layout(preset, self.cameras.setup.layout.rects), save=False)
+        self.ip_page.cameras_view.set_layout(self.cameras.setup.layout)
+
+    def _camera_layout_save(self):
+        self.cameras.set_layout(self.ip_page.cameras_view.current_layout())
+        self.journal.operator(SOURCE_SCREEN, 'розкладку камер збережено ({})'.format(self.cameras.where()))
+
+    def _camera_layout_reset(self):
+        self.cameras.set_layout(Layout())
+        self.ip_page.layout_combo.setCurrentIndex(self.ip_page.layout_combo.findData(Layout().preset))
+        self.ip_page.cameras_view.set_layout(Layout())
+
+    def _camera_pause_extras(self, paused):
+        self.cameras.set_paused(bool(paused))
+        self._show_camera_tiles()
+
+    def _camera_list_saved(self, cameras):
+        try:
+            self.cameras.set_cameras(cameras)
+        except ValueError as error:
+            self.ip_page.camera_editor.error_label.setText('Не збережено: {}'.format(error))
+            return
+        self.ip_page.camera_editor.set_cameras(self.cameras.setup.cameras,
+                                               'Камери · {}'.format(self.cameras.where()))
+        self._apply_privacy()
+        self._show_camera_tiles()
+
+    def _capture_backend_ready(self):
+        if self.capture_backend.currentData() == 'gstreamer':
+            status = getattr(self, '_gstreamer_status', None)
+            if status is None or not status.available:
+                QMessageBox.warning(
+                    self, 'GStreamer недоступний',
+                    status.message if status is not None else 'Перевірка GStreamer ще триває.',
+                )
+                return False
+        return True
+
+    def _enter_classic_mode(self):
+        self.canvas.setMinimumSize(520, 360)
+        self._panels.restore_all()
+        self.connect_rtsp_button.show()
+        self._unregister_global_hotkey()
         self.page_stack.setCurrentWidget(self.configuration_page)
 
+    def ip_profile_combo_names(self):
+        return [self.ip_profile_combo.itemData(i) for i in range(1, self.ip_profile_combo.count())]
+
+    def _ip_profile_chosen(self, profile):
+        if self.robot_ui.controller.client is not None:
+            # never another robot under a running control session: «Відключити робота» first
+            self.ip_page.top_bar.set_profiles(self.ip_profile_combo_names(), self.ip_profile)
+            self.journal.add(JOURNAL_WARNING, 'робот', 'інший профіль — після «Відключити робота»')
+            return
+        self.ip_profile = profile
+        self._remember_start_choice('rtsp', profile)
+        self.ip_page.top_bar.set_profiles(self.ip_profile_combo_names(), profile)   # chosen elsewhere: shown here
+        self.robot_ui.update_buttons()
+        self.robot_pages.set_profile(profile)
+        if self.worker is None or not self.worker.isRunning():
+            self._load_cameras(profile)
+        else:
+            self.journal.add(JOURNAL_WARNING, 'камери', 'камери іншого профілю — після «Відключити відео»')
+        self.journal.operator(SOURCE_SCREEN, 'профіль: {}'.format(profile or S.NO_ROBOT))
+
+    def _manage_profiles(self):
+        self.ip_page.tabs.setCurrentIndex(TAB_ROBOT)
+
+    def _register_global_hotkey(self):
+        if self.global_hotkey.registered or not self._global_hotkey_enabled:
+            return
+        if not self.global_hotkey.register(int(self.winId())):
+            self.journal.add(JOURNAL_WARNING, 'програма', self.global_hotkey.error)
+
+    def _unregister_global_hotkey(self):
+        self.global_hotkey.unregister()
+
+    def _update_top_bar(self):
+        """Video, detection and alarm indicators (2 Hz); the robot ones come with the robot (U4)."""
+        page = getattr(self, 'ip_page', None)
+        if page is None or not page.isVisible():
+            return
+        bar = page.top_bar
+        self.cameras.poll()                    # SRT gateways that stopped: into the journal
+        worker = self.worker
+        running = worker is not None and worker.isRunning() and self.worker_source_type == 'rtsp'
+        if not running:
+            set_chip(bar.video_chip, '● Відео: немає', CHIP_OFF)
+        else:
+            metrics = worker.take_metrics()
+            stale = (time.perf_counter() - getattr(self, '_last_new_frame_at', 0.0)
+                     > float(self.settings_values.get('rtsp_stall_timeout_ms', 2000)) / 1000.0)
+            lag = float(metrics.get('stream_lag_ms', 0.0) or 0.0)
+            set_chip(bar.video_chip, '● Відео: {}/1 · {:.0f} мс'.format(0 if stale else 1, lag),
+                     CHIP_BAD if stale else CHIP_OK)
+        # the detection button follows the detector's own state; the status chip also shows link states
+        chip_text = {S.DETECTION_ACTIVE: S.CHIP_DETECTING, S.WARMING_UP: S.CHIP_WARMING_UP}.get(
+            self.start_detection_button.text(), '') if running else ''
+        if chip_text == S.CHIP_DETECTING:
+            set_chip(bar.detection_chip, 'Детекція: увімк', CHIP_OK)
+        elif chip_text == S.CHIP_WARMING_UP:
+            set_chip(bar.detection_chip, 'Детекція: прогрів', CHIP_WARN)
+        else:
+            set_chip(bar.detection_chip, 'Детекція: вимк', CHIP_OFF)
+        if self.alert_banner.property('alert'):
+            ids = self.alert_banner.text().rpartition('·')[2].strip()
+            set_chip(bar.alarm_chip, 'Тривога: {}'.format(ids), CHIP_BAD)
+        elif self._alarm_active:
+            set_chip(bar.alarm_chip, 'Тривога: не підтверджено', CHIP_WARN)
+        else:
+            set_chip(bar.alarm_chip, 'Тривога: немає', CHIP_OFF)
+
     def _update_source_controls(self):
-        source_labels = {
-            'camera': 'WEBCAM INPUT',
-            'video': 'VIDEO FILE INPUT',
-            'rtsp': 'IP CAMERA INPUT',
-        }
+        source_labels = S.CARD_SOURCE
         source_type = self.selected_source_type
         self.camera_controls.setVisible(source_type == 'camera')
         self.video_controls.setVisible(source_type == 'video')
         self.rtsp_controls.setVisible(source_type == 'rtsp')
         self.output_card.setVisible(source_type == 'video')
         self._update_algorithm_controls()
-        self.source_card_heading.setText(source_labels.get(source_type, 'INPUT SOURCE'))
+        self.source_card_heading.setText(source_labels.get(source_type, S.CARD_INPUT_SOURCE))
         self.algorithm_summary.setText(
-            'Algorithm: {}'.format(self.algorithm_combo.currentText())
+            S.ALGORITHM_SUMMARY.format(self.algorithm_combo.currentText())
         )
 
     def _update_algorithm_controls(self):
         is_mog2 = self.selected_algorithm == 'mog2'
         is_gsoc = self.selected_algorithm == 'gsoc'
         is_subsense = self.selected_algorithm == 'subsense'
-        is_online_subtractor = is_mog2 or is_gsoc or is_subsense
-        self.background_frames_control.setVisible(False)  # Only for CVVideoChange
-        self.signal_frames_control.setVisible(False)  # Only for CVVideoChange
-        self.artifact_card.setVisible(not is_online_subtractor)
-        self.mog2_card.setVisible(is_mog2)
-        self.gsoc_card.setVisible(is_gsoc)
-        self.subsense_card.setVisible(is_subsense)
-
-        # Tracker type visibility
         is_ocsort = self.settings_values.get('tracker_type', 'simple') == 'ocsort'
-        self.simple_tracker_widget.setVisible(not is_ocsort)
-        self.ocsort_tracker_widget.setVisible(is_ocsort)
+        is_simple = not is_ocsort
+
+        # Registry subsections follow the selected algorithm.
+        for sections in getattr(self, '_param_algorithm_sections', {}).values():
+            for subsection, widget in sections.items():
+                if subsection == 'MOG2':
+                    visible = is_mog2
+                elif subsection == 'GSOC':
+                    visible = is_gsoc
+                elif subsection == 'SuBSENSE':
+                    visible = is_subsense
+                elif subsection == 'Simple':
+                    visible = is_simple
+                elif subsection == 'OC-SORT':
+                    visible = is_ocsort
+                else:
+                    visible = True
+                widget.setVisible(visible and not widget.property('levelEmpty'))   # S10 U8: no basic rows
+        self._update_blur_control()
+
+    def _update_blur_control(self):
+        """SuBSENSE never blurs the frame: the shared blur control is greyed for it."""
+        control = getattr(self, '_param_controls', {}).get('preprocessing_blur_size')
+        if control is None:
+            return
+        applies = self.selected_algorithm != 'subsense'
+        control.setEnabled(applies)
+        self._param_labels['preprocessing_blur_size'].setEnabled(applies)
+        tooltip = PARAM_SPECS['preprocessing_blur_size'].tooltip
+        if not applies:
+            tooltip = 'Не діє для SuBSENSE (кадр не розмивається).\n' + tooltip
+        control.setToolTip(tooltip)
+        self._param_labels['preprocessing_blur_size'].setToolTip(tooltip)
 
     def _show_selection_page(self):
         if self._ensure_stopped():
+            self.robot_ui.disconnect()         # S10 U4: neutral x3, no disarm (the robot's own timeout stops it)
+            self.robot_pages.stop_tools()      # S10 U5: a stand test or a probe of the Робот tab: Ctrl+C
+            self.cameras.stop_all()            # S10 U3: extra cameras, SRT gateways, camera windows
+            self.ip_page.cameras_view.close_windows()
+            self._unregister_global_hotkey()
+            self.roi_shortcut.setEnabled(True)
+            self.roi_hint.setText(ROI_HINT_CLASSIC)
+            self._fill_start_choices()
             self.page_stack.setCurrentWidget(self.selection_page)
+            self._apply_param_level()          # the classic window shows every parameter row
+
+    def _metric_caption(self, text, tooltip, width):
+        label = QLabel(text)
+        label.setObjectName('mutedLabel')
+        label.setToolTip(tooltip)
+        label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+        text_width = QFontMetrics(label.font()).horizontalAdvance(text) + 4
+        label.setFixedWidth(max(width, text_width))
+        self._metric_caption_labels.append(label)
+        return label
+
+    def _metric_value(self, text, object_name, tooltip, samples):
+        label = QLabel(text)
+        label.setObjectName(object_name)
+        label.setToolTip(tooltip)
+        font = QFont(QFontDatabase.systemFont(QFontDatabase.FixedFont).family())
+        font.setPixelSize(11)
+        label.setFont(font)
+        # The global stylesheet sets Segoe UI on every QWidget. Pin both the
+        # family and the size so the measured width matches what is rendered.
+        label.setStyleSheet(
+            'font-family: "{}"; font-size: 11px;'.format(font.family())
+        )
+        metrics = QFontMetrics(font)
+        width = max(metrics.horizontalAdvance(sample) for sample in samples) + 12
+        label.setFixedWidth(width)
+        label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        return label
+
+    def _set_metric_text(self, label, text):
+        full_text = str(text)
+        label.setToolTip(full_text)
+        label.setText(
+            QFontMetrics(label.font()).elidedText(
+                full_text,
+                Qt.TextElideMode.ElideRight,
+                label.maximumWidth(),
+            )
+        )
 
     def _build_ui(self):
+        self._panels = PanelMover()          # S10 U2: panels shared by the classic and the IP-camera window
         self.page_stack = QStackedWidget()
         self.selection_page = self._build_selection_page()
+        self.selection_page.setObjectName('page:selection')
         central = QWidget()
+        central.setObjectName('page:configuration')
         root = QVBoxLayout(central)
         root.setContentsMargins(22, 18, 22, 18)
         root.setSpacing(16)
 
         header = QHBoxLayout()
         brand = QVBoxLayout()
-        title = QLabel('FRAMEGUARD')
+        title = QLabel(S.BRAND)
         title.setObjectName('brandTitle')
-        subtitle = QLabel('REAL-TIME CHANGE DETECTION')
+        subtitle = QLabel(S.BRAND_SUBTITLE)
         subtitle.setObjectName('brandSubtitle')
         brand.addWidget(title)
         brand.addWidget(subtitle)
         header.addLayout(brand)
-        self.change_setup_button = QPushButton('Change source / algorithm')
+        self.change_setup_button = QPushButton(S.CHANGE_SETUP)
         self.change_setup_button.clicked.connect(self._show_selection_page)
         header.addWidget(self.change_setup_button)
         header.addStretch(1)
-        self.status_chip = QLabel('READY')
+        self.status_chip = QLabel(S.CHIP_READY)
         self.status_chip.setObjectName('statusChip')
-        header.addWidget(self.status_chip)
-        self.fps_chip = QLabel('-- FPS')
-        self.fps_chip.setObjectName('fpsChip')
-        header.addWidget(self.fps_chip)
+        status_box = QWidget()
+        status_layout = QHBoxLayout(status_box)
+        status_layout.setContentsMargins(0, 0, 0, 0)
+        status_layout.addWidget(self.status_chip)
+        self.processing_size_label = self._metric_value(
+            S.PROCESSING_SIZE_NONE,
+            'processingSizeLabel',
+            'Розмір кадру, який зараз обробляє детектор (після обмеження «Розмір обробки»).',
+            (
+                S.PROCESSING_SIZE_NONE,
+                S.PROCESSING_SIZE.format(320, 180),
+                S.PROCESSING_SIZE.format(640, 360),
+                S.PROCESSING_SIZE.format(1920, 1080),
+            ),
+        )
+        status_layout.addWidget(self.processing_size_label)
+        header.addWidget(self._panels.slot('status', status_box))
+
+        self._metric_caption_labels = []
+        metrics = QGridLayout()
+        metrics.setContentsMargins(0, 0, 0, 0)
+        metrics.setHorizontalSpacing(8)
+        metrics.setVerticalSpacing(2)
+
+        self.fps_chip = self._metric_value(
+            S.FPS_NONE,
+            'fpsChip',
+            'Кадрів за секунду, прочитаних із джерела.',
+            (S.FPS_NONE, S.FPS.format(0), S.FPS.format(999.9)),
+        )
+        self.display_fps_chip = self._metric_value(
+            S.FPS_NONE,
+            'metricLabel',
+            'Кадрів за секунду, показаних на екрані.',
+            (S.FPS_NONE, S.FPS.format(0), S.FPS.format(999.9)),
+        )
+        self.processing_fps_label = self._metric_value(
+            S.FPS_NONE,
+            'metricLabel',
+            'Кадрів за секунду, оброблених детектором.',
+            (S.FPS_NONE, S.FPS.format(999.9), S.FPS_STRIDE.format(4, 29.9)),
+        )
+        self.display_latency_label = self._metric_value(
+            S.MS_NONE,
+            'mutedLabel',
+            'Час від захоплення кадру камерою до його показу на екрані.',
+            (S.MS_NONE, S.MS.format(99999)),
+        )
+        self.latency_label = self._metric_value(
+            S.MS_NONE,
+            'metricLabel',
+            'Час від захоплення кадру камерою до сповіщення про тривогу.',
+            (S.MS_NONE, S.MS.format(99999)),
+        )
+        self.dropped_frames_label = self._metric_value(
+            '--',
+            'metricLabel',
+            'Кадри показу, пропущені, щоб екран не відставав.',
+            ('--', '>9999'),
+        )
+        self.corrupted_frames_label = self._metric_value(
+            '--',
+            'metricLabel',
+            'Кадри, пропущені фільтром битих кадрів (не дійшли до моделі фону).',
+            ('--', '9999', '999k', '999M'),
+        )
+        self.stage_timing_label = self._metric_value(
+            '—',
+            'mutedLabel',
+            'Середній час кожного етапу детектора, мс.',
+            (
+                '—',
+                'track=999.99, blur=999.99, morph=999.99 +99',
+            ),
+        )
+        self.min_move_label = self._metric_value(
+            S.BODY_SPEED_NONE,
+            'motionMinSpeedLabel',
+            'Лише для перегляду: найповільніший рух центру, який ще підтверджує рухомий об’єкт, '
+            'у довжинах тіла за секунду при частоті кадрів джерела.',
+            (S.BODY_SPEED_NONE, S.BODY_SPEED.format(0.999)),
+        )
+
+        metric_pairs = (
+            (S.METRIC_CAPTURE, self.fps_chip, 'Частота кадрів джерела.'),
+            (S.METRIC_DISPLAY, self.display_fps_chip, 'Частота кадрів показу.'),
+            (S.METRIC_THROUGHPUT, self.processing_fps_label, 'Частота кадрів обробки.'),
+            (S.METRIC_DISPLAY_LAG, self.display_latency_label, 'Затримка від захоплення до показу.'),
+            (S.METRIC_ALERT_LAG, self.latency_label, 'Затримка від захоплення до тривоги.'),
+            (S.METRIC_DROPS, self.dropped_frames_label, 'Пропущені кадри показу.'),
+            (S.METRIC_CORRUPTED, self.corrupted_frames_label, 'Пропущені биті кадри.'),
+            (S.METRIC_STAGES, self.stage_timing_label, 'Час етапів детектора.'),
+            (S.METRIC_MIN_MOVE, self.min_move_label, 'Найповільніший рух, який ще підтверджується.'),
+        )
+        for column, (caption, value, tooltip) in enumerate(metric_pairs):
+            caption_label = self._metric_caption(
+                caption, tooltip, value.maximumWidth()
+            )
+            value.setFixedWidth(caption_label.width())
+            metrics.addWidget(caption_label, 0, column)
+            metrics.addWidget(value, 1, column)
         root.addLayout(header)
+
+        metrics_box = QWidget()
+        metrics_row = QHBoxLayout(metrics_box)
+        metrics_row.setContentsMargins(0, 0, 0, 0)
+        metrics_row.addStretch(1)
+        metrics_row.addLayout(metrics)
+        metrics_row.addStretch(1)
+        root.addWidget(self._panels.slot('metrics', metrics_box))
 
         body = QHBoxLayout()
         body.setSpacing(16)
@@ -1918,10 +4236,11 @@ class MainWindow(QMainWindow):
         sidebar_layout.setContentsMargins(0, 0, 4, 0)
         sidebar_layout.setSpacing(14)
 
-        source_card, source_layout = self._make_card('INPUT SOURCE')
+        source_card, source_layout = self._make_card(S.CARD_INPUT_SOURCE)
         self.source_card_heading = source_layout.itemAt(0).widget()
 
         self.camera_controls = QWidget()
+        self.camera_controls.setObjectName('sourceControls:camera')
         camera_controls_layout = QVBoxLayout(self.camera_controls)
         camera_controls_layout.setContentsMargins(0, 0, 0, 0)
         camera_controls_layout.setSpacing(10)
@@ -1933,10 +4252,10 @@ class MainWindow(QMainWindow):
         self.camera_index.setValue(0)
         self.camera_index.setKeyboardTracking(False)
         self.camera_index.setToolTip(
-            'Select the webcam device number. Usually 0 is the first connected camera.\n'
-            'Minimum: 0\nMaximum: 32'
+            'Номер пристрою веб-камери. Зазвичай 0 — перша підключена камера.\n'
+            'Діапазон: 0-32'
         )
-        camera_index_label = QLabel('Camera index')
+        camera_index_label = QLabel(S.CAMERA_INDEX)
         camera_index_label.setToolTip(self.camera_index.toolTip())
         camera_row.addWidget(camera_index_label)
         camera_row.addWidget(self.camera_index)
@@ -1946,10 +4265,10 @@ class MainWindow(QMainWindow):
             camera_index_label,
             lambda field=self.camera_index: field.value(),
         )
-        self.connect_camera_button = QPushButton('Connect webcam')
+        self.connect_camera_button = QPushButton(S.CONNECT_WEBCAM)
         self.connect_camera_button.setObjectName('primaryButton')
         self.connect_camera_button.setToolTip(
-            'Open the selected webcam. Detection remains off until you enable it.'
+            'Відкрити вибрану веб-камеру. Детекція лишається вимкненою, доки ви її не ввімкнете.'
         )
         self.connect_camera_button.clicked.connect(
             lambda: self._start_camera(self.camera_index.value())
@@ -1957,29 +4276,34 @@ class MainWindow(QMainWindow):
         camera_controls_layout.addWidget(self.connect_camera_button)
 
         self.video_controls = QWidget()
+        self.video_controls.setObjectName('sourceControls:video')
         video_controls_layout = QVBoxLayout(self.video_controls)
         video_controls_layout.setContentsMargins(0, 0, 0, 0)
-        self.open_video_button = QPushButton('Open video file')
+        self.open_video_button = QPushButton(S.OPEN_VIDEO)
         self.open_video_button.setToolTip(
-            'Choose a supported video file. Processing starts after the file is opened.'
+            'Виберіть відеофайл. Обробка починається, щойно файл відкрито.'
         )
         self.open_video_button.clicked.connect(self._choose_video)
         video_controls_layout.addWidget(self.open_video_button)
 
         self.rtsp_controls = QWidget()
+        self.rtsp_controls.setObjectName('sourceControls:rtsp')
         rtsp_controls_layout = QVBoxLayout(self.rtsp_controls)
         rtsp_controls_layout.setContentsMargins(0, 0, 0, 0)
         rtsp_url_row_widget = QWidget()
+        rtsp_url_row_widget.setObjectName('sourceWidget:rtsp_url')
         rtsp_url_row_layout = QVBoxLayout(rtsp_url_row_widget)
         rtsp_url_row_layout.setContentsMargins(0, 0, 0, 0)
         self.rtsp_url = QLineEdit()
-        self.rtsp_url.setPlaceholderText('rtsp://camera-address:554/stream')
+        self.rtsp_url.setObjectName('sourceRtspUrl')
+        self.rtsp_url.setPlaceholderText(S.RTSP_URL_PLACEHOLDER)
         self.rtsp_url.setToolTip(
-            'Enter a complete rtsp:// or rtsps:// URL with the camera host and stream path. '
-            'Credentials may be included in the URL but are not saved; percent-encode '
-            'reserved characters.'
+            'Введіть повну адресу RTSP/RTSPS у форматі '
+            'rtsp://user:password@host:554/path. Поле визначає потік камери, '
+            'до якого підключається програма. Облікові дані не зберігаються.'
         )
-        rtsp_url_label = QLabel('IP camera stream URL')
+        rtsp_url_label = QLabel(S.RTSP_URL)
+        rtsp_url_label.setObjectName('sourceRtspUrlLabel')
         rtsp_url_label.setToolTip(self.rtsp_url.toolTip())
         rtsp_url_row_layout.addWidget(rtsp_url_label)
         rtsp_url_row_layout.addWidget(self.rtsp_url)
@@ -1990,19 +4314,43 @@ class MainWindow(QMainWindow):
             lambda field=self.rtsp_url: field.text(),
         )
         rtsp_hint = QLabel(
-            'RTSP/RTSPS supported. The URL is used for this connection only, not saved.'
+            S.RTSP_HINT
         )
         rtsp_hint.setObjectName('hintLabel')
         rtsp_hint.setWordWrap(True)
         rtsp_controls_layout.addWidget(rtsp_hint)
+        # S10 U3: no «слабкий зв'язок» switch any more: HD / SD per camera (right-click on the camera), the
+        # extra cameras' pause in Керування; kbit/s on the video below. An old saved switch moves into the cameras.
+        self.hud_kbps = QCheckBox('Показувати кбіт/с на відео · NEW')
+        self.hud_kbps.setObjectName('hudKbps')
+        self.hud_kbps.setChecked(str(self.settings_store.value(HUD_KBPS_KEY, 'true')).lower() == 'true')
+        self.hud_kbps.setToolTip('[NEW] Кбіт/с відео в рядку стану на картинці (PyAV рахує пакети). Лише показ: '
+                                 'на детекцію і трафік не впливає. Варіанти: так / ні. За замовчуванням: так.')
+        self.hud_kbps.toggled.connect(lambda value: self.settings_store.setValue(HUD_KBPS_KEY, bool(value)))
+        rtsp_controls_layout.addWidget(self.hud_kbps)
+        self.rtsp_sub_url = QLineEdit()
+        self.rtsp_sub_url.setObjectName('sourceRtspSubUrl')
+        self.rtsp_sub_url.setPlaceholderText(S.RTSP_SUB_URL_PLACEHOLDER)
+        self.rtsp_sub_url.setToolTip(
+            'SD URL — другий (менший) потік тієї ж камери: менше трафіку, дрібніша картинка. Перемикання HD / SD — '
+            'правою кнопкою на камері. Як і основний URL, не зберігається (для збереження — Налаштування → Камери).')
+        sub_label = QLabel('SD URL (під-потік)')
+        sub_label.setObjectName('sourceRtspSubUrlLabel')
+        sub_label.setToolTip(self.rtsp_sub_url.toolTip())
+        rtsp_controls_layout.addWidget(sub_label)
+        rtsp_controls_layout.addWidget(self.rtsp_sub_url)
         rtsp_transport_row_widget = QWidget()
+        rtsp_transport_row_widget.setObjectName('sourceWidget:rtsp_transport')
         rtsp_transport_row_layout = QHBoxLayout(rtsp_transport_row_widget)
         rtsp_transport_row_layout.setContentsMargins(0, 0, 0, 0)
-        rtsp_transport_label = QLabel('RTSP transport')
+        rtsp_transport_label = QLabel(S.RTSP_TRANSPORT)
+        rtsp_transport_label.setObjectName('sourceRtspTransportLabel')
         rtsp_transport_label.setToolTip(
-            'TCP is more reliable on unstable networks; UDP has lower latency but may drop frames.'
+            'TCP надійніший у нестабільній мережі; UDP має меншу затримку, але може губити кадри. '
+            'Вибраний транспорт використовується строго: програма ніколи не перемикає його сама.'
         )
         self.rtsp_transport = QComboBox()
+        self.rtsp_transport.setObjectName('sourceRtspTransport')
         self.rtsp_transport.addItem('TCP', 'tcp')
         self.rtsp_transport.addItem('UDP', 'udp')
         self.rtsp_transport.setCurrentIndex(
@@ -2011,18 +4359,186 @@ class MainWindow(QMainWindow):
             )
         )
         self.rtsp_transport.setToolTip(rtsp_transport_label.toolTip())
+        self.rtsp_transport.currentIndexChanged.connect(
+            lambda _index, field=self.rtsp_transport: self._rtsp_transport_picked(field.currentData())
+        )
+        backend_spec = PARAM_SPECS['capture_backend']
+        self.capture_backend = QComboBox()
+        self.capture_backend.setObjectName('sourceCaptureBackend')
+        self.capture_backend.addItem('PyAV · NEW', 'pyav')
+        self.capture_backend.addItem('FFmpeg', 'ffmpeg')
+        self.capture_backend.addItem('GStreamer · NEW', 'gstreamer')
+        self.capture_backend.setCurrentIndex(max(0, self.capture_backend.findData(
+            self.settings_values.get('capture_backend', backend_spec.default))))
+        self._capture_backend_tooltip = backend_spec.tooltip
+        if not pyav_available():
+            # shown, not hidden: the user sees why; no automatic switch to another backend
+            self.capture_backend.model().item(self.capture_backend.findData('pyav')).setEnabled(False)
+            self._capture_backend_tooltip += '\n\nPyAV: ' + PYAV_MISSING
+        self.capture_backend.setToolTip(backend_spec.tooltip)
+        self.capture_backend.currentIndexChanged.connect(
+            lambda _index, field=self.capture_backend: self._setting_changed(
+                'capture_backend', field.currentData()
+            )
+        )
+        self._set_gstreamer_choice_enabled(False, 'Перевірка GStreamer…')
         rtsp_transport_row_layout.addWidget(rtsp_transport_label)
         rtsp_transport_row_layout.addStretch(1)
         rtsp_transport_row_layout.addWidget(self.rtsp_transport)
+        rtsp_transport_row_layout.addWidget(self.capture_backend)
         rtsp_controls_layout.addWidget(rtsp_transport_row_widget)
         self._register_copyable_row(
             rtsp_transport_row_widget,
             rtsp_transport_label,
             lambda field=self.rtsp_transport: field.currentText(),
         )
-        self.connect_rtsp_button = QPushButton('Connect IP camera')
+        self._add_section(rtsp_controls_layout, 'Джерело та захоплення')
+        timeout_row_widget = QWidget()
+        timeout_row_widget.setObjectName('sourceWidget:rtsp_open_timeout_s')
+        timeout_row_layout = QHBoxLayout(timeout_row_widget)
+        timeout_row_layout.setContentsMargins(0, 0, 0, 0)
+        timeout_label = QLabel(S.RTSP_OPEN_TIMEOUT + ' · NEW')
+        timeout_label.setObjectName('sourceRtspTimeoutLabel')
+        self.rtsp_open_timeout = NoWheelDoubleSpinBox()
+        self.rtsp_open_timeout.setObjectName('sourceRtspOpenTimeout')
+        self.rtsp_open_timeout.setRange(1.0, 30.0)
+        self.rtsp_open_timeout.setSingleStep(0.5)
+        self.rtsp_open_timeout.setKeyboardTracking(False)
+        self.rtsp_open_timeout.setValue(
+            self.settings_values['rtsp_open_timeout_s']
+        )
+        timeout_tooltip = (
+            'Час на одну спробу відкрити RTSP. Вибраний транспорт ніколи не змінюється '
+            'автоматично.\nДіапазон: 1.0-30.0'
+        )
+        self.rtsp_open_timeout.setToolTip(timeout_tooltip)
+        timeout_label.setToolTip(timeout_tooltip)
+        self.rtsp_open_timeout.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_open_timeout_s', value)
+        )
+        timeout_row_layout.addWidget(timeout_label)
+        timeout_row_layout.addStretch(1)
+        timeout_row_layout.addWidget(self.rtsp_open_timeout)
+        rtsp_controls_layout.addWidget(timeout_row_widget)
+        self._register_copyable_row(
+            timeout_row_widget,
+            timeout_label,
+            lambda field=self.rtsp_open_timeout: field.value(),
+        )
+        stall_spec = PARAM_SPECS['rtsp_stall_timeout_ms']
+        stall_row_widget = QWidget()
+        stall_row_widget.setObjectName('sourceWidget:rtsp_stall_timeout_ms')
+        stall_row_layout = QHBoxLayout(stall_row_widget)
+        stall_row_layout.setContentsMargins(0, 0, 0, 0)
+        stall_label = QLabel('{} · NEW'.format(stall_spec.label))
+        stall_label.setObjectName('sourceRtspStallTimeoutLabel')
+        self.rtsp_stall_timeout = NoWheelSpinBox()
+        self.rtsp_stall_timeout.setObjectName('sourceRtspStallTimeout')
+        self.rtsp_stall_timeout.setRange(int(stall_spec.min), int(stall_spec.max))
+        self.rtsp_stall_timeout.setSingleStep(int(stall_spec.step))
+        self.rtsp_stall_timeout.setKeyboardTracking(False)
+        self.rtsp_stall_timeout.setValue(int(self.settings_values['rtsp_stall_timeout_ms']))
+        self.rtsp_stall_timeout.setToolTip(stall_spec.tooltip)
+        stall_label.setToolTip(stall_spec.tooltip)
+        self.rtsp_stall_timeout.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_stall_timeout_ms', value)
+        )
+        stall_row_layout.addWidget(stall_label)
+        stall_row_layout.addStretch(1)
+        stall_row_layout.addWidget(self.rtsp_stall_timeout)
+        rtsp_controls_layout.addWidget(stall_row_widget)
+        self._register_copyable_row(
+            stall_row_widget,
+            stall_label,
+            lambda field=self.rtsp_stall_timeout: field.value(),
+        )
+        backoff_spec = PARAM_SPECS['rtsp_reconnect_backoff_max_s']
+        self.rtsp_backoff = NoWheelDoubleSpinBox()
+        self.rtsp_backoff.setObjectName('sourceRtspBackoff')
+        self.rtsp_backoff.setRange(backoff_spec.min, backoff_spec.max)
+        self.rtsp_backoff.setSingleStep(backoff_spec.step)
+        self.rtsp_backoff.setKeyboardTracking(False)
+        self.rtsp_backoff.setValue(float(self.settings_values['rtsp_reconnect_backoff_max_s']))
+        self.rtsp_backoff.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_reconnect_backoff_max_s', value))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_reconnect_backoff_max_s', self.rtsp_backoff)
+        guard_spec = PARAM_SPECS['rtsp_latency_guard_ms']
+        self.rtsp_latency_guard = NoWheelSpinBox()
+        self.rtsp_latency_guard.setObjectName('sourceRtspLatencyGuard')
+        self.rtsp_latency_guard.setRange(int(guard_spec.min), int(guard_spec.max))
+        self.rtsp_latency_guard.setSingleStep(int(guard_spec.step))
+        self.rtsp_latency_guard.setKeyboardTracking(False)
+        self.rtsp_latency_guard.setValue(int(self.settings_values['rtsp_latency_guard_ms']))
+        self.rtsp_latency_guard.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_latency_guard_ms', value))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_latency_guard_ms', self.rtsp_latency_guard)
+        catchup_spec = PARAM_SPECS['rtsp_catchup_timeout_s']
+        self.rtsp_catchup = NoWheelDoubleSpinBox()
+        self.rtsp_catchup.setObjectName('sourceRtspCatchup')
+        self.rtsp_catchup.setRange(catchup_spec.min, catchup_spec.max)
+        self.rtsp_catchup.setSingleStep(catchup_spec.step)
+        self.rtsp_catchup.setKeyboardTracking(False)
+        self.rtsp_catchup.setValue(float(self.settings_values['rtsp_catchup_timeout_s']))
+        self.rtsp_catchup.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_catchup_timeout_s', value))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_catchup_timeout_s', self.rtsp_catchup)
+        self.rtsp_gap_hold = QCheckBox()
+        self.rtsp_gap_hold.setObjectName('sourceRtspGapHold')
+        self.rtsp_gap_hold.setChecked(bool(self.settings_values['rtsp_gap_hold']))
+        self.rtsp_gap_hold.toggled.connect(lambda value: self._setting_changed('rtsp_gap_hold', bool(value)))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_gap_hold', self.rtsp_gap_hold)
+        srt_spec = PARAM_SPECS['srt_latency_ms']
+        self.srt_latency = NoWheelSpinBox()
+        self.srt_latency.setObjectName('sourceSrtLatency')
+        self.srt_latency.setRange(int(srt_spec.min), int(srt_spec.max))
+        self.srt_latency.setSingleStep(int(srt_spec.step))
+        self.srt_latency.setKeyboardTracking(False)
+        self.srt_latency.setValue(int(self.settings_values['srt_latency_ms']))
+        self.srt_latency.valueChanged.connect(lambda value: self._setting_changed('srt_latency_ms', value))
+        self._add_source_row(rtsp_controls_layout, 'srt_latency_ms', self.srt_latency)
+        self.rtsp_udp_buffer = NoWheelSpinBox()
+        self.rtsp_udp_buffer.setObjectName('sourceRtspUdpBuffer')
+        buffer_spec = PARAM_SPECS['rtsp_udp_buffer_kb']
+        self.rtsp_udp_buffer.setRange(int(buffer_spec.min), int(buffer_spec.max))
+        self.rtsp_udp_buffer.setSingleStep(int(buffer_spec.step))
+        self.rtsp_udp_buffer.setKeyboardTracking(False)
+        self.rtsp_udp_buffer.setValue(int(self.settings_values['rtsp_udp_buffer_kb']))
+        self.rtsp_udp_buffer.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_udp_buffer_kb', value))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_udp_buffer_kb', self.rtsp_udp_buffer)
+        self.gst_latency = NoWheelSpinBox()
+        self.gst_latency.setObjectName('sourceGstLatency')
+        latency_spec = PARAM_SPECS['gst_latency_ms']
+        self.gst_latency.setRange(int(latency_spec.min), int(latency_spec.max))
+        self.gst_latency.setSingleStep(int(latency_spec.step))
+        self.gst_latency.setKeyboardTracking(False)
+        self.gst_latency.setValue(int(self.settings_values['gst_latency_ms']))
+        self.gst_latency.valueChanged.connect(
+            lambda value: self._setting_changed('gst_latency_ms', value))
+        self._add_source_row(rtsp_controls_layout, 'gst_latency_ms', self.gst_latency)
+        self.gst_decoder = QComboBox()
+        self.gst_decoder.setObjectName('sourceGstDecoder')
+        for text, value in (('авто', 'auto'), ('апаратний', 'hardware'), ('програмний', 'software')):
+            self.gst_decoder.addItem(text, value)
+        self.gst_decoder.setCurrentIndex(max(0, self.gst_decoder.findData(self.settings_values['gst_decoder'])))
+        self.gst_decoder.currentIndexChanged.connect(
+            lambda _index, field=self.gst_decoder: self._setting_changed('gst_decoder', field.currentData()))
+        self._add_source_row(rtsp_controls_layout, 'gst_decoder', self.gst_decoder)
+        self.gst_drop_on_latency = QCheckBox()
+        self.gst_drop_on_latency.setObjectName('sourceGstDropOnLatency')
+        self.gst_drop_on_latency.setChecked(bool(self.settings_values['gst_drop_on_latency']))
+        self.gst_drop_on_latency.toggled.connect(
+            lambda value: self._setting_changed('gst_drop_on_latency', bool(value)))
+        self._add_source_row(rtsp_controls_layout, 'gst_drop_on_latency', self.gst_drop_on_latency)
+        self.gst_retransmission = QCheckBox()
+        self.gst_retransmission.setObjectName('sourceGstRetransmission')
+        self.gst_retransmission.setChecked(bool(self.settings_values['gst_retransmission']))
+        self.gst_retransmission.toggled.connect(
+            lambda value: self._setting_changed('gst_retransmission', bool(value)))
+        self._add_source_row(rtsp_controls_layout, 'gst_retransmission', self.gst_retransmission)
+        self.connect_rtsp_button = QPushButton(S.CONNECT_RTSP)
         self.connect_rtsp_button.setToolTip(
-            'Connect to the RTSP stream. Detection remains off until you enable it.'
+            'Підключитися до RTSP-потоку. Детекція лишається вимкненою, доки ви її не ввімкнете.'
         )
         self.connect_rtsp_button.clicked.connect(self._start_rtsp)
         rtsp_controls_layout.addWidget(self.connect_rtsp_button)
@@ -2030,714 +4546,120 @@ class MainWindow(QMainWindow):
         source_layout.addWidget(self.camera_controls)
         source_layout.addWidget(self.video_controls)
         source_layout.addWidget(self.rtsp_controls)
-        self.source_label = QLabel('No source selected')
+        self.source_label = QLabel(S.NO_SOURCE)
         self.source_label.setObjectName('mutedLabel')
         self.source_label.setWordWrap(True)
         source_layout.addWidget(self.source_label)
+        # RTSP only: stream lag, reconnects (time to recover in the tooltip)
+        self.network_label = QLabel('')
+        self.network_label.setObjectName('mutedLabel')
+        self.network_label.hide()
+        source_layout.addWidget(self.network_label)
         self.algorithm_summary = QLabel()
         self.algorithm_summary.setObjectName('mutedLabel')
         source_layout.addWidget(self.algorithm_summary)
         sidebar_layout.addWidget(source_card)
 
         copy_selection_hint = QLabel(
-            'Drag from one field label to another to copy the fields between them.'
+            S.COPY_HINT
         )
         copy_selection_hint.setObjectName('hintLabel')
         copy_selection_hint.setWordWrap(True)
         sidebar_layout.addWidget(copy_selection_hint)
 
-        action_card, action_layout = self._make_card('DETECTION')
-        self.start_detection_button = QPushButton('Enable detection')
+        action_card, action_layout = self._make_card(S.CARD_DETECTION)
+        self.start_detection_button = QPushButton(S.ENABLE_DETECTION)
         self.start_detection_button.setObjectName('primaryButton')
-        self.start_detection_button.clicked.connect(self._start_or_cancel_detection)
+        self.start_detection_button.clicked.connect(self._start_detection)
         action_layout.addWidget(self.start_detection_button)
-        self.stop_detection_button = QPushButton('Disable detection')
+        self.stop_detection_button = QPushButton(S.DISABLE_DETECTION)
         self.stop_detection_button.clicked.connect(self._disable_detection)
         action_layout.addWidget(self.stop_detection_button)
-        self.merge_button = QPushButton('Add detected regions to background')
-        self.merge_button.clicked.connect(lambda: self._send_command('merge'))
-        action_layout.addWidget(self.merge_button)
-        self.pause_button = QPushButton('Pause video processing')
+        self.pause_button = QPushButton(S.PAUSE_VIDEO)
         self.pause_button.clicked.connect(self._toggle_pause)
         action_layout.addWidget(self.pause_button)
-        self.ignore_mask_button = QPushButton('Show/Hide masks')
+        self.ignore_mask_button = QPushButton(S.TOGGLE_MASKS)
         self.ignore_mask_button.setToolTip(
-            'Toggle visibility of ignore regions on the video. '
-            'Regions remain active for detection even when hidden.'
+            'Показати або сховати зони ігнорування на відео. Сховані зони й далі діють на детекцію.'
         )
         self.ignore_mask_button.clicked.connect(self._toggle_show_masks)
         action_layout.addWidget(self.ignore_mask_button)
-        self.clear_masks_button = QPushButton('Clear masks')
-        self.clear_masks_button.setToolTip('Remove all ignore regions.')
+        self.clear_masks_button = QPushButton(S.CLEAR_MASKS)
+        self.clear_masks_button.setToolTip(
+            'Одразу прибрати всі зони ігнорування — і намальовані, і застосовані. Детекція перестає '
+            'їх враховувати відразу.'
+        )
         self.clear_masks_button.clicked.connect(self._clear_ignore_masks)
         action_layout.addWidget(self.clear_masks_button)
-        self.confirm_change_button = QPushButton('Confirm change (silence alarm)')
+        self.apply_roi_button = QPushButton('Ігнорувати вибрані зони')
+        self.apply_roi_button.setObjectName('applyRoiButton')
+        self.apply_roi_button.setToolTip(
+            'Застосувати намальовані зони ігнорування до детекції. Зони діють лише після натискання '
+            'цієї кнопки. Підтверджені треки, центр рамки яких лежить у застосованій зоні, не '
+            'малюються і не дають тривог.'
+        )
+        self.apply_roi_button.setEnabled(False)
+        self.apply_roi_button.clicked.connect(self._apply_roi_zones)
+        action_layout.addWidget(self.apply_roi_button)
+        self.roi_status_label = QLabel('ROI: активних зон 0')
+        self.roi_status_label.setObjectName('roiStatusLabel')
+        action_layout.addWidget(self.roi_status_label)
+        self.confirm_change_button = QPushButton(S.CONFIRM_CHANGE)
         self.confirm_change_button.setToolTip(
-            'Stop the alarm sound and acknowledge the current scene change. '
-            'The alarm can trigger again on the next confirmed change.'
+            'Вимкнути звук тривоги і підтвердити поточну зміну сцени. Наступна підтверджена зміна '
+            'знову ввімкне тривогу.'
         )
         self.confirm_change_button.clicked.connect(self._confirm_change)
         action_layout.addWidget(self.confirm_change_button)
-        self.stop_source_button = QPushButton('Stop source')
+        self.stop_source_button = QPushButton(S.STOP_SOURCE)
         self.stop_source_button.setObjectName('dangerButton')
         self.stop_source_button.clicked.connect(self._stop_source)
         action_layout.addWidget(self.stop_source_button)
-        sidebar_layout.addWidget(action_card)
+        sidebar_layout.addWidget(self._panels.slot('detection', action_card))
 
-        background_card, background_layout = self._make_card('BACKGROUND & ALERTS')
-        self._add_section(background_layout, 'RESIZE & CORRUPTION CHECK')
-        self.processing_max_dimension = self._add_combo(
-            background_layout,
-            'Processing detail',
-            'processing_max_dimension',
-            (
-                ('Full', 0),
-                ('Fast (640px)', 640),
-                ('Fast (320px)', 320),
-            ),
-            'Resize frames before processing. Smaller = faster, less detail.',
-        )
-        self.corruption_laplacian_threshold = self._add_double(
-            background_layout,
-            'Laplacian sharpness threshold',
-            0.0,
-            200.0,
-            'corruption_laplacian_threshold',
-            step=1.0,
-            description=(
-                'Minimum Laplacian variance for a frame to be considered valid. '
-                'Lower values reject fewer frames but may let corrupted frames through.'
-            ),
-        )
-        self.corruption_gradient_std_threshold = self._add_double(
-            background_layout,
-            'Gradient std threshold',
-            0.0,
-            50.0,
-            'corruption_gradient_std_threshold',
-            step=0.5,
-            description=(
-                'Minimum standard deviation of pixel intensities. Lower values '
-                'are more permissive; higher values reject flat/gradient-loss frames.'
-            ),
-        )
-        self._add_section(background_layout, 'STABILIZATION')
-        self.wind_stabilization = self._add_check(
-            background_layout,
-            'Wind stabilization',
-            'wind_stabilization',
-            'Aligns each frame to the previous one using phase correlation. '
-            'Use when the camera shakes on a pole or mast and static objects glow as motion.',
-        )
-        self._add_section(background_layout, 'BACKGROUND BUILDING (CVVideoChange)')
-        self.background_frames_control = QWidget()
-        background_frames_layout = QVBoxLayout(self.background_frames_control)
-        background_frames_layout.setContentsMargins(0, 0, 0, 0)
-        self.background_frames = self._add_spin(
-            background_frames_layout,
-            'Background frames',
-            1,
-            100000,
-            'background_frames',
-        )
-        background_layout.addWidget(self.background_frames_control)
-        self._add_section(background_layout, 'ALERT CONFIRMATION (CVVideoChange)')
-        self.signal_frames_control = QWidget()
-        signal_frames_layout = QVBoxLayout(self.signal_frames_control)
-        signal_frames_layout.setContentsMargins(0, 0, 0, 0)
-        self.signal_frames = self._add_spin(
-            signal_frames_layout,
-            'Signal frames (CVVideoChange only)',
-            1,
-            100000,
-            'signal_frames',
-        )
-        background_layout.addWidget(self.signal_frames_control)
-        sidebar_layout.addWidget(background_card)
-
-        artifact_card, artifact_layout = self._make_card('ARTIFACT FILTER')
-        self._add_section(artifact_layout, 'ABRUPT CHANGE DETECTION')
-        self.artifact_sensitivity = self._add_spin(
-            artifact_layout,
-            'Sensitivity',
-            0,
-            100,
-            'artifact_sensitivity',
-        )
-        self.artifact_stable_frames = self._add_spin(
-            artifact_layout,
-            'Stable frames',
-            1,
-            100000,
-            'artifact_stable_frames',
-        )
-        artifact_hint = QLabel(
-            'Abrupt frames are still analyzed, but are excluded from background updates.'
-        )
-        artifact_hint.setObjectName('hintLabel')
-        artifact_hint.setWordWrap(True)
-        artifact_layout.addWidget(artifact_hint)
-        self.artifact_card = artifact_card
-        sidebar_layout.addWidget(self.artifact_card)
-
-        processing_card, processing_layout = self._make_card('PROCESSING')
-        self._add_section(processing_layout, 'BLOB FILTERING')
-        self.min_area = self._add_spin(
-            processing_layout,
-            'Minimum region area',
-            0, 1000, 'min_area',
-        )
-        self.max_area = self._add_spin(
-            processing_layout,
-            'Maximum region area (% of frame)',
-            0, 100, 'max_area',
-        )
-        self.fill_ratio = self._add_double(
-            processing_layout,
-            'Minimum fill ratio',
-            0.0,
-            1.0,
-            'fill_ratio',
-            step=0.05,
-            description=(
-                'Minimum contour area / bounding-rect area. Lower values reject '
-                'thin or sparse shapes. 0 disables the filter.'
-            ),
-        )
-        self._add_section(processing_layout, 'TRACKING')
-        self.tracker_type = self._add_combo(
-            processing_layout,
-            'Tracker type',
-            'tracker_type',
-            (
-                ('Simple (IoU-based)', 'simple'),
-                ('OC-SORT (Kalman + velocity)', 'ocsort'),
-            ),
-            'Select tracking algorithm. Simple uses IoU matching; OC-SORT uses Kalman filter with velocity consistency.',
-        )
-        self.simple_tracker_widget = QWidget()
-        simple_tracker_layout = QVBoxLayout(self.simple_tracker_widget)
-        simple_tracker_layout.setContentsMargins(0, 0, 0, 0)
-        simple_tracker_layout.setSpacing(10)
-        self._add_section(simple_tracker_layout, 'SIMPLE TRACKER (IoU-based)')
-        self.tracker_iou_threshold = self._add_double(
-            simple_tracker_layout,
-            'Tracker IoU threshold',
-            0.0,
-            1.0,
-            'tracker_iou_threshold',
-            step=0.05,
-            description=(
-                'Minimum IoU overlap to match a blob to an existing track '
-                'inside the frame. Higher values require stricter matching.'
-            ),
-        )
-        self.tracker_ioumin_threshold = self._add_double(
-            simple_tracker_layout,
-            'Tracker IoMin threshold',
-            0.0,
-            1.0,
-            'tracker_ioumin_threshold',
-            step=0.05,
-            description=(
-                'Minimum IoMin overlap to match a blob to an existing track '
-                'at the frame edge. Lower values are more permissive for '
-                'objects appearing on the border.'
-            ),
-        )
-        self.tracker_confirm_n = self._add_spin(
-            simple_tracker_layout,
-            'Tracker confirm N',
-            1,
-            100,
-            'tracker_confirm_n',
-        )
-        self.tracker_confirm_m = self._add_spin(
-            simple_tracker_layout,
-            'Tracker confirm M',
-            1,
-            100,
-            'tracker_confirm_m',
-        )
-        self.tracker_displacement_pct = self._add_double(
-            simple_tracker_layout,
-            'Tracker displacement %',
-            0.0,
-            100.0,
-            'tracker_displacement_pct',
-            step=1.0,
-            description=(
-                'Minimum displacement (as % of frame diagonal) for a track to '
-                'be considered a real moving object, not grass swaying.'
-            ),
-        )
-        processing_layout.addWidget(self.simple_tracker_widget)
-
-        self.ocsort_tracker_widget = QWidget()
-        ocsort_tracker_layout = QVBoxLayout(self.ocsort_tracker_widget)
-        ocsort_tracker_layout.setContentsMargins(0, 0, 0, 0)
-        ocsort_tracker_layout.setSpacing(10)
-        self._add_section(ocsort_tracker_layout, 'OC-SORT TRACKER (Kalman + velocity)')
-        self.ocsort_det_thresh = self._add_double(
-            ocsort_tracker_layout,
-            'Detection threshold (det_thresh)',
-            0.0,
-            1.0,
-            'ocsort_det_thresh',
-            step=0.05,
-            description=(
-                'Detection confidence threshold. Blobs with fixed_score > det_thresh '
-                'are passed to the tracker. Default 0.8.'
-            ),
-        )
-        self.ocsort_fixed_score = self._add_double(
-            ocsort_tracker_layout,
-            'Fixed score for blobs',
-            0.0,
-            1.0,
-            'ocsort_fixed_score',
-            step=0.05,
-            description=(
-                'Fixed confidence score assigned to each blob after filtering. '
-                'Blobs pass to tracker if fixed_score > det_thresh. Default 1.0.'
-            ),
-        )
-        self.ocsort_max_age = self._add_spin(
-            ocsort_tracker_layout,
-            'Max age (frames)',
-            1,
-            100,
-            'ocsort_max_age',
-        )
-        self.ocsort_min_hits = self._add_spin(
-            ocsort_tracker_layout,
-            'Min hits',
-            1,
-            10,
-            'ocsort_min_hits',
-        )
-        self.ocsort_iou_threshold = self._add_double(
-            ocsort_tracker_layout,
-            'IoU threshold',
-            0.0,
-            1.0,
-            'ocsort_iou_threshold',
-            step=0.05,
-            description='IoU threshold for first-round association.',
-        )
-        self.ocsort_delta_t = self._add_spin(
-            ocsort_tracker_layout,
-            'Delta T',
-            1,
-            10,
-            'ocsort_delta_t',
-        )
-        self.ocsort_asso_func = self._add_combo(
-            ocsort_tracker_layout,
-            'Association function',
-            'ocsort_asso_func',
-            (
-                ('IoU', 'iou'),
-                ('GIoU', 'giou'),
-                ('CIoU', 'ciou'),
-                ('DIoU', 'diou'),
-                ('Center dist', 'ct_dist'),
-            ),
-            'IoU metric for association.',
-        )
-        self.ocsort_inertia = self._add_double(
-            ocsort_tracker_layout,
-            'Inertia weight',
-            0.0,
-            1.0,
-            'ocsort_inertia',
-            step=0.05,
-            description='Weight for velocity direction consistency (0=disable).',
-        )
-        self.ocsort_use_byte = self._add_check(
-            ocsort_tracker_layout,
-            'Use BYTE association',
-            'ocsort_use_byte',
-            'Enable second-round association for low-confidence detections (BYTE).',
-        )
-        processing_layout.addWidget(self.ocsort_tracker_widget)
-        self._add_section(processing_layout, 'SHARED SETTINGS')
-        self.threshold = self._add_spin(
-            processing_layout,
-            'Change threshold',
-            0,
-            255,
-            'threshold',
-        )
-        self.background_adaptation = self._add_spin(
-            processing_layout,
-            'Background adaptation %',
-            0,
-            100,
-            'background_adaptation',
-        )
-        # Dummy widget for backward compatibility with tests
-        self.cvvideochange_processing_controls = QWidget()
-        self.cvvideochange_processing_controls.hide()
-        sidebar_layout.addWidget(processing_card)
-
-        self.mog2_card, mog2_layout = self._make_card('MOG2 PARAMETERS')
-        self._add_section(mog2_layout, 'PREPROCESSING')
-        self.mog2_preprocessing_blur_size = self._add_spin(
-            mog2_layout,
-            'Preprocessing blur (0=disable)',
-            0,
-            31,
-            'preprocessing_blur_size',
-        )
-        self._add_section(mog2_layout, 'BACKGROUND MODEL')
-        self.mog2_history = self._add_spin(
-            mog2_layout, 'History', 1, 100000, 'mog2_history'
-        )
-        self.mog2_mixtures = self._add_spin(
-            mog2_layout, 'Gaussian mixtures', 1, 10, 'mog2_mixtures'
-        )
-        self.mog2_background_ratio = self._add_double(
-            mog2_layout, 'Background ratio', 0.0, 1.0, 'mog2_background_ratio'
-        )
-        self._add_section(mog2_layout, 'VARIANCE THRESHOLDS')
-        self.mog2_var_threshold = self._add_double(
-            mog2_layout, 'Variance threshold', 0.1, 1000.0, 'mog2_var_threshold'
-        )
-        self.mog2_var_threshold_gen = self._add_double(
-            mog2_layout,
-            'Generation variance threshold',
-            0.1,
-            1000.0,
-            'mog2_var_threshold_gen',
-        )
-        self.mog2_var_init = self._add_double(
-            mog2_layout, 'Initial variance', 0.1, 1000.0, 'mog2_var_init'
-        )
-        self.mog2_var_min = self._add_double(
-            mog2_layout, 'Minimum variance', 0.1, 1000.0, 'mog2_var_min'
-        )
-        self.mog2_var_max = self._add_double(
-            mog2_layout, 'Maximum variance', 0.1, 1000.0, 'mog2_var_max'
-        )
-        self.mog2_var_init.setToolTip(
-            self.mog2_var_init.toolTip()
-            + '\nMust be between the minimum and maximum variance.'
-        )
-        self.mog2_var_min.setToolTip(
-            self.mog2_var_min.toolTip()
-            + '\nMust not exceed the initial or maximum variance.'
-        )
-        self.mog2_var_max.setToolTip(
-            self.mog2_var_max.toolTip()
-            + '\nMust be at least the minimum and initial variance.'
-        )
-        self.mog2_var_init.valueChanged.connect(
-            lambda value: self._constrain_mog2_variances('mog2_var_init', value)
-        )
-        self.mog2_var_min.valueChanged.connect(
-            lambda value: self._constrain_mog2_variances('mog2_var_min', value)
-        )
-        self.mog2_var_max.valueChanged.connect(
-            lambda value: self._constrain_mog2_variances('mog2_var_max', value)
-        )
-        self.mog2_complexity_reduction = self._add_double(
-            mog2_layout,
-            'Complexity reduction threshold',
-            0.0,
-            1.0,
-            'mog2_complexity_reduction',
-        )
-        self._add_section(mog2_layout, 'SHADOWS')
-        self.mog2_detect_shadows = self._add_check(
-            mog2_layout,
-            'Detect shadows',
-            'mog2_detect_shadows',
-            'If enabled, MOG2 labels shadows separately. The detector ignores shadow pixels.',
-        )
-        self.mog2_shadow_value = self._add_spin(
-            mog2_layout, 'Shadow mask value', 0, 255, 'mog2_shadow_value'
-        )
-        self.mog2_shadow_threshold = self._add_double(
-            mog2_layout,
-            'Shadow detection threshold',
-            0.0,
-            1.0,
-            'mog2_shadow_threshold',
-        )
-        self._add_section(mog2_layout, 'LEARNING')
-        self.mog2_learning_rate = self._add_double(
-            mog2_layout,
-            'Learning rate',
-            -1.0,
-            1.0,
-            'mog2_learning_rate',
-            step=0.01,
-            description=(
-                '-1 uses automatic learning; 0 freezes the model; 1 relearns the model '
-                'from each frame.'
-            ),
-        )
-        self._add_section(mog2_layout, 'MORPHOLOGY')
-        self.morph_open_size = self._add_spin(
-            mog2_layout,
-            'Morph open kernel',
-            1,
-            30,
-            'morph_open_size',
-        )
-        self.morph_close_size = self._add_spin(
-            mog2_layout,
-            'Morph close kernel',
-            1,
-            50,
-            'morph_close_size',
-        )
-        self.mog2_shadow_value.setEnabled(self.settings_values['mog2_detect_shadows'])
-        self.mog2_detect_shadows.toggled.connect(self.mog2_shadow_value.setEnabled)
-        sidebar_layout.addWidget(self.mog2_card)
-
-        self.gsoc_card, gsoc_layout = self._make_card('GSOC PARAMETERS')
-        self._add_section(gsoc_layout, 'PREPROCESSING')
-        self.gsoc_preprocessing_blur_size = self._add_spin(
-            gsoc_layout,
-            'Preprocessing blur (0=disable)',
-            0,
-            31,
-            'preprocessing_blur_size',
-        )
-        self._add_section(gsoc_layout, 'MOTION COMPENSATION')
-        self.gsoc_motion_compensation = self._add_combo(
-            gsoc_layout,
-            'Camera motion compensation',
-            'gsoc_motion_compensation',
-            (
-                ('None', 0),
-                ('Lucas-Kanade', 1),
-            ),
-            'Whether to compensate for camera movement using Lucas-Kanade optical flow.',
-        )
-        self._add_section(gsoc_layout, 'BACKGROUND MODEL')
-        self.gsoc_samples = self._add_spin(
-            gsoc_layout, 'Samples per pixel', 1, 1000, 'gsoc_samples'
-        )
-        self.gsoc_replace_rate = self._add_double(
-            gsoc_layout,
-            'Sample replacement rate',
-            0.0,
-            1.0,
-            'gsoc_replace_rate',
-            description=(
-                'Probability of replacing an old sample; higher values adapt the '
-                'background faster.'
-            ),
-        )
-        self.gsoc_propagation_rate = self._add_double(
-            gsoc_layout,
-            'Neighbor propagation rate',
-            0.0,
-            1.0,
-            'gsoc_propagation_rate',
-            description='Probability that a sample propagates to neighboring pixels.',
-        )
-        self.gsoc_hits_threshold = self._add_spin(
-            gsoc_layout, 'Hits threshold', 1, 10000, 'gsoc_hits_threshold'
-        )
-        self._add_section(gsoc_layout, 'THRESHOLDS')
-        self.gsoc_alpha = self._add_double(
-            gsoc_layout,
-            'Threshold scale (alpha)',
-            0.0,
-            1.0,
-            'gsoc_alpha',
-            description='Scale coefficient for the foreground classification threshold.',
-        )
-        self.gsoc_beta = self._add_double(
-            gsoc_layout,
-            'Threshold bias (beta)',
-            0.0,
-            1.0,
-            'gsoc_beta',
-            description='Bias coefficient for the foreground classification threshold.',
-        )
-        self._add_section(gsoc_layout, 'BLINKING SUPPRESSION')
-        self.gsoc_blinking_suppression_decay = self._add_double(
-            gsoc_layout,
-            'Blinking suppression decay',
-            0.0,
-            1.0,
-            'gsoc_blinking_suppression_decay',
-            description='Decay factor used to suppress flickering foreground detections.',
-        )
-        self.gsoc_blinking_suppression_multiplier = self._add_double(
-            gsoc_layout,
-            'Blinking suppression multiplier',
-            0.0,
-            1.0,
-            'gsoc_blinking_suppression_multiplier',
-            description='Strength multiplier for blinking suppression.',
-        )
-        self._add_section(gsoc_layout, 'NOISE REMOVAL')
-        self.gsoc_noise_removal_background = self._add_double(
-            gsoc_layout,
-            'Background noise removal',
-            0.0,
-            1.0,
-            'gsoc_noise_removal_background',
-            step=0.0001,
-            description='Noise-removal strength for pixels classified as background.',
-        )
-        self.gsoc_noise_removal_foreground = self._add_double(
-            gsoc_layout,
-            'Foreground noise removal',
-            0.0,
-            1.0,
-            'gsoc_noise_removal_foreground',
-            step=0.0001,
-            description='Noise-removal strength for pixels classified as foreground.',
-        )
-        self._add_section(gsoc_layout, 'LEARNING')
-        self.gsoc_learning_rate = self._add_double(
-            gsoc_layout,
-            'Learning rate',
-            -1.0,
-            1.0,
-            'gsoc_learning_rate',
-            step=0.01,
-            description=(
-                '-1 uses automatic learning; 0 freezes the model; 1 relearns the model '
-                'from each frame.'
-            ),
-        )
-        self.gsoc_warmup_frames = self._add_spin(
-            gsoc_layout,
-            'Warm-up frames',
-            0,
-            300,
-            'gsoc_warmup_frames',
-        )
-        self._add_section(gsoc_layout, 'MORPHOLOGY')
-        self.morph_open_size = self._add_spin(
-            gsoc_layout,
-            'Morph open kernel',
-            1,
-            30,
-            'morph_open_size',
-        )
-        self.morph_close_size = self._add_spin(
-            gsoc_layout,
-            'Morph close kernel',
-            1,
-            50,
-            'morph_close_size',
-        )
-        sidebar_layout.addWidget(self.gsoc_card)
-
-        self.subsense_card, subsense_layout = self._make_card('SuBSENSE PARAMETERS')
-        self._add_section(subsense_layout, 'PREPROCESSING')
-        # Note: SuBSENSE doesn't use preprocessing blur (works on grayscale directly)
-        self._add_section(subsense_layout, 'LBSP DESCRIPTORS')
-        self.subsense_rel_lbsp_threshold = self._add_double(
-            subsense_layout,
-            'LBSP relative threshold',
-            0.0,
-            1.0,
-            'subsense_rel_lbsp_threshold',
-            step=0.001,
-            description='Relative similarity threshold for LBSP descriptor matching.',
-        )
-        self.subsense_desc_dist_threshold_offset = self._add_spin(
-            subsense_layout,
-            'Descriptor distance threshold offset',
-            0,
-            20,
-            'subsense_desc_dist_threshold_offset',
-        )
-        self._add_section(subsense_layout, 'COLOR DISTANCE')
-        self.subsense_min_color_dist_threshold = self._add_spin(
-            subsense_layout,
-            'Min color distance threshold',
-            1,
-            255,
-            'subsense_min_color_dist_threshold',
-        )
-        self._add_section(subsense_layout, 'BACKGROUND MODEL')
-        self.subsense_bg_samples = self._add_spin(
-            subsense_layout,
-            'Background samples per pixel',
-            1,
-            200,
-            'subsense_bg_samples',
-        )
-        self.subsense_required_bg_samples = self._add_spin(
-            subsense_layout,
-            'Required BG samples',
-            1,
-            50,
-            'subsense_required_bg_samples',
-        )
-        self.subsense_samples_for_moving_avgs = self._add_spin(
-            subsense_layout,
-            'Samples for moving averages',
-            10,
-            500,
-            'subsense_samples_for_moving_avgs',
-        )
-        self._add_section(subsense_layout, 'MORPHOLOGY')
-        self.subsense_morph_open_size = self._add_spin(
-            subsense_layout,
-            'Morph open kernel (0=disable)',
-            0,
-            30,
-            'subsense_morph_open_size',
-        )
-        self.subsense_morph_close_size = self._add_spin(
-            subsense_layout,
-            'Morph close kernel (0=disable)',
-            0,
-            50,
-            'subsense_morph_close_size',
-        )
-        # Note: pybgs SuBSENSE doesn't expose params at runtime; changes require model reset
-        sidebar_layout.addWidget(self.subsense_card)
-
-        self.reset_parameters_button = QPushButton('Reset parameters to defaults')
+        self.reset_parameters_button = QPushButton(S.RESET_PARAMETERS)
         self.reset_parameters_button.setToolTip(
-            'Restore shared and algorithm parameters. The input source, RTSP URL, '
-            'video output path, and processing detail are not changed.'
+            'Повернути типові значення спільних параметрів і параметрів алгоритму. Джерело, URL RTSP, '
+            'файл результату і розмір обробки не змінюються.'
         )
         self.reset_parameters_button.clicked.connect(self._reset_parameters)
-        sidebar_layout.addWidget(self.reset_parameters_button)
+        parameter_buttons = QWidget()
+        parameter_buttons_layout = QVBoxLayout(parameter_buttons)
+        parameter_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        parameter_buttons_layout.setSpacing(14)
+        parameter_buttons_layout.addWidget(self.reset_parameters_button)
 
-        self.save_parameters_button = QPushButton('Save parameters to file')
+        self.save_parameters_button = QPushButton(S.SAVE_PARAMETERS)
         self.save_parameters_button.setToolTip(
-            'Save all current parameters to a JSON file that can be loaded later.'
+            'Зберегти всі поточні параметри у файл JSON, який можна завантажити пізніше.'
         )
         self.save_parameters_button.clicked.connect(self._save_parameters)
-        sidebar_layout.addWidget(self.save_parameters_button)
+        parameter_buttons_layout.addWidget(self.save_parameters_button)
 
-        self.load_parameters_button = QPushButton('Load parameters from file')
+        self.load_parameters_button = QPushButton(S.LOAD_PARAMETERS)
         self.load_parameters_button.setToolTip(
-            'Load parameters from a JSON file previously saved by this app.'
+            'Завантажити параметри з файлу JSON, раніше збереженого цією програмою.'
         )
         self.load_parameters_button.clicked.connect(self._load_parameters)
-        sidebar_layout.addWidget(self.load_parameters_button)
+        parameter_buttons_layout.addWidget(self.load_parameters_button)
+        sidebar_layout.addWidget(self._panels.slot('parameter_buttons', parameter_buttons))
 
-        self.output_card, output_layout = self._make_card('VIDEO OUTPUT')
+        self.output_card, output_layout = self._make_card(S.CARD_VIDEO_OUTPUT)
+        self.output_card.setObjectName('card:videoOutput')
         output_row_widget = QWidget()
         output_row = QHBoxLayout(output_row_widget)
         output_row.setContentsMargins(0, 0, 0, 0)
-        output_label = QLabel('Output path')
+        output_label = QLabel(S.OUTPUT_PATH)
         self.output_path = QLineEdit('output.avi')
         self.output_path.setPlaceholderText('output.avi')
         self.output_path.setToolTip(
-            'Choose the destination path for the annotated video. Output is saved as AVI.'
+            'Куди зберегти відео з позначками. Результат зберігається у форматі AVI.'
         )
         output_row.addWidget(output_label)
         output_row.addWidget(self.output_path, 1)
-        self.output_browse_button = QPushButton('Browse')
+        self.output_browse_button = QPushButton(S.BROWSE)
         self.output_browse_button.setToolTip(
-            'Choose where to save the annotated AVI file.'
+            'Вибрати, куди зберегти файл AVI з позначками.'
         )
         self.output_browse_button.clicked.connect(self._choose_output)
         output_row.addWidget(self.output_browse_button)
@@ -2748,63 +4670,148 @@ class MainWindow(QMainWindow):
             output_label,
             lambda field=self.output_path: field.text(),
         )
+        fps_row = QHBoxLayout()                        # S10 U8: app --fps (the annotated AVI's frame rate)
+        fps_label = QLabel('Частота вихідного відео')
+        self.output_fps_spin = NoWheelDoubleSpinBox()
+        self.output_fps_spin.setObjectName('outputFps')
+        self.output_fps_spin.setRange(0.0, 120.0)
+        self.output_fps_spin.setDecimals(1)
+        self.output_fps_spin.setSuffix(' к/с')
+        self.output_fps_spin.setSpecialValueText('як у джерела')
+        fps_tip = ('[NEW] Частота кадрів файлу AVI з позначками (як --fps у консолі). 0 = як у відеофайлу '
+                   '(30 к/с, якщо файл її не повідомляє). Більше — відео пройде швидше, менше — повільніше; '
+                   'обробка від цього не змінюється. Діапазон 0–120 к/с, типово 0. Відео у вікні обробляється '
+                   'один раз (як --no-loop).')
+        self.output_fps_spin.setToolTip(fps_tip)
+        fps_label.setToolTip(fps_tip)
+        fps_row.addWidget(fps_label)
+        fps_row.addStretch(1)
+        fps_row.addWidget(self.output_fps_spin)
+        output_layout.addLayout(fps_row)
         output_hint = QLabel(
-            'Processed video is saved as an annotated AVI.'
+            S.OUTPUT_HINT
         )
         output_hint.setObjectName('hintLabel')
         output_hint.setWordWrap(True)
         output_layout.addWidget(output_hint)
-        self.screenshot_card, screenshot_layout = self._make_card('EVENT SCREENSHOTS')
+        self.screenshot_card, screenshot_layout = self._make_card(S.CARD_SCREENSHOTS)
         if self.session_dir is None:
-            session_text = 'Event screenshots are saved in a numbered session folder.'
+            session_text = S.SCREENSHOTS_NUMBERED
         else:
             session_path = self.session_dir.relative_to(Path(__file__).resolve().parent)
-            session_text = 'Event screenshots: {}'.format(session_path)
+            session_text = S.SCREENSHOTS_IN.format(session_path)
         self.session_label = QLabel(session_text)
         self.session_label.setObjectName('hintLabel')
         self.session_label.setWordWrap(True)
         screenshot_layout.addWidget(self.session_label)
+        self.screenshot_dropped_label = QLabel('')
+        self.screenshot_dropped_label.setObjectName('screenshotDroppedLabel')
+        self.screenshot_dropped_label.setWordWrap(True)
+        self.screenshot_dropped_label.setStyleSheet('color: #ffb347;')
+        self.screenshot_dropped_label.setToolTip(
+            'Набори файлів подій, викинуті, бо черга запису ({} подій) була повна: диск не встигав. '
+            'Тривоги й банер від цього не залежать.'.format(
+                getattr(self.screenshot_writer, 'max_jobs', 32)))
+        self.screenshot_dropped_label.hide()
+        screenshot_layout.addWidget(self.screenshot_dropped_label)
         sidebar_layout.addWidget(self.output_card)
-        sidebar_layout.addWidget(self.screenshot_card)
+        sidebar_layout.addWidget(self._panels.slot('screenshots', self.screenshot_card))
 
+        self._build_parameter_panel(sidebar_layout)
         sidebar_layout.addStretch(1)
         sidebar_scroll.setWidget(sidebar)
         body.addWidget(sidebar_scroll)
 
-        content = QVBoxLayout()
+        video_box = QWidget()
+        video_box.setObjectName('videoPanel')
+        content = QVBoxLayout(video_box)
+        content.setContentsMargins(0, 0, 0, 0)
         content.setSpacing(12)
         status_row = QHBoxLayout()
-        self.live_status = QLabel('Waiting for input')
+        self.live_status = QLabel(S.WAITING_FOR_INPUT)
         self.live_status.setObjectName('sectionTitle')
         status_row.addWidget(self.live_status)
         status_row.addStretch(1)
-        self.region_count = QLabel('0 regions')
+        self.region_count = QLabel(regions_text(0))
         self.region_count.setObjectName('metricLabel')
         status_row.addWidget(self.region_count)
         content.addLayout(status_row)
 
-        self.alert_banner = QLabel('No active alerts')
+        self.alert_banner = QLabel(S.NO_ACTIVE_ALERTS)
         self.alert_banner.setObjectName('alertBanner')
         content.addWidget(self.alert_banner)
 
         self.canvas = VideoCanvas()
+        self.canvas.resized = self._update_display_target
         self.canvas.setObjectName('videoCanvas')
+        self.canvas.roi_changed = self._on_roi_changed
         content.addWidget(self.canvas, 1)
 
+        self.roi_shortcut = QShortcut(QKeySequence('R'), self)
+        self.roi_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self.roi_shortcut.activated.connect(self._toggle_roi_edit_mode)
+
+        self.roi_hint = QLabel(ROI_HINT_CLASSIC)
+        self.roi_hint.setObjectName('hintLabel')
+        self.roi_hint.setWordWrap(False)
+        content.addWidget(self.roi_hint)
+
         footer = QHBoxLayout()
-        self.frame_label = QLabel('Frame —')
+        self.frame_label = QLabel(S.FRAME_NONE)
         self.frame_label.setObjectName('mutedLabel')
         footer.addWidget(self.frame_label)
         footer.addStretch(1)
-        self.event_label = QLabel('Ready')
+        self.event_label = QLabel(S.READY)
         self.event_label.setObjectName('mutedLabel')
         footer.addWidget(self.event_label)
+        self.event_count_label = QLabel('Подій: 0')
+        self.event_count_label.setObjectName('eventCountLabel')
+        self.event_count_label.setToolTip('Тривог про нові об’єкти за цю сесію.')
+        footer.addWidget(self.event_count_label)
         content.addLayout(footer)
-        body.addLayout(content, 1)
+        self.alarm_muted_label = QLabel('ЗВУК ТРИВОГИ ВИМКНЕНО')
+        self.alarm_muted_label.setObjectName('alarmMutedLabel')
+        self.alarm_muted_label.setStyleSheet('color: #ffb347; font-weight: bold;')
+        self.alarm_muted_label.setToolTip(
+            'Звук тривоги вимкнено в «Тривога та вивід» → «Вимкнути звук тривоги». '
+            'Банер, лічильник і скриншоти працюють.')
+        self.statusBar().setSizeGripEnabled(False)
+        self.statusBar().addPermanentWidget(self.alarm_muted_label)
+        self.alarm_muted_label.setVisible(bool(self.settings_values.get('alarm_muted', False)))
+        body.addWidget(self._panels.slot('video', video_box), 1)
 
         self.configuration_page = central
         self.page_stack.addWidget(self.selection_page)
         self.page_stack.addWidget(self.configuration_page)
+        # S10 U2: the IP-camera / robot window; RTSP settings live in its Налаштування → Відео for good
+        self.ip_page = IpPage(self, self.journal, self.actions)
+        self.ip_page.settings_video.addWidget(self.rtsp_controls)
+        self.ip_page.settings_video.addStretch(1)
+        self.robot_ui = RobotControl(self)          # S10 U4: the robot process, its chips, HUD, row, questions
+        self.readiness_shortcut = self.robot_ui.shortcut     # R in the IP window (ROI's R is off there)
+        self.robot_pages = RobotPages(self)         # S10 U5: the seven steps of the Робот tab
+        self.robot_ui.attach_pages(self.robot_pages)
+        self.action_bindings = ActionBindings(self)  # S10 U6: catalog actions on keys / remote buttons, macros
+        self.robot_pages.attach_bindings(BindingsSection(self.action_bindings, self.robot_pages))
+        self.video_record = VideoRecordControl(self, self.settings_store)   # S10 U7: «Запис відео»
+        self._build_settings_pages()                                        # S10 U8
+        self._build_detector_panels()                                       # S10 U8
+        self.ip_page.connect_video_button.clicked.connect(lambda: self._connect_cameras())
+        self.ip_page.disconnect_video_button.clicked.connect(lambda: self._disconnect_cameras())
+        view = self.ip_page.cameras_view
+        view.toggleStream.connect(self._camera_menu_stream)
+        view.makeMain.connect(self._camera_menu_main)
+        view.reconnect.connect(self._camera_menu_reconnect)
+        view.checkStream.connect(self._camera_menu_check)
+        self.ip_page.layout_combo.currentIndexChanged.connect(self._camera_layout_chosen)
+        self.ip_page.save_layout_button.clicked.connect(self._camera_layout_save)
+        self.ip_page.reset_layout_button.clicked.connect(self._camera_layout_reset)
+        self.ip_page.pause_extras_box.toggled.connect(self._camera_pause_extras)
+        self.ip_page.camera_editor.saved.connect(self._camera_list_saved)
+        self.ip_page.top_bar.startScreen.connect(self._show_selection_page)
+        self.ip_page.top_bar.profileChosen.connect(self._ip_profile_chosen)
+        self.ip_page.top_bar.manageProfiles.connect(self._manage_profiles)
+        self.page_stack.addWidget(self.ip_page)
         self.setCentralWidget(self.page_stack)
         if self.selected_source_type is None:
             self.page_stack.setCurrentWidget(self.selection_page)
@@ -2813,7 +4820,10 @@ class MainWindow(QMainWindow):
             if source_index >= 0:
                 self.source_type_combo.setCurrentIndex(source_index)
             self._update_source_controls()
-            self.page_stack.setCurrentWidget(self.configuration_page)
+            if self.selected_source_type == 'rtsp':
+                self._enter_ip_mode('')          # app.py --rtsp: cameras only, the camera of this session
+            else:
+                self.page_stack.setCurrentWidget(self.configuration_page)
         self._update_algorithm_controls()
         self._set_running_controls(False)
 
@@ -2836,41 +4846,196 @@ class MainWindow(QMainWindow):
         heading.setStyleSheet('font-weight: bold; color: #888; margin-top: 8px; margin-bottom: 4px;')
         layout.addWidget(heading)
 
+    def _make_param_control(self, spec):
+        key = spec.key
+        if spec.type == 'int':
+            field = NoWheelSpinBox()
+            field.setRange(int(spec.min), int(spec.max))
+            field.setValue(int(self.settings_values[key]))
+            field.setKeyboardTracking(False)
+            field.valueChanged.connect(
+                lambda value, setting=key: self._setting_changed(setting, value)
+            )
+        elif spec.type == 'float':
+            field = NoWheelDoubleSpinBox()
+            field.setRange(float(spec.min), float(spec.max))
+            field.setSingleStep(float(spec.step))
+            field.setValue(float(self.settings_values[key]))
+            field.setKeyboardTracking(False)
+            field.valueChanged.connect(
+                lambda value, setting=key: self._setting_changed(setting, value)
+            )
+        elif spec.type == 'bool':
+            field = QCheckBox()
+            field.setChecked(bool(self.settings_values[key]))
+            field.toggled.connect(
+                lambda checked, setting=key: self._setting_changed(setting, checked)
+            )
+        else:
+            field = QComboBox()
+            for option in spec.options:
+                field.addItem(option_label(key, option), option)
+            field.setCurrentIndex(field.findData(self.settings_values[key]))
+            field.currentIndexChanged.connect(
+                lambda _index, setting=key, widget=field: self._setting_changed(
+                    setting, widget.currentData()
+                )
+            )
+        field.setObjectName('paramControl:{}'.format(key))
+        field.setToolTip(spec.tooltip)
+        return field
+
+    @staticmethod
+    def _set_control_value(field, value):
+        previous = field.blockSignals(True)
+        try:
+            if isinstance(field, QComboBox):
+                field.setCurrentIndex(field.findData(value))
+            elif isinstance(field, QCheckBox):
+                field.setChecked(bool(value))
+            else:
+                field.setValue(value)
+        finally:
+            field.blockSignals(previous)
+
+    def _build_parameter_panel(self, sidebar_layout):
+        card, layout = self._make_card(S.CARD_PARAMETERS)
+        layout.setSpacing(6)
+        self.params_panel = card
+        self._param_controls = {}
+        self._param_labels = {}
+        self._param_algorithm_sections = {}
+        self._param_section_widgets = {}
+        self._param_subsection_titles = {}
+        self._build_preset_controls(layout)
+        subsection_containers = {}
+        current_section = None
+
+        visible_specs = [
+            (key, spec) for key, spec in PARAM_SPECS.items() if spec.ui
+        ]
+        for key, spec in visible_specs:
+            if spec.section != current_section:
+                heading = QLabel(spec.section)
+                heading.setObjectName('paramSectionHeading')
+                heading.setStyleSheet(
+                    'font-weight: bold; color: #888; margin-top: 8px; margin-bottom: 4px;'
+                )
+                layout.addWidget(heading)
+                reset = QPushButton('Скинути розділ')
+                reset.setObjectName('paramSectionReset')
+                reset.setProperty('section', spec.section)
+                reset.setToolTip(
+                    'Скинути всі параметри розділу «{}» до значень за замовчуванням.'.format(
+                        spec.section
+                    )
+                )
+                reset.clicked.connect(
+                    lambda _checked=False, section=spec.section: self._reset_section(
+                        section
+                    )
+                )
+                layout.addWidget(reset)
+                self._param_section_widgets[spec.section] = (heading, reset)    # S10 U8: basic / advanced
+                current_section = spec.section
+
+            target_layout = layout
+            subsection_key = (spec.section, spec.subsection)
+            if spec.subsection:
+                if subsection_key not in subsection_containers:
+                    wrapper = QWidget()
+                    wrapper.setObjectName(
+                        'paramSubsection:{}'.format(spec.subsection)
+                    )
+                    wrapper_layout = QVBoxLayout(wrapper)
+                    wrapper_layout.setContentsMargins(0, 0, 0, 0)
+                    wrapper_layout.setSpacing(4)
+                    title = QLabel(SUBSECTION_LABELS.get(spec.subsection, spec.subsection))
+                    self._param_subsection_titles[subsection_key] = title
+                    title.setObjectName('paramSubheading')
+                    title.setStyleSheet('font-weight: bold; color: #6f9;')
+                    wrapper_layout.addWidget(title)
+                    layout.addWidget(wrapper)
+                    subsection_containers[subsection_key] = wrapper_layout
+                    if spec.algorithm in (
+                        'mog2', 'gsoc', 'subsense', 'simple', 'ocsort'
+                    ):
+                        self._param_algorithm_sections.setdefault(
+                            spec.section, {}
+                        )[spec.subsection] = wrapper
+                target_layout = subsection_containers[subsection_key]
+
+            row_widget = QWidget()
+            row_widget.setObjectName('paramRow:{}'.format(key))
+            row = QHBoxLayout(row_widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            label = QLabel(spec.label)
+            label.setObjectName('paramLabel:{}'.format(key))
+            label.setToolTip(spec.tooltip)
+            row.addWidget(label)
+            if spec.new and SHOW_NEW_BADGE:
+                badge = QLabel('NEW')
+                badge.setObjectName('paramBadge:{}'.format(key))
+                badge.setStyleSheet('color: #4caf50; font-size: 10px; font-weight: bold;')
+                badge.setToolTip(spec.tooltip)
+                row.addWidget(badge)
+            row.addStretch(1)
+            control = self._make_param_control(spec)
+            row.addWidget(control)
+            target_layout.addWidget(row_widget)
+
+            self._param_labels[key] = label
+            self._param_controls[key] = control
+            if key == 'alarm_muted':
+                target_layout.addWidget(self._make_alarm_test_row())
+            if spec.type == 'bool':
+                getter = lambda field=control: S.ENABLED if field.isChecked() else S.DISABLED
+            elif spec.type == 'choice':
+                getter = lambda field=control: field.currentText()
+            else:
+                getter = lambda field=control: field.value()
+            self._register_copyable_row(row_widget, label, getter)
+
+        self._bind_legacy_parameter_attributes()
+        for key in ('mog2_var_min', 'mog2_var_init', 'mog2_var_max'):
+            field = self._param_controls[key]
+            field.valueChanged.connect(
+                lambda value, setting=key: self._constrain_mog2_variances(
+                    setting, value
+                )
+            )
+        sidebar_layout.addWidget(self._panels.slot('parameters', card))
+
+    def _bind_legacy_parameter_attributes(self):
+        for key, control in self._param_controls.items():
+            setattr(self, key, control)
+        aliases = {
+            'mog2_preprocessing_blur_size': 'preprocessing_blur_size',
+            'gsoc_preprocessing_blur_size': 'preprocessing_blur_size',
+            'min_area': 'min_area_px',
+        }
+        for attribute, key in aliases.items():
+            setattr(self, attribute, self._param_controls[key])
+
     def _add_spin(self, layout, label, minimum, maximum, key):
         descriptions = {
             'background_frames': (
-                'Number of frames used by CVVideoChange to build the background. '
-                'Changing it during live detection starts a new background calibration.'
+                'Old name of the shared warm-up length (warmup_frames); kept so old '
+                'settings load.'
             ),
-            'signal_frames': (
-                'Consecutive changed frames required for a normal scene-change alert. '
-                'Higher values reduce brief alerts but increase delay. Used with live '
-                'sources and MOG2.'
-            ),
-            'artifact_sensitivity': (
-                'Sensitivity for abrupt changes against the background: 0 flags only '
-                'the strongest jumps; 100 flags the smallest changes as artifacts. '
-                'Used with live cameras.'
-            ),
-            'artifact_stable_frames': (
-                'Consecutive frames an abrupt change must persist before its alert is '
-                'accepted. Used with live cameras.'
-            ),
-            'threshold': (
-                'Pixel-difference threshold from 0 to 255. Lower values detect subtler '
-                'changes; higher values require stronger differences.'
-            ),
-            'min_area': (
-                'Minimum detected region area in pixels. Smaller regions are ignored.'
+            'min_area_px': (
+                'Minimum detected region area in pixels of the processing frame '
+                '(after downscaling); it is not rescaled for the source size.'
             ),
             'max_area': (
-                'Maximum detected region area as a percentage of the frame area. '
-                'Larger regions are ignored (e.g. shadow of a cloud, global '
-                'illumination change). 0 disables.'
+                'Maximum mask area in processing pixels, expressed as a '
+                'percentage of the frame area. Larger regions are ignored '
+                '(e.g. cloud shadow or global illumination change). 0 disables.'
             ),
             'fill_ratio': (
-                'Minimum contour area divided by bounding-rect area. Lower values '
-                'reject thin or sparse shapes. 0 disables the filter.'
+                'Minimum mask pixels / bbox area, measured in processing pixels. '
+                'Higher values reject thin or sparse shapes. 0 disables the filter.'
             ),
             'tracker_confirm_n': (
                 'Number of frames (out of M) a track must be matched to confirm.'
@@ -2878,13 +5043,15 @@ class MainWindow(QMainWindow):
             'tracker_confirm_m': (
                 'Window size (M) for track confirmation.'
             ),
-            'tracker_displacement_pct': (
-                'Minimum displacement as % of frame diagonal to confirm a real '
-                'moving object, not grass swaying.'
+            'tracker_max_age': (
+                'Frames a confirmed track is kept without a detection. The same '
+                'value controls OC-SORT max_age and the SimpleTracker miss limit, '
+                'and determines how long its id stays in the banner after the '
+                'object disappears.'
             ),
-            'background_adaptation': (
-                'Background update speed. 0 pauses adaptation; 100 uses the strongest '
-                'adaptation.'
+            'tracker_displacement_pct': (
+                'Legacy percent-of-diagonal threshold kept for compatibility only. '
+                'Ignored by the shared MotionConfirmer.'
             ),
             'mog2_history': (
                 'Number of recent frames used by MOG2 to model the background. Larger '
@@ -2905,9 +5072,9 @@ class MainWindow(QMainWindow):
             'gsoc_hits_threshold': (
                 'Number of positive matches required before a sample can be replaced.'
             ),
-            'gsoc_warmup_frames': (
-                'Number of frames to process without generating alerts after '
-                'start or reconnect, so GSOC can build background statistics.'
+            'warmup_frames': (
+                'Number of frames to process without tracking or alerts after '
+                'start or reconnect, so the background model can settle.'
             ),
             'morph_open_size': (
                 'Elliptical MORPH_OPEN kernel size for GSOC and MOG2. '
@@ -2929,48 +5096,53 @@ class MainWindow(QMainWindow):
             ),
             'subsense_rel_lbsp_threshold': (
                 'Relative similarity threshold for LBSP descriptor matching. '
-                'Lower values are stricter; 0.333 is the default.'
+                'Lower values are stricter; 0.333 is the default. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_desc_dist_threshold_offset': (
                 'Offset added to descriptor distance threshold for self-balancing. '
-                'Higher values make the detector more tolerant to descriptor variations.'
+                'Higher values make the detector more tolerant to descriptor variations. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_min_color_dist_threshold': (
                 'Minimum color distance for pixel similarity (initial R value). '
-                'Pixels with smaller color differences are considered similar.'
+                'Pixels with smaller color differences are considered similar. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_bg_samples': (
                 'Number of background samples per pixel (N). More samples can model '
-                'complex backgrounds but use more memory.'
+                'complex backgrounds but use more memory. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_required_bg_samples': (
                 'Number of matching samples required to classify a pixel as background '
-                '(#_min). Lower values make the detector more sensitive.'
+                '(#_min). Lower values make the detector more sensitive. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'subsense_samples_for_moving_avgs': (
                 'Number of samples used to compute learning rate moving averages. '
-                'Affects how quickly the model adapts.'
-            ),
-            'subsense_morph_open_size': (
-                'Elliptical MORPH_OPEN kernel size for SuBSENSE. '
-                'Removes small noise. Set to 0 to disable.'
-            ),
-            'subsense_morph_close_size': (
-                'Elliptical MORPH_CLOSE kernel size for SuBSENSE. '
-                'Joins broken parts of objects. Set to 0 to disable.'
+                'Affects how quickly the model adapts. '
+                'Applied when the SuBSENSE model is created or restarted.'
             ),
             'ocsort_det_thresh': (
                 'Detection confidence threshold. Detections above this are used for '
                 'first-round association. We use fixed score 0.8 for all blobs.'
             ),
-            'ocsort_max_age': (
-                'Maximum frames to keep a track without updates before deleting it.'
+            'tracker_max_age': (
+                'Frames a confirmed track is kept without detection before it is '
+                'retired. Applies to both trackers; its id leaves the banner on '
+                'retirement.'
             ),
             'ocsort_min_hits': (
                 'Minimum hits to confirm a track (confirm N).'
             ),
             'ocsort_iou_threshold': (
                 'IoU threshold for first-round association.'
+            ),
+            'ocsort_center_gate_bodies': (
+                'Fallback association gate measured in body lengths. Detections '
+                'within this distance of a predicted track can be matched even '
+                'when IoU is below the threshold. Set to 0 to disable.'
             ),
             'ocsort_delta_t': (
                 'Time steps for velocity estimation (observation history).'
@@ -2990,16 +5162,19 @@ class MainWindow(QMainWindow):
         spin.setValue(self.settings_values[key])
         spin.setKeyboardTracking(False)
         spin.valueChanged.connect(lambda value, setting=key: self._setting_changed(setting, value))
-        tooltip = '{}\nMinimum: {}\nMaximum: {}'.format(
+        tooltip = '{}\nДіапазон: {}-{}'.format(
             descriptions[key],
             minimum,
             maximum,
         )
+        spin.setObjectName('legacyControl:{}'.format(key))
         spin.setToolTip(tooltip)
         row_widget = QWidget()
+        row_widget.setObjectName('legacyRow:{}'.format(key))
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         text = QLabel(label)
+        text.setObjectName('legacyLabel:{}'.format(key))
         text.setToolTip(tooltip)
         row.addWidget(text)
         row.addStretch(1)
@@ -3058,16 +5233,19 @@ class MainWindow(QMainWindow):
         spin.valueChanged.connect(
             lambda value, setting=key: self._setting_changed(setting, value)
         )
-        tooltip = '{}\nMinimum: {}\nMaximum: {}'.format(
+        tooltip = '{}\nДіапазон: {}-{}'.format(
             description or descriptions[key],
             minimum,
             maximum,
         )
+        spin.setObjectName('legacyControl:{}'.format(key))
         spin.setToolTip(tooltip)
         row_widget = QWidget()
+        row_widget.setObjectName('legacyRow:{}'.format(key))
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         text = QLabel(label)
+        text.setObjectName('legacyLabel:{}'.format(key))
         text.setToolTip(tooltip)
         row.addWidget(text)
         row.addStretch(1)
@@ -3085,23 +5263,26 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         checkbox = QCheckBox(label)
+        checkbox.setObjectName('legacyControl:{}'.format(key))
         checkbox.setChecked(self.settings_values[key])
         checkbox.setToolTip(description)
         checkbox.toggled.connect(
             lambda checked, setting=key: self._setting_changed(setting, checked)
         )
+        row_widget.setObjectName('legacyRow:{}'.format(key))
         row.addWidget(checkbox)
         row.addStretch(1)
         layout.addWidget(row_widget)
         self._register_copyable_row(
             row_widget,
             checkbox,
-            lambda field=checkbox: 'Enabled' if field.isChecked() else 'Disabled',
+            lambda field=checkbox: S.ENABLED if field.isChecked() else S.DISABLED,
         )
         return checkbox
 
     def _add_combo(self, layout, label, key, options, description):
         combo = QComboBox()
+        combo.setObjectName('legacyControl:{}'.format(key))
         for option_label, value in options:
             combo.addItem(option_label, value)
         combo.setCurrentIndex(combo.findData(self.settings_values[key]))
@@ -3113,9 +5294,11 @@ class MainWindow(QMainWindow):
             )
         )
         row_widget = QWidget()
+        row_widget.setObjectName('legacyRow:{}'.format(key))
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         text = QLabel(label)
+        text.setObjectName('legacyLabel:{}'.format(key))
         text.setToolTip(description)
         row.addWidget(text)
         row.addStretch(1)
@@ -3163,128 +5346,191 @@ class MainWindow(QMainWindow):
                 field.blockSignals(False)
                 self._setting_changed(key, value)
 
+    def _rtsp_transport_picked(self, transport):
+        self._session_rtsp_transport = None        # the user's own choice replaces --transport
+        self._setting_changed('rtsp_transport', transport)
+
     def _restore_controls(self):
-        self.background_frames.setValue(self.settings_values['background_frames'])
-        self.signal_frames.setValue(self.settings_values['signal_frames'])
-        self.artifact_sensitivity.setValue(self.settings_values['artifact_sensitivity'])
-        self.artifact_stable_frames.setValue(self.settings_values['artifact_stable_frames'])
-        self.threshold.setValue(self.settings_values['threshold'])
-        self.min_area.setValue(self.settings_values['min_area'])
-        self.max_area.setValue(self.settings_values['max_area'])
-        self.fill_ratio.setValue(self.settings_values['fill_ratio'])
-        self.tracker_iou_threshold.setValue(
-            self.settings_values['tracker_iou_threshold']
+        self._set_control_value(
+            self.rtsp_transport, self._session_rtsp_transport or self.settings_values['rtsp_transport']
         )
-        self.tracker_ioumin_threshold.setValue(
-            self.settings_values['tracker_ioumin_threshold']
+        self._set_control_value(
+            self.rtsp_open_timeout, self.settings_values['rtsp_open_timeout_s']
         )
-        self.tracker_confirm_n.setValue(self.settings_values['tracker_confirm_n'])
-        self.tracker_confirm_m.setValue(self.settings_values['tracker_confirm_m'])
-        self.tracker_displacement_pct.setValue(
-            self.settings_values['tracker_displacement_pct']
+        self._set_control_value(
+            self.rtsp_stall_timeout, self.settings_values['rtsp_stall_timeout_ms']
         )
-        self.background_adaptation.setValue(self.settings_values['background_adaptation'])
-        for key, field in self._mog2_numeric_fields().items():
-            field.setValue(self.settings_values[key])
-        self.mog2_detect_shadows.setChecked(
-            self.settings_values['mog2_detect_shadows']
-        )
-        self.gsoc_motion_compensation.setCurrentIndex(
-            self.gsoc_motion_compensation.findData(
-                self.settings_values['gsoc_motion_compensation']
-            )
-        )
-        for key, field in self._gsoc_numeric_fields().items():
-            field.setValue(self.settings_values[key])
-        self.corruption_laplacian_threshold.setValue(
-            self.settings_values['corruption_laplacian_threshold']
-        )
-        self.corruption_gradient_std_threshold.setValue(
-            self.settings_values['corruption_gradient_std_threshold']
-        )
-        self.rtsp_transport.setCurrentIndex(
-            self.rtsp_transport.findData(self.settings_values['rtsp_transport'])
-        )
-        self.wind_stabilization.setChecked(self.settings_values['wind_stabilization'])
-        self.morph_open_size.setValue(self.settings_values['morph_open_size'])
-        self.morph_close_size.setValue(self.settings_values['morph_close_size'])
+        self._set_control_value(self.capture_backend, self.settings_values['capture_backend'])
+        self._set_control_value(self.rtsp_backoff, self.settings_values['rtsp_reconnect_backoff_max_s'])
+        self._set_control_value(self.rtsp_latency_guard, self.settings_values['rtsp_latency_guard_ms'])
+        self._set_control_value(self.gst_latency, self.settings_values['gst_latency_ms'])
+        self._set_control_value(self.rtsp_udp_buffer, self.settings_values['rtsp_udp_buffer_kb'])
+        self._set_control_value(self.rtsp_catchup, self.settings_values['rtsp_catchup_timeout_s'])
+        self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
+        self._set_control_value(self.gst_drop_on_latency, self.settings_values['gst_drop_on_latency'])
+        self._set_control_value(self.rtsp_gap_hold, self.settings_values['rtsp_gap_hold'])
+        self._set_control_value(self.gst_retransmission, self.settings_values['gst_retransmission'])
+        self._set_control_value(self.srt_latency, self.settings_values['srt_latency_ms'])
+        for key, field in self._param_controls.items():
+            self._set_control_value(field, self.settings_values[key])
 
     def _parameter_controls(self):
-        return {
-            'background_frames': self.background_frames,
-            'signal_frames': self.signal_frames,
-            'artifact_sensitivity': self.artifact_sensitivity,
-            'artifact_stable_frames': self.artifact_stable_frames,
-            'threshold': self.threshold,
-            'min_area': self.min_area,
-            'max_area': self.max_area,
-            'fill_ratio': self.fill_ratio,
-            'tracker_iou_threshold': self.tracker_iou_threshold,
-            'tracker_ioumin_threshold': self.tracker_ioumin_threshold,
-            'tracker_confirm_n': self.tracker_confirm_n,
-            'tracker_confirm_m': self.tracker_confirm_m,
-            'tracker_displacement_pct': self.tracker_displacement_pct,
-            'ocsort_det_thresh': self.ocsort_det_thresh,
-            'ocsort_max_age': self.ocsort_max_age,
-            'ocsort_min_hits': self.ocsort_min_hits,
-            'ocsort_iou_threshold': self.ocsort_iou_threshold,
-            'ocsort_delta_t': self.ocsort_delta_t,
-            'ocsort_asso_func': self.ocsort_asso_func,
-            'ocsort_inertia': self.ocsort_inertia,
-            'ocsort_use_byte': self.ocsort_use_byte,
-            'background_adaptation': self.background_adaptation,
-            'mog2_detect_shadows': self.mog2_detect_shadows,
-            'wind_stabilization': self.wind_stabilization,
-            'morph_open_size': self.morph_open_size,
-            'morph_close_size': self.morph_close_size,
-            **self._mog2_numeric_fields(),
-            **self._gsoc_fields(),
-            'rtsp_transport': self.rtsp_transport,
-            'corruption_laplacian_threshold': self.corruption_laplacian_threshold,
-            'corruption_gradient_std_threshold': (
-                self.corruption_gradient_std_threshold
-            ),
-        }
+        return dict(self._param_controls)
+
+    def _parameter_labels(self):
+        return dict(self._param_labels)
 
     def _reset_parameters(self):
-        defaults = {
-            key: value
-            for key, value in DEFAULT_SETTINGS.items()
-            if key != 'processing_max_dimension'
-        }
-        self.settings_values.update(defaults)
-        for key, field in self._parameter_controls().items():
-            previous_signals_blocked = field.blockSignals(True)
-            try:
-                default = defaults[key]
-                if isinstance(field, QComboBox):
-                    field.setCurrentIndex(field.findData(default))
-                elif isinstance(field, QCheckBox):
-                    field.setChecked(default)
-                else:
-                    field.setValue(default)
-            finally:
-                field.blockSignals(previous_signals_blocked)
+        self.settings_values.update(DEFAULT_SETTINGS)
+        self._restore_controls()
+        for key, value in DEFAULT_SETTINGS.items():
+            self.settings_store.setValue(key, value)
+        self._apply_pending_model_settings()
+        self._update_algorithm_controls()
 
+    def _build_preset_controls(self, layout):
+        row_widget = QWidget()
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        label = QLabel('Оптимальний пресет')
+        row.addWidget(label)
+        if SHOW_NEW_BADGE:
+            badge = QLabel('NEW')
+            badge.setStyleSheet('color: #4caf50; font-size: 10px; font-weight: bold;')
+            row.addWidget(badge)
+        self.preset_combo = QComboBox()
+        for name, title in OPTIMAL_PRESETS:
+            self.preset_combo.addItem(title, name)
+        tooltip = (
+            'Набір параметрів, підібраний оптимізацією (presets/<алгоритм>_<день|ніч>.json) '
+            'для алгоритму та умов освітлення. Вибір нічого не змінює, поки не натиснуто '
+            '«Скинути до оптимальних».'
+        )
+        self.preset_combo.setToolTip(tooltip)
+        label.setToolTip(tooltip)
+        row.addWidget(self.preset_combo, 1)
+        layout.addWidget(row_widget)
+        self.reset_optimal_button = QPushButton('Скинути до оптимальних')
+        self.reset_optimal_button.setObjectName('resetOptimal')
+        self.reset_optimal_button.setToolTip(
+            'Замінити параметри значеннями вибраного пресета й вибрати його алгоритм. '
+            'Модель фону перезапускається один раз. Інші параметри (джерело, ROI) не змінюються.'
+        )
+        self.reset_optimal_button.clicked.connect(self._reset_to_optimal)
+        layout.addWidget(self.reset_optimal_button)
+
+    def _reset_to_optimal(self):
+        name = self.preset_combo.currentData()
+        try:
+            algorithm, values = load_optimal_preset(name)
+        except (OSError, ValueError) as error:
+            self._set_status('Пресет «{}» не прочитано: {}'.format(name, error))
+            return
+        self.settings_values.update(values)
+        for key, field in self._param_controls.items():
+            if key in values:
+                self._set_control_value(field, values[key])
+        for key, value in values.items():
+            self.settings_store.setValue(key, value)
+        running = getattr(self.worker, 'algorithm', None) if self.worker is not None else None
+        if algorithm:
+            index = self.algorithm_combo.findData(algorithm)
+            if index >= 0:
+                self.algorithm_combo.setCurrentIndex(index)
+                self.selected_algorithm = algorithm
+        self._apply_pending_model_settings()
+        self._update_algorithm_controls()
+        if running and algorithm and running != algorithm:
+            self._set_status('Пресет «{}» застосовано; алгоритм {} діятиме після перезапуску джерела.'.format(
+                self.preset_combo.currentText(), algorithm))
+        else:
+            self._set_status('Пресет «{}» застосовано.'.format(self.preset_combo.currentText()))
+
+    def _reset_section(self, section):
+        keys = [
+            key
+            for key, spec in PARAM_SPECS.items()
+            if spec.section == section and spec.ui
+        ]
+        defaults = {key: DEFAULT_SETTINGS[key] for key in keys}
+        self.settings_values.update(defaults)
+        for key, field in self._param_controls.items():
+            if key in defaults:
+                self._set_control_value(field, defaults[key])
         for key, value in defaults.items():
             self.settings_store.setValue(key, value)
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.update_settings(self.settings_values)
+        self._apply_pending_model_settings()
+        if 'tracker_type' in defaults:
+            self._update_algorithm_controls()
+        self._set_status('Параметри розділу «{}» скинуто.'.format(section))
 
     def _setting_changed(self, key, value):
         self.settings_values[key] = value
         self.settings_store.setValue(key, value)
         if self.worker is not None and self.worker.isRunning():
-            self.worker.update_settings(self.settings_values)
+            algorithm = getattr(self.worker, 'algorithm', None)
+            if key in model_restart_keys(algorithm):
+                if not self._pending_model_settings:
+                    self._status_before_pending = self.event_label.text()
+                self._pending_model_settings[key] = value
+                self._model_apply_timer.start()  # restarts the window
+                self._set_status(MODEL_PENDING_STATUS)
+            self._push_worker_settings()
         if key == 'tracker_type':
             self._update_algorithm_controls()
+        if key == 'alarm_muted':
+            self.alarm_muted_label.setVisible(bool(value))
+            if value:
+                self._alarm.stop()
+            elif self._alarm_active:
+                self._alarm.start(self._alarm_volume())
+        elif key == 'alarm_volume_pct' and self._alarm_active and not self.settings_values.get('alarm_muted'):
+            self._alarm.start(self._alarm_volume())      # a sounding alarm takes the new volume now
+
+    def _attach_worker_settings(self, settings):
+        """Record the settings a new worker starts with; drop stale pending."""
+        self._discard_pending_model_settings()
+        self._worker_settings = dict(settings)
+
+    def _push_worker_settings(self):
+        """Send current settings, holding pending 'restarts_model' keys back."""
+        if self.worker is None or not self.worker.isRunning():
+            return
+        settings = dict(self.settings_values)
+        for key in self._pending_model_settings:
+            if key in self._worker_settings:
+                settings[key] = self._worker_settings[key]
+        self._worker_settings = settings
+        self.worker.update_settings(settings)
+
+    def _apply_pending_model_settings(self):
+        """Send every setting now; the worker resets its model at most once."""
+        self._end_pending_model_settings()
+        self._push_worker_settings()
+
+    def _discard_pending_model_settings(self):
+        """Stopping or closing: the source ends with its current model.
+
+        Pending values are already in settings_values and the settings store,
+        so the next start uses them.
+        """
+        self._end_pending_model_settings()
+
+    def _end_pending_model_settings(self):
+        self._model_apply_timer.stop()
+        self._pending_model_settings.clear()
+        # Give the status line back to the source state it showed before.
+        if self.event_label.text() == MODEL_PENDING_STATUS:
+            self.event_label.setText(self._status_before_pending)
+            self.live_status.setText(self._status_before_pending)
 
     def _save_parameters(self):
         path, _ = QFileDialog.getSaveFileName(
             self,
-            'Save parameters',
+            S.SAVE_PARAMETERS_TITLE,
             'frameguard_params.json',
-            'JSON files (*.json);;All files (*)',
+            S.JSON_FILTER,
         )
         if not path:
             return
@@ -3292,16 +5538,16 @@ class MainWindow(QMainWindow):
             with open(path, 'w', encoding='utf-8') as handle:
                 json.dump(self._settings_snapshot(), handle, indent=2)
         except OSError as error:
-            QMessageBox.warning(self, 'Save failed', str(error))
+            QMessageBox.warning(self, S.SAVE_FAILED, str(error))
             return
-        self._set_status('Parameters saved to {}'.format(path))
+        self._set_status(S.PARAMETERS_SAVED.format(path))
 
     def _load_parameters(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            'Load parameters',
+            S.LOAD_PARAMETERS_TITLE,
             '',
-            'JSON files (*.json);;All files (*)',
+            S.JSON_FILTER,
         )
         if not path:
             return
@@ -3309,37 +5555,49 @@ class MainWindow(QMainWindow):
             with open(path, 'r', encoding='utf-8') as handle:
                 loaded = json.load(handle)
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, 'Load failed', str(error))
+            QMessageBox.warning(self, S.LOAD_FAILED, str(error))
             return
         if not isinstance(loaded, dict):
             QMessageBox.warning(
                 self,
-                'Invalid file',
-                'The file does not contain a valid parameter object.',
+                S.INVALID_FILE,
+                S.INVALID_PARAMETER_FILE,
             )
             return
+        # keys the app no longer has (e.g. the removed CVVideoChange's) are ignored
+        stored = {
+            key: loaded[key]
+            for key in DEFAULT_SETTINGS
+            if key in loaded
+        }
+        saved_algorithm = loaded.get('algorithm') or (loaded.get('meta') or {}).get('algorithm')
+        algorithm_note = None
+        if saved_algorithm:
+            algorithm, algorithm_note = migrate_algorithm(str(saved_algorithm))
+            self._select_algorithm(algorithm)
+            self._update_algorithm_controls()
+            running = getattr(self.worker, 'algorithm', None) if self.worker is not None else None
+            if running and running != algorithm:
+                restart = 'алгоритм {} діятиме після перезапуску джерела.'.format(algorithm)
+                algorithm_note = algorithm_note + ' ' + restart if algorithm_note else restart
+        if LEGACY_MIN_AREA_KEY in loaded:
+            stored[LEGACY_MIN_AREA_KEY] = loaded[LEGACY_MIN_AREA_KEY]
+        for key in LEGACY_SUBSENSE_MORPH_KEYS.values():
+            if key in loaded:
+                stored[key] = loaded[key]
+        stored = migrate_warmup_settings(stored)
+        stored = migrate_morphology_settings(stored)
+        stored = migrate_min_area_settings(stored)
         settings = dict(DEFAULT_SETTINGS)
-        for key, default in DEFAULT_SETTINGS.items():
-            if key not in loaded:
-                continue
-            value = loaded[key]
-            try:
-                if isinstance(default, bool):
-                    settings[key] = bool(value)
-                elif isinstance(default, float):
-                    settings[key] = float(value)
-                else:
-                    settings[key] = int(value)
-            except (TypeError, ValueError):
-                settings[key] = default
+        settings.update(stored)
         settings = self._sanitize_settings(settings)
         self.settings_values = settings
         for key, value in settings.items():
             self.settings_store.setValue(key, value)
         self._restore_controls()
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.update_settings(self.settings_values)
-        self._set_status('Parameters loaded from {}'.format(path))
+        self._apply_pending_model_settings()
+        self._set_status(S.PARAMETERS_LOADED.format(path)
+                         + (' · ' + algorithm_note if algorithm_note else ''))
 
     def _settings_snapshot(self):
         return dict(self.settings_values)
@@ -3376,7 +5634,6 @@ class MainWindow(QMainWindow):
             'gsoc_noise_removal_background': self.gsoc_noise_removal_background,
             'gsoc_noise_removal_foreground': self.gsoc_noise_removal_foreground,
             'gsoc_learning_rate': self.gsoc_learning_rate,
-            'gsoc_warmup_frames': self.gsoc_warmup_frames,
             'preprocessing_blur_size': self.gsoc_preprocessing_blur_size,
             'morph_open_size': self.morph_open_size,
             'morph_close_size': self.morph_close_size,
@@ -3396,16 +5653,14 @@ class MainWindow(QMainWindow):
             'subsense_bg_samples': self.subsense_bg_samples,
             'subsense_required_bg_samples': self.subsense_required_bg_samples,
             'subsense_samples_for_moving_avgs': self.subsense_samples_for_moving_avgs,
-            'subsense_morph_open_size': self.subsense_morph_open_size,
-            'subsense_morph_close_size': self.subsense_morph_close_size,
         }
 
     def _choose_video(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            'Open video',
+            S.OPEN_VIDEO_TITLE,
             '',
-            'Video files (*.avi *.mp4 *.mov *.mkv *.m4v);;All files (*)',
+            S.VIDEO_FILTER,
         )
         if path:
             self._start_video(path)
@@ -3413,9 +5668,9 @@ class MainWindow(QMainWindow):
     def _choose_output(self):
         path, _ = QFileDialog.getSaveFileName(
             self,
-            'Save annotated video',
+            S.SAVE_VIDEO_TITLE,
             self.output_path.text() or 'output.avi',
-            'AVI video (*.avi)',
+            S.AVI_FILTER,
         )
         if path:
             if not path.lower().endswith('.avi'):
@@ -3430,30 +5685,127 @@ class MainWindow(QMainWindow):
         if self._ensure_stopped():
             self._start_worker('camera', camera_index, '', None)
 
-    def _start_rtsp(self):
+    def _add_source_row(self, layout, key, field):
+        """A hand-written IP-camera row for a registered setting (label, NEW marker, tooltip)."""
+        spec = PARAM_SPECS[key]
+        row = QWidget()
+        row.setObjectName('sourceWidget:{}'.format(key))
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        label = QLabel('{} · NEW'.format(spec.label) if spec.new else spec.label)
+        label.setObjectName('sourceLabel:{}'.format(key))
+        label.setToolTip(spec.tooltip)
+        field.setToolTip(spec.tooltip)
+        row_layout.addWidget(label)
+        row_layout.addStretch(1)
+        row_layout.addWidget(field)
+        layout.addWidget(row)
+        self._register_copyable_row(
+            row, label,
+            lambda field=field: (field.currentText() if isinstance(field, QComboBox)
+                                 else field.isChecked() if isinstance(field, QAbstractButton) else field.value()),
+        )
+
+    def _set_gstreamer_choice_enabled(self, enabled, reason):
+        item = self.capture_backend.model().item(self.capture_backend.findData('gstreamer'))
+        item.setEnabled(enabled)
+        self.capture_backend.setToolTip('{}\n\nGStreamer: {}'.format(self._capture_backend_tooltip, reason))
+
+    def _start_gstreamer_probe(self):
+        """Probe GStreamer off the UI thread (the first registry scan can take seconds)."""
+        def probe():
+            try:
+                status = gst_support.gstreamer_status()
+            except Exception as error:   # report, never crash the window
+                LOG.warning('GStreamer probe failed: %s', error)
+                status = gst_support.GstStatus(False, 'GStreamer недоступний: {}. Див. {}.'.format(
+                    error, gst_support.SETUP_DOC))
+            try:
+                self.gstreamerProbed.emit(status)
+            except RuntimeError as error:   # the window was closed before the probe finished
+                LOG.info('GStreamer probe result dropped: %s', error)
+        threading.Thread(target=probe, name='gstreamer-probe', daemon=True).start()
+
+    def _apply_gstreamer_status(self, status):
+        self._gstreamer_status = status
+        self._set_gstreamer_choice_enabled(status.available, status.message)
+
+    def _start_rtsp(self, stream='hd'):
+        weak_link = stream == 'sd'                # S10 U3: the SD stream of the typed camera
         url = self.rtsp_url.text().strip()
+        if weak_link:
+            # strict: the sub stream or nothing, never a silent fall back to the main stream
+            url = self.rtsp_sub_url.text().strip()
+            if not is_valid_rtsp_url(url):
+                QMessageBox.warning(
+                    self, 'SD-потік',
+                    'Вибрано SD-потік камери, але SD URL (під-потік) не задано або він неправильний. '
+                    'Введіть SD URL або перемкніть камеру на HD (права кнопка на камері).',
+                )
+                return
         if not is_valid_rtsp_url(url):
             QMessageBox.warning(
                 self,
-                'Invalid RTSP URL',
-                'Enter a valid rtsp:// or rtsps:// URL with a camera host.',
+                S.INVALID_RTSP_TITLE,
+                S.INVALID_RTSP,
             )
             return
+        if self.capture_backend.currentData() == 'gstreamer':
+            status = getattr(self, '_gstreamer_status', None)
+            if status is None or not status.available:
+                # no automatic switch to FFmpeg: the user chooses
+                QMessageBox.warning(
+                    self, 'GStreamer недоступний',
+                    status.message if status is not None else 'Перевірка GStreamer ще триває.',
+                )
+                return
         if self._ensure_stopped():
+            extra = {'weak_link': True} if weak_link else {}     # the usual call stays as it was
+            if is_valid_rtsp_url(self.rtsp_sub_url.text().strip()):
+                extra['both_streams'] = True
             self._start_worker(
                 'rtsp',
                 url,
                 '',
                 None,
                 self.rtsp_transport.currentData(),
+                **extra,
             )
+
+    def _start_rtsp_from_arguments(self, url, transport=None, weak_link=False, sub_url=None):
+        """--rtsp URL [--transport]: fill the form for this session only and connect.
+
+        The saved URL and transport are not changed (signals blocked); the transport
+        is used strictly as given, with no fallback.
+        """
+        if (self.capture_backend.currentData() == 'gstreamer'
+                and getattr(self, '_gstreamer_status', None) is None):
+            # the GStreamer probe is still running: start once it has reported
+            def start_after_probe(_status):
+                self.gstreamerProbed.disconnect(start_after_probe)
+                self._start_rtsp_from_arguments(url, transport, weak_link, sub_url)
+            self.gstreamerProbed.connect(start_after_probe)
+            return
+        for widget, apply in ((self.rtsp_url, lambda: self.rtsp_url.setText(url)),
+                              (self.rtsp_sub_url, lambda: sub_url and self.rtsp_sub_url.setText(sub_url)),
+                              (self.rtsp_transport, lambda: transport and self.rtsp_transport.setCurrentIndex(
+                                  self.rtsp_transport.findData(transport)))):
+            blocked = widget.blockSignals(True)
+            try:
+                apply()
+            finally:
+                widget.blockSignals(blocked)
+        if transport:
+            self._session_rtsp_transport = normalize_rtsp_transport(transport)
+        self._form_stream = 'sd' if weak_link else 'hd'     # --weak-link: the SD stream of this session's camera
+        self._start_rtsp(stream=self._form_stream)
 
     def _start_video(self, path, output=None, fps=None):
         if not self._ensure_stopped():
             return
         source_path = Path(path)
         if not source_path.is_file():
-            QMessageBox.warning(self, 'Video unavailable', 'File not found:\n{}'.format(path))
+            QMessageBox.warning(self, S.VIDEO_UNAVAILABLE, S.FILE_NOT_FOUND.format(path))
             return
         if output:
             output_path = Path(output)
@@ -3471,35 +5823,63 @@ class MainWindow(QMainWindow):
         if source_path.resolve() == output_path.resolve():
             QMessageBox.warning(
                 self,
-                'Invalid output path',
-                'The output video cannot replace the input video.',
+                S.INVALID_OUTPUT_TITLE,
+                S.OUTPUT_REPLACES_INPUT,
             )
             return
+        if fps:
+            self.output_fps_spin.setValue(float(fps))       # app --fps shows in the window
+        fps = self.output_fps_spin.value() or None
         self._start_worker('video', str(source_path), str(output_path), fps)
 
-    def _start_worker(self, source_type, source, output_path, output_fps, rtsp_transport='tcp'):
+    def _start_worker(self, source_type, source, output_path, output_fps, rtsp_transport='tcp',
+                      weak_link=False, both_streams=False):
         self._last_error = None
+        if hasattr(self, 'stage_table'):         # S10 U8: a new source: the stage table starts empty
+            self.stage_table.reset()
+            self._last_stage_timings = None
+        self._weak_link_active = bool(weak_link) and source_type == 'rtsp'
+        # S10 U3: the HUD names the shown stream (HD / SD) when the camera has both
+        self._show_stream_label = self._weak_link_active or bool(both_streams)
         if source_type == 'camera':
-            self.current_source = 'Webcam {}'.format(source)
+            self.current_source = S.SOURCE_WEBCAM_N.format(source)
         elif source_type == 'rtsp':
-            self.current_source = 'IP camera (RTSP)'
+            self.current_source = S.SOURCE_RTSP
         else:
             self.current_source = Path(source).name
         self.worker_source_type = source_type
         self.source_label.setText(self.current_source)
         self.last_frame_sequence = 0
+        self._file_overlay_boxes = []
+        self._last_display_sequence = 0
+        self._last_info_sequence = 0
+        self._display_fps = 0.0
+        self._last_display_refresh = None
+        worker_settings = self._settings_snapshot()
+        self._last_new_frame_at = time.perf_counter()     # the stale timer starts with the connection
+        self._last_frame_shown_at = None
+        self._frame_display_error = None
+        self.canvas.set_stale_text('')
         worker = CaptureWorker(
             source_type,
             source,
             output_path,
-            self._settings_snapshot(),
+            worker_settings,
             output_fps,
             self.screenshot_writer,
             self.selected_algorithm,
             rtsp_transport,
-            self.canvas.ignore_regions,
+            self.canvas.roi_state.committed,
         )
+        worker.native_processing = self._weak_link_active
+        worker.stream = 'sd' if self._weak_link_active else 'hd'
+        self._attach_worker_settings(worker_settings)
         self.worker = worker
+        self._stop_display_scaler()
+        if source_type in ('camera', 'rtsp'):
+            # live frames are reduced to the canvas off the UI thread
+            self._display_scaler = DisplayScaler(worker.take_display_frame)
+            self._update_display_target()
         worker.statusChanged.connect(
             lambda message, source_worker=worker: (
                 self._set_status(message)
@@ -3526,9 +5906,9 @@ class MainWindow(QMainWindow):
         )
         worker.start()
         self._set_running_controls(True)
-        self.status_chip.setText('CONNECTING')
+        self.status_chip.setText(S.CHIP_CONNECTING)
         self._stop_alarm()
-        self.alert_banner.setText('Monitoring started')
+        self.alert_banner.setText(S.MONITORING_STARTED)
         self.alert_banner.setProperty('alert', False)
         self.alert_banner.style().unpolish(self.alert_banner)
         self.alert_banner.style().polish(self.alert_banner)
@@ -3537,8 +5917,8 @@ class MainWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(
                 self,
-                'Source already active',
-                'Stop the current source before opening another one.',
+                S.SOURCE_ACTIVE_TITLE,
+                S.SOURCE_ACTIVE,
             )
             return False
         return True
@@ -3547,29 +5927,22 @@ class MainWindow(QMainWindow):
         if self.worker is not None and self.worker.isRunning():
             self.worker.request(command)
 
-    def _start_or_cancel_detection(self):
+    def _start_detection(self):
         if (
             self.worker is None
             or not self.worker.isRunning()
             or self.worker_source_type not in ('camera', 'rtsp')
         ):
             return
-        if self.selected_algorithm in ('mog2', 'gsoc', 'subsense'):
-            self._send_command('start_detection')
-            self.start_detection_button.setText('Detection active')
-            self.start_detection_button.setEnabled(False)
-            return
-        if self.start_detection_button.text() == 'Cancel calibration':
-            self._send_command('cancel_calibration')
-            self.start_detection_button.setText('Enable detection')
-            self.background_frames.setEnabled(True)
-        else:
-            self._send_command('start_detection')
-            self.start_detection_button.setText('Cancel calibration')
+        # Pending model changes go first so the model is built once.
+        self._apply_pending_model_settings()
+        self._send_command('start_detection')
+        self.start_detection_button.setText(S.DETECTION_ACTIVE)
+        self.start_detection_button.setEnabled(False)
 
     def _disable_detection(self):
         self._send_command('disable_detection')
-        self.start_detection_button.setText('Enable detection')
+        self.start_detection_button.setText(S.ENABLE_DETECTION)
         self.start_detection_button.setEnabled(True)
 
     def _toggle_pause(self):
@@ -3580,42 +5953,93 @@ class MainWindow(QMainWindow):
         ):
             return
         self._send_command('pause')
-        if self.pause_button.text() == 'Pause video processing':
-            self.pause_button.setText('Resume video processing')
+        if self.pause_button.text() == S.PAUSE_VIDEO:
+            self.pause_button.setText(S.RESUME_VIDEO)
         else:
-            self.pause_button.setText('Pause video processing')
+            self.pause_button.setText(S.PAUSE_VIDEO)
 
     def _toggle_show_masks(self):
         self.canvas.toggle_show_regions()
         self._set_status(
-            'Ignore masks visible' if self.canvas.show_regions else 'Ignore masks hidden'
+            S.MASKS_VISIBLE if self.canvas.show_regions else S.MASKS_HIDDEN
         )
 
     def _clear_ignore_masks(self):
         self.canvas.clear_ignore_regions()
-        self._set_status('Ignore masks cleared')
+        self._publish_roi_zones()
+        self._set_status(S.MASKS_CLEARED)
+
+    def _toggle_roi_edit_mode(self):
+        focus = QApplication.focusWidget()
+        if isinstance(
+            focus,
+            (QLineEdit, QTextEdit, QAbstractSpinBox),
+        ):
+            return
+        self.canvas.set_draw_mode(not self.canvas.draw_mode)
+        self._refresh_roi_controls()
+
+    def _on_roi_changed(self):
+        self._refresh_roi_controls()
+
+    def _publish_roi_zones(self):
+        worker = self.worker
+        if worker is not None:
+            worker.set_roi_zones(self.canvas.roi_state.committed)
+
+    def _apply_roi_zones(self):
+        if not self.canvas.roi_state.apply():
+            return
+        self.canvas.set_draw_mode(False)
+        self._publish_roi_zones()
+        self._refresh_roi_controls()
+
+    def _refresh_roi_controls(self):
+        state = self.canvas.roi_state
+        dirty = state.dirty
+        self.apply_roi_button.setEnabled(dirty)
+        self.apply_roi_button.setText(
+            'Ігнорувати вибрані зони •' if dirty else 'Ігнорувати вибрані зони'
+        )
+        self.apply_roi_button.setStyleSheet(
+            'QPushButton#applyRoiButton { background: #ffd34d; color: #18202e; font-weight: 700; }'
+            if dirty
+            else ''
+        )
+        if self.canvas.draw_mode:
+            message = 'ROI: редагування увімкнено'
+        elif dirty:
+            message = 'ROI: є незастосовані зміни'
+        else:
+            message = 'ROI: активних зон {}'.format(len(state.committed))
+        self.roi_status_label.setText(message)
 
     def _stop_source(self):
+        self._discard_pending_model_settings()
         if self.worker is not None and self.worker.isRunning():
             self.worker.request('stop')
-            self.status_chip.setText('STOPPING')
+            self.status_chip.setText(S.CHIP_STOPPING)
 
     def _worker_finished(self, finished_worker=None):
         if finished_worker is not None and finished_worker is not self.worker:
             return
+        self._stop_display_scaler()
+        self.canvas.set_stale_text('')
+        self._discard_pending_model_settings()
         event_text = self.event_label.text().lower()
         if self._last_error is not None:
-            self.status_chip.setText('ERROR')
-        elif 'finished' in event_text:
-            self.status_chip.setText('COMPLETE')
-        elif 'stopped' in event_text:
-            self.status_chip.setText('STOPPED')
+            self.status_chip.setText(S.CHIP_ERROR)
+        elif 'завершено' in event_text:
+            self.status_chip.setText(S.CHIP_COMPLETE)
+        elif 'зупинено' in event_text:
+            self.status_chip.setText(S.CHIP_STOPPED)
         else:
-            self.status_chip.setText('READY')
+            self.status_chip.setText(S.CHIP_READY)
         self._set_running_controls(False)
         self.worker_source_type = None
-        self.start_detection_button.setText('Enable detection')
-        self.pause_button.setText('Pause video processing')
+        self.video_record.video_stopped()       # S10 U7: camera-only mode: the ride's video ends with the video
+        self.start_detection_button.setText(S.ENABLE_DETECTION)
+        self.pause_button.setText(S.PAUSE_VIDEO)
 
     def _set_running_controls(self, running):
         self.change_setup_button.setEnabled(not running)
@@ -3630,20 +6054,9 @@ class MainWindow(QMainWindow):
         is_mog2 = running and self.selected_algorithm == 'mog2'
         is_gsoc = running and self.selected_algorithm == 'gsoc'
         is_subsense = running and self.selected_algorithm == 'subsense'
-        is_cvvideochange = running and self.selected_algorithm == 'cvvideochange'
-        is_online_subtractor = is_mog2 or is_gsoc or is_subsense
         self.start_detection_button.setEnabled(is_camera)
         self.stop_detection_button.setEnabled(is_camera)
-        self.merge_button.setEnabled(is_camera and not is_online_subtractor)
         self.pause_button.setEnabled(is_video)
-        is_live_source = running and self.worker_source_type in ('camera', 'rtsp')
-        self.background_frames.setEnabled(
-            not is_online_subtractor
-            and (not running or is_live_source)
-        )
-        self.signal_frames_control.setEnabled(not is_video and is_cvvideochange)
-        for field in (self.artifact_sensitivity, self.artifact_stable_frames):
-            field.setEnabled(not is_video)
         for field in (
             *self._mog2_numeric_fields().values(),
             self.mog2_detect_shadows,
@@ -3653,6 +6066,7 @@ class MainWindow(QMainWindow):
             field.setEnabled(not running or is_gsoc)
         for field in self._subsense_fields().values():
             field.setEnabled(not running or is_subsense)
+        self._update_blur_control()
         if self.selected_algorithm == 'mog2':
             self.mog2_shadow_value.setEnabled(
                 self.mog2_detect_shadows.isChecked()
@@ -3664,133 +6078,386 @@ class MainWindow(QMainWindow):
     def _set_status(self, message):
         self.event_label.setText(message)
         self.live_status.setText(message)
-        if 'lost' in message.lower():
-            self.status_chip.setText('SIGNAL LOST')
-        elif 'finished' in message.lower():
-            self.status_chip.setText('COMPLETE')
-        elif 'stopped' in message.lower():
-            self.status_chip.setText('STOPPED')
-        elif 'paused' in message.lower():
-            self.status_chip.setText('PAUSED')
-        elif 'processing' in message.lower() or 'active' in message.lower():
-            self.status_chip.setText('RUNNING')
-        elif 'background' in message.lower():
-            self.status_chip.setText('CALIBRATING')
+        lowered = message.lower()
+        if message == MODEL_PENDING_STATUS:
+            return  # parameter feedback; the source state is unchanged
+        if 'втрачено' in lowered:
+            self.status_chip.setText(S.CHIP_SIGNAL_LOST)
+        elif 'завершено' in lowered:
+            self.status_chip.setText(S.CHIP_COMPLETE)
+        elif 'зупинено' in lowered:
+            self.status_chip.setText(S.CHIP_STOPPED)
+        elif lowered.startswith('пауза'):
+            self.status_chip.setText(S.CHIP_PAUSED)
+        elif 'погіршено' in lowered:
+            self.status_chip.setText(S.CHIP_SIGNAL_DEGRADED)
+        elif (
+            lowered.startswith('обробка')
+            or 'активна' in lowered
+            or message.startswith(('Биті кадри', 'Сигнал відновлено'))
+        ):
+            self.status_chip.setText(S.CHIP_RUNNING)
+        elif 'не показуються' in lowered or 'кадрів немає' in lowered:
+            self.status_chip.setText(S.CHIP_SIGNAL_DEGRADED)
         else:
-            self.status_chip.setText('CONNECTED')
+            self.status_chip.setText(S.CHIP_CONNECTED)
 
     def _show_error(self, message):
         self._last_error = message
-        self.status_chip.setText('ERROR')
+        self.status_chip.setText(S.CHIP_ERROR)
         self.event_label.setText(message)
-        QMessageBox.critical(self, 'Processing error', message)
+        QMessageBox.critical(self, S.PROCESSING_ERROR, message)
 
     def _show_alert(self, message):
-        print(message)
-        self.alert_banner.setText('SCENE CHANGE CONFIRMED · ' + message)
-        self.alert_banner.setProperty('alert', True)
-        self.alert_banner.style().unpolish(self.alert_banner)
-        self.alert_banner.style().polish(self.alert_banner)
+        LOG.warning('%s', mask_rtsp_text(message))
+        self._alert_events += 1
+        self.event_label.setText(message)
+        self.event_count_label.setText('Подій: {}'.format(self._alert_events))
         self._start_alarm()
 
+    def _alarm_volume(self):
+        return max(0, min(100, int(self.settings_values.get('alarm_volume_pct', 100)))) / 100.0
+
     def _start_alarm(self):
-        if self._alarm_active:
-            return
+        """Start the alarm, or restart its pattern from the beginning for a new object."""
         self._alarm_active = True
-        if winsound is None:
-            return
-        try:
-            winsound.PlaySound(
-                'SystemExclamation',
-                winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_LOOP,
-            )
-        except Exception:
-            pass
+        if self.settings_values.get('alarm_muted', False):
+            return                              # the banner and the counter still show the alert
+        self._alarm_testing = False
+        self._alarm.start(self._alarm_volume())
 
     def _stop_alarm(self):
-        if not self._alarm_active:
-            return
         self._alarm_active = False
-        if winsound is None:
+        self._alarm_testing = False
+        self._alarm.stop()
+
+    def _make_alarm_test_row(self):
+        row = QWidget()
+        row.setObjectName('alarmTestRow')
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addStretch(1)
+        self.alarm_test_button = QPushButton('Тест звуку')
+        self.alarm_test_button.setToolTip(
+            'Програє звук тривоги 2 с з поточною гучністю, навіть коли звук вимкнено. Якщо тихо: '
+            'перевірте системну гучність і гучність python.exe у мікшері гучності ОС.')
+        self.alarm_test_button.clicked.connect(self._test_alarm)
+        layout.addWidget(self.alarm_test_button)
+        return row
+
+    def _test_alarm(self):
+        backend = self._alarm.start(self._alarm_volume())
+        self._alarm_testing = True
+        self._set_status('Тест звуку: {}'.format(backend or 'жоден спосіб відтворення не спрацював'))
+        self._alarm_test_timer.start()          # a second click restarts the 2 s
+
+    def _end_alarm_test(self):
+        if not self._alarm_testing:
             return
-        try:
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:
-            pass
+        self._alarm_testing = False
+        if self._alarm_active and not self.settings_values.get('alarm_muted', False):
+            return                              # a real alert is sounding: leave it on
+        self._alarm.stop()
 
     def _confirm_change(self):
         self._stop_alarm()
-        self._set_status('Change acknowledged · alarm silenced')
+        self._set_status(S.CHANGE_ACKNOWLEDGED)
 
     def _screenshots_saved(self, event_number, saved_count):
         if self.session_dir is None:
             return
         session_path = self.session_dir.relative_to(Path(__file__).resolve().parent)
         self.event_label.setText(
-            'Saved {} PNG frame(s) for event {:03d} · {}'.format(
+            S.SCREENSHOTS_SAVED.format(
                 saved_count,
                 event_number,
                 session_path,
             )
         )
 
+    def _screenshots_dropped(self, total):
+        self.screenshot_dropped_label.setText(
+            'Пропущено подій: {} (черга запису була повна)'.format(total))
+        self.screenshot_dropped_label.show()
+
     def _show_screenshot_error(self, message):
         self._last_error = message
-        self.status_chip.setText('ERROR')
+        self.status_chip.setText(S.CHIP_ERROR)
         self.event_label.setText(message)
-        QMessageBox.critical(self, 'Screenshot save error', message)
+        # one dialog per session: a full disk would otherwise stack one per file
+        if not getattr(self, '_screenshot_error_shown', False):
+            self._screenshot_error_shown = True
+            QMessageBox.critical(self, S.SCREENSHOT_ERROR, message)
 
-    def _refresh_frame(self):
-        if self.worker is None:
-            return
-        latest = self.worker.take_latest_frame()
-        if latest is None or latest['sequence'] == self.last_frame_sequence:
-            return
-        self.last_frame_sequence = latest['sequence']
-        info = latest['info']
-        self.canvas.set_frame(latest['frame'])
-        self.live_status.setText(info['state'])
-        if info['state'].startswith('BUILDING BACKGROUND'):
-            self.status_chip.setText('CALIBRATING')
-            self.start_detection_button.setText('Cancel calibration')
-            self.start_detection_button.setEnabled(True)
-        elif info['state'] == 'DETECTION ACTIVE':
-            self.status_chip.setText('DETECTING')
-            self.background_frames.setEnabled(
-                self.selected_algorithm not in ('mog2', 'gsoc')
+    def _update_display_fps(self):
+        now = time.perf_counter()
+        if self._last_display_refresh is not None:
+            elapsed = max(now - self._last_display_refresh, 1e-6)
+            instantaneous = 1.0 / elapsed
+            self._display_fps = (
+                instantaneous
+                if self._display_fps == 0
+                else 0.9 * self._display_fps + 0.1 * instantaneous
             )
-            self.start_detection_button.setText('Detection active')
+        self._last_display_refresh = now
+        self._set_metric_text(
+            self.display_fps_chip, S.FPS.format(self._display_fps)
+        )
+
+    def _stop_display_scaler(self):
+        scaler, self._display_scaler = getattr(self, '_display_scaler', None), None
+        if scaler is not None:
+            scaler.stop()
+
+    def _update_display_target(self):
+        scaler = getattr(self, '_display_scaler', None)
+        if scaler is not None:
+            ratio = self.canvas.devicePixelRatioF()
+            scaler.set_target(round(self.canvas.width() * ratio), round(self.canvas.height() * ratio))
+
+    def _set_network_metric(self, metrics):
+        if getattr(self, 'worker_source_type', None) != 'rtsp':
+            self.network_label.hide()
+            return
+        self.network_label.show()
+        self.network_label.setText('Мережа: відставання {:.0f} мс · перепідключень {}'.format(
+            float(metrics.get('stream_lag_ms', 0.0)),
+            int(metrics.get('reconnects', 0)),
+        ))
+        self.network_label.setToolTip(
+            'Відставання потоку від його міток часу: {:.0f} мс. Перепідключень: {}. '
+            'Останнє відновлення: {:.1f} с.'.format(
+                float(metrics.get('stream_lag_ms', 0.0)),
+                int(metrics.get('reconnects', 0)),
+                float(metrics.get('last_recover_s', 0.0)),
+            ))
+
+    def _update_stale_indicator(self, now):
+        """Live sources: 'немає сигналу N с' once no new frame came for the stall timeout."""
+        stall_s = float(self.settings_values.get('rtsp_stall_timeout_ms', 2000)) / 1000.0
+        last = getattr(self, '_last_new_frame_at', None)
+        worker = getattr(self, 'worker', None)
+        state_text = ''
+        if worker is not None and self.worker_source_type == 'rtsp':
+            state_text = worker.video_state_text()
+        text = '' if last is None else video_overlay_text(now - last, stall_s, state_text)
+        self.canvas.set_stale_text(text)
+        self.canvas.set_hud_text(self._hud_text(worker, now, last, stall_s))
+        # S11 C1: don't show plain "connected" while frames are not actually rendered.
+        if (
+            worker is not None
+            and self.worker_source_type in ('camera', 'rtsp')
+            and getattr(self, '_last_frame_shown_at', None) is None
+            and not getattr(self, '_frame_display_error', None)
+            and last is not None
+        ):
+            waited = max(0.0, now - last)
+            if waited >= stall_s:
+                self._set_status('підключено, кадрів немає {:.0f} с'.format(waited))
+
+    def _hud_text(self, worker, now, last, stall_s):
+        if worker is None or self.worker_source_type != 'rtsp':
+            return ''
+        pair = worker_hud_state(worker, 'детектор')
+        if pair is None:                                # no state (stand-ins, a worker being replaced)
+            return ''
+        state, attempt = pair
+        if state == 'ok' and last is not None and now - last >= stall_s:
+            state = 'no_signal'                        # OpenCV / GStreamer: no state of their own
+        metrics = worker.take_metrics()
+        # the lag comes with frames: in any other state it is an old number, the banner shows the age
+        lag = metrics.get('stream_lag_ms') if state in ('ok', 'catchup') else None
+        stream = STREAM_LABELS.get(getattr(worker, 'stream', 'hd'), '') if getattr(self, '_show_stream_label', False) else ''
+        kbps = worker.video_kbps() if self.hud_kbps.isChecked() else None
+        return video_hud_text(state, lag, kbps, stream,
+                              attempt=attempt if state in ('reconnect', 'switch') else None)
+
+    def _set_latency_labels(self, display, metrics):
+        captured_at = float(display.get('captured_at', 0.0))
+        display_ms = (
+            max(0.0, (time.perf_counter() - captured_at) * 1000.0)
+            if captured_at > 0
+            else 0.0
+        )
+        alert_ms = float(metrics.get('alert_latency_ms', 0.0))
+        self._set_metric_text(
+            self.display_latency_label, S.MS.format(display_ms)
+        )
+        self._set_metric_text(
+            self.latency_label, S.MS.format(alert_ms)
+        )
+        self._set_metric_text(
+            self.dropped_frames_label,
+            '{}'.format(int(metrics.get('dropped_frames', 0))),
+        )
+        self._set_metric_text(
+            self.corrupted_frames_label,
+            _compact_count(int(metrics.get('corrupted_frames', 0))),
+        )
+        self._set_network_metric(metrics)
+        stride = int(metrics.get('analysis_stride', 1) or 1)
+        fps_text = S.FPS.format(float(metrics.get('processing_fps', 0.0)))
+        self._set_metric_text(
+            self.processing_fps_label,
+            fps_text if stride <= 1 else S.FPS_STRIDE.format(stride, float(metrics.get('processing_fps', 0.0))),
+        )
+        if 'analysis_fps' in metrics:
+            self.processing_fps_label.setToolTip(
+                '{}. Аналізується {} кадр ({:.1f} к/с); трек без оновлень тримається {:.1f} с.'.format(
+                    fps_text,
+                    'кожен' if stride <= 1 else 'кожен {}-й'.format(stride),
+                    float(metrics['analysis_fps']),
+                    float(metrics.get('max_age_s', 0.0)),
+                ) if 'max_age_s' in metrics else '{}. Аналізується кожен кадр ({:.1f} к/с).'.format(
+                    fps_text, float(metrics['analysis_fps']))
+            )
+        timings = metrics.get('stage_timings') or {}
+        shown = [
+            '{}={:.2f}'.format(stage, value)
+            for stage, value in list(timings.items())[:3]
+        ]
+        extra = max(0, len(timings) - len(shown))
+        stage_text = ', '.join(shown)
+        if extra:
+            stage_text += ' +{}'.format(extra)
+        self._set_metric_text(self.stage_timing_label, stage_text or '—')
+        # S10 U8: the Детектор tab's table: one sample per detector result (the same result shows on many frames)
+        if timings and timings != getattr(self, '_last_stage_timings', None):
+            self._last_stage_timings = dict(timings)
+            if getattr(self, '_stage_algorithm', None) != self.selected_algorithm:
+                self._stage_algorithm = self.selected_algorithm      # another algorithm: its own p95 and budget
+                self.stage_table.reset()
+            self.stage_table.update_metrics(timings, self.selected_algorithm)
+
+    def _apply_frame_info(self, info):
+        self.live_status.setText(info['state'])
+        if info['state'].startswith(STATE_WARMING_UP):
+            self.status_chip.setText(S.CHIP_WARMING_UP)
+            self.start_detection_button.setText(S.WARMING_UP)
+            self.start_detection_button.setEnabled(False)
+        elif info['state'] == STATE_DETECTING:
+            self.status_chip.setText(S.CHIP_DETECTING)
+            self.start_detection_button.setText(S.DETECTION_ACTIVE)
             self.start_detection_button.setEnabled(False)
         elif self.worker_source_type in ('camera', 'rtsp'):
-            self.status_chip.setText('LIVE')
-            self.background_frames.setEnabled(
-                self.selected_algorithm not in ('mog2', 'gsoc')
-            )
+            self.status_chip.setText(S.CHIP_LIVE)
             if self.start_detection_button.text() not in (
-                'Cancel calibration',
-                'Detection active',
+                S.WARMING_UP,
+                S.DETECTION_ACTIVE,
             ):
-                self.start_detection_button.setText('Enable detection')
+                self.start_detection_button.setText(S.ENABLE_DETECTION)
                 self.start_detection_button.setEnabled(True)
         else:
-            self.status_chip.setText('PROCESSING')
-        self.fps_chip.setText('{:.1f} FPS'.format(info['fps']))
-        self.region_count.setText(
-            '{} region{}'.format(info['nblobs'], '' if info['nblobs'] == 1 else 's')
+            self.status_chip.setText(S.CHIP_PROCESSING)
+        self._set_metric_text(self.fps_chip, S.FPS.format(info['fps']))
+        min_speed = minimum_confirmed_speed_bodies_per_second(
+            self._settings_snapshot(), info.get('source_fps', REFERENCE_FPS)
         )
+        self._set_metric_text(
+            self.min_move_label, S.BODY_SPEED.format(min_speed)
+        )
+        processing_size = info.get('processing_size')
+        if processing_size is not None:
+            self._set_metric_text(
+                self.processing_size_label,
+                S.PROCESSING_SIZE.format(processing_size[0], processing_size[1]),
+            )
+        if not info.get('corrupted'):
+            # A skipped frame has no blobs of its own; keep the last count.
+            self.region_count.setText(regions_text(info['nblobs']))
         if info['total_frames']:
             self.frame_label.setText(
-                'Frame {:,} / {:,}'.format(info['frame_index'], info['total_frames'])
+                S.FRAME_OF.format(info['frame_index'], info['total_frames'])
             )
         else:
-            self.frame_label.setText('Frame {:,}'.format(info['frame_index']))
-        if not info['alert_confirmed'] and self.alert_banner.property('alert'):
-            self.alert_banner.setText('Monitoring · no confirmed change')
+            self.frame_label.setText(S.FRAME.format(info['frame_index']))
+        metrics = info.get('metrics')
+        if metrics is not None:
+            self._set_latency_labels(
+                {'captured_at': metrics.get('captured_at', 0.0)}, metrics
+            )
+        active_ids = list(info.get('active_ids', []))
+        if active_ids:
+            banner_text = S.NEW_OBJECT_BANNER.format(
+                ', '.join('#{}'.format(track_id) for track_id in active_ids)
+            )
+            if (
+                self.alert_banner.text() != banner_text
+                or not self.alert_banner.property('alert')
+            ):
+                self.alert_banner.setText(banner_text)
+                self.alert_banner.setProperty('alert', True)
+                self.alert_banner.style().unpolish(self.alert_banner)
+                self.alert_banner.style().polish(self.alert_banner)
+        elif self.alert_banner.property('alert'):
+            self.alert_banner.setText(S.MONITORING_NO_CHANGE)
             self.alert_banner.setProperty('alert', False)
             self.alert_banner.style().unpolish(self.alert_banner)
             self.alert_banner.style().polish(self.alert_banner)
         if info['artifact_suspicious']:
-            self.event_label.setText('Abrupt frame · background update held')
+            self.event_label.setText('Різкий кадр · оновлення фону затримано')
+
+    def _refresh_frame(self):
+        self._alarm.tick()                      # repeats the beep, when that is the only way to sound
+        worker = self.worker
+        if worker is None or not worker.isRunning():
+            return
+
+        if self.worker_source_type in ('camera', 'rtsp'):
+            scaler = getattr(self, '_display_scaler', None)
+            if scaler is not None:
+                self._update_display_target()        # also follows a move to a screen with another DPI
+            display = scaler.take() if scaler is not None else worker.take_display_frame()
+            now = time.perf_counter()
+            if display is not None and display['sequence'] != self._last_display_sequence:
+                self._last_new_frame_at = now
+                self._last_display_sequence = display['sequence']
+                overlay = worker.take_overlay()
+                age = max(
+                    0,
+                    display['sequence'] - int(overlay.get('sequence', display['sequence'])),
+                )
+                try:
+                    self.canvas.set_frame(
+                        display['frame'],
+                        overlay_boxes=overlay.get('boxes', []),
+                        overlay_age=age,
+                        corrupted=(
+                            overlay.get('corrupted', False)
+                            and 0
+                            <= display['sequence']
+                            - int(overlay.get('corrupted_sequence', display['sequence']))
+                            <= 1
+                        ),
+                        source_size=display.get('source_size'),
+                    )
+                except Exception as err:   # S11 C1: never leave a black canvas with a "connected" status
+                    _log_rate_limited('frame-display', 'Frame display failed: %s', err)
+                    self._frame_display_error = str(err)
+                    self._set_status('підключено, кадри надходять, але не показуються: {}'.format(err))
+                else:
+                    self._frame_display_error = None
+                    self._last_frame_shown_at = now
+                    self._update_display_fps()
+                    self._set_latency_labels(display, worker.take_metrics())
+            self._update_stale_indicator(now)
+
+        latest = worker.take_latest_frame()
+        if latest is None or latest['sequence'] == self.last_frame_sequence:
+            return
+        self.last_frame_sequence = latest['sequence']
+        if self.worker_source_type not in ('camera', 'rtsp'):
+            # video files: the boxes published with this very frame; a corrupted frame has
+            # none of its own and keeps the last ones, as in live mode
+            if 'overlay_boxes' in latest['info']:
+                self._file_overlay_boxes = latest['info']['overlay_boxes']
+            self.canvas.set_frame(
+                latest['frame'],
+                overlay_boxes=self._file_overlay_boxes,
+                corrupted=latest['info'].get('corrupted', False),
+            )
+            self._update_display_fps()
+        self._apply_frame_info(latest['info'])
 
     def _apply_styles(self):
         self.setStyleSheet(
@@ -3913,15 +6580,16 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event):
-        self._stop_alarm()
+        self._stop_display_scaler()
+        self._discard_pending_model_settings()
         self.settings_store.sync()
         if self.worker is not None and self.worker.isRunning():
             self.worker.request('stop')
             if not self.worker.wait(2500):
                 QMessageBox.warning(
                     self,
-                    'Stopping source',
-                    'The camera or video source is still shutting down.',
+                    S.STOPPING_SOURCE_TITLE,
+                    S.STOPPING_SOURCE,
                 )
                 event.ignore()
                 return
@@ -3929,11 +6597,29 @@ class MainWindow(QMainWindow):
             if not self.screenshot_writer.stop_saving():
                 QMessageBox.warning(
                     self,
-                    'Saving screenshots',
-                    'Event screenshots are still being saved.',
+                    S.SAVING_SCREENSHOTS_TITLE,
+                    S.SAVING_SCREENSHOTS,
                 )
                 event.ignore()
                 return
+        self._stop_alarm()                      # only once the window really closes
+        # keyboard STOP (Space, Pause) stays until the window really closes: a cancelled close keeps it
+        # every child process and thread below ends in a bounded time: closing never hangs
+        self.video_record.shutdown()
+        self.events_gallery.shutdown()
+        self.ip_page.journal_tab.runs.shutdown()  # «Звіт поїздки»
+        self.service_page.shutdown()
+        self.video_check_page.shutdown()
+        self.robot_ui.disconnect()
+        self.robot_pages.shutdown()
+        self.cameras.stop_all()
+        self.ip_page.cameras_view.close_windows()
+        self._unregister_global_hotkey()
+        self.ip_page.close_filters()
+        self.action_bindings.shutdown()
+        # a closed window does no more work: its timers stop (they kept running in every closed test window)
+        for timer in (self.refresh_timer, self.top_bar_timer, self._model_apply_timer, self._alarm_test_timer):
+            timer.stop()
         event.accept()
 
 
@@ -3950,17 +6636,31 @@ def parse_arguments(argv):
     )
     parser.add_argument('-o', '--output', default='output', help='annotated AVI output path')
     parser.add_argument('-f', '--fps', type=float, help='output video frame rate')
-    parser.add_argument('-b', '--bg-init', type=int, help='background initialization frames')
     parser.add_argument('-nl', '--no-loop', action='store_true', help='process a video once')
+    parser.add_argument('--rtsp', metavar='URL', help='open an RTSP stream (like the start form)')
+    parser.add_argument('--transport', choices=('tcp', 'udp'),
+                        help='RTSP transport for --rtsp, used strictly (default: the saved choice)')
+    parser.add_argument('--weak-link', action='store_true',
+                        help="S7: «слабкий зв'язок» for this session: open --sub-url instead of --rtsp, "
+                             'detector at its native size')
+    parser.add_argument('--sub-url', metavar='URL', help="the camera's sub-stream URL for --weak-link")
     return parser.parse_args(argv)
+
+
+def check_arguments(args):
+    if args.weak_link and not (args.rtsp and args.sub_url):
+        raise SystemExit('--weak-link needs --rtsp and --sub-url (no fall back to the main stream).')
+    if args.sub_url and not is_valid_rtsp_url(args.sub_url):
+        raise SystemExit('--sub-url must be an rtsp:// or rtsps:// URL.')
 
 
 def main(argv=None):
     args = parse_arguments(sys.argv[1:] if argv is None else argv)
-    if args.input and args.webcam is not None:
-        raise SystemExit('Choose either a video file or a webcam, not both.')
-    if args.bg_init is not None and args.bg_init <= 0:
-        raise SystemExit('Background initialization frame count must be positive.')
+    check_arguments(args)
+    if sum((bool(args.input), args.webcam is not None, bool(args.rtsp))) > 1:
+        raise SystemExit('Choose one source: a video file, a webcam or an RTSP URL.')
+    if args.transport and not args.rtsp:
+        raise SystemExit('--transport applies only to --rtsp.')
     if args.fps is not None and args.fps <= 0:
         raise SystemExit('Output frame rate must be greater than zero.')
 
@@ -3972,11 +6672,9 @@ def main(argv=None):
         session_dir = create_session_directory()
     except OSError as exc:
         raise SystemExit(
-            'Could not create the screenshots session folder: {}'.format(exc)
+            S.SESSION_DIR_FAILED.format(exc)
         ) from exc
     window = MainWindow(args, session_dir)
-    if args.bg_init is not None:
-        window.background_frames.setValue(args.bg_init)
     window.show()
     return app.exec()
 

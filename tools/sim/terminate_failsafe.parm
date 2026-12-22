@@ -1,0 +1,9 @@
+# S7 C2: the failsafe of bucefal2 (ArduRover 4.6.2, read 2026-12-15) on top of the SITL rover (rover-skid motors),
+# RC failsafe on, FS_ACTION 5 = Terminate (a disarm), no GCS failsafe. Load with ardupilot_rover_no_receiver.parm
+# as SITL_EXTRA_PARM2 (bucefal2 had no RC frames while we drove) and --wipe.
+FS_THR_ENABLE 1
+FS_ACTION 5
+FS_TIMEOUT 1.5
+FS_GCS_ENABLE 0
+RC_FS_TIMEOUT 1.0
+RC_OVERRIDE_TIME 3

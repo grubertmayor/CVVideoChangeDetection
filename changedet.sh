@@ -1,1 +1,2 @@
-python3 changedet.py $@
+#!/bin/sh
+exec python3 app.py "$@"

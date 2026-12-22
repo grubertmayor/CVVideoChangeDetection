@@ -1,0 +1,401 @@
+"""Robot profiles (S6.10.1): a human name instead of an address, `pixi run teleop robot1`.
+
+    store = ProfileStore()                       # robot_profiles.json in the robot settings folder, never the repo
+    store.add('robot1', 'tcp_client', '100.64.1.204', 15760)
+    resolved = resolve(['robot1'], store, target_sysid=0)     # or ['tcp_client', HOST, PORT] / ['tcp:HOST:PORT']
+    resolved.settings                            # robot.settings.LinkSettings
+    resolved.name                                # 'robot1', or None for a raw connection
+    resolved.hint                                # «збережіть профіль: ...» for a raw connection no profile has
+
+A profile is only the human name: the RC mapping, the vehicle-config cache and the link-loss «так» stay keyed by the
+robot's identity (sysid + board uid, robot.vehicle_config), so two profiles that reach the same robot share them.
+`cameras` (robot.cameras.Camera: name, HD / SD URL without the password, role main | extra, transport, the shown
+stream), `layout`, `detector_camera` and `control` (S10 U5: the teleop options of this robot, saved per profile; a
+console key still overrides them for one run) and `macros` (S10 U6, ui.bindings) are the S10 UI's: `profile.camera_setup` / `profile.with_camera_setup(setup)`.
+Old files load (a camera's "url" is its HD URL, a "sub" camera the main one's SD URL); the keys are written only when
+set, so an older program still reads the file.
+
+S9.2: `add robot1 HOST PORT` / `add robot1 serial` detect the connection (robot.autodetect) and save the concrete result
+with "detected": true, "detected_at" (local time) and "typed" (what was typed, for `robot_profile detect`); the tools
+use the saved connection (no detection on every start). A raw `HOST PORT` on a tool's command line is detected each run.
+
+File: {"version": 2, "profiles": {"robot1": {"transport": ..., "host": ..., "port": ..., "sysid": 0, "notes": "",
+"cameras": [], ["detected": true, "detected_at": "2026-12-19 14:02", "typed": "100.64.1.204 14550"]}}}. A missing file is an empty store; an unreadable one too, with a warning (and it is copied to
+robot_profiles.json.bad-<time> before the next save, never silently overwritten).
+"""
+import dataclasses
+import json
+import logging
+import os
+import re
+import threading
+import time
+
+from robot import privacy
+from robot.cameras import LEGACY_ROLES, Camera, CameraSetup, Layout, cameras_from_json  # noqa: F401 (Camera re-exported)
+from robot.privacy import connection_text
+from robot.settings import PYMAVLINK_PREFIXES, TRANSPORTS, default_robot_settings_dir, parse_connection, settings_for
+
+log = logging.getLogger(__name__)
+
+PROFILES_FILE = 'robot_profiles.json'
+FORMAT_VERSION = 2
+NAME_RE = re.compile(r'^[\w.-]{1,40}$')
+CAMERA_ROLES = LEGACY_ROLES                  # sub (S7 V6) is read and merged into the main camera's SD URL
+ADD_HINT = 'pixi run robot_profile add'
+
+
+@dataclasses.dataclass(frozen=True)
+class RobotProfile:
+    name: str
+    transport: str
+    host: str
+    port: int
+    sysid: int = 0                    # 0 = the first vehicle that answers
+    notes: str = ''
+    cameras: tuple = ()               # robot.cameras.Camera (S10 U3)
+    detected: bool = False            # S9.2: found by robot.autodetect (not typed as a transport)
+    detected_at: str = ''             # S9.2: when ('2026-12-19 14:02', local time)
+    typed: str = ''                   # S9.2: what the user typed ('HOST PORT', 'serial'): robot_profile detect reuses it
+    layout: Layout = Layout()         # S10 U3: the camera layout saved for this robot
+    detector_camera: str = ''         # S10 U3: the camera the detector runs on ('' = the main one)
+    extra_paused: bool = False        # S10 U3: «пауза додаткових камер»
+    control: tuple = ()               # S10 U5: teleop options of this robot ((dest, value), ...), the console keys
+    macros: tuple = ()                # S10 U6: the window's macros for this robot (raw JSON dicts; ui.bindings reads)
+
+    local_port: int = 14550
+    bind_host: str = '0.0.0.0'
+
+    def __post_init__(self):
+        # Normalize v1 entries and older callers, keeping the built-in simulator ephemeral.
+        if (self.name, self.transport, self.host, self.port) == ('sim', 'udp_client', '127.0.0.1', 14560):
+            return
+        if self.transport in ('udp_listen', 'udp_client'):
+            settings = parse_connection('{} {} {}'.format(self.transport, self.host or '0.0.0.0', self.port))
+            for field in ('transport', 'host', 'port', 'local_port', 'bind_host'):
+                object.__setattr__(self, field, getattr(settings, field))
+
+    @property
+    def camera_setup(self):
+        return CameraSetup(tuple(self.cameras), self.layout, self.detector_camera, self.extra_paused)
+
+    def with_camera_setup(self, setup):
+        return dataclasses.replace(self, cameras=tuple(setup.cameras), layout=setup.layout,
+                                   detector_camera=setup.detector_camera, extra_paused=setup.extra_paused)
+
+    def settings(self, **overrides):
+        """LinkSettings for this profile; a target_sysid override of 0 keeps the profile's sysid."""
+        overrides = dict(overrides)
+        if not overrides.get('target_sysid'):
+            overrides['target_sysid'] = self.sysid
+        if self.transport == 'udp':
+            overrides.setdefault('local_port', self.local_port)
+            overrides.setdefault('bind_host', self.bind_host)
+        return settings_for(self.transport, self.host, self.port, **overrides)
+
+    def connection(self, show=False):
+        """'tcp_client 100.64.*.* ****' (masked unless show)."""
+        return connection_text(self.transport, self.host, self.port, show=show, local_port=self.local_port)
+
+    def to_json(self):
+        data = {'transport': self.transport, 'host': self.host, 'port': self.port, 'sysid': self.sysid,
+                'notes': self.notes, 'cameras': [c.to_json() for c in self.cameras]}
+        if self.transport == 'udp':
+            data.update(local_port=self.local_port, bind_host=self.bind_host)
+        if self.layout != Layout():       # S10 U3 keys only when used
+            data['layout'] = self.layout.to_json()
+        if self.detector_camera:
+            data['detector_camera'] = self.detector_camera
+        if self.extra_paused:
+            data['extra_paused'] = True
+        if self.control:                  # S10 U5 key only when used
+            data['control'] = dict(self.control)
+        if self.macros:                   # S10 U6 key only when used
+            data['macros'] = [dict(m) for m in self.macros]
+        if self.detected:                 # S9.2 keys only when used: older programs read the file as before
+            data.update(detected=True, detected_at=self.detected_at, typed=self.typed)
+        return data
+
+    def detected_text(self, show=False):
+        """Mask the original input even when it differs from the stored endpoint."""
+        if not self.detected:
+            return ''
+        typed = self.typed or '?'
+        if not show and self.transport != 'serial' and typed not in ('?', '14550'):
+            typed = privacy.PORT_MASK
+        return 'визначено автоматично {} з «{}»'.format(self.detected_at or '(час невідомий)', typed)
+
+    @classmethod
+    def from_json(cls, name, data):
+        cameras = cameras_from_json(data.get('cameras'))
+        profile = cls(name, str(data['transport']), str(data['host']), int(data['port']), int(data.get('sysid', 0)),
+                      str(data.get('notes', '') or ''), cameras, bool(data.get('detected', False)),
+                      str(data.get('detected_at', '') or ''), str(data.get('typed', '') or ''),
+                      Layout.from_json(data.get('layout')), str(data.get('detector_camera', '') or ''),
+                      bool(data.get('extra_paused', False)), _control_from_json(data.get('control')),
+                      _macros_from_json(data.get('macros')), int(data.get('local_port', 14550)),
+                      str(data.get('bind_host', '0.0.0.0')))
+        profile.settings()                # validates transport / host / port / sysid
+        return profile
+
+
+def _control_from_json(data):
+    """S10 U5: {dest: value} of plain values; anything else is dropped with a warning (never a crash on load)."""
+    if not isinstance(data, dict):
+        if data is not None:
+            log.warning('profile control options ignored: not an object')
+        return ()
+    pairs = []
+    for key, value in sorted(data.items()):
+        if isinstance(key, str) and isinstance(value, (bool, int, float, str)):
+            pairs.append((key, value))
+        else:
+            log.warning('profile control option %r ignored', key)
+    return tuple(pairs)
+
+
+def _macros_from_json(data):
+    """S10 U6: the macros as stored (dicts with name and steps); not a list = none, with a warning."""
+    if data is None:
+        return ()
+    if not isinstance(data, list):
+        log.warning('profile macros ignored: not a list')
+        return ()
+    return tuple(item for item in data if isinstance(item, dict))
+
+
+def check_name(name):
+    """ValueError (Ukrainian) for a name that cannot be a profile: it must not look like a connection."""
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        raise ValueError('назва профілю: 1–40 літер, цифр, «-», «_» або «.» без пробілів і «:», а не {!r}'.format(name))
+    if name in TRANSPORTS or name in PYMAVLINK_PREFIXES or name.startswith('-'):
+        raise ValueError('назва профілю {!r} збігається з назвою транспорту: виберіть іншу'.format(name))
+    return name
+
+
+class ProfileStore:
+    """robot_profiles.json in the robot settings folder; thread-safe; read errors give an empty store + warning."""
+
+    def __init__(self, directory=None):
+        self.path = os.path.join(directory or default_robot_settings_dir(), PROFILES_FILE)
+        self.warning = None               # the last read problem in words (for the tools to print), or None
+        self._lock = threading.Lock()
+
+    # -- reading -----------------------------------------------------------------------------------
+    def _read(self):
+        """(profiles {name: RobotProfile}, ok): ok False when the file exists but cannot be used."""
+        self.warning = None
+        self._v1 = False
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return {}, True
+        except (OSError, ValueError) as exc:
+            return self._bad('файл профілів {} не читається ({}): профілів немає'.format(self.path, exc))
+        if not isinstance(data, dict) or not isinstance(data.get('profiles'), dict):
+            return self._bad('файл профілів {} не того формату: профілів немає'.format(self.path))
+        version = data.get('version')
+        self._v1 = version == 1
+        if version not in (1, FORMAT_VERSION):
+            return self._bad('файл профілів {}: версія формату {!r}, програма знає {}: профілів немає'.format(
+                self.path, version, FORMAT_VERSION))
+        profiles, ok = {}, True
+        for name, entry in data['profiles'].items():
+            try:
+                if not isinstance(entry, dict):
+                    raise ValueError('запис має бути об’єктом JSON')
+                profiles[name] = RobotProfile.from_json(check_name(name), entry)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                self.warning = 'профіль {!r} у {} пропущено: {}'.format(name, self.path, exc)
+                log.warning(self.warning)
+                ok = False                # the next save keeps the whole file aside (.bad-<time>) first
+        return profiles, ok
+
+    def _bad(self, text):
+        self.warning = text
+        log.warning(text)
+        return {}, False
+
+    def all(self):
+        with self._lock:
+            return self._read()[0]
+
+    def names(self):
+        return sorted(self.all())
+
+    def get(self, name):
+        """The profile, or ValueError listing the known names (Ukrainian)."""
+        profiles = self.all()
+        if name in profiles:
+            return profiles[name]
+        known = ', '.join(sorted(profiles)) if profiles else 'профілів ще немає'
+        problem = '; увага: ' + self.warning if self.warning else ''
+        raise ValueError('профіль «{}» не знайдено (відомі: {}){}. Додати: {} {} <транспорт> <адреса> <порт>'.format(
+            name, known, problem, ADD_HINT, name))
+
+    def find(self, transport, host, port, local_port=14550, bind_host='0.0.0.0'):
+        """Names of the profiles with this connection (sorted)."""
+        return sorted(n for n, p in self.all().items()
+                      if (p.transport, p.host.lower(), p.port) == (transport, str(host).lower(), int(port))
+                      and (transport != 'udp' or (p.local_port, p.bind_host) == (local_port, bind_host)))
+
+    # -- writing -----------------------------------------------------------------------------------
+    def _write(self, profiles, ok):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        if self._v1:
+            try:
+                with open(self.path, 'rb') as src, open(self.path + '.v1-backup', 'xb') as backup:
+                    backup.write(src.read())
+            except FileExistsError:
+                log.info('Existing v1 profile backup preserved')
+        if not ok and os.path.exists(self.path):          # never lose a file we could not read
+            backup = '{}.bad-{}'.format(self.path, time.strftime('%Y%m%d-%H%M%S'))
+            os.replace(self.path, backup)
+            log.warning('unreadable robot profiles file kept as %s', backup)
+        data = {'version': FORMAT_VERSION, 'profiles': {n: profiles[n].to_json() for n in sorted(profiles)}}
+        tmp = self.path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+    def add(self, profile, overwrite=False):
+        """Save a RobotProfile (validated); ValueError if the name exists and not overwrite."""
+        check_name(profile.name)
+        profile.settings()
+        with self._lock:
+            profiles, ok = self._read()
+            if profile.name in profiles and not overwrite:
+                raise ValueError('профіль «{}» уже є; щоб замінити: --force'.format(profile.name))
+            profiles[profile.name] = profile
+            self._write(profiles, ok)
+        return profile
+
+    def rename(self, old, new):
+        check_name(new)
+        with self._lock:
+            profiles, ok = self._read()
+            if old not in profiles:
+                raise ValueError('профіль «{}» не знайдено'.format(old))
+            if new in profiles:
+                raise ValueError('профіль «{}» уже є'.format(new))
+            profiles[new] = dataclasses.replace(profiles.pop(old), name=new)
+            self._write(profiles, ok)
+
+    def remove(self, name):
+        with self._lock:
+            profiles, ok = self._read()
+            if name not in profiles:
+                raise ValueError('профіль «{}» не знайдено'.format(name))
+            del profiles[name]
+            self._write(profiles, ok)
+
+
+def profile_from_words(name, words, sysid=0, notes=''):
+    """RobotProfile from `add NAME TRANSPORT HOST PORT`, `add NAME tcp:HOST:PORT` or (S9.1) `add NAME serial COM5
+    57600`."""
+    check_name(name)
+    settings = parse_connection(' '.join(words) if words else 'udp 14550')
+    if settings.transport == 'serial' and not settings.baud:
+        raise ValueError('serial: потрібна швидкість (бод), наприклад serial {} 57600'.format(settings.host))
+    return RobotProfile(name, settings.transport, settings.host, settings.port, sysid, notes,
+                        local_port=settings.local_port or 14550, bind_host=settings.bind_host)
+
+
+def profile_from_detection(name, detection, typed, sysid=0, notes=''):
+    """S9.2: the RobotProfile of a detection that found the robot (ValueError with the table if it did not)."""
+    check_name(name)
+    if not detection.found:
+        raise DetectionFailed(detection)
+    settings = detection.settings(target_sysid=sysid)
+    return RobotProfile(name, settings.transport, settings.host, settings.port, sysid or detection.sysid, notes,
+                        local_port=settings.local_port or 14550, bind_host=settings.bind_host,
+                        detected=True, detected_at=time.strftime('%Y-%m-%d %H:%M'), typed=' '.join(typed))
+
+
+class DetectionFailed(ValueError):
+    """S9.2: nothing found (or several robots): the message is the reason and the detection table."""
+
+    def __init__(self, detection):
+        self.detection = detection
+        super().__init__('{}\n{}'.format(detection.failure_text(), '\n'.join(detection.table())))
+
+
+@dataclasses.dataclass(frozen=True)
+class Resolved:
+    settings: object                  # LinkSettings
+    name: str = None                  # the profile name, None for a raw connection
+    hint: str = None                  # raw connection that no profile has: how to save one
+    detection: object = None          # S9.2: robot.autodetect.Detection when the words asked for one
+    detected: bool = False            # S9.2: a profile whose connection was detected (ConnectWatch hint)
+
+
+def _register_words(words):
+    parts = words[0].split() if len(words) == 1 and len(words[0].split()) == 3 else words
+    if parts and parts[0] == 'serial':
+        return                        # S9.1: a COM port name is not secret
+    if len(parts) == 4 and parts[0] == 'udp':
+        privacy.register(parts[2])
+    elif len(parts) == 3:
+        privacy.register(parts[1])
+    elif len(parts) == 1 and ':' in parts[0]:
+        host = parts[0].partition(':')[2].rpartition(':')[0]
+        if host:
+            privacy.register(host)
+
+
+def resolve(words, store=None, detector=None, **overrides):
+    """The connection from a command line: a profile name, TRANSPORT HOST PORT, or a pymavlink string; S9.2: HOST PORT,
+    auto HOST PORT, serial, serial COM5 are detected (detector: robot.autodetect.detect). Raises ValueError (a profile
+    name the store does not know: the known names listed; DetectionFailed: the detection table)."""
+    words = list(words)
+    from robot import autodetect
+    # Numeric profile names predate port-only discovery. "auto PORT" remains unambiguous.
+    numeric_profile = False
+    if len(words) == 1 and words[0].isdigit():
+        store = store if store is not None else ProfileStore()
+        numeric_profile = words[0] in store.names()
+    kind = None if numeric_profile else autodetect.detection_words(words)
+    if kind is not None:
+        return _resolve_detected(words, kind, store, detector or autodetect.detect, overrides)
+    _register_words(words)                # before parsing: an error message never shows the host (S6.10.2)
+    if len(words) == 1 and len(words[0].split()) == 1 and ':' not in words[0] and words[0] not in TRANSPORTS:
+        store = store if store is not None else ProfileStore()
+        profile = store.get(words[0])
+        if profile.transport != 'serial':
+            privacy.register_link(profile.settings(), profile.name)    # S6.10.2: shown as «robot1»
+        typed = profile.typed.split()
+        if profile.detected and len(typed) >= 2 and typed[-1].isdigit() and typed[-2] != 'serial':
+            privacy.register(typed[-2], typed[-1])       # S9.2: the typed server address is masked too
+        return Resolved(profile.settings(**overrides), profile.name, detected=profile.detected)
+    settings = parse_connection(' '.join(words), **overrides)
+    store = store if store is not None else ProfileStore()
+    names = store.find(settings.transport, settings.host, settings.port, settings.local_port, settings.bind_host)
+    if settings.transport != 'serial':
+        privacy.register_link(settings, names[0] if names else None)
+    if names:                         # the same connection as a saved profile: shown under its name
+        return Resolved(settings, names[0])
+    hint = 'збережіть профіль: {} <назва> {}  (потім: pixi run teleop <назва>)'.format(
+        ADD_HINT, privacy.describe(settings))
+    return Resolved(settings, None, hint)
+
+
+def _resolve_detected(words, kind, store, detector, overrides):
+    """S9.2: detect, then as a raw connection (a saved profile with that connection is shown by its name)."""
+    if kind[0] == 'network':
+        privacy.register(kind[1], kind[2])
+    detection = detector(words, sysid=overrides.get('target_sysid', 0))
+    if not detection.found:
+        raise DetectionFailed(detection)
+    settings = detection.settings(**overrides)
+    if settings.transport != 'serial':
+        privacy.register_link(settings)
+    store = store if store is not None else ProfileStore()
+    names = store.find(settings.transport, settings.host, settings.port, settings.local_port, settings.bind_host)
+    typed = ' '.join(w for w in words if w != 'auto')
+    lines = ['Визначення підключення «{}»:'.format(typed)] + detection.table()
+    if names:
+        lines.append('Це підключення профілю «{}»'.format(names[0]))
+    else:
+        lines.append('збережіть профіль: {} <назва> {}  (потім: pixi run teleop <назва>)'.format(ADD_HINT, typed))
+    return Resolved(settings, names[0] if names else None, '\n'.join(lines), detection)

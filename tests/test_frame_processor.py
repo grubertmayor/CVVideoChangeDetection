@@ -1,97 +1,50 @@
+import re
 import unittest
+
+from tests import WatchdogTestCase
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 from frame_processor import (
     DEFAULT_GSOC_SETTINGS,
     DEFAULT_MOG2_SETTINGS,
-    FrameProcessor,
     GSOCFrameProcessor,
     MOG2FrameProcessor,
 )
-from library.Image import Image
 
 
-def settings():
-    return {
-        'background_frames': 3,
-        'signal_frames': 2,
-        'artifact_sensitivity': 50,
-        'artifact_stable_frames': 3,
-        'threshold': 40,
-        'min_area': 10,
-        'background_adaptation': 100,
-    }
-
-
-class FrameProcessorTests(unittest.TestCase):
-    def test_calibration_enables_detection_after_requested_frames(self):
-        processor = FrameProcessor(settings())
-        processor.start_calibration(2)
-        frame = np.full((48, 64, 3), 100, dtype=np.uint8)
-
-        first = processor.process_frame(frame)
-        second = processor.process_frame(frame)
-
-        self.assertTrue(first['calibrating'])
-        self.assertFalse(first['detection_enabled'])
-        self.assertFalse(second['calibrating'])
-        self.assertTrue(second['detection_enabled'])
-        self.assertEqual(second['frame'].shape, frame.shape)
-
-    def test_suspicious_frame_is_detected_but_not_adapted_into_background(self):
-        processor = FrameProcessor(settings())
-        background = np.full((48, 64), 100, dtype=np.uint8)
-        processor.set_background([background])
-        processor.change_detection_pipe = Mock(return_value=Image(background))
-        processor.bg_pipe = Mock()
-        processor.blob_pipe = Mock()
-        processor.mask_pipe = Mock(side_effect=lambda image: image)
-
-        frame = np.zeros((48, 64, 3), dtype=np.uint8)
-        result = processor.process_frame(frame, use_artifact_filter=True)
-
-        self.assertTrue(result['artifact_suspicious'])
-        processor.change_detection_pipe.assert_called_once()
-        processor.blob_pipe.assert_called_once()
-        processor.bg_pipe.assert_not_called()
-        self.assertEqual(result['frame'].shape, frame.shape)
-
-    def test_artifact_alert_waits_for_stable_frame_count(self):
-        processor = FrameProcessor(settings())
-
-        self.assertFalse(processor._update_alert_state(True, True))
-        self.assertFalse(processor._update_alert_state(True, True))
-        self.assertTrue(processor._update_alert_state(True, True))
-        self.assertFalse(processor._update_alert_state(True, True))
-
-        processor._update_alert_state(False, False)
-        self.assertFalse(processor.artifact_notification_pending)
-        self.assertEqual(processor.artifact_detection_frames, 0)
-
+class FrameProcessorTests(WatchdogTestCase):
     def test_mog2_starts_immediately_and_uses_area_and_signal_thresholds(self):
         settings = dict(
             DEFAULT_MOG2_SETTINGS,
+            warmup_frames=0,
             signal_frames=2,
-            min_area=10,
+            min_area_px=10,
             tracker_confirm_n=1,
             tracker_confirm_m=1,
-            tracker_displacement_pct=0.0,
+            tracker_stat_window_min=2,
+            tracker_stat_window_max=2,
+            tracker_t_stat_min=0.0,
+            tracker_straightness_min=0.0,
+            tracker_sigma_floor_px=0.0,
+            tracker_min_displacement_bodies=0.05,
         )
         processor = MOG2FrameProcessor(settings)
         processor.start_detection()
         processor._model = Mock()
         small_region = np.zeros((48, 64), dtype=np.uint8)
         small_region[10:13, 20:23] = 255
-        large_region = np.zeros((48, 64), dtype=np.uint8)
-        large_region[10:15, 20:25] = 255
+        large_region_a = np.zeros((48, 64), dtype=np.uint8)
+        large_region_a[10:15, 20:25] = 255
+        large_region_b = np.zeros((48, 64), dtype=np.uint8)
+        large_region_b[10:15, 22:27] = 255
         processor._model.apply.side_effect = [
             small_region,
-            large_region,
-            large_region,
+            large_region_a,
+            large_region_b,
         ]
-        processor.mask_pipe = Mock(side_effect=lambda image: image)
         frame = np.full((48, 64, 3), 50, dtype=np.uint8)
 
         ignored = processor.process_frame(frame)
@@ -103,9 +56,9 @@ class FrameProcessorTests(unittest.TestCase):
         self.assertFalse(ignored['detected'])
         self.assertFalse(ignored['new_alert'])
         self.assertEqual(first_detection['nblobs'], 1)
-        self.assertTrue(first_detection['new_alert'])
+        self.assertFalse(first_detection['new_alert'])
         self.assertEqual(confirmed['nblobs'], 1)
-        self.assertFalse(confirmed['new_alert'])
+        self.assertTrue(confirmed['new_alert'])
 
     def test_mog2_live_parameter_updates_reach_model(self):
         settings = dict(DEFAULT_MOG2_SETTINGS, signal_frames=2)
@@ -146,7 +99,7 @@ class FrameProcessorTests(unittest.TestCase):
         self.assertAlmostEqual(processor._model.getShadowThreshold(), 0.6)
 
     def test_gsoc_passes_all_configurable_parameters_to_opencv(self):
-        settings = dict(DEFAULT_GSOC_SETTINGS, signal_frames=2, min_area=10)
+        settings = dict(DEFAULT_GSOC_SETTINGS, signal_frames=2, min_area_px=10)
         expected = (
             1,
             24,
@@ -188,29 +141,87 @@ class FrameProcessorTests(unittest.TestCase):
         self.assertEqual(create_model.call_count, 2)
         self.assertEqual(create_model.call_args.args[1], 30)
 
+    def test_gsoc_positional_argument_order_matches_opencv_docstring(self):
+        # Check the order against the OpenCV build in use (4.13 in the app
+        # environment, 5.1 in .venv) instead of only our own hard-coded tuple.
+        docstring = cv2.bgsegm.createBackgroundSubtractorGSOC.__doc__ or ''
+        signature = docstring.splitlines()[0] if docstring else ''
+        expected_names = (
+            'mc',
+            'nSamples',
+            'replaceRate',
+            'propagationRate',
+            'hitsThreshold',
+            'alpha',
+            'beta',
+            'blinkingSupressionDecay',
+            'blinkingSupressionMultiplier',
+            'noiseRemovalThresholdFacBG',
+            'noiseRemovalThresholdFacFG',
+        )
+        expected_keys = (
+            'gsoc_motion_compensation',
+            'gsoc_samples',
+            'gsoc_replace_rate',
+            'gsoc_propagation_rate',
+            'gsoc_hits_threshold',
+            'gsoc_alpha',
+            'gsoc_beta',
+            'gsoc_blinking_suppression_decay',
+            'gsoc_blinking_suppression_multiplier',
+            'gsoc_noise_removal_background',
+            'gsoc_noise_removal_foreground',
+        )
+        self.assertEqual(re.findall(r'\[, (\w+)', signature), list(expected_names))
+
+        values = {
+            key: index for index, key in enumerate(expected_keys, start=101)
+        }
+        settings = dict(
+            DEFAULT_GSOC_SETTINGS,
+            signal_frames=2,
+            min_area_px=10,
+            **values,
+        )
+        with patch(
+            'frame_processor.cv2.bgsegm.createBackgroundSubtractorGSOC',
+            return_value=Mock(),
+        ) as create_model:
+            GSOCFrameProcessor(settings)
+
+        create_model.assert_called_once_with(
+            *(values[key] for key in expected_keys)
+        )
+
     def test_gsoc_uses_shared_minimum_area_and_signal_frames(self):
         settings = dict(
             DEFAULT_GSOC_SETTINGS,
             signal_frames=2,
-            min_area=10,
-            gsoc_warmup_frames=0,
+            min_area_px=10,
+            warmup_frames=0,
             tracker_confirm_n=1,
             tracker_confirm_m=1,
-            tracker_displacement_pct=0.0,
+            tracker_stat_window_min=2,
+            tracker_stat_window_max=2,
+            tracker_t_stat_min=0.0,
+            tracker_straightness_min=0.0,
+            tracker_sigma_floor_px=0.0,
+            tracker_min_displacement_bodies=0.05,
         )
         processor = GSOCFrameProcessor(settings)
         processor.start_detection()
         processor._model = Mock()
         small_region = np.zeros((48, 64), dtype=np.uint8)
         small_region[10:13, 20:23] = 255
-        large_region = np.zeros((48, 64), dtype=np.uint8)
-        large_region[10:15, 20:25] = 255
+        large_region_a = np.zeros((48, 64), dtype=np.uint8)
+        large_region_a[10:15, 20:25] = 255
+        large_region_b = np.zeros((48, 64), dtype=np.uint8)
+        large_region_b[10:15, 22:27] = 255
         processor._model.apply.side_effect = [
             small_region,
-            large_region,
-            large_region,
+            large_region_a,
+            large_region_b,
         ]
-        processor.mask_pipe = Mock(side_effect=lambda image: image)
         frame = np.full((48, 64, 3), 50, dtype=np.uint8)
 
         ignored = processor.process_frame(frame)
@@ -219,9 +230,9 @@ class FrameProcessorTests(unittest.TestCase):
 
         self.assertFalse(ignored['detected'])
         self.assertEqual(first_detection['nblobs'], 1)
-        self.assertTrue(first_detection['new_alert'])
+        self.assertFalse(first_detection['new_alert'])
         self.assertEqual(confirmed['nblobs'], 1)
-        self.assertFalse(confirmed['new_alert'])
+        self.assertTrue(confirmed['new_alert'])
 
 
 if __name__ == '__main__':

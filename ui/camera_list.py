@@ -1,0 +1,200 @@
+"""S10 U3: Налаштування → Камери: the cameras of the robot profile (or of «без робота»): name, HD / SD URL, role,
+transport. A typed password is never kept in the list: robot.camera_secrets stores it (Windows DPAPI) and the table
+shows the URL without it. S10 U3 review: the addresses are masked (robot.privacy) until the eye button is pressed;
+that shows them on this screen only (the journal and the files stay masked) and makes them editable."""
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QComboBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from robot import privacy
+from robot.camera_secrets import split_password
+from robot.cameras import ROLES, TRANSPORTS, Camera
+
+COLUMNS = ('Назва', 'HD URL', 'SD URL', 'Роль', 'Транспорт')
+ROLE_TEXT = {'main': 'основна', 'extra': 'додаткова'}
+URL_COLUMNS = (1, 2)
+REAL = Qt.ItemDataRole.UserRole          # the real URL (without its password) behind a masked cell
+TRANSPORT_TEXT = {'tcp': 'TCP', 'udp': 'UDP', 'srt': 'SRT'}
+TOOLTIPS = (
+    'Назва камери: так вона підписана на екрані й у журналі.',
+    'URL основного (повного) потоку камери, rtsp://… або srt://…. Пароль можна вписати в URL: він зберігається '
+    'окремо, зашифрований Windows (DPAPI) для цього користувача, і не потрапляє ні в профіль, ні в експорт.',
+    'URL другого (меншого) потоку тієї ж камери: менше трафіку, дрібніша картинка. За замовчуванням показується '
+    'саме він; HD — правою кнопкою на камері → «HD / SD».',
+    'Основна камера — велика в розкладці і, якщо не вибрано іншої, камера детектора.',
+    'TCP / UDP — RTSP строго цим транспортом; SRT — програма сама запускає SRT-шлюз '
+    '(tools/relay/srt_gateway) і читає його локальний RTSP.',
+)
+
+
+class CameraListEditor(QWidget):
+    saved = Signal(tuple)                    # the cameras (passwords taken out by the owner)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('cameraListEditor')
+        layout = QVBoxLayout(self)
+        self.heading = QLabel('Камери')
+        self.heading.setObjectName('cardHeading')
+        top = QHBoxLayout()
+        top.addWidget(self.heading)
+        top.addStretch(1)
+        self.show_button = QToolButton()
+        self.show_button.setObjectName('showAddressesButton')
+        self.show_button.setText('👁 Показати адреси')
+        self.show_button.setCheckable(True)
+        self.show_button.setToolTip('Показати адреси камер лише на цьому екрані (у журналі й файлах вони '
+                                    'лишаються замасковані). Щоб змінити адресу, спершу натисніть цю кнопку. '
+                                    'Пароль не показується ніколи: він зберігається окремо, зашифрований Windows.')
+        self.show_button.toggled.connect(self._render_urls)
+        top.addWidget(self.show_button)
+        layout.addLayout(top)
+        self.table = QTableWidget(0, len(COLUMNS))
+        self.table.setObjectName('cameraTable')
+        self.table.setHorizontalHeaderLabels(COLUMNS)
+        for column, tip in enumerate(TOOLTIPS):
+            self.table.horizontalHeaderItem(column).setToolTip(tip)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table, 1)
+        buttons = QHBoxLayout()
+        self.add_button = QPushButton('Додати камеру')
+        self.add_button.setToolTip('Новий рядок: назва, HD і (за бажанням) SD URL, роль, транспорт.')
+        self.add_button.clicked.connect(lambda: self.add_row(None))
+        self.remove_button = QPushButton('Видалити вибрану')
+        self.remove_button.setToolTip('Прибрати вибрану камеру зі списку (до «Зберегти» нічого не змінено).')
+        self.remove_button.clicked.connect(self._remove_selected)
+        self.save_button = QPushButton('Зберегти камери')
+        self.save_button.setObjectName('primaryButton')
+        self.save_button.setToolTip('Зберегти список у профіль робота (або у список «без робота»). Паролі — '
+                                    'окремо, зашифровані Windows.')
+        self.save_button.clicked.connect(self._save)
+        for button in (self.add_button, self.remove_button, self.save_button):
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self.error_label = QLabel('')
+        self.error_label.setObjectName('hintLabel')
+        self.error_label.setWordWrap(True)
+        layout.addWidget(self.error_label)
+        self._shown = {}                     # (row, column) -> the stream an existing camera shows
+        self._rendering = False
+        self.table.itemChanged.connect(self._typed)
+
+    def set_cameras(self, cameras, title='Камери'):
+        self.heading.setText(title)
+        self.show_button.setChecked(False)          # a new list starts masked
+        self.table.setRowCount(0)
+        self._shown = {}
+        for camera in cameras:
+            self.add_row(camera)
+        self.error_label.setText('')
+
+    def add_row(self, camera):
+        if camera is None:
+            self.show_button.setChecked(True)       # a new camera: its addresses are typed, so they are shown
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        camera = camera or Camera('камера {}'.format(row + 1), role='main' if row == 0 else 'extra')
+        self._rendering = True
+        try:
+            for column, text in enumerate((camera.name, split_password(camera.hd_url)[0],
+                                           split_password(camera.sd_url)[0])):
+                item = QTableWidgetItem(text)
+                if column in URL_COLUMNS:
+                    item.setData(REAL, text)
+                self.table.setItem(row, column, item)
+        finally:
+            self._rendering = False
+        self._render_row(row)
+        role = QComboBox()
+        for value in ROLES:
+            role.addItem(ROLE_TEXT[value], value)
+        role.setCurrentIndex(role.findData(camera.role))
+        role.setToolTip(TOOLTIPS[3])
+        self.table.setCellWidget(row, 3, role)
+        transport = QComboBox()
+        for value in TRANSPORTS:
+            transport.addItem(TRANSPORT_TEXT[value], value)
+        transport.setCurrentIndex(transport.findData(camera.transport))
+        transport.setToolTip(TOOLTIPS[4])
+        self.table.setCellWidget(row, 4, transport)
+        self._shown[row] = camera.shown
+
+    def _render_row(self, row):
+        show = self.show_button.isChecked()
+        self._rendering = True
+        try:
+            for column in URL_COLUMNS:
+                item = self.table.item(row, column)
+                if item is None:
+                    continue
+                real = item.data(REAL) or ''
+                item.setText(real if show else privacy.mask(real))
+                flags = item.flags()
+                item.setFlags(flags | Qt.ItemFlag.ItemIsEditable if show else flags & ~Qt.ItemFlag.ItemIsEditable)
+        finally:
+            self._rendering = False
+
+    def _render_urls(self, _checked=None):
+        for row in range(self.table.rowCount()):
+            self._render_row(row)
+
+    def _typed(self, item):
+        """A URL typed while the addresses are shown is the real one."""
+        if not self._rendering and item.column() in URL_COLUMNS and self.show_button.isChecked():
+            self._rendering = True
+            try:
+                item.setData(REAL, item.text())
+            finally:
+                self._rendering = False
+
+    def _remove_selected(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            self.table.removeRow(row)
+            self._shown = {r if r < row else r - 1: v for r, v in self._shown.items() if r != row}
+
+    def cameras(self):
+        """The cameras as typed (the URLs may still hold a password). ValueError (Ukrainian) for a bad row."""
+        cameras, names = [], set()
+        for row in range(self.table.rowCount()):
+            text = [self._cell(row, c) for c in range(3)]
+            name, hd, sd = text
+            if not (name or hd or sd):
+                continue
+            if name in names:
+                raise ValueError('дві камери з назвою «{}»'.format(name))
+            for url in (hd, sd):
+                if url and not url.lower().startswith(('rtsp://', 'rtsps://', 'srt://')):
+                    raise ValueError('камера «{}»: URL має починатися з rtsp://, rtsps:// або srt://'.format(name))
+            names.add(name)
+            cameras.append(Camera(name, hd, self.table.cellWidget(row, 3).currentData(), sd,
+                                  self.table.cellWidget(row, 4).currentData(), self._shown.get(row, 'sd')))
+        if cameras and not any(c.role == 'main' for c in cameras):
+            raise ValueError('позначте одну камеру як основну')
+        return tuple(cameras)
+
+    def _cell(self, row, column):
+        item = self.table.item(row, column)
+        if item is None:
+            return ''
+        return ((item.data(REAL) or '') if column in URL_COLUMNS else item.text()).strip()
+
+    def _save(self):
+        try:
+            cameras = self.cameras()
+        except ValueError as error:
+            self.error_label.setText('Не збережено: {}'.format(error))
+            return
+        self.error_label.setText('')
+        self.saved.emit(cameras)

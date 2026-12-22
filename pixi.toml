@@ -7,24 +7,53 @@ version = "0.1.0"
 preview = ["pixi-build"]
 
 [tasks]
-# Main app - runs using bgslibrary's pixi env
-run = "pixi run -m ../bgslibrary python changedet.py"
-run_webcam = "pixi run -m ../bgslibrary python changedet.py -w 0"
-run_rtsp = "pixi run -m ../bgslibrary python changedet.py --rtsp rtsp://your-camera-url"
+# Everything runs in the bgslibrary pixi env (the submodule at ./bgslibrary), used as it is
+# (--as-is: no install, no lock-file update). The app CLI: -i FILE, -w [INDEX], --rtsp URL
+# [--transport tcp|udp], -o, -f, -nl. Extra arguments are appended, e.g.
+#   pixi run run --rtsp rtsp://camera/stream --transport udp
+run = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python app.py"
+run_webcam = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python app.py -w 0"
+# RTSP check with the app's open code; URL as an argument or in FRAMEGUARD_RTSP_URL
+rtsp_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.rtsp_check"
+
+# Robot tools (docs/robot_sim.md, "Як запускати"). pymavlink is pip-installed into the bgslibrary env
+# (not on conda-forge; a `pixi install` there may drop it): robot_deps puts the pinned version back.
+# Extra arguments are appended, e.g.  pixi run sim_smoke tcp:127.0.0.1:5762
+robot_deps = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m pip install pymavlink==2.4.50 pysdl2==0.9.17 pysdl2-dll==2.32.10 av==19.1.0 pyserial==3.5"
+fake_robot = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.fake_robot"
+sim_smoke = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim_smoke"
+mav_probe = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.mav_probe"
+joy_probe = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.joy_probe"
+teleop = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.teleop"
+robot_setup = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.robot_setup"
+robot_profile = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.robot_profile"
+robot_audit = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.robot_audit"
+robot_aux = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.robot_aux"
+lossy_relay = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.lossy_relay"
+# S7 video on a bad link (docs/robot_sim.md, "Video on a very bad link"): bench cameras (MediaMTX in .bench/mediamtx),
+# the bad-link RTSP proxy, the bench matrix, and the stream check for any camera
+bench_camera = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.bench_camera"
+rtsp_impair_proxy = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.rtsp_impair_proxy"
+video_bench = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.video_bench"
+video_link_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.video_link_check"
+path_mtu_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.path_mtu_check"
+srt_gateway = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.relay.srt_gateway"
+udp_impair_proxy = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.udp_impair_proxy"
+ride_report = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.ride_report"
+onvif_read = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.onvif_read"
+# ArduPilot Rover SITL (Windows, Cygwin build from Mission Planner); no Python env needed
+sim_rover = "cmd /c tools\\sim\\run_ardupilot_rover.bat"
+# the same, forgetting saved parameters (.sim\\ardupilot-rover-N\\eeprom.bin) first, so the .parm files apply
+sim_rover_wipe = "cmd /c tools\\sim\\run_ardupilot_rover.bat --wipe"
 
 # Development
-test = "pixi run -m ../bgslibrary python -m unittest discover tests -v"
-test_frame_processor = "pixi run -m ../bgslibrary python -m unittest tests.test_frame_processor -v"
+test ={ cmd = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m unittest discover tests", env = { QT_QPA_PLATFORM = "offscreen", PYTHONPATH = "." } }
+test_frame_processor = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m unittest tests.test_frame_processor -v"
 
 # Build (delegates to bgslibrary)
-build_bgs = "pixi run -m ../bgslibrary build"
-install_bgs = "pixi run -m ../bgslibrary install_python"
+build_bgs = "pixi run --manifest-path bgslibrary/pixi.toml build"
+install_bgs = "pixi run --manifest-path bgslibrary/pixi.toml install_python"
 
 [dependencies]
-# Use same Python version as bgslibrary for pybgs compatibility
-python = ">=3.12,<3.13"
-numpy = ">=1.21"
-opencv = ">=4.13,<4.14"
-pyside6 = ">=6.6,<6.7"
-pip = ">=26.1.1,<27"
-lap = ">=0.4.0"
+# None: the app runs in the bgslibrary pixi env (Python 3.12, pybgs, OpenCV 4.13, PySide6 6.12,
+# see requirements.txt); this workspace only holds the tasks above.

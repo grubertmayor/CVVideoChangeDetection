@@ -1,0 +1,365 @@
+"""S10 U5: the seven steps of the Робот tab: the tool host (a console tool in its own process), the tool's options
+as controls, the control parameters saved per profile, the pages' safety rules (dialogs, «Колеса підняті?», one
+program drives the robot, STOP stops the tools)."""
+import argparse
+import os
+import queue
+import time
+from unittest.mock import patch
+
+from tests import WatchdogTestCase
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+import app  # noqa: E402
+from app import MainWindow  # noqa: E402
+from robot import tool_host  # noqa: E402
+from robot.robot_profiles import ProfileStore, RobotProfile  # noqa: E402
+from tests.test_ui_robot import STATUS, FakeClient  # noqa: E402
+from tools import teleop  # noqa: E402
+from ui import robot_pages  # noqa: E402
+from ui import robot_view as view  # noqa: E402
+from ui.actions import STOP_SPACE  # noqa: E402
+from ui.tool_runner import ArgForm, ToolRunner, argv_of, yes_no  # noqa: E402
+
+
+class ToolHostTests(WatchdogTestCase):
+    def test_say_and_ask_go_over_the_channel(self):
+        events, answers = [], queue.Queue()
+        answers.put('так')
+        code = tool_host.run('robot_profile', ['add', 'hostbot', 'tcp_client', '10.1.2.3', '5760'], events.append,
+                             answers)
+        self.assertEqual(code, 0)
+        said = [e['text'] for e in events if e['ev'] == 'say']
+        self.assertTrue(any('hostbot' in t for t in said), said)
+        self.assertFalse(any('10.1.2.3' in t for t in said), said)          # masked
+        events.clear()
+        code = tool_host.run('robot_profile', ['remove', 'hostbot'], events.append, answers)
+        self.assertEqual(code, 0)
+        self.assertEqual([e['ev'] for e in events if e['ev'] == 'ask'], ['ask'])
+        self.assertNotIn('hostbot', ProfileStore().names())
+
+    def test_unknown_tool_and_stop_interrupts_once(self):
+        events = []
+        self.assertEqual(tool_host.run('rm', [], events.append, queue.Queue()), 6)
+        interrupts, answers = [], queue.Queue()
+        tool_host.read_commands(['{"answer": "ні"}\n', '{"stop": true}\n', '{"stop": true}\n'], answers,
+                                interrupt=lambda: interrupts.append(1))
+        self.assertEqual(interrupts, [1])
+        self.assertEqual(answers.get_nowait(), 'ні')
+        tool_host.read_commands([], queue.Queue(), interrupt=lambda: interrupts.append(2))   # stdin closed = stop
+        self.assertEqual(interrupts, [1, 2])
+
+
+class ArgFormTests(WatchdogTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def test_every_option_becomes_a_control_and_back_to_words(self):
+        from tools.cli_help import Parser
+        parser = Parser(prog='x')
+        parser.add_argument('connection', nargs='+')
+        parser.add_argument('--check', action='store_true', help='c')
+        parser.add_argument('--arm', choices=['auto', 'force'], default='auto', help='a')
+        parser.add_advanced('--pwm', action='append', default=[], help='p')
+        parser.add_advanced('--amplitude', type=float, default=30.0, help='amp')
+        form = ArgForm(parser, skip=('connection',))
+        self.assertEqual(set(form.controls), {'check', 'arm', 'pwm', 'amplitude'})
+        self.assertTrue(form.advanced_box.isHidden())
+        form.set_values({'check': True, 'arm': 'force', 'pwm': '3:1000:1500:2000; 4:1000:1500:2000',
+                         'amplitude': '45'})
+        self.assertEqual(form.argv(), ['--check', '--arm', 'force', '--pwm', '3:1000:1500:2000', '--pwm',
+                                       '4:1000:1500:2000', '--amplitude', '45'])
+        self.assertEqual(argv_of(parser, {}), [])
+        self.assertIn('--amplitude: amp', form.controls['amplitude'][1].toolTip())
+
+    def test_yes_no_questions(self):
+        self.assertTrue(yes_no('Видалити профіль? Мапінг робота лишається. Введіть «так»: '))
+        self.assertFalse(yes_no('Введіть sysid потрібного: '))
+
+
+class ProfileControlTests(WatchdogTestCase):
+    def test_saved_per_profile_old_files_load_bad_values_dropped(self):
+        profile = RobotProfile('ctl', 'tcp_client', '127.0.0.1', 5760, control=(('rate', 30.0), ('smooth', 'off')))
+        data = profile.to_json()
+        self.assertEqual(data['control'], {'rate': 30.0, 'smooth': 'off'})
+        self.assertEqual(RobotProfile.from_json('ctl', data).control, profile.control)
+        self.assertNotIn('control', RobotProfile('old', 'tcp_client', '127.0.0.1', 5760).to_json())
+        with self.assertLogs('robot.robot_profiles', 'WARNING'):
+            loaded = RobotProfile.from_json('x', dict(data, control={'rate': [1], 'smooth': 'off'}))
+        self.assertEqual(loaded.control, (('smooth', 'off'),))
+
+    def test_teleop_takes_the_profile_values_unless_typed(self):
+        store = ProfileStore()
+        store.add(RobotProfile('ctl2', 'tcp_client', '127.0.0.1', 5760, control=(('rate', '30'),)), overwrite=True)
+        self.addCleanup(store.remove, 'ctl2')
+        parser = argparse.ArgumentParser()
+        parser.add_argument('connection', nargs='+')
+        parser.add_argument('--rate', type=float, default=25.0)
+        parser.add_argument('--journal', nargs='?', const='j', default=None)
+        args = parser.parse_args(['ctl2'])
+        self.assertEqual(teleop.apply_profile_control(parser, args, ['ctl2'], store), ['rate'])
+        self.assertEqual(args.rate, 30.0)
+        args = parser.parse_args(['ctl2', '--rate=20'])
+        self.assertEqual(teleop.apply_profile_control(parser, args, ['ctl2', '--rate=20'], store), [])
+        self.assertEqual(args.rate, 20.0)
+        store.add(RobotProfile('ctl2', 'tcp_client', '127.0.0.1', 5760, control=(('rate', 'abc'),)), overwrite=True)
+        with self.assertRaisesRegex(ValueError, '--rate'):
+            teleop.apply_profile_control(parser, parser.parse_args(['ctl2']), ['ctl2'], store)
+
+
+class ConnectionFormTests(WatchdogTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def test_only_selected_fields_and_explicit_forms(self):
+        dlg = robot_pages.ConnectionDialog()
+        self.addCleanup(dlg.close)
+        dlg.show()
+        self.assertFalse(dlg.save.isEnabled())
+        dlg.name.setText('bench')
+        self.assertTrue(dlg.save.isEnabled())
+        self.assertEqual(dlg.words(), ['udp', '14550'])
+        self.assertFalse(dlg.remote_port.isEnabled())
+        self.assertTrue(dlg.local_port.isVisible())
+        self.assertFalse(dlg.tcp_host.isVisible())
+        self.assertFalse(dlg.device.isVisible())
+        dlg.local_port.setValue(14781)
+        dlg.remote.setText('relay.local')
+        dlg.remote_port.setValue(15431)
+        self.assertTrue(dlg.remote_port.isEnabled())
+        self.assertEqual(dlg.words(), ['udp', '14781', 'relay.local', '15431'])
+        dlg.kind.setCurrentText('TCP')
+        self.assertFalse(dlg.local_port.isVisible())
+        self.assertFalse(dlg.remote.isVisible())
+        self.assertFalse(dlg.save.isEnabled())
+        self.assertTrue(dlg.tcp_host.isVisible())
+        dlg.tcp_host.setText('127.0.0.1')
+        self.assertEqual(dlg.words(), ['tcp_client', '127.0.0.1', '5760'])
+        dlg.kind.setCurrentText('COM-порт')
+        self.assertTrue(dlg.device.isVisible())
+        self.assertFalse(dlg.tcp_host.isVisible())
+        self.assertFalse(dlg.save.isEnabled())
+        dlg.device.setText('COM5')
+        self.assertTrue(dlg.save.isEnabled())
+        self.assertEqual(dlg.words(), ['serial', 'COM5', '57600'])
+
+
+class RobotPagesWindowTests(WatchdogTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        super().setUp()
+        ProfileStore().add(RobotProfile('rob5', 'tcp_client', '10.20.30.40', 5760), overwrite=True)
+        self.addCleanup(lambda: 'rob5' in ProfileStore().names() and ProfileStore().remove('rob5'))
+        self.clients = []
+        for item in (patch.object(app.QMessageBox, 'warning'),
+                     patch.object(MainWindow, '_ensure_stopped', return_value=True)):
+            item.start()
+            self.addCleanup(item.stop)
+        self.window = MainWindow(None, None)
+        self.window.robot_ui.controller._factory = lambda argv: self.clients.append(FakeClient(argv)) or \
+            self.clients[-1]
+        self.window.show()
+        self.addCleanup(self.close)
+        self.pages = self.window.robot_pages
+        self.runs = []
+
+    def close(self):
+        self.window.close()
+        QApplication.processEvents()
+
+    def open(self, profile='rob5'):
+        window = self.window
+        window._fill_start_choices()
+        window.source_type_combo.setCurrentIndex(window.source_type_combo.findData('rtsp'))
+        window.ip_profile_combo.setCurrentIndex(window.ip_profile_combo.findData(profile))
+        window._confirm_selection()
+        QApplication.processEvents()
+        return window.ip_page
+
+    def record_runs(self):
+        for page in self.pages.pages.values():
+            patcher = patch.object(page.runner, 'run', side_effect=lambda tool, argv: self.runs.append(
+                [tool] + argv) or True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def journal_text(self):
+        return '\n'.join(entry.line() for entry in self.window.journal.entries())
+
+    def test_detected_udp_hidden_until_eye(self):
+        ProfileStore().add(RobotProfile('rob5', 'udp', 'bench-tunnel', 18347, local_port=15876,
+                                       detected=True, typed='bench-tunnel 18347'), overwrite=True)
+        self.open()
+        page = self.pages.profile_page
+        for value in ('18347', '15876', 'bench-tunnel 18347'):
+            self.assertNotIn(value, page.live.text())
+        page.eye.click()
+        self.assertIn('udp 15876 bench-tunnel 18347', page.live.text())
+
+    def test_seven_pages_and_a_masked_address_with_the_eye(self):
+        page = self.open()
+        for step in view.STEPS:
+            widget = page.robot_pages.widget(view.STEPS.index(step))
+            self.assertIs(widget, self.pages.pages[step], step)
+        profile = self.pages.profile_page
+        self.assertNotIn('10.20.30.40', profile.live.text())
+        self.assertIn('10.20.*.*', profile.live.text())
+        profile.eye.setChecked(True)
+        self.assertIn('10.20.30.40', profile.live.text())
+        self.assertNotIn('10.20.30.40', self.journal_text())
+
+    def test_robot_cameras_live_in_the_profile_settings_cameras_for_no_robot(self):
+        page = self.open()
+        editor = page.camera_editor
+        self.assertTrue(self.pages.profile_page.isAncestorOf(editor))
+        self.assertEqual(page.settings_tabs.indexOf(editor), -1)
+        self.assertGreaterEqual(page.settings_tabs.indexOf(self.pages.camera_hint), 0)
+        self.window._ip_profile_chosen('')              # the top bar's «без робота»
+        self.assertEqual(self.window.ip_profile, '')
+        self.assertGreaterEqual(page.settings_tabs.indexOf(editor), 0)
+        self.assertEqual(page.settings_tabs.tabText(page.settings_tabs.indexOf(editor)), 'Камери')
+
+    def test_stand_test_asks_wheels_up_and_goes_to_the_running_process(self):
+        page = self.open()
+        self.record_runs()
+        wheels = self.pages.pages[view.STEP_WHEELS]
+        with patch.object(robot_pages, 'confirm', return_value=False) as asked:
+            wheels.stand_button.click()
+        self.assertEqual(asked.call_args[0][2], robot_pages.WHEELS_UP)
+        self.assertEqual(self.runs, [])
+        with patch.object(robot_pages, 'confirm', return_value=True):
+            wheels.stand_button.click()
+        self.assertEqual(self.runs, [['robot_setup', 'rob5', '--check']])
+        page.connect_robot_button.click()
+        with patch.object(robot_pages, 'confirm', return_value=True):
+            wheels.stand_button.click()
+            self.pages.pages[view.STEP_FAILSAFE].fix_button.click()
+        self.assertEqual([s['cmd'] for s in self.clients[0].sent], ['stand', 'fix'])
+        self.assertEqual(len(self.runs), 1)
+
+    def test_a_driving_tool_is_refused_while_the_robot_is_driven(self):
+        page = self.open()
+        self.record_runs()
+        page.connect_robot_button.click()
+        with patch.object(robot_pages, 'confirm', return_value=True):
+            self.pages.pages[view.STEP_WHEELS].wizard()
+        self.assertEqual(self.runs, [])
+        self.assertIn('роботом керує одна програма', self.journal_text())
+        self.pages.pages[view.STEP_LINK].run('mav_probe', ['rob5'])          # listening only: allowed
+        self.assertEqual(self.runs[0][:2], ['mav_probe', 'rob5'])
+
+    def test_control_parameters_saved_in_the_profile_and_used_by_teleop(self):
+        self.open()
+        params = self.pages.pages[view.STEP_PARAMS]
+        self.assertNotIn('connection', params.form.controls)
+        self.assertNotIn('journal', params.form.controls)
+        params.form.set_values({'rate': '30'})
+        self.assertTrue(params.save_button.isEnabled())
+        params.save_button.click()
+        self.assertEqual(ProfileStore().get('rob5').control, (('rate', '30'),))
+        self.assertIn('rate=30', params.live.text())
+        params.form.set_values({'rate': 'abc'})
+        self.assertFalse(params.save())
+        params.form.set_values({'rate': '100'})             # a float, but out of teleop's range (review)
+        self.assertFalse(params.save())
+        self.assertEqual(ProfileStore().get('rob5').control, (('rate', '30'),))
+        with patch.object(robot_pages, 'confirm', return_value=True):
+            params.reset()
+        self.assertEqual(ProfileStore().get('rob5').control, ())
+
+    def test_live_status_on_the_pages(self):
+        page = self.open()
+        page.connect_robot_button.click()
+        self.clients[0].events.append(dict(STATUS, rtt_p95_ms=140, loss=0.5, foreign=['sysid 255 (GCS)'],
+                                           audit_level='critical', audit_text='FS_ACTION 0', mapping='direct T3 S1',
+                                           mapping_verified=False, mapping_origin='з параметрів, не перевірено'))
+        self.window.robot_ui.controller.poll()
+        QApplication.processEvents()
+        self.assertIn('140 мс', self.pages.pages[view.STEP_LINK].live.text())
+        self.assertIn('sysid 255 (GCS)', self.pages.pages[view.STEP_LINK].live.text())
+        self.assertIn('КРИТИЧНО', self.pages.pages[view.STEP_FAILSAFE].live.text())
+        self.assertIn('⚠ direct T3 S1', self.pages.pages[view.STEP_WHEELS].live.text())
+
+    def test_stop_stops_a_running_tool(self):
+        self.open()
+        runner = self.pages.pages[view.STEP_WHEELS].runner
+        runner.tool = 'robot_setup'
+        with patch.object(ToolRunner, 'running', new=property(lambda r: r is runner)), \
+                patch.object(runner, 'process') as process:
+            self.window.actions.stop(*STOP_SPACE)
+        process.write.assert_called_once_with(b'{"stop": true}\n')
+        self.assertIn('Пробіл → СТОП (robot_setup: Ctrl+C)', self.journal_text())
+        self.assertNotIn('робот не підключений', self.journal_text().split('Пробіл → СТОП (robot_setup')[1])
+
+    def test_redetect_runs_profile_detection(self):
+        page = self.open()
+        self.record_runs()
+        page.redetect_button.click()
+        self.assertEqual(self.runs, [['robot_profile', 'detect', 'rob5']])
+        self.assertEqual(page.robot_pages.currentWidget(), self.pages.profile_page)
+
+
+class ReviewFixTests(WatchdogTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def test_a_stuck_tool_is_killed_even_when_another_one_started(self):
+        from unittest.mock import MagicMock
+        from PySide6.QtCore import QProcess
+        runner = ToolRunner()
+        old = MagicMock()
+        old.state.return_value = QProcess.ProcessState.Running
+        runner.process = MagicMock()                       # the next tool of the page
+        runner._kill(old)
+        old.kill.assert_called_once_with()
+
+    def test_detect_again_keeps_control_options_and_macros(self):
+        from tools import robot_profile
+        store = ProfileStore()
+        store.add(RobotProfile('detbot', 'tcp_client', '10.0.0.1', 5760, control=(('rate', '30'),),
+                               macros=({'name': 'm', 'steps': []},)), overwrite=True)
+        self.addCleanup(lambda: 'detbot' in store.names() and store.remove('detbot'))
+        found = RobotProfile('detbot', 'tcp_client', '10.0.0.2', 5760)
+        with patch.object(robot_profile, '_detect_words'), \
+                patch.object(robot_profile.rp, 'profile_from_detection', return_value=found):
+            code = robot_profile.main(['detect', 'detbot'], say=lambda _t: None, ask=lambda _p: 'так')
+        self.assertEqual(code, 0)
+        saved = ProfileStore().get('detbot')
+        self.assertEqual((saved.host, saved.control, saved.macros),
+                         ('10.0.0.2', (('rate', '30'),), ({'name': 'm', 'steps': []},)))
+
+
+class ToolRunnerProcessTests(WatchdogTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def test_a_real_tool_runs_and_answers_a_question(self):
+        ProfileStore().add(RobotProfile('procbot', 'tcp_client', '10.9.8.7', 5760), overwrite=True)
+        self.addCleanup(lambda: 'procbot' in ProfileStore().names() and ProfileStore().remove('procbot'))
+        runner = ToolRunner()
+        self.addCleanup(runner.shutdown)              # the child process never outlives the test
+        codes = []
+        runner.finished.connect(codes.append)
+        runner.run('robot_profile', ['remove', 'procbot'])
+        deadline = time.monotonic() + 60
+        while runner.ask_row.isHidden() and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        self.assertTrue(runner.yes.isVisible() or not runner.yes.isHidden())
+        runner.yes.click()
+        while not codes and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        self.assertEqual(codes, [0], runner.output.toPlainText())
+        self.assertNotIn('procbot', ProfileStore().names())
+        self.assertNotIn('10.9.8.7', runner.output.toPlainText())
