@@ -81,9 +81,9 @@ class TargetsTest(WatchdogTestCase):
         from robot import privacy
         from tools.path_mtu_check import target_host
         self.addCleanup(privacy.reset)
-        host, name = target_host('rtsp://admin:pw@192.168.1.64:554/profile2')
-        self.assertEqual(host, '192.168.1.64')
-        self.assertNotIn('192.168.1.64', name)
+        host, name = target_host('rtsp://admin:pw@192.0.2.64:554/profile2')
+        self.assertEqual(host, '192.0.2.64')
+        self.assertNotIn('192.0.2.64', name)
         self.assertNotIn('pw', name)
         self.assertEqual(target_host('10.1.2.3')[0], '10.1.2.3')
 

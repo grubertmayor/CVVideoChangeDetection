@@ -14,7 +14,7 @@ TIME = ('<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime><tt:UTCDateTim
         '<tt:Minute>0</tt:Minute><tt:Second>0</tt:Second></tt:Time><tt:Date><tt:Year>2026</tt:Year><tt:Month>12'
         '</tt:Month><tt:Day>15</tt:Day></tt:Date></tt:UTCDateTime></tds:SystemDateAndTime>'
         '</tds:GetSystemDateAndTimeResponse>')
-CAPS = ('<tds:GetCapabilitiesResponse><tds:Capabilities><tt:Media><tt:XAddr>http://192.168.1.64/onvif/Media'
+CAPS = ('<tds:GetCapabilitiesResponse><tds:Capabilities><tt:Media><tt:XAddr>http://192.0.2.64/onvif/Media'
         '</tt:XAddr></tt:Media></tds:Capabilities></tds:GetCapabilitiesResponse>')
 
 
@@ -53,7 +53,7 @@ class FakeCamera(http.server.BaseHTTPRequestHandler):
                    'GetNetworkInterfaces': NETWORK}
         if action == 'GetStreamUri':
             token = re.search(r'ProfileToken>([^<]+)<', body).group(1)
-            answer = ('<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>rtsp://192.168.1.64:554/{}</tt:Uri>'
+            answer = ('<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>rtsp://192.0.2.64:554/{}</tt:Uri>'
                       '</trt:MediaUri></trt:GetStreamUriResponse>').format(token)
         elif action.startswith('Set') or action not in answers:
             self._reply(500, ENV.format('<s:Fault><s:Reason><s:Text>no</s:Text></s:Reason></s:Fault>'))
@@ -96,7 +96,7 @@ class OnvifTest(WatchdogTestCase):
         self.assertEqual(mtu, 1500)
         self.assertEqual([(p.token, p.encoding, p.width, p.height, p.fps, p.gov, p.bitrate_kbps) for p in profiles],
                          [('profile1', 'H264', 1920, 1080, 25.0, 50, 4096), ('profile2', 'H264', 640, 480, 25.0, 50, 1024)])
-        self.assertEqual(profiles[1].uri, 'rtsp://192.168.1.64:554/profile2')
+        self.assertEqual(profiles[1].uri, 'rtsp://192.0.2.64:554/profile2')
         self.assertAlmostEqual(profiles[1].gop_s, 2.0)
         # the media service named a LAN address: we keep using the address we reached
         self.assertTrue(any(path == '/onvif/Media' for path, _a, _b in FakeCamera.seen))

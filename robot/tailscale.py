@@ -1,6 +1,6 @@
 """Tailscale path to the robot (S6.6), optional: nothing here is needed when the `tailscale` CLI is missing.
 
-    watch = TailscaleWatch('100.64.0.218', on_change=lambda old, new: ...).start()
+    watch = TailscaleWatch('100.64.0.20', on_change=lambda old, new: ...).start()
     watch.path()            # TailscalePath snapshot: kind direct / relay / local / not_tailnet / unknown
     watch.path().short()    # 'TS direct 35 ms', 'TS relay fra 120 ms'
     watch.close()

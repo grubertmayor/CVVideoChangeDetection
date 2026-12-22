@@ -2,7 +2,7 @@
 
     pixi run robot_audit robot1              # a profile name (pixi run robot_profile add ...) or a connection
     pixi run robot_audit robot1 --check      # show only: nothing is written
-    pixi run robot_audit tcp_client 100.64.1.204 15760
+    pixi run robot_audit tcp_client 100.64.0.10 15760
 
 Connects, reads the robot's parameters (as teleop and robot_setup), prints the audit: what happens on link loss
 now, the risk, whether an RC receiver is seen (RC_CHANNELS), and the proposed parameter changes, the same ones the

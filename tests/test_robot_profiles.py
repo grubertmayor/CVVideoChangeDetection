@@ -6,7 +6,7 @@ from unittest import mock
 
 from tests import WatchdogTestCase
 
-HOST, PORT = '100.64.1.204', 15760
+HOST, PORT = '100.64.0.10', 15760
 
 
 def _store(folder=None):

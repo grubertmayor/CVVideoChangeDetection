@@ -32,9 +32,9 @@ class MaskTest(WatchdogTestCase):
         from robot import privacy
         from tools.video_link_check import Masker
         self.addCleanup(privacy.reset)
-        mask = Masker('rtsp://admin:secret@192.168.1.64:554/profile2', 'передня', show=False)
-        text = mask('Connection to tcp://192.168.1.64:554 failed; rtsp://admin:secret@192.168.1.64:554/profile2')
-        self.assertNotIn('192.168.1.64', text)
+        mask = Masker('rtsp://admin:secret@192.0.2.64:554/profile2', 'передня', show=False)
+        text = mask('Connection to tcp://192.0.2.64:554 failed; rtsp://admin:secret@192.0.2.64:554/profile2')
+        self.assertNotIn('192.0.2.64', text)
         self.assertNotIn('secret', text)
         self.assertIn('передня', text)
 

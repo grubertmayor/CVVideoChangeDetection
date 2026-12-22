@@ -173,8 +173,8 @@ class MappingGuardTest(WatchdogTestCase):
         plan, change = guard.check('sysid1-uid', choose_plan('auto', _config(sets.passthrough4()), verified))
         self.assertEqual((plan.mapping, change), (verified, None))
         # the user's reconnect: the key fell back to the address, no stored mapping -> the guess
-        guess_plan = choose_plan('auto', _config(sets.passthrough4(), key='sysid1-tcp 100.64.1.204:15760'))
-        plan, change = guard.check('sysid1-tcp 100.64.1.204:15760', guess_plan)
+        guess_plan = choose_plan('auto', _config(sets.passthrough4(), key='sysid1-tcp 100.64.0.10:15760'))
+        plan, change = guard.check('sysid1-tcp 100.64.0.10:15760', guess_plan)
         self.assertEqual(plan.mapping, verified)                    # trim on the channels in use, not the guess's
         self.assertEqual(plan.arm_refused, RECONNECT_BLOCK)
         self.assertIn('припущення (впевненість середня)', change)     # S9.3: the guess from the parameters
@@ -309,17 +309,17 @@ class ReplanWhileBlockedTest(WatchdogTestCase):
         tool._config = _config(sets.passthrough4(), key='sysid1-uid')
         tool._replan()
         self.assertEqual(plans[-1].mapping, _direct())
-        tool._config = _config(sets.passthrough4(), key='sysid1-tcp 100.64.1.204:15760')     # not recognised
+        tool._config = _config(sets.passthrough4(), key='sysid1-tcp 100.64.0.10:15760')     # not recognised
         tool._replan()
         self.assertEqual(plans[-1].arm_refused, RECONNECT_BLOCK)
         self.assertEqual(len(asked), 1)
-        waiting = vc.VehicleConfig('sysid1-tcp 100.64.1.204:15760', 'ArduRover', {}, (),
+        waiting = vc.VehicleConfig('sysid1-tcp 100.64.0.10:15760', 'ArduRover', {}, (),
                                    vc.Outputs(vc.UNKNOWN, complete=False, reason='повторю'))
         tool._config = waiting
         tool._replan()
         self.assertFalse(any('Робота впізнано' in t for t in tool.journal.texts()), tool.journal.texts())
         self.assertIsNotNone(tool._guard_change)
-        tool._config = _config(sets.passthrough4(), key='sysid1-tcp 100.64.1.204:15760')
+        tool._config = _config(sets.passthrough4(), key='sysid1-tcp 100.64.0.10:15760')
         tool._replan()
         self.assertEqual(len(asked), 1)                     # the same change: not asked twice
         tool._config = _config(sets.passthrough4(), key='sysid1-uid')                         # recognised again

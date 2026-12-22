@@ -1,16 +1,16 @@
 """Stand test wizard (S6.7.5): which RC channel drives which wheels, with the wheels lifted; saves the mapping.
 
     pixi run robot_setup tcp_client 127.0.0.1 5762
-    pixi run robot_setup udp_client 100.64.0.218 14550 --channels 1,3,5,6
-    pixi run robot_setup udp_client 100.64.0.218 14550 --manual direct --throttle 3 --steering 1 [--reverse 1]
-    pixi run robot_setup udp_client 100.64.0.218 14550 --manual tank --left 1,3 --right 5,6 [--reverse 3,6]
-    pixi run robot_setup udp_client 100.64.0.218 14550 --show | --forget
+    pixi run robot_setup udp_client 100.64.0.20 14550 --channels 1,3,5,6
+    pixi run robot_setup udp_client 100.64.0.20 14550 --manual direct --throttle 3 --steering 1 [--reverse 1]
+    pixi run robot_setup udp_client 100.64.0.20 14550 --manual tank --left 1,3 --right 5,6 [--reverse 3,6]
+    pixi run robot_setup udp_client 100.64.0.20 14550 --show | --forget
     pixi run robot_setup robot1 --from-params                                   # S9.3: no wheel moves; then --check
     pixi run robot_setup robot2 --copy-from robot1                              # S6.10.4, then --check
     pixi run robot_setup robot1 --export robot1_mapping.json                    # S6.10.5, no robot needed
     pixi run robot_setup robot2 --import robot1_mapping.json                    # as --copy-from, then --check
-    pixi run robot_setup udp_client 100.64.0.218 14550 --check [--amplitude 30]
-    pixi run robot_setup udp_client 100.64.0.218 14550 --check --arm force     # ARM with 21196, asks «так» once
+    pixi run robot_setup udp_client 100.64.0.20 14550 --check [--amplitude 30]
+    pixi run robot_setup udp_client 100.64.0.20 14550 --check --arm force     # ARM with 21196, asks «так» once
 
 --manual (S6.8.1) saves the channel roles the operator gives (source user, not verified), PWM per channel from
 --pwm RC:MIN:TRIM:MAX, else the robot's RCn_MIN/TRIM/MAX, else 1000/1500/2000. A channel with an RCn_OPTION (an

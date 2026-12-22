@@ -1,6 +1,6 @@
 """S9.2: find how to reach a robot from what the user typed (Qt-free; the UI shows the same data objects, S9.7).
 
-    det = detect(['100.64.1.204', '14550'])          # HOST PORT / auto HOST PORT: network probes in parallel
+    det = detect(['100.64.0.10', '14550'])          # HOST PORT / auto HOST PORT: network probes in parallel
     det = detect(['serial'])                         # every serial port, baud by baud, listening only
     det = detect(['serial', 'COM5'])                 # the baud of one port
     det.chosen.settings()                            # LinkSettings of the variant picked by the rule
