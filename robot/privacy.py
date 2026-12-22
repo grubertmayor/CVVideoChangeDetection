@@ -20,6 +20,7 @@ import re
 import sys
 import threading
 import traceback
+from urllib.parse import urlsplit
 
 PORT_MASK = '****'
 MIN_BARE_PORT = 1024              # registered ports below this are masked only next to an address or the word port
@@ -69,6 +70,34 @@ def register(host, port=None, name=None):
             _ports.add(str(int(port)))
 
 
+def register_arguments(words, targets=False):
+    """Learn endpoints before a tool prints them without their URL or transport prefix."""
+    previous = ''
+    for word in map(str, words):
+        option, sep, value = word.partition('=')
+        if not sep or not option.startswith('--'):
+            value, option = word, previous
+        previous = word
+        if option == '--password':
+            continue
+        if value.startswith(('udp ', 'tcp_client ', 'tcp ')):
+            register_arguments(value.split())
+        elif value.isdecimal() and len(value) <= 5 and (
+                option in ('udp', '--listen', '--bind') or option.endswith('-port') or option == '--port'):
+            register('', value)
+        elif not value.startswith(('-', 'env:')) and (
+                ':' in value or targets and not option.startswith('--')
+                or option in ('--host', '--server', '--bind', '--upstream', '--remote')):
+            endpoint = re.sub(r'^(?:udp|tcp):(?=[^/])', '', value)
+            try:
+                parts = urlsplit(endpoint if '://' in endpoint else '//' + endpoint)
+                register(parts.hostname, parts.port)
+            except ValueError:                     # malformed URL: the tool reports it
+                continue
+    if len(words) >= 3 and words[0] in ('tcp_client', 'tcp', 'udp') and str(words[-1]).isdigit():
+        register(words[-2], words[-1])
+
+
 def reset():
     """Forget the registered connections (tests)."""
     with _lock:
@@ -94,7 +123,7 @@ def mask_host(host):
         return '{}.{}.*.*'.format(a, b)
     if ip is not None:
         return '{}:*'.format(bare.split(':', 1)[0] or '')
-    return host.split('.', 1)[0] + '.*'
+    return host.split('.', 1)[0] + '.*' if '.' in host else '***'
 
 
 def mask_port(_port):

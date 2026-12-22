@@ -11,6 +11,7 @@ import json
 import logging
 import subprocess
 import sys
+from collections import deque
 from pathlib import Path
 
 import shiboken6
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -59,12 +61,15 @@ class ToolRunner(QFrame):
         self.output.setObjectName('toolOutput')
         self.output.setReadOnly(True)
         self.output.setMaximumBlockCount(3000)
+        self._history = deque(maxlen=self.output.maximumBlockCount())
+        self._question = ''
         self.output.setMinimumHeight(140)
         layout.addWidget(self.output, 1)
         self.ask_row = QWidget()
         ask = QHBoxLayout(self.ask_row)
         ask.setContentsMargins(0, 0, 0, 0)
         self.prompt = QLabel('')
+        self.prompt.setTextFormat(Qt.TextFormat.PlainText)
         self.prompt.setWordWrap(True)
         self.answer = QLineEdit()
         self.answer.setObjectName('toolAnswer')
@@ -90,6 +95,12 @@ class ToolRunner(QFrame):
         self.stop_button.clicked.connect(lambda _c=False: self.stop())
         self.stop_button.setEnabled(False)
         row.addWidget(self.state, 1)
+        self.eye = QToolButton()
+        self.eye.setText('👁 Показати адреси')
+        self.eye.setCheckable(True)
+        self.eye.setToolTip('Показати адреси й порти лише на екрані. Паролі завжди приховано.')
+        self.eye.toggled.connect(self._redisplay)
+        row.addWidget(self.eye)
         row.addWidget(self.stop_button)
         layout.addLayout(row)
         self.process = None
@@ -136,15 +147,26 @@ class ToolRunner(QFrame):
         process.errorOccurred.connect(self._error)
         self.process = process
         self._pending = bytearray()
-        self._line('▶ pixi run {}'.format(privacy.mask(shown)))
+        privacy.register_arguments([(env or {}).get(word[4:], word) if word.startswith('env:') else word
+                                    for word in args])
+        self._line('▶ pixi run {}'.format(shown))
         self.state.setText('виконується…')
         self.stop_button.setEnabled(True)
         process.start(program, args)
         return True
 
+    def _display(self, text):
+        return privacy.mask(text, show=self.eye.isChecked())
+
+    def _redisplay(self):
+        self.output.setPlainText('\n'.join(self._display(line) for line in self._history))
+        self.prompt.setText(self._display(self._question))
+
     def _line(self, text):
-        self.output.appendPlainText(text)
-        self.lineAdded.emit(text)
+        text = privacy.redact(text)
+        self._history.extend(text.split('\n'))
+        self.output.appendPlainText(self._display(text))
+        self.lineAdded.emit(privacy.mask(text))
 
     def _read(self, final=False):
         self._pending.extend(bytes(self.process.readAll()))
@@ -157,10 +179,13 @@ class ToolRunner(QFrame):
             text = raw.decode('utf-8', 'replace').rstrip('\r')
             if not text.strip():
                 continue
+            if self.plain:
+                self._line(text)
+                continue
             try:
                 event = json.loads(text)
             except ValueError:
-                event = {'ev': 'say', 'text': privacy.mask(text)}      # stderr: argparse usage, a traceback
+                event = {'ev': 'say', 'text': text}      # stderr: argparse usage, a traceback
             if not isinstance(event, dict):
                 continue
             kind = event.get('ev')
@@ -173,7 +198,8 @@ class ToolRunner(QFrame):
 
     def _ask(self, prompt):
         self._line('? ' + prompt)
-        self.prompt.setText(prompt)
+        self._question = privacy.redact(prompt)
+        self.prompt.setText(self._display(self._question))
         simple = yes_no(prompt)
         self.yes.setVisible(simple)
         self.answer.setVisible(not simple)

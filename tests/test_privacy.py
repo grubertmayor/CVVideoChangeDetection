@@ -206,6 +206,44 @@ class ScanTest(WatchdogTestCase):
 
 
 class ReviewFixesTest(WatchdogTestCase):
+    peer = '203.0.113.7:18554'
+
+    def test_window_journal(self):
+        from ui.journal_model import UiJournal
+        journal = UiJournal()
+        journal.operator('test', self.peer)
+        self.assertIn('203.0.*.*:****', journal.entries()[0].text)
+
+    def test_csv(self):
+        import csv
+        from tools.teleop import MaskedCsv
+        output = io.StringIO()
+        MaskedCsv(csv.writer(output)).writerow([self.peer])
+        self.assertEqual(output.getvalue().strip(), '203.0.*.*:****')
+
+    def test_journal_log_file(self):
+        from robot.journal import Journal
+        from robot.settings import JournalSettings
+        from tests.test_telemetry import FakeLink
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'test.jsonl')
+            journal = Journal(FakeLink('ArduPilot'), settings=JournalSettings(journal_file=path))
+            try:
+                journal.operator(self.peer)
+            finally:
+                journal.close()
+            with open(path, encoding='utf-8') as stream:
+                text = stream.read()
+            self.assertIn('203.0.*.*:****', text)
+            self.assertNotIn(self.peer, text)
+
+    def test_log_record(self):
+        import logging
+        lines = []
+        handler = self.p.MaskedHandler(write=lines.append)
+        handler.emit(logging.LogRecord('test', logging.WARNING, __file__, 1, '%s', (self.peer,), None))
+        self.assertIn('203.0.*.*:****', lines[0])
+
     def setUp(self):
         from robot import privacy
         privacy.reset()

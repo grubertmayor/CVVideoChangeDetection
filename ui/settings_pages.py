@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from robot import privacy
 from robot.secret_arg import by_env
 from ui.tool_runner import ArgForm, ToolRunner, parser_of
 
@@ -175,6 +176,7 @@ class ToolForm(QWidget):
         layout.addWidget(self.run_button)
         layout.addStretch(1)
         self.dialog = None
+        self.show_addresses = False
 
     def command(self):
         positional = [(dest, split_words(edit.text()) if dest in self.many else edit.text().strip())
@@ -187,6 +189,10 @@ class ToolForm(QWidget):
         if self.dialog is not None:
             self.dialog.done(0)                  # the previous run ends first: no process outlives its dialog
         self.dialog = ToolDialog('Перевірка: {}'.format(self.tool), self)
+        self.dialog.runner.eye.setChecked(self.show_addresses)
+        privacy.register_arguments(argv, targets=self.tool == 'path_mtu_check')
+        if self.tool == 'onvif_read':
+            privacy.register_arguments([self.positional['device'].text()], targets=True)
         self.dialog.runner.run(self.tool, argv, env=env)
         self.dialog.show()
         return self.dialog
@@ -398,7 +404,7 @@ class ServicePage(QWidget):
             store.add(profile, overwrite=True)
         except (OSError, ValueError) as error:
             log.warning('sim profile %s not saved: %s', name, error)
-            self.runner.output.appendPlainText('Профіль «{}» не збережено: {}'.format(name, error))
+            self.runner._line('Профіль «{}» не збережено: {}'.format(name, error))
             return None
         self.profile_added.emit(name)
         return name
