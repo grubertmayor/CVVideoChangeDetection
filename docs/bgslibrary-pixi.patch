@@ -1,0 +1,24 @@
+diff --git a/pixi.toml b/pixi.toml
+index 7d9f1a3..d94cf0f 100644
+--- a/pixi.toml
++++ b/pixi.toml
+@@ -53,4 +53,19 @@ pkg-config = ">=0.29.2,<0.30"
+ # C++/OpenCV core), so this is safe for the committed baselines.
+ python = ">=3.10,<3.13"
+ numpy = ">=1.21"
++scipy = ">=1.10"
+ pip = ">=26.1.1,<27"
++pyside6 = ">=6.11.1,<7"
++
++[target.win-64.dependencies]
++glib = "==2.90.1"
++glib-tools = "==2.90.1"
++libglib = "==2.90.1"
++libexpat = "==2.9.0"
++liblzma = "==5.8.3"
++gstreamer = ">=1.28.9,<2"
++gst-plugins-base = ">=1.28.9,<2"
++gst-plugins-good = ">=1.28.9,<2"
++gst-plugins-bad = ">=1.28.9,<2"
++gst-libav = ">=1.28.9,<2"
++pygobject = ">=3.58.1,<4"
