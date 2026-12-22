@@ -101,5 +101,6 @@ each item, full suite at the group boundary.
 | A3 readiness after reconnect | done | b469ff6 | robot/link.py: скидати loss/rtt/rx-gap/лічильники після reconnect і після тиші > lost_after_s (gap outage не рахується як sequence loss); robot/streams.py: RC_CHANNELS/RC_CHANNELS_RAW/SERVO_OUTPUT_RAW у KEEP і RC_CHANNELS group не вимикається; tools/teleop.py: зберігає останній відомий RC snapshot для readiness |
 | A4 partial parameter read | done | cf3ab08 | robot/vehicle_config.py: повторне дочитування missing; no-answer => partial (не кешується як complete); robot/link_loss_audit.py: partial => unknown «прочитано частково» без підстановки дефолтів; tests/test_vehicle_config.py, tests/test_link_loss_audit.py |
 | A5 run-lock key | done | 21c77b8 | tools/teleop.py: lock key = connection до першого heartbeat, після heartbeat/config = robot identity (board uid key або sysid/compid/type); refresh на CONNECTED/config; tests/test_teleop_process.py |
-| P0.1 Progress table | done | pending | Corrected U10 and A3–A5 references, repaired C1 and removed the display test BOM. |
+| P0.1 Progress table | done | 78f66fb | Corrected U10 and A3–A5 references, repaired C1 and removed the display test BOM. |
+| P0.2 Run lock after vehicle config | done | pending | Keep the connection lock until config, then prefer board UID over sysid/compid/type. Keep the previous lock on conflict. Tests in tests/test_teleop_process.py cover reconnect, separate boards, delayed acquisition and shutdown. |
 

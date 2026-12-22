@@ -350,6 +350,7 @@ class TeleopTool:
         self.ask_foreign = False            # S10 U4: the window asks before driving beside another GCS
         self._foreign_asked = set()
         self._run_lock = None
+        self._lock_conflict = None
 
     def _on_entry(self, entry):
         """A journal entry on the console (the window's robot process sends it as it is, S10 U4)."""
@@ -361,11 +362,9 @@ class TeleopTool:
         s = self.args.settings
         return '{}_{}_{}'.format(s.transport, s.host, s.port)
 
-    def _lock_key_robot(self):
+    def _lock_key_robot(self, config):
         """S11 A5: robot identity key once known (board uid, else sysid/compid/type from heartbeat)."""
-        with self._lock:
-            config = self._config
-        if config is not None and config.key:
+        if config.key:
             # Real board-uid key (sysidN-<uid>) is stable across transports; address-based fallback is not.
             key = str(config.key)
             if getattr(config, 'identity', None) in ('read', 'remembered') and not ('.' in key or ':' in key):
@@ -376,66 +375,37 @@ class TeleopTool:
             return None
         return 'robot:sysid{}:comp{}:type{}'.format(target.sysid, target.compid, target.mav_type)
 
-    def _take_lock(self, key=None):
+    def _take_lock(self):
         """Another teleop / Frameguard on this PC drives the same robot: ask before sending (neutral meanwhile)."""
-        # S11 A5: before first heartbeat use connection key; after heartbeat/config use robot identity.
-        if key is None:
-            target = self.link.status().target
-            key = self._lock_key_robot() if target is not None else self._lock_key_connection()
-        lock = RunLock(key, who=self.lock_who)
-        holder = None
-        with self._lock:
-            if lock.acquire():
-                self._run_lock = lock
-            else:
-                holder = lock.holder
-                self._run_lock = lock
-        if holder is None:
-            return
-        self.journal.add(WARNING, 'teleop', 'Цим роботом уже керує {} на цьому ПК: питаю оператора'.format(holder))
-        self._ask(OTHER_PROGRAM_PROMPT.format(holder), self._on_other_program)
+        self._switch_run_lock(self._lock_key_connection())
 
-    def _refresh_run_lock(self):
-        """S11 A5: switch from connection key to robot identity key after first heartbeat/config."""
-        wanted = self._lock_key_robot()
-        if not wanted:
-            return
-        with self._lock:
-            lock = self._run_lock
-            if lock is None:
-                need_take = True
-                old = None
-            elif lock.key == wanted:
-                return
-            else:
-                need_take = False
-                old = lock
-        if need_take:
-            self._take_lock(wanted)
+    def _switch_run_lock(self, wanted):
+        """Called at startup, then by the config reader. Never drop a lock for an unavailable key."""
+        old = self._run_lock
+        if old is not None and old.key == wanted and old.held:
+            self._lock_conflict = None
             return
         new = RunLock(wanted, who=self.lock_who)
-        acquired = new.acquire()
-        holder = new.holder
-        with self._lock:
-            # re-check: another thread may have switched already
-            current = self._run_lock
-            if current is not old and current is not None and current.key == wanted:
-                if acquired:
-                    new.release()
+        if new.acquire():
+            if not new.held:
                 return
-            if acquired:
-                if current is not None:
-                    current.release()
-                self._run_lock = new
-                conflict = None
-            else:
-                if current is not None and current.key != wanted:
-                    current.release()
-                self._run_lock = new
-                conflict = holder
-        if conflict:
-            self.journal.add(WARNING, 'teleop', 'Цим роботом уже керує {} на цьому ПК: питаю оператора'.format(conflict))
-            self._ask(OTHER_PROGRAM_PROMPT.format(conflict), self._on_other_program)
+            # The reader can outlive vehicle.close()'s bounded join. Only swap references
+            # under the mutex, keeping all filesystem operations off the control path.
+            with self._lock:
+                if self._quit.is_set():
+                    release = new
+                else:
+                    self._run_lock = new
+                    release = old
+                self._lock_conflict = None
+            if release is not None:
+                release.release()
+            return
+        conflict = (wanted, new.holder)
+        if not self._quit.is_set() and self._lock_conflict != conflict:
+            self._lock_conflict = conflict
+            self.journal.add(WARNING, 'teleop', 'Цим роботом уже керує {} на цьому ПК: питаю оператора'.format(new.holder))
+            self._ask(OTHER_PROGRAM_PROMPT.format(new.holder), self._on_other_program)
 
     def _on_other_program(self, answer):
         if loss_audit.confirmed(answer):
@@ -466,7 +436,6 @@ class TeleopTool:
     def _on_link_state(self, old, new, status):
         """S6.7.2: a new connection (not a DEGRADED -> CONNECTED recovery): confirm the robot before RC override."""
         if new == LinkState.CONNECTED and old != LinkState.DEGRADED:
-            self._refresh_run_lock()  # S11 A5: switch to robot identity when heartbeat/target is known
             self.teleop.reconfirm()
 
     def _on_same_robot(self, key):
@@ -494,6 +463,11 @@ class TeleopTool:
                 self._config_t = time.perf_counter()
             first = (config.key, audit.text) not in self._audited
             self._audited.add((config.key, audit.text))
+        # A config alone does not start a control session. Only run() does.
+        if self.t0 is not None and not self._quit.is_set():
+            wanted = self._lock_key_robot(config)
+            if wanted:
+                self._switch_run_lock(wanted)
         if first:
             self.journal.add(loss_audit.journal_level(audit), 'vehicle', audit.text)
             if audit.level != 'unknown' and audit.receiver_text:
@@ -1260,8 +1234,10 @@ class TeleopTool:
                 self._journal_path = self.journal.file_path      # close() forgets it
                 self.journal.close()
                 self.poller.close()
-                if self._run_lock is not None:
-                    self._run_lock.release()
+                with self._lock:
+                    lock, self._run_lock = self._run_lock, None
+                if lock is not None:
+                    lock.release()
         self.summary(summary)
         return self.exit_code()
 

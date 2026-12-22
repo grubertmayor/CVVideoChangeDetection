@@ -49,6 +49,11 @@ class RunLock:
         self._file = None
         self.holder = None                    # the other process' note when acquire() failed
 
+    @property
+    def held(self):
+        """Unlike acquire()'s fail-open result, this requires a real OS lock."""
+        return self._file is not None
+
     def acquire(self):
         """True: this process drives the robot; False: another one does (self.holder says who). An OS error
         (no folder, no rights) is logged and counts as free: the lock is a warning, never a reason not to stop."""

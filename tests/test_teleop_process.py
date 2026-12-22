@@ -44,10 +44,104 @@ class RunLockTests(WatchdogTestCase):
         from robot.run_lock import lock_name
         self.assertEqual(lock_name('tcp_client_[::1]:5760'), 'tcp_client__1_5760')
 
+    def held(self, key):
+        from robot.run_lock import RunLock
+        probe = RunLock(key)
+        try:
+            return not probe.acquire()
+        finally:
+            probe.release()
 
-    def test_lock_switches_to_robot_identity_after_heartbeat(self):
-        # S11 A5: key is connection before heartbeat, then robot identity (sysid/uid) after heartbeat.
-        # Two profiles of one robot (UDP/TCP) differ by connection key but share robot identity.
+    def test_different_boards_with_sysid_one_do_not_conflict(self):
+        rigs = [Rig(self, '--outputs', 'rover') for _ in range(2)]
+        for rig in rigs:
+            tool, events, _, _ = rig.start(wait_config=True)
+            self.assertFalse(rig.conflicts(events))
+            self.assertTrue(self.held(rig.uid_key()), tool.vehicle.config().key)
+        self.assertTrue(self.held(rigs[0].uid_key()))
+
+    def test_same_board_warns_on_another_connection_even_after_reconnect(self):
+        from tools.fake_robot import UdpListen
+        # A second interface on the same board. Each socket replies to its own GCS.
+        second = UdpListen('127.0.0.1', 0)
+        self.addCleanup(second.close)
+        rig = Rig(self, '--outputs', 'rover')
+        main = rig.robot.transport
+        receive, send = main.receive, main.send
+        main.fileno_list = lambda: [main.sock, second.sock]
+        main.receive = lambda ready: receive(ready) + second.receive(ready)
+        main.send = lambda data: any((send(data), second.send(data)))
+        first, events, _, _ = rig.start(wait_config=True)
+        self.assertTrue(self.held(rig.uid_key()))
+        for reconnect in (False, True):
+            with self.subTest(reconnect=reconnect):
+                if reconnect:
+                    rig.robot.mute = True
+                    self.assertTrue(wait_for(lambda: any(e['link'] == 'LOST' for e in of(events, 'status')), 10))
+                    self.assertTrue(self.held(rig.uid_key()))
+                    previous = first.vehicle.config()
+                    rig.robot.mute = False
+                    self.assertTrue(wait_for(lambda: first.vehicle.config() is not previous, 15))
+                peer = Rig(self, robot=rig.robot)
+                other, messages, thread, _ = peer.start(port=second.port)
+                try:
+                    self.assertTrue(wait_for(lambda: rig.conflicts(messages), 15), of(messages, 'question'))
+                    question = rig.conflicts(messages)[0]
+                    self.assertTrue(question['hold'])
+                    self.assertTrue(self.held('udp_client_127.0.0.1_{}'.format(second.port)))
+                    other.command({'cmd': 'answer', 'prompt': question['prompt'], 'text': ''})
+                    thread.join(10)
+                    self.assertFalse(thread.is_alive())
+                finally:
+                    other.command({'cmd': 'quit'})
+                    thread.join(10)
+                self.assertTrue(self.held(rig.uid_key()))
+
+    def delay_identity_lock(self):
+        from unittest.mock import patch
+        from robot import run_lock
+        identity = 'robot:sysid1:comp1:type10'
+        pending, resume, finished = threading.Event(), threading.Event(), threading.Event()
+        acquire = run_lock._lock
+
+        def slow_lock(file):
+            if os.path.basename(file.name) == run_lock.lock_name(identity) + '.lock' and not pending.is_set():
+                pending.set()
+                resume.wait(25)
+            acquire(file)
+
+        self.enterContext(patch.object(run_lock, '_lock', slow_lock))
+        rig = Rig(self)
+        tool, _, thread, _ = rig.start('--control', 'manual_control', on_config=lambda config: finished.set())
+        self.addCleanup(resume.set)
+        self.assertTrue(pending.wait(10))
+        self.assertIsNotNone(tool.vehicle.config())
+        return rig, tool, thread, identity, resume, finished
+
+    def test_sending_and_connection_lock_survive_slow_identity_lock(self):
+        rig, _, _, identity, resume, finished = self.delay_identity_lock()
+        connection = 'udp_client_127.0.0.1_{}'.format(rig.robot.port)
+        self.assertTrue(self.held(connection))
+        before = rig.robot.rx_counts.get('MANUAL_CONTROL', 0)
+        self.assertTrue(wait_for(lambda: rig.robot.rx_counts.get('MANUAL_CONTROL', 0) >= before + 3, 5))
+        self.assertTrue(self.held(connection))
+        resume.set()
+        self.assertTrue(finished.wait(5))
+        self.assertFalse(self.held(connection))
+        self.assertTrue(self.held(identity))
+        after = rig.robot.rx_counts['MANUAL_CONTROL']
+        self.assertTrue(wait_for(lambda: rig.robot.rx_counts['MANUAL_CONTROL'] > after, 5))
+
+    def test_late_identity_lock_is_released_after_quit(self):
+        _, tool, thread, identity, resume, finished = self.delay_identity_lock()
+        tool.command({'cmd': 'quit'})
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        resume.set()
+        self.assertTrue(finished.wait(5))
+        self.assertFalse(self.held(identity))
+
+    def test_robot_without_uid_uses_sysid_after_config(self):
         from robot.run_lock import RunLock
         rig = Rig(self)
         # Fake robot heartbeat identity: sysid 1, compid 1, MAV_TYPE_GROUND_ROVER=10.
@@ -63,7 +157,7 @@ class RunLockTests(WatchdogTestCase):
 
 
 class Rig:
-    def __init__(self, case):
+    def __init__(self, case, *robot_args, robot=None):
         from robot.control_input import MappingStore
         from robot.joystick import FakeJoystickSource
         from tests.robot_helpers import start_robot
@@ -75,13 +169,27 @@ class Rig:
         self.fake.plug(**TX12)
         for index, value in ((ARM, -1.0), (THR, 0.0), (STR, 0.0)):
             self.fake.set_axis(GUID, index, value)
-        self.robot = start_robot('--prearm-seconds', '0')
-        case.addCleanup(self.robot.stop)
+        self.robot = robot
+        if robot is None:
+            self.robot = start_robot('--prearm-seconds', '0', *robot_args)
+            case.addCleanup(self.robot.stop)
+        if self.robot.ardupilot:
+            # Skip the bulk parameter transfer. The real reader still requests the UID
+            # and checks key parameters on the wire, with a separate cache per client.
+            from robot.vehicle_config import ConfigCache
+            ConfigCache(self.folder).save(self.uid_key().removeprefix('robot:'), self.robot.params, 'Rover')
+
+    def uid_key(self):
+        return 'robot:sysid1-{:016x}'.format(0xFA4E0000 + self.robot.port)
+
+    @staticmethod
+    def conflicts(events):
+        return [q for q in of(events, 'question') if 'Frameguard' in q['prompt']]
 
     def argv(self, *extra):
         return ['udp_client', '127.0.0.1', str(self.robot.port), '--mapping-dir', self.folder] + list(extra)
 
-    def start(self, *extra):
+    def start(self, *extra, port=None, wait_config=False, on_config=None):
         from robot.teleop_process import make_tool
         from tools import teleop
         events, lock = [], threading.Lock()
@@ -89,7 +197,15 @@ class Rig:
         def emit(event):
             with lock:
                 events.append(json.loads(json.dumps(event, default=str)))    # what the channel can carry
-        tool = make_tool(teleop.parse_args(self.argv(*extra)), emit, joystick_factory=lambda: self.fake)
+        argv = self.argv(*extra)
+        if port is not None:
+            argv[2] = str(port)
+        tool = make_tool(teleop.parse_args(argv), emit, joystick_factory=lambda: self.fake)
+        if on_config:
+            tool.vehicle.subscribe(on_config)
+        if wait_config:
+            ready = threading.Event()
+            tool.vehicle.subscribe(lambda config: ready.set())
         result = {}
         thread = threading.Thread(target=lambda: result.setdefault('code', tool.run()), daemon=True)
         thread.start()
@@ -98,6 +214,8 @@ class Rig:
             tool.command({'cmd': 'quit'})
             thread.join(10)
         self.case.addCleanup(stop)
+        if wait_config:
+            self.case.assertTrue(ready.wait(15))
 
         def snapshot():
             with lock:
