@@ -5,6 +5,36 @@ from tests import WatchdogTestCase
 
 
 class DescribeTest(WatchdogTestCase):
+    def test_app_counts_decoder_messages_across_reopens_only_during_this_check(self):
+        import logging
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from tools.video_link_check import run_app, describe
+        qt = QApplication.instance() or QApplication([])
+        logger = logging.getLogger('libav')
+        before = list(logger.handlers)
+        with patch('app.CaptureWorker') as worker:
+            instance = worker.return_value
+            instance.isRunning.return_value = False
+            instance._capture = None
+            instance.take_metrics.return_value = {'reconnects': 1}
+            instance.start.side_effect = lambda: [logging.getLogger('libav.h264').error(msg)
+                                                 for msg in ('error while decoding MB', 'RTP: missed 8 packets',
+                                                             'decode_slice_header error')]
+            result = run_app('rtsp://camera.example/live', 'udp', 'pyav', 2, settings={})
+        self.assertIn('помилок декодування 2', describe(result))
+        self.assertEqual(result['logs']['rtp_missed'], 8)
+        self.assertEqual(logger.handlers, before)
+
+    def test_a_plain_camera_has_no_bench_readings_or_fake_decoder_zero(self):
+        from tools.video_link_check import describe
+        text = '\n'.join(describe({'backend': 'ffmpeg', 'frames': {'frames': 10, 'coded': 0, 'smeared': 0},
+                                    'logs_analysis': {'decode_error': 0}}))
+        self.assertIn('розмазаних — не вимірюється (не тестова камера)', text)
+        self.assertIn('затримка — не вимірюється (не тестова камера)', text)
+        self.assertIn('помилок декодування — не вимірюється', text)
+        self.assertNotIn('розмазаних 0', text)
+
     def test_lines_name_every_number(self):
         from tools.video_link_check import describe
         result = {'stream': {'codec': 'h264', 'profile': 'High', 'width': 640, 'height': 480},
@@ -67,6 +97,18 @@ class BenchTableTest(WatchdogTestCase):
 
 
 class AdviceTest(WatchdogTestCase):
+    def test_tcp_hint_is_only_for_udp_with_errors_or_a_freeze_over_one_second(self):
+        from tools.video_link_check import advice_lines
+        for transport, errors, freeze, expected in (('udp', 1, 0, True), ('udp', 0, 1.01, True),
+                                                  ('udp', 0, 1, False), ('tcp', 1, 2, False)):
+            result = {'transport': transport, 'logs': {'decode_error': errors},
+                      'frames': {'longest_freeze_s': freeze}, 'packets': {'gop_s': 1}}
+            text = '\n'.join(advice_lines(result))
+            self.assertEqual('на цьому каналі краще TCP' in text, expected)
+            self.assertEqual(result['transport'], transport)
+            if expected:
+                self.assertNotIn('потік підходить', text)
+
     def test_the_field_stream_with_losses_gets_its_warnings(self):
         from tools.video_link_check import advice_lines
         result = {'stream': {'codec': 'h264', 'width': 640, 'height': 480},
@@ -105,6 +147,19 @@ class ResolveCameraTest(WatchdogTestCase):
 
 
 class OverridesTest(WatchdogTestCase):
+    def test_analysis_and_raw_pyav_share_the_selected_open_timeout(self):
+        from unittest.mock import patch
+        from tools import video_link_check as check
+        for backend in ('pyav', 'pyav-raw'):
+            with self.subTest(backend=backend), patch('av.open', side_effect=TimeoutError()) as opened, \
+                    patch.object(check, 'run_app', return_value={}), patch.object(check, 'extra_checks'), \
+                    patch('builtins.print'), patch.object(check, 'install_ffmpeg_log_counters'):
+                with self.assertRaises(TimeoutError):
+                    check.main(['rtsp://camera.example/live', '--backend', backend, '--settings', 'defaults',
+                                '--set', 'rtsp_open_timeout_s=8.5'])
+                self.assertEqual(opened.call_args.kwargs['timeout'][0], 8.5)
+                self.assertEqual(opened.call_args.kwargs['options']['timeout'], '8500000')
+
     def test_set_takes_the_type_of_the_default(self):
         from tools.video_link_check import apply_overrides
         out = apply_overrides({'a': 1}, ['rtsp_latency_guard_ms=1000', 'rtsp_catchup_timeout_s=2.5'])

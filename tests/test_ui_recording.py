@@ -121,6 +121,17 @@ class ComposeTests(WatchdogTestCase):
     def setUpClass(cls):
         cls.application = QApplication.instance() or QApplication([])
 
+    def test_queued_rgb_frames_are_independent_even_with_unaligned_rows(self):
+        size = (322, 180)
+        camera = Solid('#ff0000', size)
+        layers = [(camera, QPoint(0, 0), False)]
+        red = compose(camera.size(), layers, size)
+        camera.color = QColor('#0000ff')
+        blue = compose(camera.size(), layers, size)
+        self.assertTrue(red.flags.c_contiguous)
+        self.assertTrue(np.all(red == (255, 0, 0)))
+        self.assertTrue(np.all(blue == (0, 0, 255)))
+
     def test_letterboxed_with_and_without_the_hud_layer(self):
         camera = Solid('#0000ff', (320, 180))
         hud = Solid('#00ff00', (80, 40))

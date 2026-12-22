@@ -157,6 +157,30 @@ class CameraSession:
         self.journal.operator(SOURCE_SCREEN, 'камера {} → {}'.format(name, camera.url_role.upper()))
         return camera
 
+    def set_transport(self, name, transport):
+        camera = self.setup.get(name)
+        if (camera is None or camera.transport == 'srt' or transport not in ('tcp', 'udp')
+                or camera.transport == transport):
+            return False
+        previous = self.setup
+        camera = dataclasses.replace(camera, transport=transport)
+        self.setup = previous.replace_camera(camera)
+        if not self.save():
+            self.setup = previous
+            return False
+        extra = self.extras.get(name)
+        if extra is not None:
+            extra.camera = camera
+            extra.transport = transport
+            if extra.worker is not None:
+                if extra.worker.isRunning():
+                    extra.worker.switch_transport(transport)
+                elif self.connected:
+                    extra.stop()
+                    extra.start()
+        self.journal.operator(SOURCE_SCREEN, 'камера {} → {}'.format(name, transport.upper()))
+        return True
+
     def make_main(self, name):
         """The tile layout's main camera; the detector stays on its camera (it follows «основна» only on load)."""
         detector = self.setup.detector()

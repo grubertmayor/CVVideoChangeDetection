@@ -46,6 +46,32 @@ class BackendOrderTests(WatchdogTestCase):
         self.assertIn('no QtMultimedia', text)          # every failure is logged
         self.assertIn('via winsound', text)             # and which backend plays
 
+    def test_restart_and_volume_change_reuse_the_backend_even_after_log_cooldown(self):
+        calls = []
+        player = alarm.AlarmPlayer([FakeBackend('qt', 'missing DLL', calls), FakeBackend('winsound', log=calls)])
+        with self.assertLogs('alarm', 'INFO') as messages:
+            self.assertEqual(player.start(0.8), 'winsound')
+            player.stop()
+            with patch('alarm.time.monotonic', return_value=time.monotonic() + 60):
+                self.assertEqual(player.start(0.5), 'winsound')
+                self.assertEqual(player.start(0.1), 'winsound')
+        self.assertEqual(calls, [('start', 'qt', 0.8), ('start', 'winsound', 0.8), ('stop', 'winsound'),
+                                 ('start', 'winsound', 0.5), ('stop', 'winsound'), ('start', 'winsound', 0.1)])
+        self.assertEqual(sum('missing DLL' in line for line in messages.output), 1)
+        self.assertEqual(sum('via winsound' in line for line in messages.output), 1)
+
+    def test_a_failed_selected_backend_falls_through_and_keeps_the_replacement(self):
+        calls = []
+        sound = FakeBackend('winsound', log=calls)
+        player = alarm.AlarmPlayer([sound, FakeBackend('beep', log=calls)])
+        self.assertEqual(player.start(), 'winsound')
+        sound.error = 'device removed'
+        with self.assertLogs('alarm', 'INFO') as messages:
+            self.assertEqual(player.start(), 'beep')
+            self.assertEqual(player.start(), 'beep')
+        self.assertEqual(calls.count(('start', 'winsound', 1.0)), 2)
+        self.assertEqual(sum('via beep' in line for line in messages.output), 1)
+
     def test_the_beep_is_the_last_resort(self):
         beeps = []
         player = alarm.AlarmPlayer([FakeBackend('qt', 'x'), FakeBackend('winsound', 'y'), FakeBackend('cmd', 'z'),

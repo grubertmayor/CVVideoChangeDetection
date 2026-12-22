@@ -91,6 +91,9 @@ from params import (
     LEGACY_SUBSENSE_MORPH_KEYS,
     migrate_min_area_settings,
     migrate_morphology_settings,
+    migrate_rtsp_timeout,
+    RTSP_TIMEOUT_MIGRATION,
+    rtsp_open_seconds,
     migrate_algorithm,
     migrate_warmup_settings,
     model_restart_keys,
@@ -283,6 +286,8 @@ def load_optimal_preset(name):
     meta = data.pop('meta', {}) or {}
     data = migrate_min_area_settings(data) if 'min_area' in data and 'min_area_px' not in data else data
     data = migrate_morphology_settings(data)
+    if not data.get(RTSP_TIMEOUT_MIGRATION):
+        migrate_rtsp_timeout(data)
     values = {key: value for key, value in data.items() if key in PARAM_SPECS}
     # every preset was tuned on gray SuBSENSE input (P2.2): applying one turns colour off
     values.setdefault('subsense_color_input', False)
@@ -652,18 +657,8 @@ def reconnect_delay_s(attempt, cap_s):
     return min(float(cap_s), 0.5 * 2 ** (attempt - 1))
 
 
-def _clamp_rtsp_open_timeout(value):
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):
-        return 5.0
-    return min(30.0, max(1.0, seconds))
-
-
 def _rtsp_open_timeout_ms(settings):
-    return int(round(_clamp_rtsp_open_timeout(
-        settings.get('rtsp_open_timeout_s', 5.0)
-    ) * 1000.0))
+    return int(round(rtsp_open_seconds(settings) * 1000.0))
 
 
 SETTINGS_ORGANIZATION = 'CVVideoChangeDetection'
@@ -798,11 +793,25 @@ class ScreenshotWriter(QThread):
             self.saved.emit(event_number, written)
 
 
+def _pixel_aspect(capture):
+    """Sample aspect ratio for this open only. Unspecified pixels are square."""
+    get = getattr(capture, 'get', None)
+    if get is not None:
+        try:
+            num, den = int(get(cv2.CAP_PROP_SAR_NUM)), int(get(cv2.CAP_PROP_SAR_DEN))
+            if 0 < num <= 65535 and 0 < den <= 65535:
+                return num, den
+        except (cv2.error, TypeError, ValueError, OverflowError) as error:
+            _log_rate_limited('video-sar', 'Cannot read sample aspect ratio: %s', error)
+    return 1, 1
+
+
 class LatestFrameReader:
     """Non-blocking frame grabber using grab()/retrieve() to minimize latency.
     Optionally drops frames to always process the latest one."""
     def __init__(self, capture, drop_stale=True):
         self.capture = capture
+        self._pixel_aspect = _pixel_aspect(capture)
         self._condition = threading.Condition()
         self._stop_event = threading.Event()
         self._latest_frame = None
@@ -906,44 +915,28 @@ class LatestFrameReader:
         return offset - self._lag_baseline_ms
 
     def read_latest(self, last_sequence, last_generation, timeout):
+        item = self.read_latest_detailed(last_sequence, last_generation, timeout)
+        return (item['ret'], item['frame'], item['sequence'], item['generation'],
+                item['failure_count'], item['error'])
+
+    def read_latest_detailed(self, last_sequence, last_generation, timeout):
+        """Snapshot the frame and its metadata before a newer arrival can overwrite either."""
         with self._condition:
             if self._generation <= last_generation and not self._stopped:
                 self._condition.wait_for(
                     lambda: self._generation > last_generation or self._stopped,
                     timeout,
                 )
-            if self._frame_sequence > last_sequence:
+            ret = self._frame_sequence > last_sequence
+            if ret:
                 self._last_processed_sequence = self._frame_sequence
-                return (
-                    True,
-                    self._latest_frame,
-                    self._frame_sequence,
-                    self._generation,
-                    self._failure_count,
-                    self._error,
-                )
-            return (
-                False,
-                None,
-                last_sequence,
-                self._generation,
-                self._failure_count,
-                self._error,
-            )
-
-    def read_latest_detailed(self, last_sequence, last_generation, timeout):
-        """Read the newest frame with its reader-thread capture timestamp."""
-        ret, frame, sequence, generation, failures, error = self.read_latest(
-            last_sequence, last_generation, timeout
-        )
-        with self._condition:
             return {
                 'ret': ret,
-                'frame': frame,
-                'sequence': sequence,
-                'generation': generation,
-                'failure_count': failures,
-                'error': error,
+                'frame': self._latest_frame if ret else None,
+                'sequence': self._frame_sequence if ret else last_sequence,
+                'generation': self._generation,
+                'failure_count': self._failure_count,
+                'error': self._error,
                 'captured_at': self._latest_captured_at if ret else 0.0,
                 'stream_lag_ms': self._stream_lag_ms if ret else None,
                 'dropped_frames': self._dropped_frames,
@@ -961,6 +954,7 @@ class LatestFrameReader:
                 return {
                     'sequence': self._frame_sequence,
                     'frame': self._latest_frame,
+                    'pixel_aspect': self._pixel_aspect,
                     'captured_at': self._latest_captured_at,
                     'generation': self._generation,
                     'dropped_frames': self._dropped_frames,
@@ -1028,6 +1022,7 @@ class CaptureWorker(QThread):
         self.output_fps = output_fps
         self.screenshot_writer = screenshot_writer
         self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
+        self._requested_transport = None
         self._active_rtsp_transport = None
         self.camera_name = None          # S7 V3: a robot profile's camera name; errors show it instead of the URL
         self.native_processing = False   # S7 V6 / S10 U3: an SD stream: processed at no more than 640 px
@@ -1215,6 +1210,11 @@ class CaptureWorker(QThread):
     def switch_stream(self, url, stream):
         """S10 U3: show (and detect on) the camera's other stream: one reopen, the same detector model."""
         self.request(('switch_source', url, stream))
+
+    def switch_transport(self, transport):
+        """The worker reads the latest choice even inside a failed reopen loop."""
+        if transport in ('tcp', 'udp'):
+            self._requested_transport = transport
 
     def video_state_text(self):
         """S7 V2: the capture's own state text for the overlay ('' when it has none or all is well)."""
@@ -1460,8 +1460,6 @@ class CaptureWorker(QThread):
         transport = normalize_rtsp_transport(self.rtsp_transport)
         self._rtsp_transport = transport
         self._active_rtsp_transport = transport
-        if report:
-            self.statusChanged.emit(rtsp_status(transport, 'підключення'))
         settings = self._settings_snapshot()
         timeout_ms = _rtsp_open_timeout_ms(settings)
         error_text = ''
@@ -1479,6 +1477,8 @@ class CaptureWorker(QThread):
         for attempt in range(attempts):
             if attempt and self._stop_event.is_set():
                 break
+            if report:
+                self.statusChanged.emit(rtsp_status(transport, 'підключаюсь… спроба {}'.format(attempt + 1)))
             error_text = ''
             try:
                 if backend == 'pyav':
@@ -1737,11 +1737,8 @@ class CaptureWorker(QThread):
 
     def _run_live_source(self):
         is_rtsp = self.source_type == 'rtsp'
-        self.statusChanged.emit(
-            rtsp_status(self.rtsp_transport, 'підключення')
-            if is_rtsp
-            else 'Підключення до камери'
-        )
+        if not is_rtsp:
+            self.statusChanged.emit('Підключення до камери')
         self._capture = (
             self._open_rtsp_capture()
             if is_rtsp
@@ -1784,16 +1781,17 @@ class CaptureWorker(QThread):
             while not self._stop_event.is_set():
                 self._drain_commands(processor)
                 settings_version, settings = self.settings_revision()
-                if self._pending_switch is not None and is_rtsp:
+                changing_transport = self._requested_transport not in (None, self.rtsp_transport)
+                if is_rtsp and (self._pending_switch is not None or changing_transport):
                     # S10 U3: the other stream of the same camera; the old one is closed first (never two at once)
-                    url, stream = self._pending_switch
+                    url, stream = self._pending_switch or (self.source, self.stream)
                     self._pending_switch = None
                     self._lock_processing_size()
                     self.source = url
                     self.stream = stream
                     self.native_processing = stream == 'sd'
                     self._small_frame_warned = False
-                    self._switching_to = stream
+                    self._switching_to = self._requested_transport.upper() if changing_transport else stream
                     try:
                         reader = self._reopen_rtsp(reader, 'switch',
                                                    self._active_rtsp_transport or self.rtsp_transport,
@@ -2193,6 +2191,9 @@ class CaptureWorker(QThread):
             if self._stop_event.wait(reconnect_delay_s(attempt, cap_s)):
                 return None
             attempt += 1
+            if self._requested_transport not in (None, self.rtsp_transport):
+                transport = self.rtsp_transport = self._requested_transport
+                self._switching_to = transport.upper() if not count else None
             self._reconnect_attempt = attempt
             if not count:                     # an HD/SD switch: the HUD says «перемикаю на …», no status
                 capture, error = self._open_rtsp_in_background()
@@ -2514,6 +2515,12 @@ def _compact_count(count):
     return '{}M'.format(min(count // 1000000, 999))
 
 
+def _display_size(width, height, pixel_aspect):
+    # Display aspect only. Overlay coordinates stay in the original camera pixels.
+    num, den = pixel_aspect
+    return QSize(width * num, height * den)
+
+
 class DisplayScaler:
     """Reduce the newest live frame to the canvas size on its own thread (INTER_AREA).
 
@@ -2552,11 +2559,13 @@ class DisplayScaler:
         self._thread.join(timeout)
 
     @staticmethod
-    def fit(frame, target):
+    def fit(frame, target, pixel_aspect=(1, 1)):
         height, width = frame.shape[:2]
         if target[0] <= 0 or target[1] <= 0:
             return frame
-        fitted = QSize(width, height).scaled(QSize(*target), Qt.AspectRatioMode.KeepAspectRatio)
+        fitted = _display_size(width, height, pixel_aspect).scaled(QSize(*target), Qt.AspectRatioMode.KeepAspectRatio)
+        if fitted.isEmpty():
+            return frame
         if fitted.width() >= width or fitted.height() >= height:
             return frame                                  # never upscale (no blur)
         return cv2.resize(frame, (fitted.width(), fitted.height()), interpolation=cv2.INTER_AREA)
@@ -2571,7 +2580,7 @@ class DisplayScaler:
                 with self._lock:
                     target = self._target
                 scaled = dict(display)
-                scaled['frame'] = self.fit(frame, target)
+                scaled['frame'] = self.fit(frame, target, display.get('pixel_aspect', (1, 1)))
                 scaled['source_size'] = (frame.shape[1], frame.shape[0])
             except (cv2.error, KeyError, AttributeError, ValueError) as error:
                 _log_rate_limited('display-scaler', 'Display scaling failed: %s', error)
@@ -2595,6 +2604,7 @@ class VideoCanvas(QWidget):
         self.stale_text = ''
         self.hud_text = ''                  # S7 V6: live video state / lag / kbit/s
         self._source_size = None            # (w, h) of the camera frame the overlays refer to
+        self._pixel_aspect = (1, 1)
         self.last_paint_scaled = False
         self.resized = None                 # callback: the display target size changed
         self.corrupted_indicator = False
@@ -2641,7 +2651,7 @@ class VideoCanvas(QWidget):
     def _image_geometry(self):
         if self._image.isNull():
             return None
-        image_size = QSize(*self.source_frame_size()).scaled(
+        image_size = _display_size(*self.source_frame_size(), self._pixel_aspect).scaled(
             self.size(), Qt.AspectRatioMode.KeepAspectRatio
         )
         if image_size.width() <= 0 or image_size.height() <= 0:
@@ -2693,12 +2703,14 @@ class VideoCanvas(QWidget):
         target = self._image_geometry()
         return target is not None and target.contains(position)
 
-    def set_frame(self, frame, overlay_boxes=None, overlay_age=0, corrupted=False, source_size=None):
+    def set_frame(self, frame, overlay_boxes=None, overlay_age=0, corrupted=False, source_size=None,
+                  pixel_aspect=(1, 1)):
         """Show ``frame``; ``source_size`` is the camera frame size when ``frame`` was reduced for display."""
         if not frame.flags['C_CONTIGUOUS']:
             frame = np.ascontiguousarray(frame)   # S11 C1: PyAV pads rows (non-C-contiguous): QImage rejects that buffer
         self._frame_reference = frame             # keep the buffer alive while the QImage uses it
         self._source_size = tuple(source_size) if source_size is not None else None
+        self._pixel_aspect = pixel_aspect
         self._overlay_boxes = [tuple(box) for box in (overlay_boxes or [])]
         self._overlay_age = int(overlay_age)
         self.corrupted_indicator = bool(corrupted)
@@ -3310,6 +3322,11 @@ class MainWindow(QMainWindow):
             stored[key] = self.settings_store.value(key)
         if stored and 'capture_backend' not in stored:
             stored['capture_backend'] = 'ffmpeg'      # saved before the choice existed: they read with FFmpeg
+        if not self.settings_store.contains(RTSP_TIMEOUT_MIGRATION):
+            migrate_rtsp_timeout(stored)
+            if 'rtsp_open_timeout_s' in stored:
+                self.settings_store.setValue('rtsp_open_timeout_s', stored['rtsp_open_timeout_s'])
+            self.settings_store.setValue(RTSP_TIMEOUT_MIGRATION, True)
         stored = migrate_warmup_settings(stored)
         stored = migrate_morphology_settings(stored)
         stored = migrate_min_area_settings(stored)
@@ -3810,6 +3827,20 @@ class MainWindow(QMainWindow):
             self.worker.switch_stream(url, camera.url_role)
         self._show_camera_tiles()
 
+    def _camera_transport(self, name):
+        camera = self.cameras.setup.get(name) or self._form_camera()
+        return None if is_srt_url(camera.url) else camera.transport
+
+    def _camera_menu_transport(self, name, transport):
+        if self.cameras.setup.cameras:
+            if not self.cameras.set_transport(name, transport):
+                return
+            self.ip_page.camera_editor.set_transport(name, transport)
+        else:
+            self.rtsp_transport.setCurrentIndex(self.rtsp_transport.findData(transport))
+        if name == self._detector_camera().name and self.worker is not None and self.worker.isRunning():
+            self.worker.switch_transport(transport)
+
     def _camera_menu_main(self, name):
         if self.cameras.setup.get(name) is not None:           # the detector stays on its camera
             self.cameras.make_main(name)
@@ -3825,12 +3856,14 @@ class MainWindow(QMainWindow):
 
     def _camera_menu_check(self, name):
         """«Перевірити потік…»: tools.video_link_check on this camera, its lines into the journal."""
-        camera = self.cameras.setup.get(name)
-        if camera is not None and self.cameras.profile:
+        camera = self.cameras.setup.get(name) or self._form_camera()
+        options = []
+        if camera.transport == 'srt' and self.cameras.profile and self.cameras.setup.get(name):
             target = '{}/{}'.format(self.cameras.profile, name)
         else:
-            camera = camera or self._form_camera()
             target = self.cameras.secrets.full_url(camera.url)
+            if camera.transport in ('tcp', 'udp'):
+                options = ['--transport', camera.transport]
         if not target:
             return
         process = QProcess(self)
@@ -3865,7 +3898,7 @@ class MainWindow(QMainWindow):
         process.errorOccurred.connect(failed)
         process.finished.connect(lambda *_a: (lines(True), process.deleteLater()))
         self.journal.operator(SOURCE_SCREEN, 'перевірити потік камери {}'.format(name))
-        process.start(sys.executable, ['-m', 'tools.video_link_check', target])
+        process.start(sys.executable, ['-m', 'tools.video_link_check', target, *options])
 
     def _camera_layout_chosen(self, _index=None):
         preset = self.ip_page.layout_combo.currentData()
@@ -4401,16 +4434,14 @@ class MainWindow(QMainWindow):
         timeout_label.setObjectName('sourceRtspTimeoutLabel')
         self.rtsp_open_timeout = NoWheelDoubleSpinBox()
         self.rtsp_open_timeout.setObjectName('sourceRtspOpenTimeout')
-        self.rtsp_open_timeout.setRange(1.0, 30.0)
-        self.rtsp_open_timeout.setSingleStep(0.5)
+        timeout_spec = PARAM_SPECS['rtsp_open_timeout_s']
+        self.rtsp_open_timeout.setRange(timeout_spec.min, timeout_spec.max)
+        self.rtsp_open_timeout.setSingleStep(timeout_spec.step)
         self.rtsp_open_timeout.setKeyboardTracking(False)
         self.rtsp_open_timeout.setValue(
             self.settings_values['rtsp_open_timeout_s']
         )
-        timeout_tooltip = (
-            'Час на одну спробу відкрити RTSP. Вибраний транспорт ніколи не змінюється '
-            'автоматично.\nДіапазон: 1.0-30.0'
-        )
+        timeout_tooltip = timeout_spec.tooltip
         self.rtsp_open_timeout.setToolTip(timeout_tooltip)
         timeout_label.setToolTip(timeout_tooltip)
         self.rtsp_open_timeout.valueChanged.connect(
@@ -4800,6 +4831,8 @@ class MainWindow(QMainWindow):
         self.ip_page.disconnect_video_button.clicked.connect(lambda: self._disconnect_cameras())
         view = self.ip_page.cameras_view
         view.toggleStream.connect(self._camera_menu_stream)
+        view.transport_for = self._camera_transport
+        view.changeTransport.connect(self._camera_menu_transport)
         view.makeMain.connect(self._camera_menu_main)
         view.reconnect.connect(self._camera_menu_reconnect)
         view.checkStream.connect(self._camera_menu_check)
@@ -5536,7 +5569,7 @@ class MainWindow(QMainWindow):
             return
         try:
             with open(path, 'w', encoding='utf-8') as handle:
-                json.dump(self._settings_snapshot(), handle, indent=2)
+                json.dump({**self._settings_snapshot(), RTSP_TIMEOUT_MIGRATION: True}, handle, indent=2)
         except OSError as error:
             QMessageBox.warning(self, S.SAVE_FAILED, str(error))
             return
@@ -5570,6 +5603,8 @@ class MainWindow(QMainWindow):
             for key in DEFAULT_SETTINGS
             if key in loaded
         }
+        if not loaded.get(RTSP_TIMEOUT_MIGRATION):
+            migrate_rtsp_timeout(stored)
         saved_algorithm = loaded.get('algorithm') or (loaded.get('meta') or {}).get('algorithm')
         algorithm_note = None
         if saved_algorithm:
@@ -6430,6 +6465,7 @@ class MainWindow(QMainWindow):
                             <= 1
                         ),
                         source_size=display.get('source_size'),
+                        pixel_aspect=display.get('pixel_aspect', (1, 1)),
                     )
                 except Exception as err:   # S11 C1: never leave a black canvas with a "connected" status
                     _log_rate_limited('frame-display', 'Frame display failed: %s', err)

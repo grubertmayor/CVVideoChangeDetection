@@ -142,6 +142,32 @@ def reference_bgr(y, u, v, kr, kb, full):
 
 
 class ReviewFixesTest(WatchdogTestCase):
+    def test_real_caps_keep_bt709_for_full_and_limited_range_and_log_once(self):
+        import gst_support
+        if not gst_support.gstreamer_status().available:
+            self.skipTest('GStreamer is not installed')
+        Gst = gst_support.gst()
+        from gi.repository import GstVideo
+        cap = gst_capture.GstRtspCapture.__new__(gst_capture.GstRtspCapture)
+        cap._GstVideo = GstVideo
+        with self.assertLogs('gst_capture', level='INFO') as messages:
+            for color, full in [('1:3:5:1', True), ('bt709', False)]:
+                caps = Gst.Caps.from_string('video/x-raw,format=I420,width=640,height=480,'
+                                            'framerate=15/1,colorimetry=' + color)
+                info = GstVideo.VideoInfo.new_from_caps(caps)
+                self.assertEqual(int(info.colorimetry.range), 1 if full else 2)
+                self.assertEqual(cap._colorimetry(info), ('bt709', full))
+        self.assertEqual(len(messages.output), 1)
+        self.assertIn('bt709 full', messages.output[0])
+
+    def test_a_missing_color_field_does_not_discard_the_other(self):
+        from types import SimpleNamespace as Fields
+        cap = gst_capture.GstRtspCapture.__new__(gst_capture.GstRtspCapture)
+        cap._GstVideo = Fields(VideoColorMatrix=Fields(BT601=4, BT709=3, BT2020=6))
+        for color, expected in [(Fields(matrix=3), ('bt709', False)), (Fields(range=1), (None, True))]:
+            info = Fields(colorimetry=color, finfo=Fields(name='I420'))
+            self.assertEqual(cap._colorimetry(info), expected)
+
     def planes(self):
         rng = np.random.default_rng(2)
         y = rng.integers(16, 236, (8, 8), np.uint8)    # limited-range luma, as a camera sends it

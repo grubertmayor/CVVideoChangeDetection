@@ -114,7 +114,8 @@ class ExtraCamera:
             self._last_frame_at = now
             if self._error_kind is not None:
                 self._recovered()
-            self.canvas.set_frame(display['frame'], source_size=display.get('source_size'))
+            self.canvas.set_frame(display['frame'], source_size=display.get('source_size'),
+                                  pixel_aspect=display.get('pixel_aspect', (1, 1)))
         state = self._state_text(worker)
         if not state and self._last_frame_at is not None and now - self._last_frame_at >= STALL_S:
             state = 'немає сигналу {} с'.format(int(now - self._last_frame_at))

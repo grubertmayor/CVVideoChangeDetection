@@ -117,13 +117,62 @@ class CameraWindowTests(WatchdogTestCase):
         self.assertEqual(ProfileStore().get('cams1').camera_setup.get('front').shown, 'hd')
         self.assertIn('Екран: камера front → HD', '\n'.join(e.line() for e in self.window.journal.entries()))
 
-    def test_the_menu_has_the_four_actions(self):
+    def test_the_menu_offers_the_other_transport_next_to_hd_sd(self):
         self.open_profile()
         menu = self.window.ip_page.cameras_view.menu_for('rear')
         texts = [action.text() for action in menu.actions()]
-        self.assertEqual(texts, ['Зробити основною', 'Показати HD', 'Перевірити потік…', 'Перепідключити'])
+        self.assertEqual(texts, ['Зробити основною', 'Показати HD', 'Перейти на UDP',
+                                 'Перевірити потік…', 'Перепідключити'])
         menu.actions()[0].trigger()
         self.assertEqual(ProfileStore().get('cams1').camera_setup.main().name, 'rear')
+
+    def test_transport_is_saved_and_only_the_chosen_camera_reopens(self):
+        self.open_profile()
+        view = self.window.ip_page.cameras_view
+        rear, side = (self.window.cameras.extras[name] for name in ('rear', 'side'))
+        with patch.object(self.window, 'worker', Mock()) as front, patch.object(rear, 'worker', Mock()) as back, \
+                patch.object(side, 'worker', Mock()) as other:
+            self.assertEqual(view.menu_for('rear').actions()[2].text(), 'Перейти на UDP')
+            view.menu_for('rear').actions()[2].trigger()
+            back.switch_transport.assert_called_once_with('udp')
+            front.switch_transport.assert_not_called()
+            other.switch_transport.assert_not_called()
+            self.assertEqual(rear.transport, 'udp')
+            self.assertEqual(view.menu_for('rear').actions()[2].text(), 'Перейти на TCP')
+            self.assertEqual(self.window.ip_page.camera_editor.cameras()[1].transport, 'udp')
+            view.menu_for('front').actions()[2].trigger()
+            front.switch_transport.assert_called_once_with('udp')
+            back.switch_transport.assert_called_once_with('udp')
+            other.switch_transport.assert_not_called()
+            self.assertEqual(self.extra_started, [])
+            cameras = self.store.get('cams1').camera_setup
+            self.assertEqual([c.transport for c in cameras.cameras], ['udp', 'udp', 'udp'])
+            self.assertEqual(cameras.get('rear').url_role, 'sd')
+            view.menu_for('rear').actions()[2].trigger()
+            self.assertEqual(self.store.get('cams1').camera_setup.get('rear'), REAR)
+
+    def test_session_menu_tracks_changes_in_the_video_form(self):
+        self.open_profile('')
+        view = self.window.ip_page.cameras_view
+        combo = self.window.rtsp_transport
+        combo.setCurrentIndex(combo.findData('udp'))
+        try:
+            self.assertEqual(view.menu_for('камера').actions()[2].text(), 'Перейти на TCP')
+            self.window.rtsp_url.setText('srt://camera.example/live')
+            self.assertEqual(len(view.menu_for('камера').actions()), 4)
+        finally:
+            combo.setCurrentIndex(combo.findData('tcp'))
+            self.window.rtsp_url.clear()
+
+    def test_check_uses_the_shown_camera_stream_and_transport(self):
+        self.open_profile()
+        with patch.object(app.QProcess, 'start') as start:
+            self.window._camera_menu_check('rear')
+        args = start.call_args.args[1]
+        self.assertEqual(args[-2:], ['--transport', 'tcp'])
+        self.assertTrue(args[2].startswith('env:'))
+        process = self.window.findChildren(app.QProcess)[-1]
+        self.assertEqual(process.processEnvironment().value(args[2][4:]), REAR.sd_url)
 
     def test_a_custom_layout_is_saved_in_the_profile_and_reset(self):
         self.open_profile()
@@ -161,6 +210,8 @@ class CameraWindowTests(WatchdogTestCase):
             self.open_profile('')
             self.window.ip_page.connect_video_button.click()
         command = popen.call_args.args[0]
+        self.assertFalse(any('TCP' in a.text() or 'UDP' in a.text()
+                             for a in self.window.ip_page.cameras_view.menu_for('cam').actions()))
         self.assertEqual(command[1:4], ['-m', 'tools.relay.srt_gateway', 'env:FRAMEGUARD_SRT_SOURCE'])
         self.assertEqual(popen.call_args.kwargs['env']['FRAMEGUARD_SRT_SOURCE'], 'srt://10.0.0.9:8890?streamid=read:cam')
         args, _kwargs = self.started[0]

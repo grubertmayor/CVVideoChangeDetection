@@ -67,7 +67,7 @@ class RtspUrlTests(WatchdogTestCase):
         worker = CaptureWorker('rtsp', url, '', {})
         expected_parameters = []
         if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
-            expected_parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000))
+            expected_parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000))
         if hasattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC'):
             expected_parameters.extend((cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2000))   # rtsp_stall_timeout_ms default
         if hasattr(cv2, 'CAP_PROP_N_THREADS'):
@@ -249,8 +249,19 @@ class RtspStrictTransportTests(WatchdogTestCase):
             'rtsp://camera.example/live',
         )
 
-    def test_open_timeout_is_five_seconds_and_clamped_to_registry_range(self):
-        self.assertEqual(app._rtsp_open_timeout_ms({}), 5000)
+    def test_number_each_initial_open_even_when_the_first_times_out(self):
+        worker = CaptureWorker('rtsp', 'rtsp://camera.example/live', '', {})
+        statuses = []
+        worker.statusChanged.connect(statuses.append)
+        with patch('app.cv2.VideoCapture', side_effect=[OSError('timeout'), Mock()]):
+            worker._open_rtsp_capture()
+        self.assertEqual(statuses, ['RTSP · TCP · підключаюсь… спроба 1',
+                                    'RTSP · TCP · підключаюсь… спроба 2',
+                                    'RTSP · TCP · підключено'])
+
+    def test_open_timeout_is_ten_seconds_and_clamped_to_registry_range(self):
+        self.assertEqual(app._rtsp_open_timeout_ms({}), 10000)
+        self.assertEqual(app._rtsp_open_timeout_ms({'rtsp_open_timeout_s': 'bad'}), 10000)
         self.assertEqual(
             app._rtsp_open_timeout_ms({'rtsp_open_timeout_s': 0.5}),
             1000,
@@ -282,6 +293,10 @@ class RtspTimeoutParameterPolicyTests(WatchdogTestCase):
         cls.settings_directory.cleanup()
 
     def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.enterContext(patch.dict(os.environ, {
+            'FRAMEGUARD_SETTINGS_FILE': os.path.join(directory.name, 'fresh.ini')}))
         self.window = MainWindow(None, None)
 
     def tearDown(self):
@@ -294,8 +309,9 @@ class RtspTimeoutParameterPolicyTests(WatchdogTestCase):
         self.assertIsInstance(field, QDoubleSpinBox)
         self.assertEqual(field.minimum(), 1.0)
         self.assertEqual(field.maximum(), 30.0)
-        self.assertEqual(field.value(), 5.0)
+        self.assertEqual(field.value(), 10.0)
         self.assertIn('Діапазон: 1.0-30.0', field.toolTip())
+        self.assertIn('За замовчуванням: 10', field.toolTip())
         self.assertNotIn('rtsp_open_timeout_s', self.window._parameter_controls())
 
         labels = [label.text() for label in self.window.findChildren(QLabel)]
@@ -312,6 +328,27 @@ class RtspTimeoutParameterPolicyTests(WatchdogTestCase):
         self.assertIsNone(
             self.window.params_panel.findChild(QWidget, 'paramControl:rtsp_open_timeout_s')
         )
+
+
+    def test_old_default_migrates_once_in_the_window_and_read_only_tools(self):
+        from tools.rtsp_check import saved_settings
+        key = 'rtsp_open_timeout_s'
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+                os.environ, {'FRAMEGUARD_SETTINGS_FILE': os.path.join(folder, 'old.ini')}):
+            store = app.open_settings_store()
+            store.setValue(key, '5.5')
+            self.assertEqual(saved_settings()[key], 5.5)
+            store.setValue(key, '5.0')
+            self.assertEqual(saved_settings()[key], 10.0)
+            self.assertEqual(float(store.value(key)), 5.0)
+            window = MainWindow(None, None)
+            try:
+                self.assertEqual(window.rtsp_open_timeout.value(), 10.0)
+                window.rtsp_open_timeout.setValue(5.0)
+            finally:
+                window.close()
+            self.assertEqual(saved_settings()[key], 5.0)
+            del store, window
 
 
 if __name__ == '__main__':

@@ -127,6 +127,7 @@ A task that adds a setting is done only when all of this holds. Keep old setting
 Detector:
 - RTSP transport TCP/UDP is chosen strictly by the user in the GUI; no automatic fallback; on failure, only a hint to try
   the other one.
+- RTSP opens use the same timeout in the app and video_link_check (10 s by default). Migrate the old 5 s default once.
 - Alerts come from the tracker: the banner shows confirmed track ids while the tracker keeps them (`max_age` in frames);
   `alert_cooldown_s` default 0.1.
 - Sound plays until the user presses the button; a new object restarts it.

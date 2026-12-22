@@ -227,10 +227,8 @@ _SPECS = (
         apply_mode='restarts_source', options=('tcp', 'udp'), ui=False,
     ),
     _spec(
-        'rtsp_open_timeout_s', 'Таймаут відкриття RTSP (с)', 'float', 5.0, 1.0, 30.0, 0.5, 'с',
-        'Обмежує час однієї спроби підключення до камери: від з’єднання до першого кадру. Має '
-        'покривати TCP-з’єднання (одна втрата пакета SYN коштує ~3 с), RTSP-рукостискання і один '
-        'GOP камери, бо кадри до першого ключового відкидаються. Діапазон 1–30 с, типово 5 с.',
+        'rtsp_open_timeout_s', 'Таймаут відкриття RTSP (с)', 'float', 10.0, 1.0, 30.0, 0.5, 'с',
+        'Обмежує час однієї спроби підключення до камери. Вибраний транспорт не змінюється автоматично.',
         'Довше чекає повільну камеру, але затримує повідомлення про помилку.',
         'Швидше повідомляє про помилку, але може не дочекатися відповіді.',
         PIPELINE_ORDER[0], group='Advanced', impact='latency',
@@ -1357,6 +1355,19 @@ _SPECS = (
 )
 
 PARAM_SPECS = OrderedDict((spec.key, spec) for spec in _SPECS)
+
+RTSP_TIMEOUT_MIGRATION = 'rtsp_timeout_migrated'
+
+
+def rtsp_open_seconds(settings):
+    spec = PARAM_SPECS['rtsp_open_timeout_s']
+    return _coerce(spec, settings.get(spec.key, spec.default))
+
+
+def migrate_rtsp_timeout(stored):
+    """Only for unversioned settings. An explicit 5 s after migration stays 5 s."""
+    if rtsp_open_seconds(stored) == 5.0:
+        stored['rtsp_open_timeout_s'] = PARAM_SPECS['rtsp_open_timeout_s'].default
 
 
 def model_restart_keys(algorithm):

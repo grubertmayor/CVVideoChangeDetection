@@ -187,6 +187,7 @@ class CameraArea(QWidget):
     """Tiles placed by geometry (no QLayout: custom rectangles may overlap)."""
     makeMain = Signal(str)
     toggleStream = Signal(str)
+    changeTransport = Signal(str, str)
     checkStream = Signal(str)
     reconnect = Signal(str)
     layoutEdited = Signal()
@@ -195,6 +196,7 @@ class CameraArea(QWidget):
         super().__init__(parent)
         self.setObjectName('cameraArea')
         self.tiles = {}                      # name -> CameraTile, in camera order
+        self.transport_for = None            # read on menu open, including unsaved session cameras
         self.windows = {}                    # 'windows' preset: name -> its top-level window
         self.layout_ = Layout()
         self.main = ''
@@ -316,6 +318,11 @@ class CameraArea(QWidget):
         stream = menu.addAction('Показати {}'.format(other))
         stream.setObjectName('toggleStream')
         stream.triggered.connect(lambda: self.toggleStream.emit(name))
+        transport = self.transport_for(name) if self.transport_for else None
+        if transport in ('tcp', 'udp'):
+            target = 'udp' if transport == 'tcp' else 'tcp'
+            action = menu.addAction('Перейти на {}'.format(target.upper()))
+            action.triggered.connect(lambda: self.changeTransport.emit(name, target))
         check = menu.addAction('Перевірити потік…')
         check.triggered.connect(lambda: self.checkStream.emit(name))
         again = menu.addAction('Перепідключити')
