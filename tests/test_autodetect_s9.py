@@ -107,7 +107,7 @@ class NetworkTest(WatchdogTestCase):
         robot = _robot(listen='udp:127.0.0.1:0')
         self.addCleanup(robot.stop)
         det = self._detect('127.0.0.1', robot.port)
-        self.assertEqual(det.chosen.method, 'udp_client', self.table)
+        self.assertEqual(det.chosen.method, 'udp', self.table)
         tcp = next(p for p in det.probes if p.method == 'tcp_client')
         self.assertFalse(tcp.ok)
         self.assertTrue(tcp.why, self.table)                                   # why it failed is said
@@ -119,13 +119,13 @@ class NetworkTest(WatchdogTestCase):
         self.addCleanup(robot.stop)
         det = self._detect('127.0.0.2', _closed_tcp_port(), listen_ports=(lp,))
         self.assertTrue(det.found, self.table)
-        self.assertEqual((det.chosen.method, det.chosen.host, det.chosen.port), ('udp_listen', '0.0.0.0', lp))
+        self.assertEqual((det.chosen.method, det.chosen.host, det.chosen.local_port), ('udp', '127.0.0.2', lp))
         self.assertTrue(det.chosen.other_source)
         self.assertIn('не з введеної адреси, а з іншої (127.0.0.1)', self.table)
         self.assertIn('WireGuard', self.table)
         self.assertIn('будь-яке джерело', self.table)
 
-    def test_rule_prefers_udp_client_to_listen(self):
+    def test_existing_stream_prevents_active_probe(self):
         lp = _free_udp_port()
         server = _robot(listen='udp:127.0.0.1:0')
         self.addCleanup(server.stop)
@@ -133,13 +133,13 @@ class NetworkTest(WatchdogTestCase):
         self.addCleanup(pusher.stop)
         from robot.settings import AutodetectSettings
         from robot import autodetect
-        # the default settle (1.5 s): the pusher's HEARTBEAT (1 Hz) reaches the listen probe after udp_client answered
         det = autodetect.detect(['127.0.0.1', str(server.port)], listen_ports=(lp,),
                                 settings=AutodetectSettings(timeout_s=4.0))
         self.table = '\n'.join(det.table())
-        self.assertEqual(det.chosen.method, 'udp_client', self.table)
-        self.assertTrue(any(p.method == 'udp_listen' and p.ok for p in det.probes), self.table)
-        self.assertIn('правило: serial > udp_client > udp_listen > tcp_client', self.table)
+        self.assertEqual(det.chosen.method, 'udp', self.table)
+        self.assertEqual(det.settings().local_port, lp)
+        self.assertEqual(det.settings().port, server.port)
+        self.assertIsNone(server.transport.peer)
 
     def test_busy_port_is_reported(self):
         lp = _free_udp_port()
@@ -147,7 +147,7 @@ class NetworkTest(WatchdogTestCase):
         holder.bind(('0.0.0.0', lp))
         self.addCleanup(holder.close)
         det = self._detect('127.0.0.1', _closed_tcp_port(), listen_ports=(lp,))
-        busy = next(p for p in det.probes if p.port == lp and p.method == 'udp_listen')
+        busy = next(p for p in det.probes if p.local_port == lp and p.method == 'udp')
         self.assertEqual(busy.status, 'busy', self.table)
         self.assertIn('порт {} зайнятий'.format(lp), busy.why)
         self.assertIn('цей варіант не перевірено', self.table)
@@ -161,7 +161,7 @@ class NetworkTest(WatchdogTestCase):
         self.assertTrue(autodetect.not_local_address(ctx.exception), ctx.exception)
         text = autodetect.not_local_text('203.0.113.7', 14550)
         self.assertIn('ЛОКАЛЬНУ адресу (0.0.0.0', text)
-        self.assertIn('udp_listen 0.0.0.0 14550', text)
+        self.assertIn('udp 14550', text)
 
     def test_two_vehicles_ask_which(self):
         from robot import autodetect
@@ -195,7 +195,7 @@ class NetworkTest(WatchdogTestCase):
         lp = _free_udp_port()
         det = self._detect('127.0.0.1', _closed_tcp_port(), listen_ports=(lp,))
         self.assertFalse(det.found)
-        self.assertEqual({p.method for p in det.probes}, {'tcp_client', 'udp_client', 'udp_listen'})
+        self.assertEqual({p.method for p in det.probes}, {'tcp_client', 'udp'})
         self.assertTrue(all(p.why for p in det.probes), self.table)
         self.assertIn('Не вибрано: робота не знайдено', self.table)
         self.assertLess(det.elapsed_s, FAST['timeout_s'] + 1.5)
@@ -294,7 +294,7 @@ class ProfileTest(WatchdogTestCase):
                                detected_at='2026-12-01 10:00', typed='127.0.0.1 {}'.format(self.robot.port)))
         code, out = self._main('detect', 'r1', answers=['ні'])
         self.assertEqual(code, 1, out)
-        self.assertEqual(store.get('r1').transport, 'udp_client')
+        self.assertEqual(store.get('r1').transport, 'udp')
         code, out = self._main('detect', 'r1', answers=['так'])
         self.assertEqual(code, 0, out)
         self.assertEqual(store.get('r1').transport, 'tcp_client')

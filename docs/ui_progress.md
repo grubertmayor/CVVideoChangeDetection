@@ -104,5 +104,6 @@ each item, full suite at the group boundary.
 | P0.1 Progress table | done | 78f66fb | Corrected U10 and A3–A5 references, repaired C1 and removed the display test BOM. |
 | P0.2 Run lock after vehicle config | done | 4ff9476 | Keep the connection lock until config, then prefer board UID over sysid/compid/type. Keep the previous lock on conflict. Tests in tests/test_teleop_process.py cover reconnect, separate boards, delayed acquisition and shutdown. |
 | B1 UDP link | done | 20d6107 | One exclusive bound socket. Select the vehicle source, keep controls single-destination and recover a silent relay with GCS heartbeats. tests/test_udp_s11.py. |
-| B2 Profiles v2 | done | pending | Normalize legacy UDP forms, preserve bind addresses, back up v1 before writing and include local ports in matching and locks. tests/test_udp_profiles_s11.py. |
+| B2 Profiles v2 | done | f87b7b8 | Normalize legacy UDP forms, preserve bind addresses, back up v1 before writing and include local ports in matching and locks. tests/test_udp_profiles_s11.py. |
+| B3 Autodetection | done | pending | Listen before sending from the primary port, prefer UDP, keep the typed remote. Slow fake link (400 ms per direction): 3.304 s on an ephemeral port to 4.721 s on 14550, timeout unchanged. 28 targeted tests passed, then 2 busy-port and redetection checks passed. |
 

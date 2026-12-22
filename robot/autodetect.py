@@ -6,11 +6,8 @@
     det.chosen.settings()                            # LinkSettings of the variant picked by the rule
     det.table()                                      # Ukrainian lines (privacy.mask them before printing)
 
-Network probes (all at once, `timeout_s` in total; once one answers, `settle_s` more for the others):
-- tcp_client HOST PORT: connect, send one GCS HEARTBEAT, wait for a valid MAVLink frame;
-- udp_client HOST PORT: our GCS HEARTBEAT (harmless) to HOST:PORT every 0.5 s, wait for a reply;
-- udp_listen 0.0.0.0 on 14550, 14551 and PORT (each that is free): frames from ANY source; frames from an address
-  other than HOST are named (bucefal over WireGuard: the robot pushed to the PC's 14550 from another address).
+Network: listen on the profile port and additional local ports before sending a heartbeat to the remote.
+TCP may connect in parallel. Only the primary UDP socket ever contacts the remote.
 A port that cannot be opened is reported with who holds it (psutil, else netstat on Windows), never skipped silently.
 
 Serial: each port (pyserial list_ports, with description and VID:PID) on its own thread, baud by baud (57600, 115200,
@@ -19,9 +16,8 @@ MAVLink frame was seen on it (an unknown USB-serial device must not receive byte
 
 «Valid MAVLink» = a frame with a correct CRC (pymavlink drops the others as BAD_DATA). A vehicle = a HEARTBEAT of an
 autopilot whose type is not a GCS (robot.link.is_vehicle_heartbeat) and not our own ids. Other GCS seen are reported
-(S6.9.3), never picked. Several working variants: serial > udp_client > udp_listen > tcp_client (UDP copes better
-with a bad link: a lost datagram is simply gone, TCP holds everything after it). Several vehicles: listed, the caller
-asks which (or --sysid). After a hit a TIMESYNC measures the RTT.
+(S6.9.3), never picked. UDP wins if both network transports answer. Several vehicles: listed, the caller
+asks which (or --sysid). Active probes use TIMESYNC to measure RTT.
 
 Data objects for the UI: ProbeResult (one per variant, `on_progress(probe)` after every change), Detection (all of
 them, the pick, notes). Detection never changes a connection by itself: the caller saves it (robot_profile add, after
@@ -29,7 +25,7 @@ the user's command) and never switches a transport during a session.
 """
 import dataclasses
 import errno
-import ipaddress
+import select
 import logging
 import re
 import socket
@@ -44,7 +40,6 @@ from robot.settings import TRANSPORTS, AutodetectSettings, LinkSettings, setting
 
 log = logging.getLogger(__name__)
 
-PRIORITY = ('serial', 'udp_client', 'udp_listen', 'tcp_client')
 SERIAL_BAUDS = (57600, 115200, 921600, 230400, 460800, 500000)
 UDP_HB_EVERY_S = 0.5
 RTT_WAIT_S = 1.0
@@ -71,8 +66,7 @@ class Vehicle:
 
 @dataclasses.dataclass
 class ProbeResult:
-    """One variant tried. host: the typed host (clients), '0.0.0.0' (listen), the device (serial); port: the port, the
-    listen port or the baud."""
+    """A network endpoint (UDP additionally has a local port) or serial device and baud."""
     method: str
     host: str
     port: int
@@ -88,17 +82,23 @@ class ProbeResult:
     description: str = ''              # serial: the port's description and VID:PID
     sent_bytes: int = 0                # serial: bytes written to the device (0 until a valid frame was seen)
 
+    local_port: int = 14550
+    bind_host: str = '0.0.0.0'
+
     @property
     def ok(self):
         return self.status == OK
 
     def label(self):
+        if self.method == 'udp':
+            return 'udp {}'.format(self.local_port) + (' {} {}'.format(self.host, self.port) if self.host else '')
         if self.method == 'serial':
             return 'serial {}{}'.format(self.host, ' {}'.format(self.port) if self.port else '')
         return '{} {} {}'.format(self.method, self.host, self.port)
 
     def settings(self, sysid=0, **overrides):
-        """LinkSettings of this variant (udp_listen: 0.0.0.0, any source)."""
+        if self.method == 'udp':
+            overrides.update(local_port=self.local_port, bind_host=self.bind_host)
         overrides['target_sysid'] = sysid or overrides.get('target_sysid', 0)
         return settings_for(self.method, self.host, self.port, **overrides)
 
@@ -134,7 +134,7 @@ class Detection:
         rows = [('варіант', 'відповідь', 'робот', 'RTT', 'час', 'чому / що')]
         for p in self.probes:
             robots = ', '.join('sysid {} {}'.format(v.sysid, v.type_name) for v in p.vehicles) or '—'
-            host = ANY_SOURCE if p.method == 'udp_listen' and p.ok else None
+            host = ANY_SOURCE if p.method == 'udp' and p.ok else None
             label = p.label() + (' ({})'.format(host) if host else '')
             if p.description:
                 label += ' [{}]'.format(p.description)
@@ -144,9 +144,9 @@ class Detection:
         widths = [max(len(r[i]) for r in rows) for i in range(5)]
         lines = ['  '.join(r[i].ljust(widths[i]) for i in range(5)) + '  ' + r[5] for r in rows]
         if self.found:
-            lines.append('Вибрано: {}, sysid {} ({}){}; визначення {:.1f} с'.format(
-                self.chosen.label() + (' — ' + ANY_SOURCE if self.chosen.method == 'udp_listen' else ''),
-                self.sysid, self._type_of(self.sysid), self._why_chosen(), self.elapsed_s))
+            lines.append('Вибрано: {}, sysid {} ({}); визначення {:.1f} с'.format(
+                self.chosen.label() + (' — ' + ANY_SOURCE if self.chosen.method == 'udp' else ''),
+                self.sysid, self._type_of(self.sysid), self.elapsed_s))
         else:
             lines.append('Не вибрано: ' + self.failure_text())
         lines.extend(self.notes)
@@ -155,22 +155,18 @@ class Detection:
     def _type_of(self, sysid):
         return next((v.type_name for v in self.vehicles if v.sysid == sysid), '?')
 
-    def _why_chosen(self):
-        others = [p.method for p in self.probes if p.ok and p is not self.chosen]
-        if not others:
-            return ''
-        return '; працює й {}, але правило: serial > udp_client > udp_listen > tcp_client'.format(
-            ', '.join(sorted(set(others), key=PRIORITY.index)))
-
-
 # --- parsing what was typed -----------------------------------------------------------------------
 def detection_words(words):
     """('network', host, port) / ('serial', device or None) when the words ask for detection, else None (an explicit
     form, used as given): HOST PORT, auto HOST PORT, serial, auto serial, serial COM5. ValueError for 'auto' alone."""
     words = [w for w in (words or ()) if w]
     auto = bool(words) and words[0] == 'auto'
+    if not words:
+        return ('network', '', 14550)
     if auto:
         words = words[1:]
+    if len(words) == 1 and words[0].isdigit():
+        words = ['', words[0]]
     if len(words) == 1 and words[0].count(':') == 1:
         host, port = words[0].split(':')
         if host and host not in ('udp', 'tcp', 'udpin', 'udpout', 'serial') and port.isdigit():
@@ -203,7 +199,10 @@ class _Frames:
         self.rtt_ts1 = None
         self.rtt_s = None
 
-    def feed(self, data, now):
+    def feed(self, data, now, datagram=False):
+        if datagram:
+            self.parser = mavlink.MAVLink(None)
+            self.parser.robust_parsing = True
         try:
             msgs = self.parser.parse_buffer(bytes(data)) or []
         except mavlink.MAVError as exc:        # not MAVLink at all: counted as nothing
@@ -215,7 +214,7 @@ class _Frames:
             if msg.get_type() == 'BAD_DATA' or msg.get_type().startswith('UNKNOWN'):
                 continue
             pair = (msg.get_srcSystem(), msg.get_srcComponent())
-            if pair == self.ours:          # our own HEARTBEAT (a listen probe on the port our udp_client probe sends to)
+            if pair == self.ours:
                 continue
             self.frames += 1
             if msg.get_type() == 'HEARTBEAT':
@@ -310,8 +309,8 @@ def busy_text(port, proto='udp'):
 
 
 def not_local_text(host, port):
-    return ('адреса {} не належить цьому комп’ютеру: udp_listen слухає ЛОКАЛЬНУ адресу (0.0.0.0 — усі адреси цього '
-            'комп’ютера), а не адресу робота чи сервера; використайте udp_listen 0.0.0.0 {} або просто «АДРЕСА ПОРТ» '
+    return ('адреса {} не належить цьому комп’ютеру: UDP використовує ЛОКАЛЬНУ адресу (0.0.0.0 — усі адреси цього '
+            'комп’ютера), а не адресу робота чи сервера; використайте udp {} або просто «АДРЕСА ПОРТ» '
             '(програма визначить сама)'.format(host, port))
 
 
@@ -432,10 +431,12 @@ def _probe_tcp(run, probe, ip):
         sock.close()
 
 
-def _udp_socket(port=0):
+def _udp_socket(port, bind_host):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.bind(('0.0.0.0', port))
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((bind_host, port))
         disable_udp_connreset(sock)
     except OSError:
         sock.close()
@@ -443,86 +444,70 @@ def _udp_socket(port=0):
     return sock
 
 
-def _udp_receive(sock):
-    def receive(timeout):
-        sock.settimeout(timeout)
-        out = []
-        try:
-            data, src = sock.recvfrom(65535)
-            out.append((data, src))
-        except socket.timeout:
-            pass
-        except ConnectionResetError:       # an ICMP «port unreachable» of an earlier send (Windows)
-            pass
-        return out
-    return receive
-
-
-def _probe_udp_client(run, probe, ip):
-    frames = _Frames()
+def _probe_udp(run, probes, ip, bind_host):
+    """One receive loop across all local ports so any incoming vehicle cancels the remote probe."""
+    sockets = {}
+    active = None
+    primary = probes[0]
+    frames = {}
     try:
-        sock = _udp_socket()
-    except OSError as exc:
-        run.done(probe, FAILED, 'UDP-сокет не відкрито: {}'.format(exc.strerror or exc))
-        return
-    try:
-        peer = (ip, probe.port)
-        receive = _udp_receive(sock)
-        next_hb = 0.0
-
-        def receive_and_ping(timeout):
-            nonlocal next_hb
+        for probe in probes:
+            try:
+                sock = _udp_socket(probe.local_port, bind_host)
+            except OSError as exc:
+                if port_in_use(exc) or isinstance(exc, PermissionError):
+                    run.done(probe, BUSY, busy_text(probe.local_port))
+                else:
+                    run.done(probe, FAILED, 'порт {} не відкрито: {}'.format(probe.local_port, exc))
+                if probe is primary:
+                    for extra in probes[1:]:
+                        run.done(extra, SKIPPED, 'основний UDP-порт недоступний')
+                    return
+                continue
+            sockets[sock] = probe
+            frames[sock] = _Frames()
+            if probe is primary and ip:
+                active = sock
+        next_hb = time.perf_counter() + LinkSettings.lost_after_s
+        collect_until = None
+        while sockets and run.left() > 0:
             now = time.perf_counter()
-            if now >= next_hb and not frames.vehicles:
-                sock.sendto(gcs_heartbeat(), peer)
+            if collect_until is not None and now >= collect_until:
+                break
+            ready, _, _ = select.select(list(sockets), [], [], min(0.05, max(0, run.left())))
+            for sock in ready:
+                probe, state = sockets[sock], frames[sock]
+                try:
+                    data, src = sock.recvfrom(65535)
+                except (BlockingIOError, ConnectionResetError):
+                    continue
+                state.feed(data, time.perf_counter(), datagram=True)
+                if state.vehicles and probe.source is None:
+                    probe.source = src
+                    probe.other_source = bool(ip and src[0] != ip)
+                    if collect_until is None:
+                        collect_until = time.perf_counter() + VEHICLES_WAIT_S
+                    if probe.sent_bytes:
+                        try:
+                            sock.sendto(state.timesync(time.perf_counter()), src)
+                        except OSError as exc:
+                            _errors('rtt', 'UDP TIMESYNC not sent: %s', exc)
+            now = time.perf_counter()
+            if active and collect_until is None and now >= next_hb and run.left() > 0:
+                primary.sent_bytes += active.sendto(gcs_heartbeat(), (ip, primary.port))
                 next_hb = now + UDP_HB_EVERY_S
-            return receive(timeout)
-        source = _wait_frames(run, frames, receive_and_ping, lambda data, src: sock.sendto(data, src or peer))
-        frames.put(probe)
-        probe.source = source
-        text = _found_text(frames, 'робот відповідає на наш HEARTBEAT')
-        run.done(probe, OK if frames.vehicles else FAILED, text or 'немає відповіді на наш HEARTBEAT')
     except OSError as exc:
-        frames.put(probe)
-        run.done(probe, OK if frames.vehicles else FAILED, 'UDP: {}'.format(exc.strerror or exc))
+        _errors('udp', 'UDP detection failed: %s', exc)
     finally:
-        sock.close()
-
-
-def _probe_udp_listen(run, probe, typed_ip, own_port=False):
-    frames = _Frames()
-    try:
-        sock = _udp_socket(probe.port)
-    except OSError as exc:
-        if port_in_use(exc) and own_port:
-            run.done(probe, SKIPPED, 'адреса — цей комп’ютер: порт {} тримає сам робот / SITL'.format(probe.port))
-        elif port_in_use(exc):
-            run.done(probe, BUSY, busy_text(probe.port))
-        else:
-            run.done(probe, FAILED, 'порт {} не відкрито: {}'.format(probe.port, exc.strerror or exc))
-        return
-    try:
-        source = _wait_frames(run, frames, _udp_receive(sock), lambda data, src: sock.sendto(data, src))
-        frames.put(probe)
-        probe.source = source
-        text = _found_text(frames, 'робот сам надсилає дані на цей порт')
-        if frames.vehicles and source is not None and typed_ip is not None and source[0] != typed_ip:
-            probe.other_source = True
-            text = ('дані приходять не з введеної адреси, а з іншої ({}) на порт {} — так буває з WireGuard / '
-                    'сервером-посередником'.format(source[0], probe.port))
-        run.done(probe, OK if frames.vehicles else FAILED, text or 'на цей порт нічого не надходить')
-    except OSError as exc:
-        frames.put(probe)
-        run.done(probe, OK if frames.vehicles else FAILED, 'UDP: {}'.format(exc.strerror or exc))
-    finally:
-        sock.close()
-
-
-def _is_local_ip(ip):
-    try:
-        return ip is not None and ipaddress.ip_address(ip).is_loopback
-    except ValueError:
-        return False
+        for sock, probe in sockets.items():
+            sock.close()
+            state = frames[sock]
+            state.put(probe)
+            why = 'робот відповідає на наш HEARTBEAT' if probe.sent_bytes else 'робот сам надсилає дані на цей порт'
+            if probe.other_source:
+                why = ('дані приходять не з введеної адреси, а з іншої ({}) на порт {} — так буває з WireGuard / '
+                       'сервером-посередником'.format(probe.source[0], probe.local_port))
+            run.done(probe, OK if state.vehicles else FAILED, _found_text(state, why) or 'немає відповіді UDP')
 
 
 def tunnel_notes(host, watch_factory=None):
@@ -549,53 +534,44 @@ def tunnel_notes(host, watch_factory=None):
             'pixi run path_mtu_check {} (S7)'.format(path.kind, host)]
 
 
-def detect_network(host, port, settings=None, on_progress=None, listen_ports=None, tunnel_watch=None):
-    """Probe tcp_client / udp_client HOST PORT and udp_listen on 14550, 14551, PORT at once; S9.6: then the tunnel
-    of the address the robot answered from (tunnel_watch: a TunnelWatch factory, for tests)."""
+def detect_network(host, port, settings=None, on_progress=None, listen_ports=None, tunnel_watch=None,
+                   local_port=14550, bind_host='0.0.0.0'):
+    """Listen before contacting the remote, even if TCP answers immediately."""
     s = (settings or AutodetectSettings()).validate()
+    if not host:
+        local_port, port = port, 0
+    if not 1 <= local_port <= 65535:
+        raise ValueError('Порт на цьому ПК має бути від 1 до 65535')
     run = _Run(s.timeout_s, s.settle_s, on_progress)
-    ip = _resolve_ip(host)
-    probes, notes = [], []
-    if ip is None:
+    ip = _resolve_ip(host) if host else None
+    notes = []
+    if host and ip is None:
         notes.append('адресу {} не знайдено (DNS / MagicDNS): перевірено лише прослуховування портів'.format(host))
-    ports = []
-    for p in (listen_ports if listen_ports is not None else s.listen_ports) + (port,):
-        if p not in ports:
-            ports.append(p)
-    jobs = []
-    if ip is not None:
+    extra = s.listen_ports if listen_ports is None else listen_ports
+    ports = dict.fromkeys([local_port, *extra])
+    udp = [ProbeResult('udp', host, port, local_port=p, bind_host=bind_host) for p in ports]
+    probes = list(udp)
+    tcp_thread = None
+    if ip:
         tcp = ProbeResult('tcp_client', host, port)
-        udp = ProbeResult('udp_client', host, port)
-        probes += [udp, tcp]
-        jobs += [(_probe_udp_client, udp, ip), (_probe_tcp, tcp, ip)]
-    for p in ports:
-        listen = ProbeResult('udp_listen', '0.0.0.0', p)
-        probes.append(listen)
-        own = p == port and _is_local_ip(ip)
-        jobs.append((lambda r, pr, a, own=own: _probe_udp_listen(r, pr, a, own), listen, ip))
+        probes.append(tcp)
+        tcp_thread = threading.Thread(target=_probe_tcp, args=(run, tcp, ip), name='autodetect-tcp', daemon=True)
     for probe in probes:
         run.progress(probe)
-    _run_jobs(run, jobs)
-    det = _decide('{} {}'.format(host, port), probes, run, notes)
+    if tcp_thread:
+        tcp_thread.start()
+    _probe_udp(run, udp, ip, bind_host)
+    if tcp_thread:
+        while tcp_thread.is_alive() and run.left() > 0 and not run.settled():
+            tcp_thread.join(0.05)
+        run.stop.set()
+        tcp_thread.join()
+    typed = '{} {}'.format(host, port) if host else str(local_port)
+    det = _decide(typed, probes, run, notes)
     if det.chosen is not None:
         source = det.chosen.source[0] if det.chosen.source else host
         det.notes.extend(tunnel_notes(source, tunnel_watch))
     return det
-
-
-def _run_jobs(run, jobs):
-    threads = [threading.Thread(target=fn, args=(run, probe, arg), name='autodetect-' + probe.method, daemon=True)
-               for fn, probe, arg in jobs]
-    for t in threads:
-        t.start()
-    while any(t.is_alive() for t in threads):
-        if run.left() <= 0 or run.settled():
-            run.stop.set()
-        for t in threads:
-            t.join(0.05)
-    for fn, probe, _arg in jobs:
-        if probe.status == PENDING:
-            run.done(probe, FAILED, 'не встигло')
 
 
 def _decide(typed, probes, run, notes, sysid=0):
@@ -619,7 +595,7 @@ def _decide(typed, probes, run, notes, sysid=0):
             det.notes.append('sysid {} не відповідає; відповідають: {}'.format(sysid, ', '.join(map(str, vehicles))))
     if not working:
         return det
-    det.chosen = min(working, key=lambda p: PRIORITY.index(p.method))
+    det.chosen = next((p for p in working if p.method == 'udp'), working[0])
     if sysid:
         det.sysid = sysid
     elif len(vehicles) == 1:
@@ -742,7 +718,8 @@ def detect_serial(device=None, settings=None, on_progress=None, ports=None):
     return _decide('serial' + (' ' + device if device else ''), probes, run, notes)
 
 
-def detect(words, sysid=0, settings=None, on_progress=None, listen_ports=None, serial_ports=None):
+def detect(words, sysid=0, settings=None, on_progress=None, listen_ports=None, serial_ports=None,
+           local_port=14550, bind_host='0.0.0.0'):
     """Detection for words that ask for it (detection_words); ValueError for words that do not."""
     kind = detection_words(words)
     if kind is None:
@@ -750,7 +727,8 @@ def detect(words, sysid=0, settings=None, on_progress=None, listen_ports=None, s
     if kind[0] == 'serial':
         det = detect_serial(kind[1], settings, on_progress, ports=serial_ports)
     else:
-        det = detect_network(kind[1], kind[2], settings, on_progress, listen_ports)
+        det = detect_network(kind[1], kind[2], settings, on_progress, listen_ports,
+                             local_port=local_port, bind_host=bind_host)
     return choose(det, sysid) if sysid else det
 
 

@@ -99,14 +99,14 @@ def main(argv=None, say=print, ask=input):
             say('Увага: ' + store.warning)
 
 
-def _detect_words(words, sysid, say, ask):
+def _detect_words(words, sysid, say, ask, **options):
     """S9.2: run the detection (the table to `say`); several robots: ask which sysid. Returns the Detection."""
     kind = autodetect.detection_words(words)
     if kind is not None and kind[0] == 'network':
         privacy.register(kind[1], kind[2])
     say('Визначаю підключення «{}» (до ~{:.0f} с)...'.format(' '.join(w for w in words if w != 'auto'),
                                                              autodetect.AutodetectSettings().timeout_s))
-    detection = autodetect.detect(words, sysid=sysid)
+    detection = autodetect.detect(words, sysid=sysid, **options)
     if detection.chosen is not None and detection.needs_sysid:
         for line in detection.table():
             say(line)
@@ -144,13 +144,15 @@ def _detect(args, store, say, ask):
     old = store.get(args.name)
     words = old.typed.split() if old.typed else (
         ['serial', old.host] if old.transport == 'serial' else [old.host, str(old.port)])
-    if old.transport == 'udp_listen' and not old.typed:
-        raise ValueError('профіль «{}» слухає порт (udp_listen) і не має введеної адреси: додайте його знову як '
-                         'robot_profile add {} АДРЕСА ПОРТ --force'.format(old.name, old.name))
-    detection = _detect_words(words, old.sysid, say, ask)
+    options = {}
+    if old.transport == 'udp':
+        options.update(local_port=old.local_port, bind_host=old.bind_host)
+        if not old.typed and not old.host:
+            words = [str(old.local_port)]
+    detection = _detect_words(words, old.sysid, say, ask, **options)
     new = rp.profile_from_detection(old.name, detection, words, sysid=old.sysid, notes=old.notes)
     new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control, macros=old.macros)
-    if (new.transport, new.host, new.port) == (old.transport, old.host, old.port):
+    if new.settings() == old.settings():
         store.add(new, overwrite=True)
         say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection()))
         return EXIT_OK
