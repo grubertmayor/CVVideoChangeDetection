@@ -102,5 +102,6 @@ each item, full suite at the group boundary.
 | A4 partial parameter read | done | cf3ab08 | robot/vehicle_config.py: повторне дочитування missing; no-answer => partial (не кешується як complete); robot/link_loss_audit.py: partial => unknown «прочитано частково» без підстановки дефолтів; tests/test_vehicle_config.py, tests/test_link_loss_audit.py |
 | A5 run-lock key | done | 21c77b8 | tools/teleop.py: lock key = connection до першого heartbeat, після heartbeat/config = robot identity (board uid key або sysid/compid/type); refresh на CONNECTED/config; tests/test_teleop_process.py |
 | P0.1 Progress table | done | 78f66fb | Corrected U10 and A3–A5 references, repaired C1 and removed the display test BOM. |
-| P0.2 Run lock after vehicle config | done | pending | Keep the connection lock until config, then prefer board UID over sysid/compid/type. Keep the previous lock on conflict. Tests in tests/test_teleop_process.py cover reconnect, separate boards, delayed acquisition and shutdown. |
+| P0.2 Run lock after vehicle config | done | 4ff9476 | Keep the connection lock until config, then prefer board UID over sysid/compid/type. Keep the previous lock on conflict. Tests in tests/test_teleop_process.py cover reconnect, separate boards, delayed acquisition and shutdown. |
+| B1 UDP link | done | pending | One exclusive bound socket. Select the vehicle source, keep controls single-destination and recover a silent relay with GCS heartbeats. tests/test_udp_s11.py. |
 

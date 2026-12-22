@@ -329,8 +329,8 @@ HINTS = {
     'heartbeat_lost': 'Від робота {s:.1f} с не надходить жодного повідомлення. Перевірте живлення робота і мережу.',
     # S9.1 serial: the port name is not secret (shown as is)
     # S9.6: udp_listen bind errors in words (robot.autodetect texts); the backoff retries as for any open error
-    'listen_not_local': 'udp_listen: {text}.',
-    'listen_busy': 'udp_listen: {text}; закрийте її або виберіть інший порт.',
+    'listen_not_local': 'UDP: {text}.',
+    'listen_busy': 'UDP: {text}; закрийте її або виберіть інший порт.',
     'serial_open': 'Порт {device} не відкривається ({error}): перевірте, що кабель USB / радіомодем під’єднано, порт '
                    'правильний (pixi run mav_probe serial — список портів) і його не тримає інша програма '
                    '(Mission Planner, QGroundControl). Повтор кожні до {backoff:.0f} с.',
@@ -379,25 +379,36 @@ def mark_dscp(sock, settings):
 
 class _Udp:
     def __init__(self, settings, listen):
+        self.unified = settings.transport == 'udp'
+        self.remote = None
+        self.last_vehicle = None
+        self.lost_after_s = settings.lost_after_s
         self.listen = listen
         self.peer = None
         self.last_from = None
         self.rx_packets = 0
         bind = ((settings.host or '0.0.0.0', settings.port) if listen else ('0.0.0.0', settings.local_port))
-        if not listen:
+        if self.unified:
+            bind = (settings.bind_host, settings.local_port)
+            if settings.host:
+                self.remote = _resolve(settings.host, settings.port, socket.SOCK_DGRAM)
+        elif not listen:
             self.peer = _resolve(settings.host, settings.port, socket.SOCK_DGRAM)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         mark_dscp(sock, settings)
         try:
+            if self.unified and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             sock.bind(bind)
+            self.opened = time.perf_counter()
             sock.setblocking(False)
             disable_udp_connreset(sock)
         except OSError as exc:
             sock.close()
             from robot import autodetect             # S9.6: plain words for the two usual bind errors (lazy: no cycle)
-            if listen and autodetect.not_local_address(exc):
+            if (listen or self.unified) and autodetect.not_local_address(exc):
                 raise _OpenError('listen_not_local', text=autodetect.not_local_text(bind[0], bind[1])) from None
-            if listen and autodetect.port_in_use(exc):
+            if (listen or self.unified) and (autodetect.port_in_use(exc) or isinstance(exc, PermissionError)):
                 raise _OpenError('listen_busy', text=autodetect.busy_text(bind[1])) from None
             raise _OpenError('socket_error', error=exc) from None
         self.sock = sock
@@ -415,9 +426,28 @@ class _Udp:
             if self.listen:
                 self.peer = addr                  # reply to where the robot sends from
             self.rx_packets += 1
-            chunks.append(data)
+            chunks.append((data, addr) if self.unified else data)
 
-    def send(self, data, droppable=False):
+    def accept_vehicle(self, now):
+        if self.peer != self.last_from and self.last_vehicle is not None and now - self.last_vehicle <= 1:
+            return False
+        self.peer, self.last_vehicle = self.last_from, now
+        return True
+
+    def send(self, data, droppable=False, heartbeat=False):
+        if self.unified:
+            if not heartbeat:
+                destination = self.peer or self.remote
+                if destination:
+                    self.sock.sendto(data, destination)
+                return bool(destination)
+            if self.peer:
+                self.sock.sendto(data, self.peer)
+            silent = time.perf_counter() - (self.last_vehicle or self.opened)
+            if self.remote and self.remote != self.peer and silent >= self.lost_after_s:
+                self.sock.sendto(data, self.remote)
+                return True
+            return bool(self.peer)
         if self.peer is None:
             return False                          # udp_listen before the robot's first packet
         self.sock.sendto(data, self.peer)
@@ -740,7 +770,10 @@ class MavLink:
                 transport = self._transport
                 if transport is None:
                     return False
-                sent = transport.send(data, droppable=droppable)
+                if self.settings.transport == 'udp':
+                    sent = transport.send(data, heartbeat=msg.get_type() == 'HEARTBEAT')
+                else:
+                    sent = transport.send(data, droppable=droppable)
             if sent:
                 with self._lock:
                     self._count_traffic('tx', len(data), time.perf_counter())
@@ -920,6 +953,8 @@ class MavLink:
                         self._events.append(('reconnect', (self._reconnect_attempts,
                                                            str(exc.fmt.get('error', exc.code)))))
                 self._deliver()
+                if self.settings.transport == 'udp' and exc.code == 'listen_busy':
+                    break
                 if self._wait(backoff):
                     break
                 backoff = min(backoff * 2, self.settings.reconnect_max_s)
@@ -1083,6 +1118,11 @@ class MavLink:
 
     def _parse(self, parser, chunks, now):
         for data in chunks:
+            if self.settings.transport == 'udp':
+                # A partial or malformed datagram cannot be completed by a different sender.
+                data, self._transport.last_from = data
+                parser = mavlink.MAVLink(None)
+                parser.robust_parsing = True
             with self._lock:
                 self._count_traffic('rx', len(data), now)
             try:
@@ -1094,16 +1134,21 @@ class MavLink:
             for msg in msgs:
                 self._handle(msg, now)
 
-    def _source_text(self):
+    def _source_text(self, packet=False):
         """Where the bytes came from: the UDP sender of the last datagram, else the configured peer."""
-        addr = getattr(self._transport, 'last_from', None) or (self.settings.host, self.settings.port)
+        if self.settings.transport == 'udp' and not packet:
+            addr = getattr(self._transport, 'peer', None)
+            if not addr:
+                return ''
+        else:
+            addr = getattr(self._transport, 'last_from', None) or (self.settings.host, self.settings.port)
         return '{}:{}'.format(addr[0], addr[1])
 
     def _count_bad(self, reason, now, data=b''):
         """S6.7.6: count a BAD_DATA, keep its reason and source; the 'bad_data' event rate-limited (its reason with
         the frame header, S6.8.6). A bad HEARTBEAT from another sysid / compid than the target: 'foreign_heartbeat'
         once per pair (another program on this port, not the autopilot). The link state is not touched."""
-        source = self._source_text()
+        source = self._source_text(packet=True)
         header = frame_header(data)
         header_text = header.text() if header is not None else None
         with self._lock:
@@ -1149,6 +1194,18 @@ class MavLink:
             return
         key = (msg.get_srcSystem(), msg.get_srcComponent())
         with self._lock:
+            if self.settings.transport == 'udp':
+                if self._target is None:
+                    selected = (mtype == 'HEARTBEAT' and is_vehicle_heartbeat(msg)
+                                and self.settings.target_sysid in (0, key[0]))
+                else:
+                    selected = key == (self._target.sysid, self._target.compid)
+                if selected:
+                    if mtype == 'HEARTBEAT' and not is_vehicle_heartbeat(msg):
+                        return
+                    with self._send_lock:
+                        if not self._transport.accept_vehicle(now):
+                            return
             self._received_since_connect = True
             self._count_traffic('msgs', 1, now)
             stats = self._sources.get(key)
@@ -1175,10 +1232,10 @@ class MavLink:
             # to our robot (or to all): commands for another vehicle on the same port are not about us
             to_us = target is not None and getattr(msg, 'target_system', getattr(msg, 'target', 0)) in (0, target.sysid)
             if not is_target and to_us and msg.get_msgId() in FOREIGN_CONTROL:
-                self._note_foreign_control(key, FOREIGN_CONTROL[msg.get_msgId()], self._source_text())
+                self._note_foreign_control(key, FOREIGN_CONTROL[msg.get_msgId()], self._source_text(packet=True))
             elif (not is_target and to_us and mtype == 'COMMAND_LONG'
                     and msg.command == mavlink.MAV_CMD_COMPONENT_ARM_DISARM):
-                self._note_foreign_control(key, 'COMMAND_LONG ARM/DISARM', self._source_text())
+                self._note_foreign_control(key, 'COMMAND_LONG ARM/DISARM', self._source_text(packet=True))
             if is_target:
                 self._loss_events.append((now, gap))
                 self._trim(self._loss_events, now)
@@ -1290,9 +1347,9 @@ class MavLink:
             who = 'іншу наземну станцію' if len(gcs) == len(others) else 'інші компоненти, не автопілот'
             ids = ', '.join('{}/{} {}'.format(k[0], k[1], self._sources[k].describe()) for k in others)
             self._set_hint('only_other_sources', HINTS['only_other_sources'].format(who=who, ids=ids))
-        elif s.transport == 'udp_client':
+        elif s.transport == 'udp_client' or (s.transport == 'udp' and s.host):
             self._set_hint('udp_no_heartbeat', HINTS['udp_no_heartbeat'].format(**fmt))
-        elif s.transport == 'udp_listen':
+        elif s.transport in ('udp', 'udp_listen'):
             if not transport.rx_packets:
                 self._set_hint('udp_listen_silent', HINTS['udp_listen_silent'].format(**fmt))
         elif s.transport == 'serial':

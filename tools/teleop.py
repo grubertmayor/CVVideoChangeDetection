@@ -1190,6 +1190,8 @@ class TeleopTool:
             end = self.t0 + a.seconds if a.seconds else None
             while not self._quit.is_set() and (end is None or time.perf_counter() < end):
                 try:
+                    if a.settings.transport == 'udp' and self.link.status().hint_code == 'listen_busy':
+                        break
                     self._readiness_tick()
                     self._foreign_tick()
                 except Exception as exc:                     # information only: never stops control

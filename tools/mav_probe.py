@@ -235,6 +235,8 @@ class Probe:
             next_line = self.t0 + 1.0
             end = self.t0 + self.seconds if self.seconds else None
             while end is None or self.clock() < end:
+                if self.link.settings.transport == 'udp' and self.link.status().hint_code == 'listen_busy':
+                    break
                 time.sleep(max(0.0, min(next_line, end or next_line) - self.clock()))
                 if self.clock() >= next_line:
                     self._sample(self.link.status())

@@ -11,7 +11,7 @@ import os
 #   tcp_client - we connect to HOST:PORT (ArduPilot SITL, mavlink-router TCP server)
 #   serial     - S9.1: a serial port: HOST = the device (COM5, /dev/ttyACM0), PORT = the baud (0 = not known yet:
 #                detected first, robot.autodetect); USB to the autopilot, SiK / RFD telemetry radios
-TRANSPORTS = ('udp_client', 'udp_listen', 'tcp_client', 'serial')
+TRANSPORTS = ('udp', 'udp_client', 'udp_listen', 'tcp_client', 'serial')
 SERIAL_BAUD_RANGE = (1200, 4000000)
 CONTROL_METHODS = ('auto', 'manual_control', 'rc_override')      # S6.7.2
 RC_ARM_MODES = ('auto', 'software', 'autopilot', 'force')         # S6.8.5
@@ -23,9 +23,9 @@ PYMAVLINK_PREFIXES = {'udpout': 'udp_client', 'udpin': 'udp_listen', 'udp': 'udp
 @dataclasses.dataclass
 class LinkSettings:
     transport: str = 'udp_client'
-    host: str = '127.0.0.1'
-    port: int = 14550
-    local_port: int = 0                 # udp_client: our UDP port (0 = any free port)
+    host: str = None
+    port: int = None
+    local_port: int = None
     # our ids: sysid 255 = ArduPilot's MAV_GCS_SYSID default (MANUAL_CONTROL is accepted only from
     # it); component 25 (MAV_COMP_ID_USER1), not Mission Planner's 190 (docs/robot_sim.md)
     gcs_sysid: int = 255
@@ -51,6 +51,17 @@ class LinkSettings:
     command_timeout_s: float = 1.5      # per COMMAND_LONG attempt
     command_attempts: int = 3
 
+    bind_host: str = '0.0.0.0'
+
+    def __post_init__(self):
+        udp = self.transport == 'udp'
+        if self.host is None:
+            self.host = '' if udp else '127.0.0.1'
+        if self.port is None:
+            self.port = 0 if udp and not self.host else 14550
+        if self.local_port is None:
+            self.local_port = 14550 if udp else 0
+
     @property
     def heartbeat_interval_s(self):
         """Seconds between our GCS HEARTBEATs (from gcs_heartbeat_hz)."""
@@ -60,7 +71,9 @@ class LinkSettings:
         """Raise ValueError naming the first bad field."""
         if self.transport not in TRANSPORTS:
             raise ValueError('transport must be one of {}, got {!r}'.format(', '.join(TRANSPORTS), self.transport))
-        if not self.host and self.transport != 'udp_listen':
+        if self.transport == 'udp' and (not self.local_port or bool(self.host) != bool(self.port)):
+            raise ValueError('UDP: вкажіть локальний порт і, за потреби, адресу разом з портом')
+        if not self.host and self.transport not in ('udp', 'udp_listen'):
             raise ValueError('host is empty' if self.transport != 'serial' else 'serial: the port name is empty')
         if self.transport == 'serial' and self.host.isdigit():
             raise ValueError('serial: the port name first (COM5, /dev/ttyACM0), then the baud; got {!r}'.format(self.host))
@@ -70,7 +83,7 @@ class LinkSettings:
             if name == 'port' and self.transport == 'serial':
                 continue                    # the baud, checked above
             value = getattr(self, name)
-            if not 0 <= value <= 65535 or (name == 'port' and value == 0 and self.transport != 'udp_listen'):
+            if not 0 <= value <= 65535 or (name == 'port' and value == 0 and self.transport not in ('udp', 'udp_listen')):
                 raise ValueError('{} must be 1..65535, got {}'.format(name, value))
         for name in ('gcs_sysid', 'gcs_compid'):
             if not 1 <= getattr(self, name) <= 255:
@@ -98,6 +111,9 @@ class LinkSettings:
 
     @property
     def address(self):
+        if self.transport == 'udp':
+            local = '{}:{}'.format(self.bind_host, self.local_port)
+            return local + (' -> {}:{}'.format(self.host, self.port) if self.host else '')
         return '{}:{}'.format(self.host, self.port)
 
     @property
