@@ -1,0 +1,161 @@
+# CVVideoChangeDetection (Frameguard)
+
+Windows PySide6 app with two jobs:
+- real-time RTSP change detection (Python, OpenCV, pybgs);
+- teleoperation of a MAVLink robot (ArduPilot Rover first) with a RadioMaster TX12 over a weak link (WireGuard/Tailscale).
+
+Detection goal: alert as fast as possible when a NEW MOVING object appears on a dynamic background, with minimal false
+alarms. Once alerted, an object that stops and dissolves into the background is irrelevant. Live RTSP is primary; webcam
+and video files are secondary. A missed real event is worse than a duplicate alert.
+
+Talk to the user (questions, reports) in Ukrainian. Code, comments and commit messages stay in English. Every UI text is
+Ukrainian.
+
+## Карта проєкту
+
+- `app.py`: main window and the detection pipeline: capture -> corrupt-frame filter -> downscale (320/640) -> ROI ignore
+  zones -> stabilization/exposure -> blur -> subtractor (MOG2 / GSOC / SuBSENSE / legacy) -> morphology -> blob merge +
+  filters -> tracker (simple / OC-SORT) -> motion confirmation -> alert (banner, sound, screenshots).
+- `params.py`: `PARAM_SPECS`, every tunable setting with its UI range, tooltip and save/load.
+- `pyav_capture.py`, `gst_capture.py`, `gst_support.py`: video capture backends (PyAV is the main one, plus GStreamer).
+- `corruption.py`, `exposure_guard.py`, `stabilizer.py`, `roi.py`: corrupt-frame filter, brightness-jump guard, ECC
+  stabilization, ignore zones.
+- `motion_confirmer.py`, `ocsort.py`, `analysis_stride.py`: statistical motion confirmation, OC-SORT tracker, adaptive
+  analysis stride.
+- `alarm.py`, `event_snapshots.py`: alarm sound backends, per-track event screenshots.
+- `rtsp_secrets.py`, `video_stats.py`, `video_advice.py`: camera password handling, stream statistics, link advice.
+- `mkl_compat.py`: import it before numpy in every entry point.
+- `frame_processor.py`, `library/`: legacy algorithm ('cvvideochange'), scheduled for removal; do not extend.
+- `robot/`: Qt-free robot core: MAVLink link, autodetect, profiles, teleop (runs as a separate process because pybgs
+  holds the GIL), readiness, run lock, journal, privacy masking, camera list.
+- `ui/`: window tabs Керування / Робот / Детектор / Налаштування / Журнал, the tool runner, `coverage.py` (every console
+  tool is reachable from the window; a test keeps it at 100 %).
+- `tools/`: console programs (detector evaluation, robot setup, video checks). `tools/sim/` holds simulators and benches
+  (fake robot, lossy relay, bench cameras, SITL scripts). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
+  holds parameter optimisation.
+- `tests/`: unittest suite; tests subclass `tests.WatchdogTestCase` (90 s watchdog).
+- `docs/`: user guides (`ui_guide.md`, `robot_*.md`, `weak_link_setup.md`), plans, task prompts, progress
+  (`ui_progress.md`), deferred tasks (`backlog.md`).
+- `presets/`, `datasets/MANIFEST.json`, `assets/`: detector presets, dataset manifest, alarm sound.
+- `bgslibrary`: submodule with pybgs and the pixi environment everything runs in (user-owned). Local edits to its
+  `pixi.toml` are kept as `docs/bgslibrary-pixi.patch`.
+  Примітка: bgslibrary — сабмодуль без .gitmodules; у клоні з GitHub його немає, тому хмарні рев'юери аналізують код
+  статично і тести не запускають.
+- `rtsp_test.py`, `changedet.*`: old launch scripts, kept for habit.
+
+Run the app: `pixi run run` (or `bgslibrary\.pixi\envs\default\python.exe app.py`; `--rtsp URL --transport tcp|udp`,
+`-w 0` for a webcam, `-i FILE`).
+Run the tests: `pixi run test`, i.e. `bgslibrary\.pixi\envs\default\python.exe -m unittest discover tests` with
+`QT_QPA_PLATFORM=offscreen`. The full suite takes about 30 min on a 4-core PC.
+
+## Environment
+
+- Run everything (app, tests, evals) with `bgslibrary\.pixi\envs\default\python.exe` (Python 3.12, pybgs, OpenCV 4.13).
+- Import `mkl_compat` before numpy in every entry point; otherwise pixi MKL crashes with 0xc06d007f. `tests/__init__.py`
+  does it for tests.
+- A hang in a test is a bug.
+- Detector evaluation: `python -m tools.make_eval_clips`, then
+  `python -m tools.eval_events eval_clips eval_clips\labels.json --algorithms mog2,gsoc,subsense`. The clips are synthetic:
+  adopt a threshold as default only with evidence beyond them. MOG2 is deterministic; GSOC varies between runs.
+- Tests and manual runs never write into the user's real settings. Point `FRAMEGUARD_SETTINGS_FILE`,
+  `FRAMEGUARD_ROBOT_SETTINGS_DIR`, `FRAMEGUARD_RUNS_DIR` and `FRAMEGUARD_APP_DATA_DIR` at a temporary folder.
+- Never connect to the real robot, relay or cameras during development. Use `tools/fake_robot.py`, `tools/sim/` or SITL.
+
+## Робота з Git (обов'язково для всіх агентів)
+
+Код перевіряє рев'юер, який бачить ЛИШЕ гілку `master` і щоразу аналізує нові коміти після тегу `review/last`. Тому:
+
+0. Основна гілка — `master`.
+1. Кожне завдання — в окремій гілці від свіжого `master`: `git switch master && git pull && git switch -c feature/<коротка-назва>`.
+2. Коміти невеликі. Повідомлення: що змінено і навіщо. Не «fix», не «update».
+3. Коли завдання готове: `git switch master && git pull && git merge --no-ff feature/<назва> -m "<завдання>: <що зроблено одним-двома реченнями>" && git push`.
+4. Готова робота має потрапити в `master` і бути запушеною того ж дня. Незлиту роботу рев'юер не бачить.
+5. Незавершену роботу можна лишити у своїй гілці і запушити її (`git push -u origin feature/<назва>`), але в `master` вона йде лише готовою.
+6. Заборонено: `git push --force` у `master`; переписувати історію `master` (rebase/amend уже запушених комітів); змінювати або видаляти папку `reviews/` і тег `review/last` — їх веде рев'юер.
+7. Секрети (паролі, ключі, токени, справжні IP і порти) ніколи не комітяться. Вони лежать у `.env`.
+8. Якщо завдання додало, перейменувало або видалило модуль чи папку, онови «Карту проєкту» в цьому файлі в тому ж злитті.
+9. Якщо завдання змінило правило проєкту (поведінку, яку не можна ламати), онови відповідний розділ цього файлу в тому ж злитті.
+10. Теги ставить лише рев'юер (`review/last`) або користувач на прохання. Тег `before-s11` не чіпати.
+11. Відкат завдання — лише через `git revert -m 1 <хеш-злиття>`, без reset і force-push.
+
+Також:
+- Не використовуй `--no-verify` і не змінюй git config.
+- Додавай файли лише за явним шляхом (ніколи `git add -A`, `.` чи `commit -a`). Перед комітом перевір `git diff --staged --stat`.
+- Повідомлення комітів пиши у форматі Conventional Commits: `type(scope): summary` (≤ 72 символи), у тілі опиши що й навіщо, назви тестів і результат. Кодування UTF-8 без BOM (у PowerShell пиши через `git commit -F file`).
+- Записуй хеш коміту в `docs/ui_progress.md` з `git log -1 --format=%h` після останнього коміту пункту.
+- Файли користувача ніколи не додавай у коміт і не змінюй: `readme.md`, `bgslibrary`, `frameguard_params2.json`, `_claude/`, `auto.crt`, `auto.key`. Інші невідстежувані файли теж не чіпай.
+- Локальні результати (`screenshots/`, `logs/`, `*.avi`, `*.mkv`, `*.mp4`, `bucefal_try*.csv`) стоять у `.gitignore`; не додавай їх.
+
+## Workflow per task
+
+1. One task at a time, in the given order.
+2. Write the test first; it must fail on the old code. This applies to behaviour changes; for docs or measurement
+   items, record the numbers or artefacts instead.
+3. Fix until green. Keep assertions at full strength.
+4. Run the targeted tests after each item and the full suite at the end of each group of items; no NEW failures vs the
+   baseline.
+5. Review your own diff before merging; address what you find.
+6. Merge into `master` as described in «Робота з Git».
+
+Rules:
+- Report measured numbers only. When a change alters unrequested behaviour, say so with before/after numbers.
+- Handle errors explicitly and log them rate-limited (never bare `except Exception: pass`).
+- Keep dependencies light. Change the Qt UI incrementally, never wholesale.
+- Settings keys stay backward compatible: old saved settings must load.
+
+## Detector priorities
+
+- Algorithm priority: SuBSENSE, then GSOC, then MOG2. Report SuBSENSE and GSOC results first; choose and justify
+  defaults for them first.
+- Speed budgets (p95 per frame at 15 FPS): SuBSENSE, the WHOLE pipeline (model + morphology + blobs + tracker + alerts)
+  ≤ 50 ms, hard limit; GSOC target 30 ms, never above 40 ms.
+- Webcam and video files must keep working (no regressions), but do not optimize or tune for them.
+- The legacy algorithm (FrameProcessor, 'cvvideochange') is scheduled for removal: do not extend it.
+
+## Parameter policy
+
+Every setting affecting accuracy, false alarms, latency or speed is registered in `params.py` `PARAM_SPECS` with:
+- a UI control in the section matching `PIPELINE_ORDER`;
+- a tooltip: what it does, the effect of increasing/decreasing, generated range and default, units;
+- a NEW marker for new keys, `[ПРИПУЩЕННЯ]` for guessed values;
+- save/load together with the other settings.
+
+A task that adds a setting is done only when all of this holds. Keep old settings unless the task says to remove them.
+
+## Product decisions (do not revert)
+
+Detector:
+- RTSP transport TCP/UDP is chosen strictly by the user in the GUI; no automatic fallback; on failure, only a hint to try
+  the other one.
+- Alerts come from the tracker: the banner shows confirmed track ids while the tracker keeps them (`max_age` in frames);
+  `alert_cooldown_s` default 0.1.
+- Sound plays until the user presses the button; a new object restarts it.
+- Motion confirmation is the statistical test in `motion_confirmer.py`.
+- `blob_merge_distance` default 16; `min_area_px` is in PROCESSING pixels (no source scaling; default 80). Old saved
+  `min_area` (source pixels) is converted once on load.
+- The detector works on the stream that is shown; it never opens its own stream.
+
+Robot safety:
+- Link loss (LOST = 3 s of total silence): the robot stops but is not disarmed; when the link returns it obeys the sticks
+  at once.
+- While the robot may be armed, teleop never goes silent: it sends neutral instead.
+- DISARM is a state the program keeps sending until the robot confirms it; ARM is a one-shot action that needs a live link.
+- Robot parameters are written only after the user types «так», never automatically.
+- One program per robot on one PC: a warning the user confirms with «так», never a hard block.
+- Robot control works only in IP-camera mode; robot setup is the «Робот» tab.
+
+Privacy:
+- IP addresses and ports are masked in journals, logs, CSV, tool output and the UI; an «око» button reveals them on
+  screen only.
+- Camera passwords are encrypted with DPAPI. Secrets never go on a child-process command line (`env:FRAMEGUARD_TOOL_SECRET_n`).
+
+## Report format (forwarded to a reviewer)
+
+Plain-text tables, no embedded screenshots (list screenshot file names). Per task:
+- commits (hash + message) and the merge into `master`;
+- tests failing before / passing after;
+- full suite result and time;
+- measured numbers before/after;
+- new or changed settings with their tooltips;
+- anything not validated;
+- `git status --short`.
