@@ -184,6 +184,14 @@ class OptionsTest(WatchdogTestCase):
         self.assertEqual(tcp['rtsp_transport'], 'tcp')
         self.assertNotIn('buffer_size', tcp)
 
+    def test_the_open_probes_little(self):
+        # S12 R1, measured at a 130 ms RTT (weak camera, 5 opens each): probesize 500 kB / 1 s took 1.92 s to open
+        # and 2.35 s to the first frame; 4 kB / 0.5 s 0.85 s and 1.35 s; the size came from the SDP in all
+        from pyav_capture import ffmpeg_options
+        for transport in ('tcp', 'udp'):
+            options = ffmpeg_options(transport)
+            self.assertEqual((options['probesize'], options['analyzeduration']), ('4096', '500000'))
+
 
 class ReviewFixesTest(WatchdogTestCase):
     def test_release_never_closes_under_a_running_demux(self):

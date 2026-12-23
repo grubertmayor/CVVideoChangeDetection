@@ -133,12 +133,14 @@ def ffmpeg_options(transport, udp_buffer_kb=4096, reorder_queue=64, max_delay_ms
     longest wait for a missing packet (a late packet beyond it counts as lost); no input buffering."""
     if transport == 'srt':                # S7 V7: SRT does its own loss recovery and latency
         return {'fflags': 'nobuffer', 'flags': 'low_delay', 'probesize': '500000', 'analyzeduration': '1000000'}
+    # S12 R1: little probing. The camera's SDP carries the codec parameters; probing reads stream bytes for them
+    # (at 130 ms RTT, weak camera: 500 kB / 1 s -> open 1.92 s, first frame 2.35 s; 4 kB / 0.5 s -> 0.85 s, 1.35 s)
     options = {
         'rtsp_transport': transport,
         'fflags': 'nobuffer',
         'flags': 'low_delay',
-        'probesize': '500000',
-        'analyzeduration': '1000000',
+        'probesize': '4096',
+        'analyzeduration': '500000',
         'max_delay': str(int(max(0, max_delay_ms)) * 1000),
         'reorder_queue_size': str(int(max(0, reorder_queue))),
     }
