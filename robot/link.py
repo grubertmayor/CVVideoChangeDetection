@@ -71,7 +71,8 @@ FOREIGN_CONTROL = {mavlink.MAVLINK_MSG_ID_RC_CHANNELS_OVERRIDE: 'RC_CHANNELS_OVE
 BAD_DATA_EVENT_S = 30.0       # S6.7.6: 'bad_data' (count, reason, source) at most once per this, the first at once
 _TICK_S = 0.05
 UDP_CANDIDATE_LIMIT = 32       # bound outstanding probes and session exclusions, fail closed when full
-UDP_PROBE_INTERVAL_S = 1.0
+UDP_PROBE_INTERVAL_S = 1.0     # a board that may match gets this long to answer before it is called unknown
+UDP_PROBE_REPEAT_S = 0.4       # S12 B2: the board request to a new UDP source repeats this often (was 1 s)
 HOLD_GAP_FACTOR = 2.0        # S6.9.2: control_hold waits at least this many usual gaps between vehicle messages
 TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
 # struct linger {l_onoff, l_linger}: u_short pair on Windows, int pair elsewhere; (1, 0) = close with RST
@@ -454,7 +455,7 @@ class _Udp:
         asked = self.probes.get(addr)
         if asked and uid and self.uid:
             return True
-        if not asked or now - asked[1] >= UDP_PROBE_INTERVAL_S:
+        if not asked or now - asked[1] >= UDP_PROBE_REPEAT_S:
             if not asked and len(self.probes) >= UDP_CANDIDATE_LIMIT:
                 del self.probes[min(self.probes, key=lambda a: self.probes[a][1])]
             self.probes[addr] = (asked[0] if asked else now, now)

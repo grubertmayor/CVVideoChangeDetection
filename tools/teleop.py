@@ -74,6 +74,15 @@ EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
 KEY_SPACE = 'Клавіатура: Пробіл'      # the journal's source of the Space key (S4.6.1)
 STAND_KEYS = ('s', 'S', 'і', 'І', 'ы', 'Ы')
 REREAD_WAIT_S = 15.0              # S6.10.3: after P, the risk question waits this long for the configuration re-read
+def connection_identity(status):
+    """S12 B2: what makes a reconnect «the same robot» before its board uid is read: the connection's transport and
+    address, the vehicle's sysid, compid, autopilot and type. None for an unverified UDP replacement source."""
+    target = getattr(status, 'target', None)
+    if target is None or getattr(target, 'replacement_source', ''):
+        return None
+    return (status.transport, status.address, target.sysid, target.compid, target.autopilot, target.mav_type)
+
+
 QUESTION_HOLD = 'спершу дайте відповідь на питання в консолі (Enter / Esc)'      # S6.10.3: ARM refused meanwhile
 STATUS_HZ = 5
 OTHER_PROGRAM_PROMPT = ('Цим роботом уже керує {} на цьому ПК. Якщо керувати звідси, команди надсилатимуть дві '
@@ -330,6 +339,8 @@ class TeleopTool:
         self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
         self.vehicle.subscribe(self._on_vehicle_config)
         self.vehicle.on_same_robot(self._on_same_robot)
+        self.vehicle.on_other_robot(self._on_other_robot)
+        self._last_connection = None         # S12 B2: (transport, address, sysid, compid, autopilot, type) last live
         self.link.subscribe('state', self._on_link_state)
         # S6.6 / S7 V1: the tunnel to the robot (Tailscale direct / DERP relay by address or name, WireGuard
         # handshake age, else not checked), every 30 s on its own thread. The attribute keeps its S6.6 name.
@@ -436,9 +447,27 @@ class TeleopTool:
             self.was_lost = self.was_lost or new == LinkState.LOST
 
     def _on_link_state(self, old, new, status):
-        """S6.7.2: a new connection (not a DEGRADED -> CONNECTED recovery): confirm the robot before RC override."""
+        """S6.7.2: a new connection (not a DEGRADED -> CONNECTED recovery): confirm the robot before RC override.
+        S12 B2: one address and port = one robot: the same address, sysid, autopilot and vehicle type as before the
+        loss go on with the first packet (no trim, no ARM block); the board uid is checked in the background and a
+        different one drops control (_on_other_robot)."""
+        ident = connection_identity(status)
         if new == LinkState.CONNECTED and old != LinkState.DEGRADED:
-            self.teleop.reconfirm()
+            if ident is not None and ident == self._last_connection:
+                self.journal.add(INFO, 'link', 'Зв’язок повернувся: та сама адреса і той самий робот (sysid {}): '
+                                               'керування одразу, плату перевіряю у фоні'.format(ident[2]))
+            else:
+                self.teleop.reconfirm()
+        if new in (LinkState.CONNECTED, LinkState.DEGRADED) and ident is not None:
+            self._last_connection = ident
+
+    def _on_other_robot(self, key, old_key):
+        """S12 B2: after a reconnect to the same address another board answered: neutral at once; it is driven only
+        after its own configuration is read and a new ARM."""
+        self.teleop.other_robot()
+        self.journal.add(WARNING, 'vehicle', 'Після перепідключення за тією самою адресою інша плата ({}, була {}): '
+                                             'нейтраль; керування — після читання її налаштувань і нового ARM'.format(
+                                                 key, old_key))
 
     def _on_same_robot(self, key):
         """S6.8.4: the reconnect reached the same board (uid): RC override goes on at once, no trim while the

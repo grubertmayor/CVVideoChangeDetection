@@ -61,6 +61,8 @@ METHOD_TEXT = {MANUAL_CONTROL: 'MANUAL_CONTROL (функції ровера)', R
                UNKNOWN: 'невідомо (потрібна перевірка на підставці)'}
 
 # what to read, most important first (a slow link reads these first)
+VERSION_TIMEOUT_S = 0.5     # S12 B2: the board uid request repeats quickly on a weak link (was 1 s x 2)
+VERSION_ATTEMPTS = 4
 PROBE_PARAMS = ('SERVO1_FUNCTION', 'RC_OVERRIDE_TIME')
 SAFETY_PARAMS = ('RC_OVERRIDE_TIME', 'RC_FS_TIMEOUT', 'FS_THR_ENABLE', 'FS_THR_VALUE', 'FS_ACTION', 'FS_TIMEOUT',
                  'FS_GCS_ENABLE', 'SERVO_RC_FS_MSK', 'RC_OPTIONS', 'RC_PROTOCOLS', 'RCMAP_ROLL', 'RCMAP_THROTTLE',
@@ -432,6 +434,7 @@ class VehicleConfigWatch:
         self._board = None
         self._version = None
         self._same_listeners = []        # S6.8.4: fn(key) when a reconnect finds the same board
+        self._other_listeners = []       # S12 B2: fn(key, old_key) when a reconnect finds another board
         self._retry_at = None
         self._kept_once = False           # S7 C3: «лишаю попередні» journaled once per outage
         self._outage = False              # S7 C1: LOST seen since the last CONNECTED
@@ -546,7 +549,7 @@ class VehicleConfigWatch:
     def _ask_version(self):
         try:
             self.link.command(mavlink.MAV_CMD_REQUEST_MESSAGE, mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION,
-                              timeout=1.0, attempts=2)
+                              timeout=VERSION_TIMEOUT_S, attempts=VERSION_ATTEMPTS)
         except Exception as exc:              # CommandTimeout / a robot without it: the key uses the address
             self._errors('version', 'AUTOPILOT_VERSION not available: %s', exc)
         deadline = time.perf_counter() + 1.0
@@ -676,16 +679,29 @@ class VehicleConfigWatch:
         with self._lock:
             self._same_listeners.append(fn)
 
+    def on_other_robot(self, fn):
+        """S12 B2: fn(key, old_key) right after a reconnect whose board uid (read now) differs from the one of the
+        configuration published last (read or remembered): another robot on the same address."""
+        with self._lock:
+            self._other_listeners.append(fn)
+
     def _same_robot(self, key):
         with self._lock:
-            last, board, listeners = self._config, self._board, list(self._same_listeners)
-        if last is None or board is None or last.key != key:
+            last, board = self._config, self._board
+            same, other = list(self._same_listeners), list(self._other_listeners)
+        if last is None or board is None:
+            return
+        if last.key == key:
+            listeners, args = same, (key,)
+        elif last.identity in ('read', 'remembered') and last.key.split('-', 1)[0] == key.split('-', 1)[0]:
+            listeners, args = other, (key, last.key)
+        else:
             return
         for fn in listeners:
             try:
-                fn(key)
+                fn(*args)
             except Exception as exc:          # a consumer's bug must not stop the watch
-                self._errors('listener', 'same-robot listener failed: %s', exc)
+                self._errors('listener', 'robot identity listener failed: %s', exc)
 
     def _publish(self, config):
         with self._lock:

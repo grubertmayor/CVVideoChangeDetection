@@ -332,6 +332,14 @@ class Teleop:
             self._reconfirm = True
         self.aux.suspend()                     # S8.4 review: no functions until this robot is named
 
+    def other_robot(self):
+        """S12 B2: another board uid on the same address: neutral at once and a new ARM needed; the plan in use stays
+        until this robot's configuration is read (trim for RC override meanwhile)."""
+        with self._lock:
+            self._new_arm_required = self._neutral = self._neutral_dropped()
+            self._reconfirm = True
+        self.aux.suspend()
+
     def _plan_now(self):
         with self._lock:
             return self._plan
