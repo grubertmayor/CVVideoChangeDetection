@@ -58,3 +58,22 @@ class LinkBenchNumbersTests(WatchdogTestCase):
         text = link_bench.table([row])
         self.assertIn('180/400', text)
         self.assertIn('0.8', text)
+
+    def test_every_trace_profile_is_a_trace_link_and_recovery_shows_median_and_worst(self):
+        from tools.sim import link_bench
+        for link in ('starlink-heavy', 'starlink-recovery', 'starlink-stress'):
+            self.assertIn(link, link_bench.TRACE_LINKS)
+        start = 0.0
+        down = link_bench.outage_windows('starlink-recovery', 1, start, start, start + 520.0)
+        self.assertEqual(len([1 for a, b in down if b - a >= 0.7]), 20)
+        row = {'label': 'x', 'video_recovery': {'1': {'n': 5, 'p50': 0.6, 'p95': 2.0, 'max': 2.4}}}
+        self.assertIn('0.6 (2.4)', link_bench.table([row]))
+
+    def test_the_video_loss_scale_goes_to_the_video_proxy_only(self):
+        from tools.sim import link_bench
+        args = link_bench.parse_args(['--video-loss-scale', '0.33'])
+        self.assertEqual(args.video_loss_scale, 0.33)
+        self.assertEqual(link_bench.video_impair_args(args, ['--profile', 'starlink-fit']),
+                         ['--profile', 'starlink-fit', '--loss-scale', '0.33'])
+        self.assertEqual(link_bench.video_impair_args(link_bench.parse_args([]), ['--profile', 'starlink-fit']),
+                         ['--profile', 'starlink-fit'])

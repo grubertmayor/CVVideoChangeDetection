@@ -31,7 +31,8 @@ Ukrainian.
 - `ui/`: window tabs Керування / Робот / Детектор / Налаштування / Журнал, the tool runner, `coverage.py` (every console
   tool is reachable from the window; a test keeps it at 100 %).
 - `tools/`: console programs (detector evaluation, robot setup, video checks). `tools/sim/` holds simulators and benches
-  (fake robot, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records);
+  (fake robot, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
+  the Starlink link model, `tcp_model.py` TCP with congestion control over it, `link_bench.py` video + control);
   `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
   holds parameter optimisation.
 - `tests/`: unittest suite; tests subclass `tests.WatchdogTestCase` (90 s watchdog).

@@ -53,6 +53,10 @@ base delay (RTT / 2), the loss and the outages of this direction over time, loop
 rest apply on top. `trace_start` (a wall clock time) puts every process and session that plays the same trace
 on the same clock, so video and MAVLink see the same outages at the same time.
 
+S12 (N4): `tcp_cc` (the Starlink profiles): impairment_pair() with `reliable` gives tools/sim/tcp_model.py TcpFlow
+objects instead: TCP with a congestion window, a limited send buffer and back pressure. The older profiles keep the
+older TCP model above.
+
 Legacy settings (delay, uniform jitter, random loss, outages) use the random numbers exactly as before
 S6.1, so the S0-S5 measurements repeat; the new features draw from their own seeded generators.
 """
@@ -100,9 +104,12 @@ PROFILES.update(_S7_PROFILES)
 # S12 N2 (tools/sim/link_model.py, docs/s12_progress.md): our Starlink link from the ride records. The trace gives the
 # delay, loss and outages; jitter 10 ms around it [ПРИПУЩЕННЯ: RTT is sampled every 2 s, faster jitter is not seen]
 _S12_PROFILES = {
-    'starlink-replay': dict(trace='ride_2026-12-20b', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True),
-    'starlink-fit': dict(trace='fit', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True),
-    'starlink-stress': dict(trace='stress_120s', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True),
+    'starlink-replay': dict(trace='ride_2026-12-20b', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True, tcp_cc=True),
+    'starlink-fit': dict(trace='fit', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True, tcp_cc=True),
+    'starlink-stress': dict(trace='stress_120s', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True, tcp_cc=True),
+    # S12 N4: the user's «60 % and more» (bursts and a 20-s phase), and 5 outages of each length for recovery
+    'starlink-heavy': dict(trace='heavy', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True, tcp_cc=True),
+    'starlink-recovery': dict(trace='recovery', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True, tcp_cc=True),
 }
 PROFILES.update(_S12_PROFILES)
 MTU_MODES = ('drop', 'fragment')
@@ -127,7 +134,7 @@ class LinkImpairment:
                  competing_iframe=1.0, jitter_tau_s=0.0, in_order=False, reliable=False, min_rto_ms=300.0,
                  loss_phases=(), spike_every_s=0.0, spike_ms=(0.0, 0.0), spike_len_s=0.5, mtu_bytes=0,
                  mtu_mode='drop', mtu_blackhole_timeouts=MTU_BLACKHOLE_TIMEOUTS, schedule_seed=None, start_time=None,
-                 trace=None, trace_direction='down'):
+                 trace=None, trace_direction='down', loss_scale=1.0):
         if delay_ms < 0 or jitter_ms < 0:
             raise ValueError('delay_ms and jitter_ms must be >= 0')
         for name, value in (('loss', loss), ('burst_loss', burst_loss), ('reorder_p', reorder_p)):
@@ -218,6 +225,9 @@ class LinkImpairment:
         self.mtu_learnt = False              # TCP model: the sender now sends segments under the MTU
         # S12: a trace (segments or a ready TraceSchedule) sets the base delay, the loss and the cuts over time
         self._trace = None
+        if not 0.0 <= loss_scale:
+            raise ValueError('loss_scale must be >= 0, got {}'.format(loss_scale))
+        self.loss_scale = float(loss_scale)  # S12 N4: a trace's loss times this (the cuts stay)
         if trace is not None:
             from tools.sim.link_model import TraceSchedule
             self._trace = trace if isinstance(trace, TraceSchedule) else TraceSchedule(list(trace), trace_direction)
@@ -329,7 +339,7 @@ class LinkImpairment:
         if fragments > 1:
             return any([self._lost(now) for _ in range(fragments)])
         if self._trace is not None and self.burst_share <= 0:
-            p = self._trace.loss_at((self._clock() if now is None else now) - self._t0)
+            p = min(1.0, self._trace.loss_at((self._clock() if now is None else now) - self._t0) * self.loss_scale)
             return p > 0 and self._rng_phase_loss.random() < p
         if self.loss_phases and self.burst_share <= 0:
             p = self._phase_loss(self._clock() if now is None else now)
@@ -517,7 +527,8 @@ IMPAIRMENT_DEFAULTS = dict(delay_ms=0.0, jitter_ms=0.0, loss=0.0, seed=1, outage
                            competing_fps=25.0, competing_gop=1, competing_iframe=1.0, jitter_tau_s=0.0,
                            in_order=False, profile=None, loss_phases=(), spike_every_s=0.0, spike_ms=(0.0, 0.0),
                            spike_len_s=0.5, outage_every_min=0.0, outage_every_max=0.0, mtu_bytes=0,
-                           mtu_mode='drop', trace=None, trace_start=None, trace_seed=None)
+                           mtu_mode='drop', trace=None, trace_start=None, trace_seed=None, tcp_cc=False,
+                           loss_scale=1.0)
 
 
 def add_impairment_arguments(parser):
@@ -581,6 +592,9 @@ def add_impairment_arguments(parser):
     parser.add_argument('--trace', default=d['trace'],
                         help='S12: play a link trace: a name in tools/sim/traces, a CSV path, fit (seeded) or '
                              'stress_120s; sets delay (RTT/2), loss and outages over time (default none)')
+    parser.add_argument('--loss-scale', type=float, default=d['loss_scale'],
+                        help='S12 N4: the trace\'s loss times this, e.g. 0.33 for video packets that may be lost '
+                             'less often than MAVLink messages (outages stay) (default 1)')
     parser.add_argument('--trace-start', type=float, default=d['trace_start'],
                         help='S12: wall clock time (time.time()) where the trace starts; give the same one to '
                              'every proxy of one bench so that video and MAVLink see the same outages '
@@ -661,9 +675,16 @@ def impairment_pair(args):
                   reliable=getattr(args, 'reliable', False), burst_loss=get('burst_loss'), burst_len=get('burst_len'), burst_share=get('burst_share'),
                   reorder_p=get('reorder_p'), reorder_ms=get('reorder_ms'), rate_kbps=get('rate_kbps'),
                   queue_ms=get('queue_ms'), jitter_tau_s=get('jitter_tau_s'), in_order=get('in_order'),
-                  outages=sorted(outages), schedule_seed=args.seed * 2 + 2)   # the downlink's: S7 N0 numbers hold
+                  outages=sorted(outages), schedule_seed=args.seed * 2 + 2,   # the downlink's: S7 N0 numbers hold
+                  loss_scale=get('loss_scale'))
+    tcp_cc = common['reliable'] and get('tcp_cc')
+    if tcp_cc:
+        common['reliable'] = False          # S12 N4: the datagram link under a TCP with congestion control
     up = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 1, trace=up_trace, **common)
     down = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 2, trace=trace,
                           competing_kbps=get('competing_kbps'), competing_fps=get('competing_fps'),
                           competing_gop=get('competing_gop'), competing_iframe=get('competing_iframe'), **common)
+    if tcp_cc:
+        from tools.sim.tcp_model import TcpFlow
+        return TcpFlow(up, down, clock=clock), TcpFlow(down, up, clock=clock)
     return up, down

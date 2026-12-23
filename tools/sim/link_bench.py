@@ -40,7 +40,12 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CAMERAS = ('weak', 'typical480')
 DEFAULT_LINKS = ('starlink-replay', 'starlink-fit', 'starlink-stress', 'lte-bad', 'relay-tcp-like', 'none')
 DEFAULT_MODES = ('pyav-tcp', 'pyav-udp')
-TRACE_LINKS = ('starlink-replay', 'starlink-fit', 'starlink-stress')
+def _trace_links():
+    from tools.link_impairment import PROFILES
+    return tuple(name for name, values in PROFILES.items() if values.get('trace'))
+
+
+TRACE_LINKS = _trace_links()     # starlink-replay, -fit, -stress; S12 N4: -heavy, -recovery
 BUCKETS = ((0.25, 1.5, '1'), (1.5, 4.5, '3'), (4.5, 9.0, '6'), (9.0, 1e9, '14'))   # outage length -> its column
 NEAR_OUTAGE_S = 5.0        # a reopen within this long after an outage belongs to it
 LOST_AFTER_S = 3.0
@@ -228,9 +233,24 @@ HEADER = ['cell', 'delay p50/p95', 'frozen/longest s', 'damaged', 'reopens (need
 
 
 def _rec(d):
+    """p50 per outage length; with several outages of a length (S12 N4) also the worst: '0.6 (2.4)'."""
     if not d:
         return '-'
-    return '/'.join('{:.1f}'.format(d[k]['p50']) if k in d else '-' for k in ('1', '3', '6', '14'))
+
+    def one(k):
+        if k not in d:
+            return '-'
+        x = d[k]
+        return '{:.1f}'.format(x['p50']) + (' ({:.1f})'.format(x['max']) if x.get('n', 1) > 1 else '')
+    return '/'.join(one(k) for k in ('1', '3', '6', '14'))
+
+
+def video_impair_args(args, impair):
+    """The link options of the video proxy: the cell's, and S12 N4 `--video-loss-scale` (video packets may be lost
+    less often than MAVLink messages; control keeps the model's loss)."""
+    if args.video_loss_scale == 1.0:
+        return list(impair)
+    return list(impair) + ['--loss-scale', '{:g}'.format(args.video_loss_scale)]
 
 
 def _fmt(v, pattern='{:.0f}'):
@@ -263,7 +283,9 @@ def table(rows):
 def run_cell(args, camera, link, mode, run_dir, repeat=0):
     name, _, extra = link.partition(':')
     backend, transport = mode.rsplit('-', 1)
-    label = '{} · {} · {}{}'.format(camera, link, mode, ' #{}'.format(repeat + 1) if args.repeat > 1 else '')
+    label = '{} · {}{} · {}{}'.format(camera, link, '' if args.video_loss_scale == 1.0 else
+                                      ' x{:g} video loss'.format(args.video_loss_scale), mode,
+                                      ' #{}'.format(repeat + 1) if args.repeat > 1 else '')
     trace_start = time.time() + START_AHEAD_S
     seed = args.seed
     impair = ['--profile', name, '--seed', str(seed), '--trace-start', '{:.3f}'.format(trace_start)]
@@ -273,7 +295,8 @@ def run_cell(args, camera, link, mode, run_dir, repeat=0):
     port = args.rtsp_port
     if name != 'none':
         proxy = _start(['tools.sim.rtsp_impair_proxy', '--upstream', 'rtsp://127.0.0.1:{}'.format(args.rtsp_port),
-                        '--listen', str(args.proxy_port), '--report-s', '1'] + impair, run_dir / 'proxy.log')
+                        '--listen', str(args.proxy_port), '--report-s', '1'] + video_impair_args(args, impair),
+                       run_dir / 'proxy.log')
         port = args.proxy_port
     paths = {k: run_dir / '{}.json'.format(k) for k in ('video', 'timeline', 'control')}
     for p in paths.values():
@@ -319,7 +342,7 @@ def run_cell(args, camera, link, mode, run_dir, repeat=0):
     down = outage_windows(name, seed, trace_start, *span, direction='down')
     up = outage_windows(name, seed, trace_start, *span, direction='up')
     cell = {'label': label, 'camera': camera, 'link': link, 'mode': mode, 'backend': backend, 'transport': transport,
-            'seed': seed, 'seconds': round(t1 - t0, 1), 'settings': args.set,
+            'seed': seed, 'video_loss_scale': args.video_loss_scale, 'seconds': round(t1 - t0, 1), 'settings': args.set,
             'outages': [(round(a - t0, 2), round(b - a, 2)) for a, b in down]}
     row = summarise(cell, video_json, timeline, control_json, counters, down, up, name in TRACE_LINKS)
     row['video_cpu_pct'] = None if video_cpu is None else round(100.0 * video_cpu / max(1.0, t1 - t0), 1)
@@ -334,8 +357,11 @@ def parse_args(argv=None):
     p.add_argument('--links', default=','.join(DEFAULT_LINKS))
     p.add_argument('--modes', default=','.join(DEFAULT_MODES),
                    help='backend-transport: pyav-tcp, pyav-udp, ffmpeg-tcp, ffmpeg-udp, gstreamer-tcp, gstreamer-udp')
-    p.add_argument('--seconds', type=float, default=120.0, help='per cell (the stress trace is 120 s)')
+    p.add_argument('--seconds', type=float, default=120.0,
+                   help='per cell (the stress and heavy traces are 120 s, starlink-recovery 520 s)')
     p.add_argument('--seed', type=int, default=1)
+    p.add_argument('--video-loss-scale', type=float, default=1.0,
+                   help='S12 N4: the video proxy\'s trace loss times this (e.g. 0.33); control keeps the model\'s')
     p.add_argument('--repeat', type=int, default=1, help='run every cell this many times (noise)')
     p.add_argument('--out', default=str(ROOT / '.bench' / 'link_bench.json'))
     p.add_argument('--rtsp-port', type=int, default=8554)
@@ -352,6 +378,8 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')     # a console code page must not stop a bench
     args = parse_args(argv)
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)

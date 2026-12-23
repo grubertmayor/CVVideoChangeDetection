@@ -125,3 +125,50 @@ class ProfileTests(WatchdogTestCase):
         pairs = link_model.match_silences([x for x in real if x[0] < 118.0], sim)
         self.assertEqual(pairs['matched'], pairs['real'])
         self.assertLess(pairs['diff_p50'], 0.1)
+
+
+class HeavyAndRecoveryTraceTests(WatchdogTestCase):
+    """S12 N4: starlink-heavy (the user's «60 % and more») and starlink-recovery (5 outages of each length)."""
+
+    def test_the_heavy_trace_has_bursts_of_30_to_80_percent_and_a_20_s_phase_at_60(self):
+        from tools.sim.link_model import load_trace
+        segs = load_trace('heavy', 1)
+        self.assertAlmostEqual(segs[-1][0] + segs[-1][1], 120.0, places=3)
+        heavy = [(t, d, loss) for t, d, _rtt, loss, _e in segs if loss >= 0.3]
+        self.assertEqual({loss for _t, _d, loss in heavy} - {0.3, 0.45, 0.6, 0.8}, set())
+        self.assertIn((60.0, 20.0, 0.6), [(round(t, 3), round(d, 3), loss) for t, d, loss in heavy])
+        bursts = [(t, d) for t, d, _loss in heavy if d < 10]
+        self.assertGreaterEqual(len(bursts), 4)
+        self.assertTrue(all(1.0 <= d <= 5.0 for _t, d in bursts))
+        self.assertTrue(all(0.04 <= loss <= 0.06 for _t, _d, _r, loss, _e in segs if loss < 0.3))
+        self.assertFalse([s for s in segs if s[4].startswith('outage')])
+
+    def test_the_recovery_trace_has_5_outages_of_each_length(self):
+        from tools.sim.link_model import load_trace
+        segs = load_trace('recovery', 1)
+        lengths = sorted(round(d) for _t, d, _r, _l, e in segs if e == 'outage_both')
+        self.assertEqual(lengths, [1] * 5 + [3] * 5 + [6] * 5 + [14] * 5)
+        self.assertNotEqual(load_trace('recovery', 1), load_trace('recovery', 2))
+
+    def test_loss_scale_scales_the_trace_loss_and_keeps_the_cuts(self):
+        from tools.link_impairment import LinkImpairment
+        trace = [(0.0, 10.0, 100.0, 0.30, 'high_loss'), (10.0, 1.0, 100.0, 1.0, 'outage_both')]
+        for scale, expected in ((1.0, 0.30), (1 / 3, 0.10)):
+            with self.subTest(scale=scale):
+                clock = Clock()
+                imp = LinkImpairment(trace=trace, clock=clock, start_time=0.0, seed=3, loss_scale=scale)
+                for n in range(5000):
+                    clock.t = n * 0.002
+                    imp.submit(b'x', clock.t)
+                self.assertAlmostEqual(imp.measured_loss, expected, delta=0.02)
+                clock.t = 10.5
+                self.assertFalse(imp.submit(b'x', clock.t))             # a cut stays a cut
+
+    def test_the_new_profiles_parse(self):
+        from tools.link_impairment import add_impairment_arguments, parse_impairment_args
+        for profile in ('starlink-heavy', 'starlink-recovery'):
+            parser = argparse.ArgumentParser()
+            add_impairment_arguments(parser)
+            args = parse_impairment_args(parser, ['--profile', profile, '--loss-scale', '0.33'])
+            self.assertTrue(args.trace)
+            self.assertEqual(args.loss_scale, 0.33)

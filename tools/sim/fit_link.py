@@ -541,6 +541,39 @@ def report(result):
     return [privacy.mask(x) for x in lines]
 
 
+# -- S12 N4: the video's own loss ---------------------------------------------------------------------------------
+RTP_PAYLOAD_BYTES = 1400        # as video_advice.rtp_loss_ratio
+
+
+def video_refit(video, mavlink_loss):
+    """From a `video_link_check --json` result taken on the robot: its RTP loss against the MAVLink loss of the same
+    ride (the journal's), as the --loss-scale of the video link (link_impairment / link_bench --video-loss-scale)."""
+    logs = video.get('logs_analysis') or video.get('logs') or {}
+    packets, frames = video.get('packets') or {}, video.get('frames') or {}
+    missed = logs.get('rtp_missed', 0) or 0
+    received = (packets.get('bytes') or 0) / float(RTP_PAYLOAD_BYTES)
+    rtp_loss = missed / (received + missed) if received + missed > 0 else None
+    scale = None
+    if rtp_loss is not None and mavlink_loss:
+        scale = round(rtp_loss / mavlink_loss, 2)
+    return {'rtp_loss': None if rtp_loss is None else round(rtp_loss, 4), 'rtp_late': logs.get('rtp_late', 0),
+            'freezes': frames.get('freezes'), 'longest_freeze_s': frames.get('longest_freeze_s'),
+            'frozen_s': frames.get('frozen_s'), 'mavlink_loss': mavlink_loss, 'loss_scale': scale}
+
+
+def video_lines(v):
+    lines = ['Відео (video_link_check): втрати RTP {}, запізнілих {}, завмирань {} (найдовше {} с)'.format(
+        '-' if v['rtp_loss'] is None else '{:.1%}'.format(v['rtp_loss']), v['rtp_late'],
+        '-' if v['freezes'] is None else v['freezes'], '-' if v['longest_freeze_s'] is None else
+        '{:.1f}'.format(v['longest_freeze_s']))]
+    if v['loss_scale'] is not None:
+        lines.append('  MAVLink у цій поїздці {:.1%} → для відео: --loss-scale {:g} (link_bench --video-loss-scale)'
+                     .format(v['mavlink_loss'], v['loss_scale']))
+    else:
+        lines.append('  масштабу немає: потрібні втрати MAVLink тієї ж поїздки (журнал «втрати N %»)')
+    return lines
+
+
 def build_parser():
     p = argparse.ArgumentParser(description='Link numbers from teleop records and journals (S12 N1).')
     p.add_argument('record', nargs='?', help='teleop --record CSV (rtt_ms, silence_ms, rx_100ms, tx_100ms, link)')
@@ -548,6 +581,8 @@ def build_parser():
     p.add_argument('--name', help='ride name in the report (default: the file name)')
     p.add_argument('--json', help='write the numbers as JSON here')
     p.add_argument('--trace', help='write the reduced trace (t_s, dur_s, rtt_ms, loss, episode) here')
+    p.add_argument('--video-json', help='S12 N4: video_link_check --json of the same ride: the video\'s loss '
+                                        'against MAVLink\'s, as the video link\'s --loss-scale')
     return p
 
 
@@ -562,6 +597,14 @@ def main(argv=None):
     for line in report(result):
         print(line)
     print('Обмеження: ' + '; '.join(LIMITS) + '.')
+    if args.video_json:
+        with open(args.video_json, encoding='utf-8') as f:
+            video = json.load(f)
+        said = [v for _t, v in stated_loss(journal_offsets(entries, journal_base(entries)))] if entries else []
+        mavlink = statistics.median(said) if said else (result.get('loss') or {}).get('p50')
+        result['video'] = video_refit(video, mavlink)
+        for line in video_lines(result['video']):
+            print(privacy.mask(line))
     trace = result.pop('_trace')
     if args.json:
         with open(args.json, 'w', encoding='utf-8') as f:

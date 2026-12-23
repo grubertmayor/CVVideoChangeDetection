@@ -14,8 +14,13 @@ SETUP's Transport header is rewritten so that the server sends RTP to this proxy
 viewer receives it from them; URLs in requests, Content-Base and the SDP are rewritten between the proxy
 and upstream addresses (Content-Length follows).
 
-Not modelled: the TCP connect itself (a SYN lost in an outage); the proxy accepts at once and only delays the
-data. One process, one thread per RTSP session; counters on exit and every --report-s seconds.
+S12 N4, the Starlink profiles (`tcp_cc`): TCP with congestion control and a 64 kB send buffer (tools/sim/tcp_model.py);
+while the camera side's buffer is full the proxy stops reading the camera, which then queues or drops as a real one
+does (MediaMTX drops for a slow reader). The TCP connect: Windows loopback cannot hold back a real SYN, so the proxy
+accepts at once and holds the connection (no upstream connect, no answer) for as long as the model's handshake takes:
+a SYN in a cut or lost is repeated after 1, 3, 7 and 15 s; when all fail, the connection is closed at 31 s.
+The older profiles: the TCP connect is not modelled. One process, one thread per RTSP session; counters on exit and
+every --report-s seconds.
 """
 import argparse
 import itertools
@@ -168,6 +173,7 @@ class Session(threading.Thread):
         self.pending_client_ports = {}       # CSeq of a SETUP waiting for its reply -> the client port
         self.stop_event = threading.Event()
         self._buffers = {}
+        self._backlog_max = 0
 
     # -- rewriting --------------------------------------------------------------------------------------
     def _request(self, message):
@@ -217,9 +223,33 @@ class Session(threading.Thread):
         self.routes[c_rtcp] = (s_rtcp, (server_host, server_port + 1), 'up')
 
     # -- the loop ---------------------------------------------------------------------------------------
+    def _handshake(self):
+        """S12 N4: hold the accepted connection for the modelled TCP handshake; False when it fails."""
+        if not getattr(self.args, 'tcp_cc', False):
+            return True
+        from tools.sim.tcp_model import CONNECT_GIVE_UP_S, connect_delay
+        t0 = time.perf_counter()
+        delay = connect_delay(self.up_udp, self.down_udp, t0)
+        if delay is not None and delay > 0.5:
+            self.counters.add('slow connects')
+        wait = CONNECT_GIVE_UP_S if delay is None else delay
+        if self.stop_event.wait(wait) or delay is None:
+            if delay is None:
+                self.counters.add('failed connects')
+            return False
+        return True
+
     def run(self):
+        if not self._handshake():
+            self.client.close()
+            return
         try:
-            self.server = socket.create_connection((self.upstream.hostname, self.upstream.port or 554), timeout=5)
+            self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if getattr(self.args, 'tcp_cc', False):
+                # S12 N4: a small loopback buffer, so that a full model send buffer holds the camera back at once
+                self.server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024)
+            self.server.settimeout(5)
+            self.server.connect((self.upstream.hostname, self.upstream.port or 554))
         except OSError as exc:
             print('session {}: upstream connect failed: {}'.format(self.id, exc), flush=True)
             self.client.close()
@@ -245,6 +275,7 @@ class Session(threading.Thread):
                     kind = item[0]
                     if kind == 'tcp-down':
                         out_client += item[1]
+                        self.counters.add('tcp down delivered bytes', len(item[1]))
                     elif kind == 'tcp-up':
                         out_server += item[1]
                     else:
@@ -255,17 +286,28 @@ class Session(threading.Thread):
                             self.counters.add('udp send errors')
             out_client = self._flush(self.client, out_client)
             out_server = self._flush(self.server, out_server)
+            if len(out_client) > self._backlog_max:           # the viewer does not read: its bytes wait here
+                self._backlog_max = len(out_client)
+                self.counters.values['viewer backlog max bytes'] = max(
+                    self.counters.values.get('viewer backlog max bytes', 0), self._backlog_max)
             dues = [d for d in (imp.next_due() for imp in (self.up_udp, self.down_udp, self.up_tcp,
                                                             self.down_tcp)) if d is not None]
             wait = 0.05 if not dues else max(0.0, min(dues) - time.perf_counter())
             if out_client or out_server:
                 wait = min(wait, 0.002)
-            readers = [self.client, self.server] + list(self.routes)
+            readers = [self.client] + list(self.routes)
+            if not hasattr(self.down_tcp, 'room') or self.down_tcp.room(now) >= 4096:
+                readers.append(self.server)                 # S12 N4: a full send buffer holds the camera back
+            elif not dues:
+                wait = 0.01
             readable, _w, _x = select.select(readers, [], [], min(wait, 0.05))
             now = time.perf_counter()
             for sock in readable:
                 if sock in (self.client, self.server):
-                    data = self._recv(sock)
+                    limit = 65536
+                    if sock is self.server and hasattr(self.down_tcp, 'room'):
+                        limit = max(1, min(limit, self.down_tcp.room(now)))
+                    data = self._recv(sock, limit)
                     if data is None:
                         return
                     self._stream_in(sock, data, now)
@@ -281,9 +323,9 @@ class Session(threading.Thread):
             return buffer
         return buffer[sent:]
 
-    def _recv(self, sock):
+    def _recv(self, sock, limit=65536):
         try:
-            data = sock.recv(65536)
+            data = sock.recv(limit)
         except (BlockingIOError, InterruptedError):
             return b''
         except OSError:

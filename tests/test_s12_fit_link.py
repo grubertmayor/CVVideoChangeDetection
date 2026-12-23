@@ -99,3 +99,39 @@ class FitLinkTests(WatchdogTestCase):
         everything = text + json.dumps(result, ensure_ascii=False) + '\n'.join(fit_link.report(result))
         self.assertNotIn('10.20.30.40', everything)
         self.assertNotIn('14550', everything)
+
+
+class VideoRefitTests(WatchdogTestCase):
+    """S12 N4: one video_link_check --json from the robot settles whether video packets are lost as often as MAVLink
+    messages: fit_link turns it into the --loss-scale of the video link."""
+
+    def test_the_video_loss_against_the_rides_mavlink_loss_gives_the_scale(self):
+        from tools.sim import fit_link
+        video = {'transport': 'udp', 'logs': {'rtp_missed': 50, 'rtp_late': 3},
+                 'packets': {'bytes': 950 * 1400}, 'frames': {'freezes': 2, 'longest_freeze_s': 6.5, 'frozen_s': 9.0}}
+        out = fit_link.video_refit(video, mavlink_loss=0.15)
+        self.assertAlmostEqual(out['rtp_loss'], 0.05, places=3)
+        self.assertAlmostEqual(out['loss_scale'], 0.33, places=2)
+        self.assertEqual(out['freezes'], 2)
+        self.assertEqual(out['longest_freeze_s'], 6.5)
+        self.assertEqual(out['rtp_late'], 3)
+
+    def test_the_command_line_reads_the_video_json_next_to_the_journal(self):
+        from tools.sim import fit_link
+        folder = tempfile.mkdtemp()
+        jpath = os.path.join(folder, 'j.jsonl')
+        with open(jpath, 'w', encoding='utf-8') as f:
+            for t, text in ((0, "Зв'язок: DISCONNECTED → CONNECTING"), (20, 'Зв\'язок поганий: HEARTBEAT 1.7 с тому, втрати 12 %'),
+                            (40, 'Зв\'язок поганий: HEARTBEAT 1.7 с тому, втрати 12 %')):
+                f.write(json.dumps({'time': (BASE + datetime.timedelta(seconds=t)).isoformat(), 'source': 'link',
+                                    'text': text}, ensure_ascii=False) + '\n')
+        vpath = os.path.join(folder, 'v.json')
+        with open(vpath, 'w', encoding='utf-8') as f:
+            json.dump({'logs': {'rtp_missed': 40}, 'packets': {'bytes': 960 * 1400}, 'frames': {}}, f)
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(fit_link.main(['--journal', jpath, '--video-json', vpath]), 0)
+        text = buf.getvalue()
+        self.assertIn('--loss-scale 0.33', text)

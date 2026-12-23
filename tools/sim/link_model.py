@@ -20,6 +20,11 @@ clock time; tools/sim/link_bench.py passes one) and the seed.
   general.
 - `starlink-stress`: 120 s from real pieces: normal, high loss, delay spikes, outages of 1, 3, 6 and 14 s, so that
   every short bench cell contains reconnects.
+- `starlink-heavy` (S12 N4, trace `heavy`): the user's words, not a record [ПРИПУЩЕННЯ]: the loss is «often 60 % and
+  more». Bursts of 30 / 45 / 60 / 80 % loss, 1-5 s long, every 5-20 s, and one 20-s phase at 60 % (the worst case),
+  both ways, over the calm 2026-12-20 RTT with 5 % loss between them. The rides themselves show such seconds as short pauses (N4).
+- `starlink-recovery` (S12 N4, trace `recovery`): 5 outages each of 1, 3, 6 and 14 s in a seeded order, 20 s of the
+  calm 2026-12-20 link between them: recovery compared on at least 5 outages of each length.
 """
 import argparse
 import bisect
@@ -66,6 +71,10 @@ def _load(name, seed):
         return tuple(fit_trace(seed, sources=(name.split(':', 1)[1],), long_every_s=None))
     if name == 'stress' or name == STRESS:
         return tuple(stress_trace())
+    if name == 'heavy':
+        return tuple(heavy_trace(seed))
+    if name == 'recovery':
+        return tuple(recovery_trace(seed))
     path = Path(name)
     if not path.suffix:
         path = TRACES / (name + '.csv')
@@ -177,6 +186,68 @@ def stress_trace():
             a, b = _window(name, length, score, *step[3:])
             out.extend(_clip(list(_load(name, 0)), a, b, t - a))
             t += length
+    return out
+
+
+HEAVY_LOSSES = (0.30, 0.45, 0.60, 0.80)
+HEAVY_BURST_S = (1.0, 5.0)
+HEAVY_EVERY_S = (5.0, 20.0)
+HEAVY_PHASE = (60.0, 20.0, 0.60)                   # start, length, loss of the worst-case phase
+HEAVY_LENGTH_S = 120.0
+HEAVY_BASE_LOSS = 0.05                             # [ПРИПУЩЕННЯ] between the bursts: the journal's p50 (6 %)
+RECOVERY_LENGTHS_S = (1.0, 3.0, 6.0, 14.0)
+RECOVERY_EACH = 5
+RECOVERY_GAP_S = 20.0
+
+
+def _calm(length):
+    """`length` s of the calmest 2026-12-20 link (lowest loss, no outage), from t = 0."""
+    a, b = _window(REPLAY, length, lambda p: -_mean_loss(p))
+    return _clip(list(_load(REPLAY, 0)), a, b, -a)
+
+
+def _over(base, t, piece):
+    """`base` (segments from 0) with the segments of `piece` (from 0) laid over it from `t`."""
+    end = t + sum(x[1] for x in piece)
+    return _clip(base, 0.0, t, 0.0) + _clip(piece, 0.0, end - t, t) + _clip(base, end, math.inf, 0.0)
+
+
+def heavy_trace(seed=1, length_s=HEAVY_LENGTH_S):
+    """starlink-heavy (see the module docstring): seeded bursts over the calm link, one 20-s phase at 60 %."""
+    rng = random.Random(('starlink-heavy', seed).__repr__())
+    out = [(t, d, rtt, HEAVY_BASE_LOSS, 'normal') for t, d, rtt, _loss, _e in _calm(length_s)]
+    phase_t, phase_len, phase_loss = HEAVY_PHASE
+    bursts, t, n = [], 0.0, 0
+    while True:
+        t += rng.uniform(*HEAVY_EVERY_S)
+        length = rng.uniform(*HEAVY_BURST_S)
+        if t + length > length_s:
+            break
+        if not (t + length <= phase_t or t >= phase_t + phase_len):
+            t = phase_t + phase_len
+            continue
+        bursts.append((t, length, HEAVY_LOSSES[n % len(HEAVY_LOSSES)]))
+        n += 1
+        t += length
+    bursts.append((phase_t, phase_len, phase_loss))
+    for start, length, loss in sorted(bursts):
+        rtt = next((x[2] for x in out if x[0] <= start < x[0] + x[1]), 120.0)
+        out = _over(out, start, [(0.0, length, rtt, loss, 'high_loss' if length >= 10 else 'burst')])
+    return out
+
+
+def recovery_trace(seed=1, lengths=RECOVERY_LENGTHS_S, each=RECOVERY_EACH, gap_s=RECOVERY_GAP_S):
+    """starlink-recovery (see the module docstring)."""
+    rng = random.Random(('starlink-recovery', seed).__repr__())
+    order = [x for x in lengths for _ in range(each)]
+    rng.shuffle(order)
+    calm = _calm(gap_s)
+    out, t = [], 0.0
+    for length in order:
+        out += _clip(calm, 0.0, gap_s, t)
+        t += gap_s
+        out.append((t, length, out[-1][2], 1.0, 'outage_both'))
+        t += length
     return out
 
 
