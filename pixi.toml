@@ -40,6 +40,8 @@ path_mtu_check = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -
 srt_gateway = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.relay.srt_gateway"
 udp_impair_proxy = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.udp_impair_proxy"
 ride_report = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.ride_report"
+# S12 N1: link numbers and the reduced trace from ride records (tools/sim/traces) for the link model
+fit_link = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.fit_link"
 onvif_read = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.onvif_read"
 # ArduPilot Rover SITL (Windows, Cygwin build from Mission Planner); no Python env needed
 sim_rover = "cmd /c tools\\sim\\run_ardupilot_rover.bat"

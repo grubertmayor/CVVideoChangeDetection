@@ -118,3 +118,47 @@ hour: ≤ 3600 attempts (≈ 1200 on loopback, ≈ 900 with the 3 s connect time
   Both end the hanging socket; the read ends after about twice the value (FFmpeg's RTSP demuxer waits once more). The
   `timeout` option does not change it, so it is not added. The worker does not depend on it: PyAV's silence rule reopens
   at `rtsp_stall_timeout_ms` of no packets. R1 separates «start a second session» from «give up the old one».
+
+## N1. Records and what the link did
+
+Found in the project folder only (read-only; nothing copied into Git but the reduced traces):
+
+| Record | Ride | Length | Transport | What it holds | Used |
+|--------|------|--------|-----------|---------------|------|
+| bucefal_try1.csv + journal 12-01-40 | 2026-12-15 | 90 s | UDP (journal) | 30 columns; never got a HEARTBEAT | no link data |
+| bucefal_try2.csv + journal 12-27-51 | 2026-12-15 «b» | 727 s | UDP [ПРИПУЩЕННЯ: no TCP reconnect lines] | 30 columns at 20 Hz | fit |
+| bucefal_try3.csv + journal 12-41-07 | 2026-12-15 «c» | 871 s | same | same | check (not fitted) |
+| logs/robot/2026-12-20_16-34-21_BUCEFAL.csv + journal 16-29-51 | 2026-12-20 «b» | 439 s (from t = 269 s) | same | same | fit |
+| journals 2026-12-20_16-20-14, 16-42-12 | 2026-12-20 «a», «c» | 574 s, 1624 s | same | journal only (LOST, Radio Failsafe, loss lines) | check of long outages |
+| tests/data/ride_2026-12-15_link.csv | 2026-12-15 | 4045 rows | | t, link, silence of try2/3 (S7 C1) | no: the full records are here |
+| 2026-12-20_16-42-12_BUCEFAL.mkv | 2026-12-20 | 13 MB | | the shown video, no packet timing | no |
+| s45_*.csv/jsonl (2026-12-08), 2026-12-12 journals | earlier | | | older columns (no RTT, silence, rx) | no |
+
+Missing: a packet-level video record; anything from the robot's side (the uplink is seen only through «Radio Failsafe»);
+loss from sequence numbers in the CSV (only the journal's «втрати N %» lines); RTT is one TIMESYNC sample per 2 s; the
+record of 2026-12-20 covers 439 s of ~2900 s.
+
+`pixi run fit_link RECORD.csv --journal JOURNAL.jsonl [--json] [--trace]` (tools/sim/fit_link.py). Per ride:
+
+| Ride | RTT p50 / p95 / max, ms | RTT step p50 / p95, ms (per 2 s) | Silences ≥ 0.25 s: n, p50 / p95 / max, s | ≥ 3 s | Loss p50 / p95 (5-s mean) | Low / high phase: p50 length, loss | Bursts ≥ 50 % (1 s) |
+|------|------|------|------|------|------|------|------|
+| 12-15 b | 132 / 419 / 538 | 25 / 277 | 291: 0.39 / 0.70 / 1.66 | 0 | 8.9 % / 23 % | 5 s 3.8 %; 5.5 s 14.9 % | 18 |
+| 12-15 c | 136 / 426 / 538 | 34 / 261 | 228: 0.38 / 0.67 / 1.11 | 0 | 12.3 % / 20 % | 6 s 4.1 %; 9 s 14.5 % | 6 |
+| 12-20 b | 120 / 163 / 239 | 8 / 39 | 17: 0.39 / 10.7 / 14.1 | 5 | 10.6 % / 14 % | 2.5 s 8.4 %; 8 s 11.7 % | 0 |
+| 12-20 a, b, c (journals, LOST) | | | 16 outages ≥ 3 s in ~2900 s: p50 9.3, max 15.4 s; one per ~3 min | 16 | | | |
+
+- Two regimes: 2026-12-15 high loss, frequent 0.3-0.7 s silences (one per ~1.5 s), RTT spikes to 400-540 ms, nothing
+  ≥ 3 s; 2026-12-20 steady RTT ~120 ms, lower loss, rare long outages 3.6-15.4 s, nothing between 1.7 and 3.6 s.
+- Direction: 2026-12-20: 15 of 16 long outages both ways (the autopilot's «Radio Failsafe» / «Cleared» at the return),
+  1 unknown. 2026-12-15: 23 silences ≥ 0.7 s while driving without a failsafe text (the uplink may have held, or the
+  text was lost; the failsafe time of that day is not in the journal), 1 both ways.
+- ~15 s: tested, not seen. Autocorrelation of RTT, loss and silence at 15 s stays inside the noise band on every
+  ride (strongest lag 2 s: slow change); silence starts and RTT spikes do not cluster at the wall clock modulo 15 s
+  (Rayleigh p 0.16-0.73). The 15-s spike of `field-starlink` is not in the records.
+- Loss estimate: from the received rate against the rate the journal's loss implies; at the journal's moments
+  estimate p50 9.7 / 7.1 / 7.8 % vs the journal's 7.5 / 6.0 / 6.0 % (≈ +2 pp).
+- Limits: MAVLink messages (small, ~30/s), not video packets; RTT is a round trip (one-way = RTT/2 [ПРИПУЩЕННЯ]);
+  silences are seen on the way to the PC only; loss is estimated [ПРИПУЩЕННЯ]; a silence ≥ 0.25 s is a cut
+  [ПРИПУЩЕННЯ]; no packet-level video record.
+- Reduced traces (t_s, dur_s, rtt_ms, loss, episode; no address): `tools/sim/traces/ride_2026-12-15b.csv`,
+  `ride_2026-12-15c.csv`, `ride_2026-12-20b.csv`.

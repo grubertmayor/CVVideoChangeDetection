@@ -46,7 +46,9 @@ CONSOLE_ONLY = ('tools/opt', 'presets', 'eval_events', 'eval_corruption', 'eval_
                 'test_frame_processor',
                 # SITL probes and bench drivers of the robot work (tools/sim): developer checks
                 'arm_probe', 'aux_link_loss_probe', 'command_age', 'detect_check', 'failsafe_probe', 'jerk_probe',
-                'manual_probe', 'rc_override_probe', 'reconnect_drive', 'teleop_drive')
+                'manual_probe', 'rc_override_probe', 'reconnect_drive', 'teleop_drive',
+                # S12: the link model (fit from ride records)
+                'fit_link')
 
 # pixi tasks that are another name of a tool above
 PIXI_ALIASES = {'run': 'app', 'run_webcam': 'app'}
