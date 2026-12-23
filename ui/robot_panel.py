@@ -47,7 +47,8 @@ class RobotController(QObject):
     questionClosed = Signal()
     readiness = Signal(dict)
     exited = Signal(int, list)
-    joy = Signal(str, bool)              # S10 U6: a remote button / hat direction pressed (True) or released
+    joy = Signal(str, bool, bool)        # control, down, already mapped to camera swap
+    cameraSwap = Signal(str)
     _joy_ready = Signal()
 
     def __init__(self, journal, client_factory=None, parent=None):
@@ -129,7 +130,9 @@ class RobotController(QObject):
         elif kind == 'readiness':
             self.readiness.emit(event)
         elif kind == 'joy':
-            self.joy.emit(str(event.get('control', '')), bool(event.get('down')))
+            self.joy.emit(str(event.get('control', '')), bool(event.get('down')), bool(event.get('camera_swap')))
+        elif kind == 'camera_swap':
+            self.cameraSwap.emit(event.get('source') or 'Пульт')
         elif kind == 'exit':
             code = int(event.get('code') or 0)
             summary = list(event.get('summary') or [])

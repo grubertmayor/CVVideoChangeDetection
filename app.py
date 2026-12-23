@@ -3909,10 +3909,12 @@ class MainWindow(QMainWindow):
         if name == self._detector_camera().name and self.worker is not None and self.worker.isRunning():
             self.worker.switch_transport(transport)
 
-    def _camera_menu_main(self, name):
+    def _camera_menu_main(self, name, *, from_catalog=False):
         if self.cameras.setup.get(name) is not None:           # the detector stays on its camera
             self.cameras.make_main(name)
             self._show_camera_tiles()
+            if not from_catalog:
+                self.journal.operator(SOURCE_SCREEN, 'основна камера: {}'.format(name))
 
     def _camera_menu_reconnect(self, name):
         if name == self._detector_camera().name:

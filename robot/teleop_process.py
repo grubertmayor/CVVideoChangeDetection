@@ -8,6 +8,7 @@ readiness, stand test, P, records), with the console swapped for a JSON-lines ch
 
   stdout (one JSON object per line) -> the window:
     {"ev": "status", ...}            5 times a second: status_dict()
+    {"ev": "camera_swap", "source"}  one per mapped press, independent of ARM
     {"ev": "journal", "level", "source", "text", "time"}
     {"ev": "line", "text"}           a console line that is not a journal entry («пульт підключено», results)
     {"ev": "question", "prompt", "lines", "label", "yes_no", "hold"} / {"ev": "question_closed", "result"}
@@ -29,7 +30,7 @@ import threading
 import time
 
 from robot import privacy, readiness
-from robot.control_input import MAIN_FUNCTIONS, smoothing_level_text
+from robot.control_input import CAMERA_SWAP, MAIN_FUNCTIONS, smoothing_level_text
 
 log = logging.getLogger(__name__)
 CHANNEL = None                      # the protocol stream (set by main)
@@ -112,6 +113,8 @@ class EventConsole:
         self.emit({'ev': 'line', 'text': privacy.mask(str(text))})
 
     def block(self, _lines):
+        while self.tool.camera_swaps:
+            self.emit({'ev': 'camera_swap', 'source': privacy.mask(self.tool.camera_swaps.popleft())})
         self.emit(self.tool.status_dict())
 
     def ask_open(self, lines, label):
@@ -147,6 +150,9 @@ def _tool_class():
                              in_place=False, **kwargs)
             self.emit = emit
             self.console = EventConsole(self, emit)
+            # Never wait for stdout on the control thread.
+            self.camera_swaps = collections.deque()
+            self.teleop.on_camera_swap = self.camera_swaps.append
             self.lock_who = 'Frameguard'
             self.ask_foreign = True
             self._record_stop = None
@@ -165,8 +171,15 @@ def _tool_class():
             before, self._pressed = self._pressed, pressed
             if before is None:
                 return
-            for control in sorted(pressed - before):
-                self.emit({'ev': 'joy', 'control': control, 'down': True})
+            new = pressed - before
+            mapping = self.mapper.mapping
+            swap = mapping.switch(CAMERA_SWAP) if mapping else None
+            mapped = swap.source.short() if swap else None
+            for control in sorted(new):
+                # TX12 SA can report two buttons in the same sample. Keep unrelated bindings.
+                mirror = {control, mapped} == {'B0', 'B4'} and mapped in pressed
+                self.emit({'ev': 'joy', 'control': control, 'down': True,
+                           'camera_swap': control == mapped or mirror})
             for control in sorted(before - pressed):
                 self.emit({'ev': 'joy', 'control': control, 'down': False})
 

@@ -825,7 +825,6 @@ class OperatorJournalTest(Base):
         self.control.request('disarm', 'Пульт: SF')
         self.assertTrue(wait_for(lambda: len(self.journal.of('command')) == 2, 1))
         self.assertEqual(self.journal.operator(), [('ІНФО', 'Пульт: SF → ARM (запит)'),
-                                                   ('ІНФО', 'Пульт: SA → камери поміняно'),
                                                    ('ІНФО', 'Пульт: SF → DISARM')])
 
     def test_local_rejection_stays_after_the_request(self):

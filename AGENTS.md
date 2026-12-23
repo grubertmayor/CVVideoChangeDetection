@@ -149,6 +149,8 @@ Robot safety:
 - One program per robot on one PC: a warning the user confirms with «так», never a hard block.
 - Robot control works only in IP-camera mode; robot setup is the «Робот» tab.
 - In the window G opens readiness and R edits ROI. Existing user bindings take priority.
+- While connected, each mapped camera_swap press cycles the visible cameras once, even before ARM.
+  Keep the detector on its camera and all streams running. Only the window reports the result.
 
 Privacy:
 - IP addresses and ports are masked in journals, logs, CSV, tool output and the UI; an «око» button reveals them on

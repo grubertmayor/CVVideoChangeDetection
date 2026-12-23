@@ -204,7 +204,6 @@ class CameraSession:
         self.setup = dataclasses.replace(self.setup.make_main(name),
                                          detector_camera=detector.name if detector is not None else '')
         self.save()
-        self.journal.operator(SOURCE_SCREEN, 'основна камера: {}'.format(name))
 
     def set_detector(self, name):
         """S10 U8: Детектор → «Камера для детекції» (saved in the profile). The extra cameras are every camera but

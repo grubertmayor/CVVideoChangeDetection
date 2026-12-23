@@ -669,8 +669,9 @@ class ControlMapper:
         aux = {}
         for name in m.aux:
             before = self._toggles.get(name, False)
+            was_pressed = self._pressed_prev.get(name)
             aux[name] = self._button(m, name, state)
-            if name == CAMERA_SWAP and aux[name] != before:
+            if name == CAMERA_SWAP and was_pressed is False and self._pressed_prev.get(name):
                 self._camera_swap_requests += 1
                 self._requests.append(Request(CAMERA_SWAP_REQUEST, state.t,
                                               _source(m, CAMERA_SWAP, self._labels_of(m))))

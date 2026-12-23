@@ -90,7 +90,7 @@ class RobotClient:
                 if event.get('ev') == 'exit':
                     exited = True
                 self._events.put(event)
-                if event.get('ev') == 'joy' and self._joy_ready is not None:
+                if event.get('ev') in ('joy', 'camera_swap') and self._joy_ready is not None:
                     self._joy_ready()   # wake the GUI; the queue still owns ordering and delivery
         except (OSError, ValueError) as error:
             log.warning('robot process output unreadable: %s', error)
