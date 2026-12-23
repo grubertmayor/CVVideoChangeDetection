@@ -35,6 +35,7 @@ class CameraSession:
         self.srt_latency_ms = srt_latency_ms
         self.profile = ''
         self.setup = CameraSetup()
+        self._saved_setup = self.setup
         self.extras = {}                 # name -> ExtraCamera (created for every shown extra camera)
         self.relays = {}                 # name -> SrtRelay
         self.connected = False           # «Підключити відео» pressed: rebuilt extra cameras reconnect
@@ -54,6 +55,7 @@ class CameraSession:
             self.journal.add(WARNING, SOURCE, '{}: {}'.format(self.where(), error))
             setup = CameraSetup()
             self.stream_options = {}
+        self._saved_setup = setup
         migrated = bool(weak_link_mode and setup.cameras)
         self.setup = migrate_weak_link(setup, migrated)
         if migrated:
@@ -68,7 +70,13 @@ class CameraSession:
             return True                # never replace the saved camera list with a CLI session
         try:
             profile = self.profiles.get(self.profile)
-            self.profiles.add(profile.with_camera_setup(self.setup), overwrite=True)
+            # Compare persisted precision (custom layout coordinates are rounded on disk).
+            if profile.camera_setup.to_json() != self._saved_setup.to_json():
+                raise ValueError('камери профілю змінилися, виберіть профіль ще раз')
+            # The unnamed profile may still be virtual until its first save.
+            self.profiles.add(profile.with_camera_setup(self.setup), overwrite=True,
+                              previous=profile if self.profile else None)
+            self._saved_setup = self.setup
         except (OSError, KeyError, ValueError) as error:
             self.journal.add(ERROR, SOURCE, 'камери не збережено: {}'.format(error))
             log.warning('cameras not saved: %s', error)

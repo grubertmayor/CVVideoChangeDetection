@@ -137,6 +137,8 @@ Detector:
 - The detector works on the stream that is shown; it never opens its own stream.
 - Cameras belong to profiles, including the connectionless «без робота» profile. Applying shared HD/SD stream
   options preserves each camera's identity, URLs, role, credentials and transport.
+- Disconnect video before editing or deleting its profile or importing profiles. A stale camera session must never
+  overwrite newer camera settings.
 
 Robot safety:
 - Link loss (LOST = 3 s of total silence): the robot stops but is not disarmed; when the link returns it obeys the sticks
