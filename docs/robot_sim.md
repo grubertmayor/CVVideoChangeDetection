@@ -956,6 +956,13 @@ reopens) without the robot. Everything runs on this PC; nothing touches a real c
 | field-starlink | 65 ± 75 ms, in order | phases of 20–40 s: 5 % then 18 % | every 60–120 s for 0.7–1.7 s | every 15 s +100–300 ms for 0.5 s |
 | lte-bad | 110 ± 90 ms | 1 % + bursts | every 45 s for 0.5–3 s | every 20 s +200–600 ms for 1 s |
 | relay-tcp-like | 60 ± 20 ms | 0 | none | every 8 s +300–1500 ms for 1 s (a relay / TCP-in-TCP queue) |
+| starlink-replay (S12) | RTT/2 of the ride 2026-12-20 (~60 ms) ± 10 ms | the ride's, per second (~10 %) | the ride's: 16 silences in 439 s, 5 of 3.9–14.1 s | the ride's |
+| starlink-fit (S12) | blocks of 10–30 s of 2026-12-15 (RTT p50 ~130, p95 ~400 ms) ± 10 ms | the blocks' (~14 %) | the blocks' short silences (~17/min, 0.4 s) + long ones of 2026-12-20: 20 an hour, 3.6–15.4 s | the blocks' |
+| starlink-stress (S12) | real pieces, 120 s | normal, high-loss piece | 1, 3, 6, 14 s | a real 400-ms piece |
+
+S12 profiles play a trace (`--trace NAME|FILE`, `tools/sim/traces`, `tools/sim/link_model.py`): a cut drops what is
+sent during it, both ways for `outage_both/unknown`, the downlink only for `outage_no_failsafe`. Give every proxy of
+one bench the same `--trace-start` (a `time.time()` value) and seed: video and MAVLink then lose the link together.
 
 Any profile takes a small path MTU after a colon: `field-starlink:--mtu-bytes=1280:--mtu-mode=fragment` (UDP:
 a lost fragment loses the whole packet) or `...:--mtu-mode=drop` (a PMTU black hole: a too-big packet is

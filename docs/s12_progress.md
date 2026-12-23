@@ -162,3 +162,38 @@ record of 2026-12-20 covers 439 s of ~2900 s.
   [ПРИПУЩЕННЯ]; no packet-level video record.
 - Reduced traces (t_s, dur_s, rtt_ms, loss, episode; no address): `tools/sim/traces/ride_2026-12-15b.csv`,
   `ride_2026-12-15c.csv`, `ride_2026-12-20b.csv`.
+
+## N2. Link model
+
+`tools/sim/link_model.py`, profiles in `tools/link_impairment.py` (every proxy: `--profile`, `--trace`,
+`--trace-start`); `field-starlink` unchanged (a test pins it).
+- `starlink-replay`: plays `ride_2026-12-20b` (deterministic, loops after 439 s).
+- `starlink-fit`: seeded; 10-30 s blocks of both 2026-12-15 rides [ПРИПУЩЕННЯ: block length] and the long outages of
+  2026-12-20 (20 an hour at uniform random times, lengths the 16 measured ones in a seeded order). 1 h, loops.
+- `starlink-stress`: 120 s (`tools/sim/traces/stress_120s.csv`): calmest 10 s of 2026-12-20, 1 s outage, lossiest
+  14 s of 2026-12-15, 3 s outage, the 15 s with the highest RTT (394 ms, with its own short silences), 6 s outage,
+  15 s calm, 14 s outage, 20 s + 22 s typical (~10 % loss). The pieces are found by the code, not hand-picked.
+- One-way delay = RTT / 2, the same loss both ways, a cut drops what is sent in it (a cut that also took packets in
+  flight merged the 0.3-0.5 s silences at a 200-ms delay) [ПРИПУЩЕННЯ each]. Video and MAVLink: the same `--trace-start`
+  and seed; an RTSP session's own seed does not change the trace (test).
+
+Check (`pixi run link_model --check`: MAVLink at 30 messages/s and TIMESYNC every 2 s through the model in simulated
+time, the same fit_link extraction):
+
+| Model vs ride | RTT p50 | RTT p95 | Loss p50 | Silences/min | Silence p50 | Silence p95 | Long/h |
+|---|---|---|---|---|---|---|---|
+| replay vs 2026-12-20b | 1.02× | 1.03× | 1.01× | 1.00× | 1.31× ✗ | 1.00× | 1.00× |
+| fit from «b» vs «c» (not used) | 0.94× | 0.92× | 1.10× | 1.66× ✗ | 1.00× | 1.30× ✗ | - |
+| fit from «c» vs «b» (not used) | 1.06× | 1.04× | 1.35× ✗ | 0.60× ✗ | 1.04× | 0.99× | - |
+| ride «b» vs ride «c» (no model) | 0.96× | 0.98× | 0.78× ✗ | 1.58× ✗ | 1.00× | 1.00× | - |
+| fit, long outages vs 2026-12-20 (3 sessions) | | | | | | | 1.01×; length p50 1.06× |
+| stress: outages 1 / 3 / 6 / 14 s | 1.04 / 2.96 / 5.82 / 13.99 s | | | | | | |
+
+- Replay: 15 of 16 silences of the ride reappear at the same time (±0.15 s), length difference p50 0.03 s; the
+  median of 16 moves because two silences 0.1 s apart merge into one.
+- What does not match, and why: the rate of short silences and the loss level differ between the two rides of the
+  same day by 1.58× and 0.78× (row 4): a model fitted on one ride cannot be closer to the other than the rides are
+  to each other. The shipped fit uses both rides (silences 1.27×, loss 1.08×, RTT 0.94-0.97× of «c»).
+- Weaker: only two usable rides for loss and RTT (one day), the long outages from one day (16 events); the RTT is
+  sampled every 2 s, so faster delay changes are not in the model (jitter ±10 ms [ПРИПУЩЕННЯ]); the uplink
+  loss is not measured.

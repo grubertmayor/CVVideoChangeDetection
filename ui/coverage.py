@@ -48,7 +48,7 @@ CONSOLE_ONLY = ('tools/opt', 'presets', 'eval_events', 'eval_corruption', 'eval_
                 'arm_probe', 'aux_link_loss_probe', 'command_age', 'detect_check', 'failsafe_probe', 'jerk_probe',
                 'manual_probe', 'rc_override_probe', 'reconnect_drive', 'teleop_drive',
                 # S12: the link model (fit from ride records)
-                'fit_link')
+                'fit_link', 'link_model')
 
 # pixi tasks that are another name of a tool above
 PIXI_ALIASES = {'run': 'app', 'run_webcam': 'app'}

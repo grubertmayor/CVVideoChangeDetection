@@ -48,6 +48,11 @@ S7 (video on a very bad link):
   segments for the rest of the connection (Windows / Linux black-hole detection; with detection off a real
   connection stays stuck, which the model does not show).
 
+S12 (N2): a **trace** (`trace`: segments (t_s, dur_s, rtt_ms, loss, episode), tools/sim/link_model.py) sets the
+base delay (RTT / 2), the loss and the outages of this direction over time, looping; jitter, in_order and the
+rest apply on top. `trace_start` (a wall clock time) puts every process and session that plays the same trace
+on the same clock, so video and MAVLink see the same outages at the same time.
+
 Legacy settings (delay, uniform jitter, random loss, outages) use the random numbers exactly as before
 S6.1, so the S0-S5 measurements repeat; the new features draw from their own seeded generators.
 """
@@ -92,6 +97,14 @@ _S7_PROFILES = {
                            spike_every_s=8.0, spike_ms=(300.0, 1500.0), spike_len_s=1.0),
 }
 PROFILES.update(_S7_PROFILES)
+# S12 N2 (tools/sim/link_model.py, docs/s12_progress.md): our Starlink link from the ride records. The trace gives the
+# delay, loss and outages; jitter 10 ms around it [ПРИПУЩЕННЯ: RTT is sampled every 2 s, faster jitter is not seen]
+_S12_PROFILES = {
+    'starlink-replay': dict(trace='ride_2026-12-20b', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True),
+    'starlink-fit': dict(trace='fit', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True),
+    'starlink-stress': dict(trace='stress_120s', jitter_ms=10.0, jitter_tau_s=1.0, in_order=True),
+}
+PROFILES.update(_S12_PROFILES)
 MTU_MODES = ('drop', 'fragment')
 MTU_BLACKHOLE_TIMEOUTS = 4          # TCP model: timeouts before the sender sends segments under the path MTU
 
@@ -113,7 +126,8 @@ class LinkImpairment:
                  rate_kbps=0.0, queue_ms=1000.0, competing_kbps=0.0, competing_fps=25.0, competing_gop=1,
                  competing_iframe=1.0, jitter_tau_s=0.0, in_order=False, reliable=False, min_rto_ms=300.0,
                  loss_phases=(), spike_every_s=0.0, spike_ms=(0.0, 0.0), spike_len_s=0.5, mtu_bytes=0,
-                 mtu_mode='drop', mtu_blackhole_timeouts=MTU_BLACKHOLE_TIMEOUTS, schedule_seed=None, start_time=None):
+                 mtu_mode='drop', mtu_blackhole_timeouts=MTU_BLACKHOLE_TIMEOUTS, schedule_seed=None, start_time=None,
+                 trace=None, trace_direction='down'):
         if delay_ms < 0 or jitter_ms < 0:
             raise ValueError('delay_ms and jitter_ms must be >= 0')
         for name, value in (('loss', loss), ('burst_loss', burst_loss), ('reorder_p', reorder_p)):
@@ -202,6 +216,13 @@ class LinkImpairment:
         self.mtu_blackhole_timeouts = int(mtu_blackhole_timeouts)
         self.mtu_dropped = 0
         self.mtu_learnt = False              # TCP model: the sender now sends segments under the MTU
+        # S12: a trace (segments or a ready TraceSchedule) sets the base delay, the loss and the cuts over time
+        self._trace = None
+        if trace is not None:
+            from tools.sim.link_model import TraceSchedule
+            self._trace = trace if isinstance(trace, TraceSchedule) else TraceSchedule(list(trace), trace_direction)
+            self.rto_s = max(min_rto_ms / 1000.0, 2 * self._trace.median_delay_s + 4 * self.jitter_s)
+            self.fast_retransmit_s = 2 * self._trace.median_delay_s + 3 * 0.04
 
     # -- S7: loss phases, spikes ------------------------------------------------------------------------------
     def phase_schedule(self, until_s):
@@ -235,6 +256,10 @@ class LinkImpairment:
         start, extra = self._spikes[window]
         return extra if start <= since < start + self.spike_len_s else 0.0
 
+    def _delay(self, now):
+        """The base one-way delay at `now`: the trace's, else delay_ms."""
+        return self._trace.delay_at(now - self._t0) if self._trace is not None else self.delay_s
+
     def _fragments(self, nbytes):
         if self.mtu_bytes <= 0 or nbytes <= self.mtu_bytes or self.mtu_mode != 'fragment':
             return 1
@@ -247,10 +272,21 @@ class LinkImpairment:
     def active(self):
         return (self.delay_s > 0 or self.jitter_s > 0 or self.loss > 0 or bool(self.outages) or self.blackout
                 or self.burst_share > 0 or self.reorder_p > 0 or self.rate_kbps > 0 or bool(self.loss_phases)
-                or self.spike_every_s > 0 or self.mtu_bytes > 0)
+                or self.spike_every_s > 0 or self.mtu_bytes > 0 or self._trace is not None)
 
     def cut(self, now):
         """True while the link is cut (a blackout, or inside an outage window)."""
+        if self.blackout:
+            return True
+        since = now - self._t0
+        if self._trace is not None and self._trace.cut_at(since):
+            return True
+        return any(start <= since < start + duration for start, duration in self.outages)
+
+    def _cut_in_flight(self, now):
+        """A blackout or an outage window drops what is in flight too; a trace's cut only what is sent in it (S12:
+        the measured silences are short and close together, a cut that also took the packets in flight would merge
+        them at a 200-ms delay)."""
         if self.blackout:
             return True
         since = now - self._t0
@@ -292,6 +328,9 @@ class LinkImpairment:
         """Random or bursty loss of one packet (sent as `fragments` pieces: any one lost loses it)."""
         if fragments > 1:
             return any([self._lost(now) for _ in range(fragments)])
+        if self._trace is not None and self.burst_share <= 0:
+            p = self._trace.loss_at((self._clock() if now is None else now) - self._t0)
+            return p > 0 and self._rng_phase_loss.random() < p
         if self.loss_phases and self.burst_share <= 0:
             p = self._phase_loss(self._clock() if now is None else now)
             return p > 0 and self._rng_phase_loss.random() < p
@@ -327,7 +366,7 @@ class LinkImpairment:
         after it wait too and go with it when it gets through (cumulative ACK)."""
         black_hole = self._too_big(nbytes) and not self.mtu_learnt
         if self._stall_until is not None and now < self._stall_until and not black_hole:
-            return self._stall_until + max(0.0, self.delay_s + self._jitter(now)) + self.spike_extra_s(now)
+            return self._stall_until + max(0.0, self._delay(now) + self._jitter(now)) + self.spike_extra_s(now)
         t, tries, timeouts = now, 0, 0
         while True:
             depart = t
@@ -341,7 +380,7 @@ class LinkImpairment:
                     self.mtu_learnt = True
                 depart = -1.0
             if depart is not None and depart >= 0 and not self.cut(t):
-                arrive = depart + max(0.0, self.delay_s + self._jitter(t)) + self.spike_extra_s(t)
+                arrive = depart + max(0.0, self._delay(t) + self._jitter(t)) + self.spike_extra_s(t)
                 if self._cut_between(t, arrive):
                     arrive = None
                 elif self._lost(t):
@@ -394,7 +433,7 @@ class LinkImpairment:
         if self._lost(now, self._fragments(nbytes)):
             self.dropped += 1
             return False
-        release = depart + max(0.0, self.delay_s + self._jitter(now)) + self.spike_extra_s(now)
+        release = depart + max(0.0, self._delay(now) + self._jitter(now)) + self.spike_extra_s(now)
         held = self.reorder_p > 0 and self._rng_reorder.random() < self.reorder_p
         if held:
             self.reordered += 1
@@ -408,13 +447,15 @@ class LinkImpairment:
     def _cut_between(self, t_from, t_to):
         """True when an outage window overlaps [t_from, t_to] (both clock times)."""
         a, b = t_from - self._t0, t_to - self._t0
+        if self._trace is not None and self._trace.cut_at(a):       # a trace cuts at the send time only
+            return True
         return any(start <= b and a < start + duration for start, duration in self.outages)
 
     def pop_due(self, now=None):
         """Items whose release time has come, in release order."""
         now = self._clock() if now is None else now
         self._competing_until(now)
-        if self._queue and self.cut(now) and not self.reliable:   # TCP model: the tries already avoid cuts
+        if self._queue and self._cut_in_flight(now) and not self.reliable:   # TCP model: the tries avoid cuts
             self.outage_dropped += len(self._queue)
             self.dropped += len(self._queue)
             self._queue.clear()
@@ -476,7 +517,7 @@ IMPAIRMENT_DEFAULTS = dict(delay_ms=0.0, jitter_ms=0.0, loss=0.0, seed=1, outage
                            competing_fps=25.0, competing_gop=1, competing_iframe=1.0, jitter_tau_s=0.0,
                            in_order=False, profile=None, loss_phases=(), spike_every_s=0.0, spike_ms=(0.0, 0.0),
                            spike_len_s=0.5, outage_every_min=0.0, outage_every_max=0.0, mtu_bytes=0,
-                           mtu_mode='drop')
+                           mtu_mode='drop', trace=None, trace_start=None, trace_seed=None)
 
 
 def add_impairment_arguments(parser):
@@ -537,6 +578,23 @@ def add_impairment_arguments(parser):
                         help='S6.1: random outage length from, s (default 1)')
     parser.add_argument('--outage-max', type=float, default=d['outage_max'],
                         help='S6.1: random outage length to, s (default 5)')
+    parser.add_argument('--trace', default=d['trace'],
+                        help='S12: play a link trace: a name in tools/sim/traces, a CSV path, fit (seeded) or '
+                             'stress_120s; sets delay (RTT/2), loss and outages over time (default none)')
+    parser.add_argument('--trace-start', type=float, default=d['trace_start'],
+                        help='S12: wall clock time (time.time()) where the trace starts; give the same one to '
+                             'every proxy of one bench so that video and MAVLink see the same outages '
+                             '(default: when this program starts)')
+
+
+def _trace_clock(args):
+    """S12: one clock and one seed for every session of this program that plays the trace."""
+    if getattr(args, 'trace', None):
+        if getattr(args, 'trace_start', None) is None:
+            args.trace_start = time.time()
+        if getattr(args, 'trace_seed', None) is None:
+            args.trace_seed = args.seed
+    return args
 
 
 def parse_impairment_args(parser, argv=None):
@@ -544,7 +602,7 @@ def parse_impairment_args(parser, argv=None):
     known, _rest = parser.parse_known_args(argv)
     if known.profile:
         parser.set_defaults(**PROFILES[known.profile])
-    return parser.parse_args(argv)
+    return _trace_clock(parser.parse_args(argv))
 
 
 def impairment_namespace(profile=None, **overrides):
@@ -555,7 +613,7 @@ def impairment_namespace(profile=None, **overrides):
         values.update(PROFILES[profile])
         values['profile'] = profile
     values.update(overrides)
-    return argparse.Namespace(**values)
+    return _trace_clock(argparse.Namespace(**values))
 
 
 def valid_outage(start, duration):
@@ -586,15 +644,26 @@ def impairment_pair(args):
     if get('outage_every_max') > 0:
         outages += interval_outages(args.seed, get('outage_every_min'), get('outage_every_max'), get('outage_min'),
                                     get('outage_max'))
-    common = dict(start_time=time.perf_counter(),
+    start = time.perf_counter()
+    trace = up_trace = None
+    if get('trace'):
+        from tools.sim.link_model import TraceSchedule, load_trace
+        segments = load_trace(get('trace'), get('trace_seed') if get('trace_seed') is not None else args.seed)
+        trace, up_trace = TraceSchedule(segments, 'down'), TraceSchedule(segments, 'up')
+        if get('trace_start') is not None:                   # the trace's clock, shared by every process
+            start = time.perf_counter() - (time.time() - get('trace_start'))
+    clock = getattr(args, 'clock', time.perf_counter)
+    if getattr(args, 'start_time', None) is not None:
+        start = args.start_time
+    common = dict(start_time=start, clock=clock,
                   loss_phases=get('loss_phases'), spike_every_s=get('spike_every_s'), spike_ms=get('spike_ms'),
                   spike_len_s=get('spike_len_s'), mtu_bytes=get('mtu_bytes'), mtu_mode=get('mtu_mode'),
                   reliable=getattr(args, 'reliable', False), burst_loss=get('burst_loss'), burst_len=get('burst_len'), burst_share=get('burst_share'),
                   reorder_p=get('reorder_p'), reorder_ms=get('reorder_ms'), rate_kbps=get('rate_kbps'),
                   queue_ms=get('queue_ms'), jitter_tau_s=get('jitter_tau_s'), in_order=get('in_order'),
                   outages=sorted(outages), schedule_seed=args.seed * 2 + 2)   # the downlink's: S7 N0 numbers hold
-    up = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 1, **common)
-    down = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 2,
+    up = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 1, trace=up_trace, **common)
+    down = LinkImpairment(args.delay_ms, args.jitter_ms, args.loss, seed=args.seed * 2 + 2, trace=trace,
                           competing_kbps=get('competing_kbps'), competing_fps=get('competing_fps'),
                           competing_gop=get('competing_gop'), competing_iframe=get('competing_iframe'), **common)
     return up, down
