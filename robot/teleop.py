@@ -122,6 +122,9 @@ JOYSTICK_OFF_ARMED = 'пульт відключено, робот озброєн
 JOYSTICK_OFF_ARMED_JOURNAL = ('Пульт відключено, а робот озброєний: надсилаю нейтраль, доки пульт не повернеться або '
                               'робота не роззброєно (відключений пульт — не обрив зв’язку: зупинка, не роззброєння)')
 WORKING = ('manual_control', 'rc_override')
+SELF_DISARM = 'Робот роззброївся{}: перемкніть {}'                                     # S12 B4
+REASON_WINDOW_S = 10.0              # S12 B4: the autopilot's texts this recent may explain a disarm / mode change
+REASON_WORDS = ('failsafe', 'disarm', 'terminat', 'battery', 'fence', 'crash', 'ekf')
 DEFERRED_PLAN_NOTE = 'нові налаштування робота — після DISARM'                         # S12 B3
 DEFERRED_PLAN_JOURNAL = ('Налаштування робота змінились ({}), але оператор керує: схема, що працює, лишається до '
                          'DISARM; нові застосую після нього')
@@ -287,6 +290,10 @@ class Teleop:
         self._deferred_plan = None       # (plan, robot) waiting for DISARM
         self._deferred_question = None   # text of the question(s) the console keeps for DISARM (tool's note)
         self.on_drive_end = None         # fn() after a DISARM / STOP request ended driving (tick thread)
+        # S12 B4: the robot disarmed by itself while driven: one line, the autopilot's own reason, what to do
+        self._texts = collections.deque(maxlen=20)   # (perf_counter, autopilot STATUSTEXT)
+        self._armed_seen = None          # the robot's armed state at the previous check (tick thread)
+        self._self_disarm = None         # the line, until the robot is armed again (self._lock)
         if getattr(getattr(link, 'settings', None), 'transport', None) == 'udp':
             link.udp_replacement_allowed = self._can_replace_udp
 
@@ -350,6 +357,7 @@ class Teleop:
 
     def _on_statustext(self, severity, text, src):
         text = (text or '').strip()
+        self._texts.append((time.perf_counter(), text))
         if text.startswith(('PreArm:', 'Arm:')):
             with self._lock:
                 if text not in self._prearm_texts:
@@ -558,6 +566,7 @@ class Teleop:
                 self._end_drive()
         if self._tick_n % CHECK_EVERY == 0:
             self._watch_mode(profile, now)
+            self._watch_armed()
             try:
                 self._watch_battery(now)
             except Exception as exc:           # never cost a MANUAL_CONTROL; warnings only
@@ -873,8 +882,37 @@ class Teleop:
                 and now - mode_cmd[1] < self.settings.our_command_window_s)
         if (prev == profile.manual_mode and link.custom_mode != profile.manual_mode and link.armed
                 and not ours):
-            self.journal.add(WARNING, 'teleop', 'Режим {} змінено не нами; щоб їхати: {}'.format(
-                profile.mode_name(link.custom_mode), self._arm_hint()))
+            self.journal.add(WARNING, 'teleop', 'Режим {} змінено не нами{}; щоб їхати: {}'.format(
+                profile.mode_name(link.custom_mode), self._autopilot_reason(), self._arm_hint()))
+
+    def _autopilot_reason(self):
+        """S12 B4: « (автопілот: «Radio Failsafe»)» from its own recent STATUSTEXT, else ''. Never a guess: the link
+        is named only when the autopilot said so."""
+        recent = [text for t, text in list(self._texts) if time.perf_counter() - t <= REASON_WINDOW_S
+                  and any(word in text.lower() for word in REASON_WORDS)]
+        return ' (автопілот: «{}»)'.format('», «'.join(recent[-2:])) if recent else ''
+
+    def _watch_armed(self):
+        """S12 B4: the robot disarmed while the operator drove and we did not ask for it: one journal line and the
+        status, with what to do. The program never arms by itself: the operator's switch DISARM -> ARM does."""
+        link = self.link.status()
+        if link.vehicle_state_stale or link.armed is None:
+            return
+        prev, self._armed_seen = self._armed_seen, link.armed
+        if link.armed:
+            with self._lock:
+                self._self_disarm = None
+            return
+        with self._lock:
+            driving = self._operator_armed and not self._software_armed
+        if prev is not True or not driving or self._disarm_intent or self._software_arm():
+            return
+        if time.perf_counter() - self._disarm_at < self.settings.our_command_window_s:
+            return                                 # our own DISARM / STOP
+        text = SELF_DISARM.format(self._autopilot_reason(), self._arm_hint())
+        with self._lock:
+            self._self_disarm = text
+        self.journal.add(WARNING, 'teleop', text)
 
     def _drop_pending(self, kind):
         """S11 A1: remove not-yet-executed commands when the operator's position changes."""
@@ -972,6 +1010,7 @@ class Teleop:
                     self._neutral, self._disarm_result = False, None
                     self._new_arm_required = False
                     self._operator_armed = not self._disarm_intent
+                self._armed_seen = True        # S12 B4: the ACK counts as armed even before a HEARTBEAT shows it
                 self._warn_unverified()
         elif kind == 'disarm':
             if self._software_arm():
@@ -1117,7 +1156,11 @@ class Teleop:
                        reverse_pending=c.reverse_pending, smoothing=c.smoothing,
                        smoothing_level=c.smoothing_level, expo=c.expo,
                        throttle_blocked=c.throttle_blocked, steering_blocked=c.steering_blocked)
-        if disarm_result not in (None, 'ACCEPTED') and link.armed and not link.vehicle_state_stale:
+        with self._lock:
+            self_disarm = self._self_disarm
+        if self_disarm and link.armed is not True:
+            out['robot_blocked'] = self_disarm         # S12 B4: what happened and the one movement that helps
+        elif disarm_result not in (None, 'ACCEPTED') and link.armed and not link.vehicle_state_stale:
             # S4.6.3: no retry, but the operator must see that the STOP did not take
             out['robot_blocked'] = ('DISARM не виконано ({}): робот ще ARMED, надсилаю нейтраль; повторіть: '
                                     'Пробіл (або {})'.format(disarm_result, self._arm_hint()))

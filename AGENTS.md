@@ -145,6 +145,13 @@ Robot safety:
   at once.
 - While the robot may be armed, teleop never goes silent: it sends neutral instead.
 - DISARM is a state the program keeps sending until the robot confirms it; ARM is a one-shot action that needs a live link.
+- The program never arms the robot or changes its mode by itself after a link loss. A robot that disarmed or left
+  MANUAL gets one line with the autopilot's own reason and the switch to move (DISARM -> ARM); that one movement drives
+  again. Settings that would disarm it on a loss are offered as a fix once per robot with «так», never a block.
+- A question or a warning never stops a robot that is being driven: it waits for DISARM; a re-read configuration of
+  the same robot keeps the plan in use until DISARM (another board uid applies at once).
+- One address and port = one robot: after a reconnect to the same address, sysid, autopilot and vehicle type drive at
+  once and check the board uid in the background; a different uid means neutral and a new ARM.
 - Robot parameters are written only after the user types «так», never automatically.
 - One program per robot on one PC: a warning the user confirms with «так», never a hard block.
 - Robot control works only in IP-camera mode; robot setup is the «Робот» tab.

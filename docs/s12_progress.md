@@ -55,3 +55,29 @@ Every place that sends neutral, refuses ARM or stops sending:
 | 23 | tools/teleop S key | stand check | software STOP, plan blocked | stays: the stand check |
 | 24 | `_tick` no MANUAL_CONTROL in the profile | unknown scheme before the first drive | no sending | stays |
 | 25 | window (ui) | STOP button / Space / Pause | STOP request | stays (operator) |
+
+## B4. No disarm on a link loss; the program never arms by itself
+
+Not a code finding to reproduce: proven with tests on fake_robot (UDP, `tests/test_s12_link_loss_rearm.py`).
+Changed: the audit level `rearm` (manual_control, FS_ACTION changes the mode or disarms, the robot stops within
+1.5 s) replaces `critical` for that case; the fix (FS_ACTION 0) is offered once per robot with «так», a refusal drives
+on with a journal note; a self-disarm while driving gives one line «Робот роззброївся[ (автопілот: «…»)]: перемкніть SF:
+DISARM → ARM», the autopilot's reason only from its own STATUSTEXT.
+
+| Case (fake_robot, UDP) | Result |
+|------------------------|--------|
+| FS_ACTION 0, MANUAL_CONTROL, outages 2 / 5 / 60 s | sticks at the robot 0.05 / 0.04 / 0.04 s after the link is back; 0 ARM, 0 mode commands; armed, MANUAL |
+| FS_ACTION 0, RC override (scaled pass-through), outages 2 / 5 / 60 s | 0.04 / 0.02 / 0.06 s; 0 ARM, 0 mode commands |
+| FS_ACTION 0, 20 pauses of 1.0-2.5 s | 0 ARM, 0 mode commands, 0 new connections; every recovery < 1.5 s |
+| FS_ACTION 5 (Terminate) during a 4 s outage | the line, 0 commands until the switch moves; then 1 ARM, 0 mode |
+| FS_ACTION 2 (HOLD) during a 4 s outage | 0 commands until the switch moves; then 1 MANUAL + 1 ARM |
+| DISARM during a 4 s outage | done when the link returns, 0 ARM |
+
+What the operator does after an outage, per robot setting:
+
+| Robot setting | After the link returns |
+|---------------|------------------------|
+| FS_ACTION 0 (bucefal2) | nothing: drives with the sticks at once |
+| FS_ACTION 2 HOLD / other mode | SF: DISARM → ARM (the program sets MANUAL and arms) |
+| FS_ACTION 5 Terminate | SF: DISARM → ARM (one ARM) |
+| RC override with software ARM (robot1) | nothing (the autopilot's armed state is not used) |

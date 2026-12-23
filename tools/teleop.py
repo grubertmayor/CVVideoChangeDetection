@@ -89,7 +89,10 @@ DEFERRED_ASK_AFTER_S = 2.0           # S12 B3: after a DISARM the kept questions
 def replan_question(prompt):
     """S12 B3: a question _replan asks by itself whenever it is still needed."""
     return (prompt in (MAPPING_ACK_PROMPT, loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
-            or prompt.startswith(GUESS_ACK_PROMPT[:30]))
+            or prompt.startswith((GUESS_ACK_PROMPT[:30], loss_audit.REARM_PROMPT[:40])))
+
+
+WORKING_METHODS = ('manual_control', 'rc_override')
 
 
 QUESTION_HOLD = 'спершу дайте відповідь на питання в консолі (Enter / Esc)'      # S6.10.3: ARM refused meanwhile
@@ -590,9 +593,15 @@ class TeleopTool:
             # S8.0: the program's guess drives only after the stand check (S) or the operator's «так»
             wanted = (guess_prompt(plan.mapping, plan.params_choice),           # S9.3: confidence and reasons
                       lambda answer, guess=plan.mapping, key=config.key: self._on_guess_ack(answer, key, guess))
+        elif (audit is not None and audit.level == 'rearm' and audit.fix and plan.method in WORKING_METHODS
+              and not self.ack_store.acked(config.key + loss_audit.REARM_SUFFIX)):
+            # S12 B4: the robot would disarm / leave MANUAL on a link loss: the fix is offered once, never a block
+            wanted = (loss_audit.rearm_prompt(audit), lambda answer, a=audit, key=config.key: self._on_rearm(
+                answer, key, a), loss_audit.fix_text(audit)[:-1])
         with self._lock:                 # S6.10.3: a risk question no longer needed (the audit became safe) closes
             if (self._line is not None and (self._line[0] in (loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
-                                            or self._line[0].startswith(GUESS_ACK_PROMPT[:30]))
+                                            or self._line[0].startswith(GUESS_ACK_PROMPT[:30])
+                                            or self._line[0].startswith(loss_audit.REARM_PROMPT[:40]))
                     and (wanted is None or wanted[0] != self._line[0])):
                 self._close_locked('{} питання закрито: підтвердження більше не потрібне'.format(stamp()))
         if wanted is not None and not rereading:     # not while the parameters P wrote are read again
@@ -661,6 +670,16 @@ class TeleopTool:
             self.journal.add(WARNING, 'operator', 'Оператор підтвердив примусовий ARM (21196) для {}'.format(config.key))
         else:
             self.console.line('{} примусовий ARM не підтверджено: ARM заблоковано'.format(stamp()))
+        self._replan()
+
+    def _on_rearm(self, answer, key, audit):
+        """S12 B4: «так» writes the fix (FS_ACTION 0 ...); anything else drives as is, with a note. Asked once."""
+        self.ack_store.ack(key + loss_audit.REARM_SUFFIX)
+        if loss_audit.confirmed(answer):
+            self._apply_fix(audit, answer)
+            return
+        self.journal.add(WARNING, 'vehicle', loss_audit.REARM_REFUSED.format(
+            audit.mode_change.split(' (', 1)[0], self.teleop._arm_hint().split(':', 1)[0]))
         self._replan()
 
     def _on_ack(self, answer):

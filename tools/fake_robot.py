@@ -429,6 +429,7 @@ class FakeRobot:
         # statistics
         self.rx_counts = {}
         self.arm_disarm_counts = {'ARM': 0, 'DISARM': 0}   # S11 A1: commands received (not just attempted)
+        self.mode_commands = 0                             # S12 B4: DO_SET_MODE / SET_MODE received
         self.tx_counts = {}
         self._rx_window = 0
         self._tx_window = 0
@@ -564,6 +565,8 @@ class FakeRobot:
         elif mtype == 'COMMAND_LONG':
             self._command(msg, now)
         elif mtype == 'SET_MODE':
+            with self._lock:
+                self.mode_commands += 1
             self._set_mode(self._mode_from_wire(msg.custom_mode), now)
         elif mtype == 'REQUEST_DATA_STREAM':
             hz = msg.req_message_rate if msg.start_stop else 0
@@ -658,6 +661,8 @@ class FakeRobot:
             if result == mavlink.MAV_RESULT_DENIED and self.ardupilot and self._prearm_failed:
                 result = mavlink.MAV_RESULT_FAILED              # ArduPilot: pre-arm checks failed
         elif cmd == mavlink.MAV_CMD_DO_SET_MODE:
+            with self._lock:
+                self.mode_commands += 1
             result = self._set_mode(self._mode_from_wire(int(msg.param2)), now)
         elif cmd in (mavlink.MAV_CMD_DO_SET_SERVO, mavlink.MAV_CMD_DO_SET_RELAY) and self.ardupilot:
             if self.aux_ack_fail > 0:

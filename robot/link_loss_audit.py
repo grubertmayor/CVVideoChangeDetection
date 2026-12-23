@@ -1,7 +1,7 @@
 """Link-loss safety audit (S6.7.4): what the robot does when our commands stop, from its own parameters.
 
     audit = audit_config(config)        # robot.vehicle_config.VehicleConfig -> Audit (pure)
-    audit.level                         # 'safe' / 'critical' / 'unknown'
+    audit.level                         # 'safe' / 'rearm' / 'critical' / 'unknown'
     audit.text                          # «При обриві зв'язку робот триматиме останню команду ≈ 1.0 с, потім ...»
     audit.fix                           # (ParamChange, ...) the smallest change that makes it safe; () if none
     apply_fix(link, audit.fix, confirm, journal)   # PARAM_SET + read-back after the operator typed «так»
@@ -26,7 +26,8 @@ ArduPilot Rover 4.7.3 (source of the SITL build; measured on SITL, docs/robot_si
   from our last MANUAL_CONTROL to the disarm (0.5 + FS_TIMEOUT 1.5 + the link). The GCS failsafe (FS_GCS_ENABLE,
   FS_GCS_TIMEOUT) runs the same FS_ACTION when nothing «from our GCS» came: HEARTBEAT, MANUAL_CONTROL or
   RC_CHANNELS_OVERRIDE with sysid SYSID_MYGCS (GCS_Common.cpp sysid_myggcs_seen).
-Critical: unbounded, longer than CRITICAL_RUN_ON_S, or (manual_control) a mode change or a disarm.
+Critical: unbounded or longer than CRITICAL_RUN_ON_S. S12 B4: (manual_control) a mode change or a disarm alone is
+'rearm': the robot stops, but needs a new ARM to drive on; offered as a fix once per robot, never a block.
 """
 import dataclasses
 import threading
@@ -66,7 +67,7 @@ class ParamChange:
 
 @dataclasses.dataclass(frozen=True)
 class Audit:
-    level: str                    # safe / critical / unknown
+    level: str                    # safe / rearm / critical / unknown
     method: str
     run_on_s: float = None        # no receiver (or lost): how long the last command is kept; None = unbounded/unknown
     unbounded: bool = False
@@ -83,6 +84,9 @@ class Audit:
             return None
         if self.level == 'unknown':
             return 'ОБРИВ: поведінка невідома'
+        if self.level == 'rearm':
+            return 'ОБРИВ: робот зупиниться, але {}: потім потрібен новий ARM; P — виправити'.format(
+                self.mode_change.split(' (', 1)[0])
         if self.unbounded:
             return 'КРИТИЧНО: при обриві робот їде далі (без обмеження); P — виправити'
         if self.run_on_s is not None and self.run_on_s > CRITICAL_RUN_ON_S:
@@ -184,7 +188,7 @@ def _audit_rover(outputs, params, fs_timeout, thr_enable, mode_change, receiver_
         fix = (ParamChange('FS_THR_ENABLE', 0, 1, 'RC failsafe: газ і кермо в нуль після RC_FS_TIMEOUT'),)
         return Audit('critical', outputs.method, None, True, mode_change, text, receiver_text, fix,
                      _fix_note(fix))
-    level = 'critical' if fs_timeout > CRITICAL_RUN_ON_S or mode_change else 'safe'
+    level = 'critical' if fs_timeout > CRITICAL_RUN_ON_S else 'rearm' if mode_change else 'safe'
     text = 'При обриві зв’язку робот триматиме останню команду ≈ {:.1f} с, потім газ і кермо в нуль{}'.format(
         fs_timeout, '; ' + mode_change + ' (щоб їхати далі: DISARM → ARM)' if mode_change else ', режим не змінюється')
     fix = []
@@ -195,6 +199,8 @@ def _audit_rover(outputs, params, fs_timeout, thr_enable, mode_change, receiver_
                                'обрив = тільки зупинка, робот лишається в MANUAL (рішення S5)'))
     if level == 'critical':
         text += '. КРИТИЧНО'
+    elif level == 'rearm':
+        text += '. Після обриву потрібен новий ARM'
     return Audit(level, outputs.method, fs_timeout, False, mode_change, text, receiver_text, tuple(fix),
                  _fix_note(fix))
 
@@ -267,7 +273,8 @@ def fix_text(audit):
 
 def report_lines(audit, receiver=None):
     """S6.10.3, robot_audit and the P key: what happens on link loss now, the risk, the receiver."""
-    risk = {'safe': 'безпечно', 'critical': 'КРИТИЧНО', 'unknown': 'невідомо'}[audit.level]
+    risk = {'safe': 'безпечно', 'rearm': 'зупиниться, але потрібен новий ARM', 'critical': 'КРИТИЧНО',
+            'unknown': 'невідомо'}[audit.level]
     lines = ['Аудит обриву зв’язку: {}'.format(risk), '  ' + audit.text]
     if receiver:
         lines.append('  Радіоприймач: ' + receiver)
@@ -351,7 +358,7 @@ def apply_fix(link, fix, confirm, journal=None, writer=None):
 
 
 def journal_level(audit):
-    return {'safe': INFO, 'critical': CRITICAL, 'unknown': WARNING}[audit.level]
+    return {'safe': INFO, 'rearm': WARNING, 'critical': CRITICAL, 'unknown': WARNING}[audit.level]
 
 
 ACK_FILE = 'link_loss_ack.json'
@@ -359,6 +366,18 @@ ACK_NEEDED = 'підтвердіть ризик обриву: введіть «�
 ACK_PROMPT = ('КРИТИЧНО: при обриві зв’язку цей робот може їхати далі. Керування можливе, але спершу підтвердіть, що '
               'розумієте: «при обриві робот може їхати далі». Введіть «так» і Enter (запам’ятовується для цього '
               'робота; P — показати зміни параметрів, що це виправляють).')
+
+
+REARM_SUFFIX = '#rearm'          # S12 B4: AckStore key suffix: the re-ARM offer was answered for this robot
+REARM_PROMPT = ('Після обриву зв’язку цей робот зупиниться, але {}: щоб їхати далі, потрібен новий ARM. Записати '
+                'зміни вище, щоб обрив був тільки зупинкою (робот лишається озброєним у MANUAL і їде з першими '
+                'командами)? Введіть «так» і Enter; будь-що інше — їхати як є (питаю один раз для цього робота).')
+REARM_REFUSED = ('Параметри обриву не змінено: після обриву зв’язку робот {}; щоб їхати далі — {}: DISARM → ARM '
+                 '(програма сама не озброює)')
+
+
+def rearm_prompt(audit):
+    return REARM_PROMPT.format(audit.mode_change.split(' (', 1)[0])
 
 
 class AckStore:
