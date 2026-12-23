@@ -341,6 +341,8 @@ def parse_args(argv=None):
     p.add_argument('--rtsp-port', type=int, default=8554)
     p.add_argument('--proxy-port', type=int, default=8654)
     p.add_argument('--no-control', action='store_true', help='video only')
+    p.add_argument('--run-dir', default=str(ROOT / '.bench' / 'link_run'),
+                   help='logs and cell files (a second bench at the same time needs its own, and other ports)')
     p.add_argument('--set', action='append', default=[], metavar='KEY=VALUE',
                    help='an app setting for every cell (video_link_check --set)')
     args = p.parse_args(argv)
@@ -351,13 +353,15 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    run_dir = ROOT / '.bench' / 'link_run'
+    run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
+    offset = args.rtsp_port - 8554                   # a second bench: its camera's other ports move with it
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     rows = []
     for camera in args.cameras:
-        cam = _start(['tools.sim.bench_camera', '--profiles', camera, '--rtsp-port', str(args.rtsp_port)],
+        cam = _start(['tools.sim.bench_camera', '--profiles', camera, '--rtsp-port', str(args.rtsp_port),
+                      '--srt-port', str(8890 + offset), '--rtp-port', str(8000 + 10 * offset)],
                      run_dir / 'camera-{}.log'.format(camera))
         time.sleep(4.0)
         try:
