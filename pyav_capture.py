@@ -33,9 +33,9 @@ from video_stats import FfmpegLogCounters, PacketStats
 
 LOG = logging.getLogger('app.pyav')
 RELEASE_JOIN_S = 2.0                  # release() waits this long for the reader (it never closes under it)
-NO_SIGNAL_S = 1.0
+NO_SIGNAL_S = 1.0                     # no packet for this long: state 'no_signal'
 PTS_JUMP_BACK_S = 1.0                 # a PTS step back this large: the camera clock restarted
-LAG_FLOOR_DRIFT_PER_S = 0.010         # the lag floor may creep up this fast (camera / PC clock drift)                     # no packet for this long: state 'no_signal'
+LAG_FLOOR_DRIFT_PER_S = 0.010         # the lag floor may creep up this fast (camera / PC clock drift)
 DEBUG_ENV = 'FRAMEGUARD_FFMPEG_LOG'   # =1: FFmpeg's messages also go to the 'ffmpeg' logger (DEBUG)
 
 STATE_OK = 'ok'

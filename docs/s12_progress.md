@@ -99,3 +99,22 @@ runs of the test). Now 1.0 s [ПРИПУЩЕННЯ]: 0.70 / 0.74 / 0.76 s (three
 4 attempts (a refused connect itself takes ~2 s here), 3 journal lines, CPU 0.02-0.06 s of 12 s. Extrapolated to an
 hour: ≤ 3600 attempts (≈ 1200 on loopback, ≈ 900 with the 3 s connect timeout to an unreachable host), journal 3 +
 1 per 30 s = 123 lines, the log 1st/10th/100th/every 1000th. Not a setting in `params.py` (robot link settings).
+
+## B7. Small findings
+
+- `video_advice.py` / `docs/weak_link_setup.md`: the key frame advice now says «раз на 1 с (16 кадрів при 16 кадр/с),
+  не рідше ніж раз на 1.5 с»; the warning threshold stays 1.5 s.
+- `pyav_capture.py`: the `NO_SIGNAL_S` comment stood at `LAG_FLOOR_DRIFT_PER_S`; moved.
+- `robot/settings.py`: raw docstring (`\C` was an invalid escape, a SyntaxWarning).
+- PyAV timeouts on Windows (loopback, measured with a silent RTSP server and a TCP relay that freezes mid-stream,
+  script kept out of Git):
+
+| Case | Setting | Ended after |
+|------|---------|-------------|
+| open, server accepts and never answers | open timeout 2000 / 5000 ms | 2.21 / 5.03 s (PyAvOpenError) |
+| read, TCP stream freezes, socket stays open | silence timeout 2000 / 4000 ms | 4.15 / 8.07 s (state 'dead'); release 0.54 s |
+| same, plus FFmpeg `timeout` option (µs) | 2000 / 4000 ms | 4.16 / 8.08 s: no change |
+
+  Both end the hanging socket; the read ends after about twice the value (FFmpeg's RTSP demuxer waits once more). The
+  `timeout` option does not change it, so it is not added. The worker does not depend on it: PyAV's silence rule reopens
+  at `rtsp_stall_timeout_ms` of no packets. R1 separates «start a second session» from «give up the old one».

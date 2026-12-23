@@ -514,7 +514,7 @@ def parse_expo_levels(text):
 
 
 def default_robot_settings_dir():
-    """Per-user robot settings (joystick mappings): %APPDATA%\CVVideoChangeDetection\robot on Windows,
+    r"""Per-user robot settings (joystick mappings): %APPDATA%\CVVideoChangeDetection\robot on Windows,
     ~/.config/CVVideoChangeDetection/robot elsewhere. FRAMEGUARD_ROBOT_SETTINGS_DIR overrides it (tests)."""
     override = os.environ.get('FRAMEGUARD_ROBOT_SETTINGS_DIR', '').strip()
     if override:

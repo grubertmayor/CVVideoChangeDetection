@@ -59,3 +59,36 @@ class LinkEstimateTest(WatchdogTestCase):
         from video_advice import rtp_loss_ratio
         self.assertAlmostEqual(rtp_loss_ratio(missed=10, received_bytes=1400 * 90), 0.1)
         self.assertEqual(rtp_loss_ratio(missed=0, received_bytes=0), 0.0)
+
+
+class KeyFrameAdviceS12Test(WatchdogTestCase):
+    def test_the_advice_is_one_second_in_frames_with_the_limit(self):
+        """S12 B7: the key frame interval advice is 1 s (16 frames at 16 fps); 1.5 s is the limit."""
+        from video_advice import stream_warnings
+        warnings = {w.code: w for w in stream_warnings(GOOD, dict(GOOD_PACKETS, gop_s=2.0, fps_in=16.0))}
+        self.assertIn('раз на 1 с (16 кадрів при 16 кадр/с)', warnings['gop'].text)
+        self.assertIn('не рідше ніж раз на 1.5 с', warnings['gop'].text)
+        self.assertNotIn('gop', [w.code for w in stream_warnings(GOOD, dict(GOOD_PACKETS, gop_s=1.5))])
+        unknown = {w.code: w for w in stream_warnings(GOOD, dict(GOOD_PACKETS, gop_s=2.0, fps_in=None))}
+        self.assertIn('раз на 1 с (кількість кадрів = частота кадрів)', unknown['gop'].text)
+
+
+class SmallFindingsS12Test(WatchdogTestCase):
+    def test_no_invalid_escape_in_the_robot_settings_docstring(self):
+        import ast
+        import warnings
+        path = __import__('robot.settings', fromlist=['x']).__file__
+        with open(path, encoding='utf-8') as f:
+            source = f.read()
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            ast.parse(source)                                     # SyntaxWarning '\C' becomes an error
+
+    def test_the_no_signal_comment_stands_at_its_constant(self):
+        import pyav_capture
+        with open(pyav_capture.__file__, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        line = next(x for x in lines if x.startswith('NO_SIGNAL_S ='))
+        self.assertIn('no_signal', line)
+        drift = next(x for x in lines if x.startswith('LAG_FLOOR_DRIFT_PER_S ='))
+        self.assertNotIn('no_signal', drift)
