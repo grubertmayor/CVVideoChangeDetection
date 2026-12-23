@@ -6492,6 +6492,31 @@ class MainWindow(QMainWindow):
                 border: 1px solid #24334a;
                 border-radius: 12px;
             }
+            QCheckBox::indicator, QAbstractItemView::indicator, QGroupBox::indicator {
+                width: 16px;
+                height: 16px;
+                border-radius: 4px;
+                border: 1px solid #aec9e7;
+                background: #17273e;
+            }
+            QCheckBox::indicator:checked, QAbstractItemView::indicator:checked, QGroupBox::indicator:checked {
+                background: #74dbba;
+                border-color: #a7f1d7;
+                image: url("@check@");
+            }
+            QCheckBox::indicator:indeterminate, QAbstractItemView::indicator:indeterminate {
+                background: #ffd34d;
+            }
+            QCheckBox:disabled { color: #92a3ba; }
+            QCheckBox::indicator:disabled, QAbstractItemView::indicator:disabled, QGroupBox::indicator:disabled {
+                border-color: #64748b;
+                background: #263448;
+            }
+            QCheckBox::indicator:disabled:checked, QAbstractItemView::indicator:disabled:checked,
+            QGroupBox::indicator:disabled:checked {
+                background: #8293a9;
+                image: url("@check@");
+            }
             QWidget#copySelectableRow[copySelected="true"] {
                 background: #1b2c45;
                 border: 1px solid #6aa9ee;
@@ -6595,7 +6620,7 @@ class MainWindow(QMainWindow):
                 border-radius: 4px;
                 min-height: 25px;
             }
-            """
+            """.replace('@check@', (Path(__file__).resolve().parent / 'assets' / 'check.svg').as_posix())
         )
 
     def closeEvent(self, event):
