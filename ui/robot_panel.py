@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSlider,
     QToolButton,
     QVBoxLayout,
@@ -26,6 +27,7 @@ from robot.aux_functions import NOT_CONFIGURED
 from ui import robot_view as view
 from ui.journal_model import ERROR, INFO, WARNING
 from ui.robot_client import RobotClient
+from ui.top_bar import ElidedLabel
 
 log = logging.getLogger(__name__)
 POLL_MS = 100
@@ -274,15 +276,14 @@ def hud_menu_button(on_change, settings):
     return button
 
 
-class ReadinessLine(QLabel):
-    """A readiness line: wrapped text, a click leads to its step."""
+class ReadinessLine(ElidedLabel):
+    """A readiness line with details on hover and a click leading to its step."""
     clicked = Signal(str)
 
     def __init__(self, text, step, parent=None):
         super().__init__(text, parent)
         self.setObjectName('readinessLine')
         self.step = step
-        self.setWordWrap(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def mouseReleaseEvent(self, event):
@@ -327,16 +328,23 @@ class ReadinessPanel(QFrame):
         self.verdict = QLabel('')
         self.verdict.setObjectName('hintLabel')
         layout.addWidget(self.verdict)
-        self.rows = QVBoxLayout()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        self.rows = QVBoxLayout(content)
+        self.rows.setContentsMargins(0, 0, 0, 0)
+        self.rows.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.rows.setSpacing(2)
-        layout.addLayout(self.rows)
-        layout.addStretch(1)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
         self.buttons = []
         self.hide()
 
     def set_lines(self, lines):
         for button in self.buttons:
             self.rows.removeWidget(button)
+            button.hide()
             button.deleteLater()
         self.buttons = []
         verdict, state = view.readiness_verdict(lines)
