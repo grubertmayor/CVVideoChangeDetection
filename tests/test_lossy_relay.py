@@ -60,13 +60,22 @@ class RelayToTcpRobotTest(WatchdogTestCase):
 
 class SendErrorTest(RelayToTcpRobotTest):
     def test_a_failed_send_to_the_client_drops_the_packet_only(self):
-        class Refusing:
-            def sendto(self, _data, _addr):
-                raise BlockingIOError('send buffer full')
+        real = self.relay.client_sock
+        refused = packet(1)
 
-        real, self.relay.client_sock = self.relay.client_sock, Refusing()
+        class Refusing:
+            # The relay thread keeps selecting, receiving and sending unrelated traffic.
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def sendto(self, data, addr):
+                if data is refused:
+                    raise BlockingIOError('send buffer full')
+                return real.sendto(data, addr)
+
+        self.relay.client_sock = Refusing()
         try:
-            self.relay._send_client(packet(1))
+            self.relay._send_client(refused)
         finally:
             self.relay.client_sock = real
         self.assertEqual(self.relay.send_errors, 1)

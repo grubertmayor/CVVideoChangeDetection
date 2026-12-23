@@ -359,7 +359,8 @@ class ProfilePage(Page):
         self.button('Усі профілі', 'Консоль: pixi run robot_profile list', lambda: self.run('robot_profile', ['list']))
         self.button('Створити профіль…', 'Назва та підключення через UDP, TCP або COM-порт. '
                     'Консоль: pixi run robot_profile add НАЗВА udp ПОРТ [АДРЕСА ПОРТ]', self.add, row=2)
-        self.button('Редагувати профіль…', 'Назва, підключення, sysid, примітка й камери. Схема коліс зберігається.',
+        self.button('Редагувати профіль…', 'Назва, підключення, ідентифікатор робота, примітка й камери. '
+                    'Схема коліс зберігається.',
                     self.edit, row=2)
         self.button('Видалити…', 'Питає «Так»; мапінг робота лишається. Консоль: pixi run robot_profile remove НАЗВА',
                     lambda: self.pages.need_profile() and self.run('robot_profile', ['remove', name()]), row=2)
@@ -598,7 +599,7 @@ class FailsafePage(Page):
         self.buttons.addWidget(self.action)
         self.options_form = StepOptions(self, 'robot_audit', ('connection', 'check'))
         self.warning = QLabel('Спершу перегляньте перелік змін. Щоб записати параметри, введіть «так» у відповідь '
-                              'на запит. FS_ACTION змінюється лише вручну.')
+                              'на запит. Програма не змінює дію при обриві автоматично.')
         self.warning.setWordWrap(True)
         self.check_button = _action('Перевірити (без змін)', self.check, 'Лише аудит. Нічого не записується.')
         self.fix_button = _action('Виправити…', self.fix, 'Переглянути пропозиції перед записом в автопілот.')

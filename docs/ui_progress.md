@@ -129,6 +129,7 @@ each item, full suite at the group boundary.
 | E7 Status geometry | done | e0bef54 | The 1280 px long-text case expanded to 34488 px before. Nine indicators now fit with tooltips. Three checks passed, geometry rechecked after the final layout. S11_chips.png. |
 | E8 Keyboard, joystick and flaky tests | done | 3911c99 | G opens readiness unless user-bound, R edits ROI. Five failures before, 19 focused checks passed after. Both link modules passed ten consecutive runs. HUD action p95 105.62 to 25.19 ms, 100 presses each. |
 | E6 Cameras and shared video options | done | 6f3e7ac | Three initial failures. 66/70 passed, remaining four and the updated capture double passed separately. Profile migration, DPAPI, isolated CLI camera and selective reconnect covered. |
+| E4 Guided robot setup | done | 8b3a842 | Five red tests, 34 checks OK including a simulated ride (shell returned 1 after the summary). Two profile-switch failures corrected, four checks OK. S11_wheels.png, S11_link.png, S11_failsafe.png, S11_functions.png. |
 
 ## S11 C video measurements
 
