@@ -285,3 +285,154 @@ What the baseline shows (no change made yet):
   first frame after it was damaged).
 - Needless reopens: 0-4 per cell (video), mostly on UDP.
 - No link: delay p95 69-110 ms, nothing frozen, command age p95 33-41 ms.
+
+## B8. A question must not disappear when the robot is already armed at the start
+
+`Teleop.driving()` was true for any robot the HEARTBEAT showed armed, so a robot armed before the program started
+(or by another program) counted as «driven» and a question waited for a DISARM that never came from us. Now
+«driving» = the operator's own ARM in this session (`_operator_armed`), until a HEARTBEAT newer than that ARM says
+disarmed (the replica's ACK comes before its HEARTBEAT). Commit 765a01e.
+Tests (failed before): `test_s12_no_block.ArmedAtStartTests` (2); the S9 keep-alive fixture now arms through the
+operator. test_teleop 63 OK, related 68 OK.
+
+## N4. Corrected link model
+
+1. **TCP with congestion control** (`tools/sim/tcp_model.py`, profiles with `tcp_cc`: the S12 ones only; the old
+   profiles are unchanged). Reno (growth per ACKed segment, slow start with ABC L=2), loss found when one later
+   segment arrived (RACK-like, the link keeps order), tail loss probe, delayed ACKs (Windows: 2 segments or
+   200 ms), RTO srtt + 4·rttvar, min 0.3 s, initial 1 s, doubling to 60 s; MSS 1240 B, send buffer 64 kB
+   [ПРИПУЩЕННЯ both]. The camera side reads the server only while the buffer has room: a stream too big for the
+   link queues at the camera and is dropped there. Simplified: no SACK blocks (RACK on an in-order link finds the
+   same losses), no CUBIC (this PC runs CUBIC; at 130 ms and these losses Reno and CUBIC are close), no pacing.
+   Check (bulk transfer, RTT 130 ms, 6 seeds, model / 1.22·MSS/(RTT·√p)):
+
+   | loss | 2 % | 5 % | 10 % | 18 % |
+   |---|---|---|---|---|
+   | model / formula | 1.19-1.35 | 1.18-1.34 | 1.02-1.13 | 0.62-0.73 |
+
+   Inside ±35 % except the low end at 18 %: there timeouts dominate, which the formula leaves out («less when timeouts
+   are frequent»). Clean link: > 3 Mbit/s. Control (MAVLink, ~5 kbit/s) runs over the same model.
+2. **TCP connect** (`connect_delay`): SYN tries at 0, 1, 3, 7, 15 s (this PC: initial RTO 1 s, 4 SYN retries,
+   `netsh` and the registry), each lost in a cut or with the trace's loss (SYN and SYN-ACK), give up at 31 s.
+   A SYN cannot be held back on Windows loopback, so the proxy and the relay accept at once and hold the connection
+   (no byte either way) for the modelled time; a failed connect is closed at 31 s. Counters «slow connects» /
+   «failed connects». Test: a relay connect started 1 s into a 6-s cut completes after 4-9.5 s.
+3. **Video loss vs MAVLink loss.** No `video_link_check` output from the robot is in the project folder or `logs/`.
+   What exists: `logs/robot/2026-12-20_16-42-12_BUCEFAL.mkv`, 186 s of what the operator saw (≈16:56:39-16:59:45,
+   15 fps, UDP). The camera area of every frame against the previous one: no still run ≥ 2 s (longest 1.9 s,
+   one GOP), while the journal shows MAVLink loss 5-6 % and no LOST then. The model at that loss freezes PyAV UDP
+   most of the time, so the video lost fewer packets than MAVLink there [ПРИПУЩЕННЯ: the recording shows the shown
+   picture, not packets]. So every UDP comparison runs at the model's loss and at a third of it
+   (`link_bench --video-loss-scale 0.33`, the video proxy only; control keeps the model's loss).
+   `fit_link --video-json FILE` refits the scale from one `video_link_check --json` taken on the robot.
+4. **Very heavy loss.** In the records, the share of seconds with ≥ 60 % loss: 2026-12-15b 9.8 %, 15c 3.8 %,
+   20b 9.3 %; 142 of 145 such seconds contain a silence ≥ 0.25 s (all 41 on 20b); a run of ≥ 60 % without a
+   silence lasts at most 1 s. The journal's «втрати N %» (10-s window): 68 lines, p50 6, p95 17, max 18, none
+   ≥ 30. So a jumping «60 % and more» fits short pauses counted as loss in a short window (S11 A3); the robot
+   did not send fewer messages. The model shows such seconds about as often: replay 5.2 %, fit 10.2 %, stress
+   20.8 %. Added anyway, as the prompt asks: `starlink-heavy` (120 s: bursts of 30/45/60/80 % for 1-5 s every 5-20 s
+   over 5 % base loss, one 20-s phase at 60 % from 60 s, both ways [ПРИПУЩЕННЯ, from the user's words]) and
+   `starlink-recovery` (520 s: 5 outages each of 1, 3, 6 and 14 s in a seeded order, 20 s calm between: recovery
+   gets ≥ 5 outages per length and the median and worst; point 4).
+5. **Baseline rows that changed** (today's defaults, 120 s a cell, seed 1, 2 cells at a time; bench run from a
+   worktree of commit 40426fa). Cells started after the first R1 edit of `app.py` measured R1 code (the bench starts
+   `video_link_check` afresh per cell) and were run again; only the clean ones are here. N3 rows of the same cells
+   (old model, no congestion control) first:
+
+```
+cell                                         | delay p50/p95 | frozen/longest s | damaged | reopens (needless) tries/wasted | video rec 1/3/6/14 s   | cmd age p50/p95 | cmd gap s | ctl rec 1/3/6/14 s      | CONNECTED rec          | false LOST | CPU v/c % | kbit/s v/c
+---------------------------------------------+---------------+------------------+---------+---------------------------------+------------------------+-----------------+-----------+-------------------------+------------------------+------------+-----------+-----------
+weak · starlink-fit · ffmpeg-tcp             | 197/655       | 59.4/9.6         | 0       | 4 (0)                           | 0.8 (11.2)/-/2.7/-     | 316/4596        | 9.2       | 0.7 (4.5)/-/2.9/-       | 0.3 (0.5)/-/3.0/-      | 0          | 15/5      | 269/5     
+weak · starlink-fit · ffmpeg-udp             | 181/356       | 30.0/10.0        | 615     | 1 (0)                           | 1.2 (21.0)/-/8.7/-     | 108/967         | 6.4       | 0.2 (0.8)/-/0.1/-       | 0.3 (0.4)/-/1.2/-      | 0          | 17/5      | 282/5     
+weak · starlink-fit · gstreamer-tcp          | 215/900       | 57.5/14.1        | 0       | 1 (0)                           | 0.7 (13.5)/-/4.9/-     | 298/4338        | 9.2       | 0.7 (8.3)/-/1.6/-       | 2.5 (3.0)/-/3.0/-      | 1          | 18/6      | 267/5     
+weak · starlink-fit · gstreamer-udp          | 191/409       | 24.7/8.4         | 634     | 1 (0)                           | 1.1 (28.3)/-/16.9/-    | 110/921         | 6.4       | 0.1 (0.8)/-/0.1/-       | 0.9 (1.4)/-/0.3/-      | 0          | 19/5      | 281/5     
+weak · starlink-fit · pyav-tcp               | 201/444       | 58.3/11.6        | 0       | 2 (0)                           | 0.7 (5.5)/-/5.3/-      | 310/4430        | 9.2       | 0.7 (8.3)/-/1.6/-       | 0.4 (0.5)/-/1.9/-      | 1          | 15/5      | 282/5     
+weak · starlink-fit · pyav-udp               | 187/341       | 95.0/35.1        | 0       | 2 (0)                           | 0.8 (26.2)/-/10.3/-    | 111/970         | 6.4       | 0.2 (0.8)/-/0.1/-       | 0.8 (1.4)/-/0.2/-      | 0          | 9/5       | 284/5     
+weak · starlink-replay · ffmpeg-tcp          | 181/411       | 30.7/9.2         | 0       | 2 (0)                           | 0.5 (0.8)/3.8/2.4/-    | 199/4010        | 9.3       | 0.2 (0.5)/0.8/2.8/-     | 9.0/0.7/12.6/-         | 1          | 16/6      | 279/5     
+weak · starlink-replay · ffmpeg-udp          | 175/258       | 16.8/6.9         | 804     | 2 (0)                           | 1.1 (1.9)/2.6/5.5/-    | 96/2346         | 6.6       | 0.1 (0.2)/0.1/0.1/-     | 0.8/0.3/0.2/-          | 0          | 18/5      | 286/5     
+weak · starlink-replay · gstreamer-tcp       | 185/438       | 30.4/7.8         | 0       | 2 (0)                           | 0.6 (0.7)/1.9/1.3/-    | 194/4014        | 9.3       | 0.5 (0.7)/0.7/2.8/-     | -/5.5/3.0/-            | 1          | 21/6      | 276/5     
+weak · starlink-replay · gstreamer-udp       | 178/270       | 13.7/7.7         | 722     | 2 (0)                           | 1.9 (9.4)/3.4/1.3/-    | 92/2342         | 6.6       | 0.1 (0.2)/0.2/0.1/-     | 0.5/0.2/0.1/-          | 0          | 22/5      | 275/5     
+weak · starlink-replay · pyav-tcp            | 182/395       | 35.5/11.0        | 0       | 2 (0)                           | 0.4 (0.8)/3.9/4.4/-    | 183/4013        | 9.3       | 0.1 (0.4)/0.7/2.8/-     | 1.3/0.8/3.0/-          | 1          | 18/6      | 280/5     
+weak · starlink-replay · pyav-udp            | 175/229       | 105.3/13.1       | 0       | 4 (1)                           | 3.5 (6.2)/3.2/3.1/-    | 93/2322         | 6.6       | 0.1 (0.1)/0.1/0.1/-     | 0.6 (0.8)/0.3/0.1/-    | 0          | 10/5      | 279/5     
+weak · starlink-stress · ffmpeg-tcp          | 175/519       | 53.2/16.3        | 0       | 4 (0)                           | 0.8 (4.9)/5.5/3.4/2.4  | 303/13014       | 18.9      | 1.8 (9.1)/1.5/1.5/5.0   | 1.3 (1.4)/1.9/3.6/5.1  | 0          | 14/7      | 243/5     
+weak · starlink-stress · ffmpeg-udp          | 172/308       | 35.2/13.5        | 615     | 2 (0)                           | 2.3 (10.3)/1.8/3.7/3.7 | 104/8094        | 14.0      | 0.2 (0.7)/0.1/0.1/0.1   | 4.0 (7.0)/1.5/0.3/0.3  | 0          | 16/8      | 252/5     
+weak · starlink-stress · gstreamer-tcp       | 179/497       | 50.4/16.3        | 0       | 4 (0)                           | 0.8 (3.8)/4.3/2.2/2.4  | 300/13010       | 18.9      | 1.8 (9.1)/1.7/1.5/5.0   | 1.3/1.8/3.7/5.1        | 0          | 16/8      | 236/5     
+weak · starlink-stress · gstreamer-udp       | 177/298       | 37.5/16.6        | 513     | 3 (0)                           | 4.6 (10.1)/5.7/2.6/4.6 | 100/8130        | 14.1      | 0.3 (0.8)/0.1/0.1/0.1   | 1.3 (6.9)/1.4/0.3/0.3  | 0          | 17/7      | 234/5     
+weak · starlink-stress · pyav-tcp            | 174/415       | 55.2/17.6        | 0       | 4 (0)                           | 3.7 (10.8)/5.4/3.2/3.7 | 299/13069       | 19.0      | 1.8 (9.1)/1.6/1.5/5.1   | 0.7 (1.3)/1.9/3.5/5.0  | 0          | 14/7      | 249/5     
+weak · starlink-stress · pyav-udp            | 169/296       | 97.3/23.9        | 0       | 5 (2)                           | 3.0 (23.0)/6.0/3.9/6.9 | 98/8098         | 14.0      | 0.3 (0.7)/0.1/0.1/0.1   | 3.3 (6.4)/0.1/0.1/0.1  | 0          | 10/7      | 242/5     
+typical480 · starlink-stress · ffmpeg-tcp    | 254/978       | 63.6/13.2        | 0       | 5 (2)                           | 0.8 (4.8)/5.4/4.2/1.4  | 301/13010       | 18.9      | 1.8 (9.1)/1.7/1.5/5.0   | 0.9 (1.4)/1.9/3.7/5.1  | 0          | 24/8      | 1092/5    
+typical480 · starlink-stress · gstreamer-tcp | 201/591       | 54.2/16.6        | 0       | 4 (1)                           | 2.5 (14.9)/4.3/7.4/2.7 | 330/16009       | 18.9      | 10.6 (18.6)/1.6/4.1/5.0 | 1.3 (1.3)/1.8/3.6/24.2 | 0          | 26/8      | 961/5     
+typical480 · starlink-stress · pyav-tcp      | 151/492       | 65.7/21.1        | 0       | 4 (1)                           | 0.8 (4.8)/5.4/4.0/7.1  | 298/13018       | 18.9      | 1.8 (9.1)/1.6/1.5/5.0   | 1.3 (1.3)/1.9/3.7/5.1  | 0          | 21/7      | 1130/5
+```
+
+   N4, TCP with congestion control and the modelled connect:
+
+```
+cell                                         | delay p50/p95 | frozen/longest s | damaged | reopens (needless) tries/wasted | video rec 1/3/6/14 s      | cmd age p50/p95 | cmd gap s | ctl rec 1/3/6/14 s       | CONNECTED rec         | false LOST | CPU v/c % | kbit/s v/c
+---------------------------------------------+---------------+------------------+---------+---------------------------------+---------------------------+-----------------+-----------+--------------------------+-----------------------+------------+-----------+-----------
+weak · starlink-replay · pyav-tcp            | 188/1394      | 101.7/34.1       | 0       | 9 (5)                           | 11.3 (29.6)/4.5/14.9/-    | 2532/9132       | 9.2       | 0.4 (0.8)/0.7/2.4/-      | -/2.3/3.1/-           | 2          | 10/7      | 167/5     
+weak · starlink-replay · ffmpeg-tcp          | 1399/3514     | 86.5/18.6        | 0       | 10 (7)                          | 5.7 (6.4)/6.5/10.1/-      | 2176/7916       | 9.1       | 0.3 (0.8)/4.7/1.5/-      | -/1.5/2.3/-           | 1          | 9/9       | 167/5     
+weak · starlink-replay · gstreamer-tcp       | 1988/8841     | 57.5/14.9        | 0       | 6 (3)                           | 6.0 (23.1)/2.2/8.4/-      | 2942/7413       | 9.0       | 0.2 (1.4)/0.6/2.5/-      | -/0.6/3.1/-           | 2          | 15/6      | 167/5     
+weak · starlink-fit · pyav-tcp               | 2461/2823     | 109.8/53.3       | 0       | 6 (4)                           | 20.4 (53.0)/-/5.9/-       | 6640/20650      | 18.8      | 1.3 (18.1)/-/2.2/-       | 4.1 (16.7)/-/2.8/-    | 2          | 7/9       | 111/5     
+weak · starlink-fit · ffmpeg-tcp             | 2415/3257     | 96.6/31.5        | 6       | 9 (4)                           | 14.9 (23.2)/-/7.2/-       | 5571/17171      | 18.2      | 1.7 (17.2)/-/1.3/-       | 4.0 (12.7)/-/1.3/-    | 5          | 8/6       | 115/5     
+weak · starlink-fit · gstreamer-tcp          | 1922/4743     | 87.0/19.7        | 0       | 8 (2)                           | 7.3 (18.3)/-/2.3/-        | 5792/24853      | 17.0      | 1.1 (15.5)/-/8.8/-       | 23.4 (30.8)/-/14.9/-  | 3          | 11/5      | 124/5     
+weak · starlink-stress · pyav-tcp            | 177/2091      | 97.4/42.3        | 0       | 7 (4)                           | 16.9 (41.4)/24.4/3.4/4.8  | 2358/15898      | 21.5      | 1.2 (7.5)/2.0/0.9/7.6    | 4.7 (9.3)/1.9/1.8/8.0 | 2          | 11/8      | 154/5     
+weak · starlink-stress · ffmpeg-tcp          | 175/2548      | 92.7/38.7        | 3       | 9 (6)                           | 18.7 (43.3)/26.3/5.3/5.0  | 3658/16288      | 21.5      | 1.3 (8.3)/1.8/1.6/7.5    | 3.5 (8.0)/3.8/1.7/7.8 | 2          | 10/8      | 137/5     
+weak · starlink-stress · gstreamer-tcp       | 324/5847      | 72.4/25.9        | 0       | 4 (2)                           | 13.0 (22.0)/22.6/1.6/6.3  | 1960/16840      | 21.5      | 1.5 (8.6)/2.1/1.0/7.6    | 3.2 (7.8)/5.3/1.5/7.7 | 1          | 16/9      | 156/5     
+typical480 · starlink-stress · pyav-tcp      | 133/265       | 110.1/60.6       | 0       | 6 (2)                           | 16.4 (40.9)/23.9/2.9/-    | 2636/31706      | 32.8      | 13.2 (22.3)/22.8/1.8/7.5 | 3.2 (8.5)/1.8/1.9/7.9 | 1          | 9/9       | 304/5     
+typical480 · starlink-stress · ffmpeg-tcp    | 129/208       | 104.9/41.6       | 8       | 8 (5)                           | 18.2 (42.8)/25.8/4.8/-    | 2741/16361      | 21.4      | 1.2 (8.1)/1.9/1.5/7.5    | 2.6 (8.1)/2.1/1.5/7.5 | 1          | 10/8      | 301/5     
+typical480 · starlink-stress · gstreamer-tcp | 138/1862      | 100.9/58.8       | 0       | 2 (1)                           | 15.7 (40.3)/23.3/2.3/44.9 | 2048/16008      | 21.5      | 1.1 (8.4)/1.7/1.8/7.6    | 1.8 (5.5)/1.6/2.3/8.5 | 2          | 14/8      | 291/5
+```
+
+   N4, UDP with the video loss at a third of the model's:
+
+```
+cell                                                    | delay p50/p95 | frozen/longest s | damaged | reopens (needless) tries/wasted | video rec 1/3/6/14 s  | cmd age p50/p95 | cmd gap s | ctl rec 1/3/6/14 s    | CONNECTED rec         | false LOST | CPU v/c % | kbit/s v/c
+--------------------------------------------------------+---------------+------------------+---------+---------------------------------+-----------------------+-----------------+-----------+-----------------------+-----------------------+------------+-----------+-----------
+weak · starlink-replay x0.33 video loss · pyav-udp      | 180/197       | 57.7/15.1        | 0       | 1 (1)                           | 0.6 (0.9)/0.1/0.0/-   | 96/2336         | 6.7       | 0.1 (0.1)/0.1/0.1/-   | -/0.5/0.4/-           | 0          | 20/8      | 0/5       
+weak · starlink-replay x0.33 video loss · ffmpeg-udp    | 172/193       | 0.7/0.7          | 452     | 0 (0)                           | 0.1 (1.0)/0.1/0.6/-   | 92/2332         | 6.6       | 0.1 (0.2)/0.1/0.1/-   | -/1.2/1.1/-           | 0          | 28/6      | 0/5       
+weak · starlink-replay x0.33 video loss · gstreamer-udp | 181/233       | 33.5/15.1        | 406     | 3 (1)                           | 0.4 (0.9)/0.1/1.8/-   | 95/2325         | 6.6       | 0.1 (0.1)/0.1/0.1/-   | 0.4/0.2/1.1/-         | 0          | 27/6      | 0/5       
+weak · starlink-fit x0.33 video loss · pyav-udp         | 179/223       | 86.7/11.9        | 0       | 3 (1)                           | 0.8 (13.3)/-/0.5/-    | 112/982         | 6.5       | 0.2 (0.8)/-/0.1/-     | 1.1 (5.0)/-/0.5/-     | 0          | 16/7      | 0/5       
+weak · starlink-fit x0.33 video loss · ffmpeg-udp       | 174/201       | 2.4/1.1          | 497     | 0 (0)                           | 0.1 (1.1)/-/0.0/-     | 108/929         | 6.5       | 0.1 (0.8)/-/0.1/-     | 0.6 (1.1)/-/0.2/-     | 0          | 28/5      | 0/5       
+weak · starlink-fit x0.33 video loss · gstreamer-udp    | 175/215       | 34.4/17.6        | 252     | 2 (0)                           | 0.2 (16.1)/-/3.8/-    | 109/909         | 6.4       | 0.1 (0.8)/-/0.1/-     | 0.9 (4.1)/-/1.3/-     | 0          | 25/7      | 0/5       
+weak · starlink-stress x0.33 video loss · pyav-udp      | 173/197       | 74.5/14.4        | 0       | 1 (1)                           | 0.8 (3.7)/0.1/0.1/1.2 | 106/8097        | 14.0      | 0.2 (0.3)/0.1/0.1/0.1 | 0.4 (0.4)/0.9/0.8/0.8 | 0          | 17/8      | 0/5       
+weak · starlink-stress x0.33 video loss · ffmpeg-udp    | 177/231       | 6.6/2.1          | 370     | 0 (0)                           | 0.0 (1.5)/0.1/0.0/0.0 | 98/8088         | 14.0      | 0.3 (0.7)/0.1/0.1/0.1 | 0.2/0.8/0.7/0.7       | 0          | 27/8      | 0/5       
+weak · starlink-stress x0.33 video loss · gstreamer-udp | 181/214       | 31.9/17.2        | 267     | 2 (2)                           | 0.0 (0.6)/0.2/0.1/7.2 | 102/8092        | 14.0      | 0.3 (0.7)/0.1/0.1/0.1 | 0.4/0.9/0.8/0.8       | 0          | 26/10     | 0/5
+```
+
+   `starlink-heavy` (one row per backend and transport; values are not tuned for video at 60 %):
+
+```
+cell                                  | delay p50/p95 | frozen/longest s | damaged | reopens (needless) tries/wasted | video rec 1/3/6/14 s | cmd age p50/p95 | cmd gap s | ctl rec 1/3/6/14 s | CONNECTED rec | false LOST | CPU v/c % | kbit/s v/c
+--------------------------------------+---------------+------------------+---------+---------------------------------+----------------------+-----------------+-----------+--------------------+---------------+------------+-----------+-----------
+weak · starlink-heavy · pyav-tcp      | 184/486       | 28.5/9.6         | 0       | 1 (1)                           | -                    | 740/16029       | 21.7      | -                  | -             | 3          | 18/7      | 0/5       
+weak · starlink-heavy · pyav-udp      | 173/211       | 66.2/16.6        | 0       | 2 (2)                           | -                    | 95/215          | 0.8       | -                  | -             | 0          | 14/5      | 0/5       
+weak · starlink-heavy · ffmpeg-tcp    | 178/544       | 32.1/4.8         | 0       | 5 (5)                           | -                    | 662/18511       | 21.4      | -                  | -             | 4          | 18/6      | 0/5       
+weak · starlink-heavy · ffmpeg-udp    | 183/211       | 18.8/16.1        | 244     | 1 (1)                           | -                    | 89/218          | 0.8       | -                  | -             | 0          | 37/10     | 0/5       
+weak · starlink-heavy · gstreamer-tcp | 391/2953      | 41.7/11.8        | 0       | 4 (4)                           | -                    | 2998/32167      | 38.3      | -                  | -             | 6          | 22/7      | 0/5       
+weak · starlink-heavy · gstreamer-udp | 178/244       | 2.8/1.0          | 583     | 0 (0)                           | -                    | 89/219          | 0.8       | -                  | -             | 0          | 31/6      | 0/5       
+weak · starlink-heavy · pyav-tcp cmd gap 21.6799 false LOST 3 ctl connects 4 needless 3 reopens 1
+weak · starlink-heavy · pyav-udp cmd gap 0.7964 false LOST 0 ctl connects 1 needless 0 reopens 2
+weak · starlink-heavy · ffmpeg-tcp cmd gap 21.4052 false LOST 4 ctl connects 4 needless 3 reopens 5
+weak · starlink-heavy · ffmpeg-udp cmd gap 0.7938 false LOST 0 ctl connects 1 needless 0 reopens 1
+weak · starlink-heavy · gstreamer-tcp cmd gap 38.2528 false LOST 6 ctl connects 1 needless 0 reopens 4
+weak · starlink-heavy · gstreamer-udp cmd gap 0.8127 false LOST 0 ctl connects 1 needless 0 reopens 0
+```
+
+   What changed and what it shows (no setting changed yet):
+   - TCP is what the review expected: on the Starlink traces the weak camera (300 kbit/s) is at the edge of what TCP
+     carries at ~10 % loss (≈ 320 kbit/s by the formula). Frozen 57-110 s of 120 (N3: 30-66 s), delay p95 1.4-8.8 s
+     on replay / fit, video recovery after a 1-s outage p50 5.7-20 s (worst 53 s): the camera side queues and the
+     queue drains slowly after each loss. typical480 (1.5 Mbit/s) over TCP: frozen 101-110 s, longest 42-61 s. So
+     the N3 TCP rows (frozen 30-66 s) were far too good; the TCP numbers to tune against are these.
+   - Control over TCP suffers the same way: command age p95 7.4-31.7 s (N3 4.0-16 s), back to CONNECTED up to 31 s,
+     false LOST 1-5 a cell. Control over UDP is unchanged (command age p95 0.9-8.1 s, gap = outage length).
+   - UDP at a third of the loss: FFmpeg keeps moving (frozen 0.7-6.6 s) with 370-497 damaged frames; GStreamer
+     frozen 32-34 s (it drops buffers flagged corrupt), 252-406 damaged; PyAV still frozen 58-87 s (it holds every
+     frame after a loss until a clean key frame: U1 changes this).
+   - Heavy: control over UDP keeps driving: the longest gap between commands at the robot 0.8 s (the robot's
+     failsafe times on the replica's parameters: FS_TIMEOUT 1.5 s, RC_OVERRIDE_TIME 3 s; never exceeded), no false
+     LOST, one connection, command age p95 0.2 s. Over TCP control breaks: gaps 21-38 s, 3-6 false LOST, 1-4
+     connections. Video: UDP shows damage (FFmpeg 244, GStreamer 583 frames) or freezes (PyAV 66 s); TCP frozen
+     29-42 s. The bench program stayed responsive (CPU of the video process ≤ 37 %).
+   - Bench time for N4: about 1.6 h (of 1 h): 35 min of cells measured R1 code by mistake and were repeated.
