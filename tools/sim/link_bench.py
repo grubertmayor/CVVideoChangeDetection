@@ -171,6 +171,7 @@ def summarise(cell, video, timeline, control, proxy, outages_down, outages_up, t
         # S12 R1: full opens tried and those wasted (the old session came back first)
         'video_attempts': (video or {}).get('attempts'), 'video_needless_attempts': (video or {}).get('needless_attempts'),
         'video_probes': (video or {}).get('probes'),
+        'video_hidden': (video or {}).get('hidden'),      # S12 U1: what PyAV hid, judged against the scene
     })
     if trace_known:
         rec = video_recovery(frames, outages_down)
@@ -375,6 +376,8 @@ def parse_args(argv=None):
     p.add_argument('--no-control', action='store_true', help='video only')
     p.add_argument('--run-dir', default=str(ROOT / '.bench' / 'link_run'),
                    help='logs and cell files (a second bench at the same time needs its own, and other ports)')
+    p.add_argument('--scene', choices=('pan', 'drive'), default='pan',
+                   help='S12 U1: the bench scene (drive: a fast turn, a plain wall and a light change in turn)')
     p.add_argument('--set', action='append', default=[], metavar='KEY=VALUE',
                    help='an app setting for every cell (video_link_check --set)')
     args = p.parse_args(argv)
@@ -387,6 +390,8 @@ def main(argv=None):
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(errors='replace')     # a console code page must not stop a bench
     args = parse_args(argv)
+    if args.scene == 'drive':
+        os.environ['FRAMEGUARD_BENCH_SCENE'] = 'drive'   # the camera and the checker draw the same scene (S12 U1)
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     offset = args.rtsp_port - 8554                   # a second bench: its camera's other ports move with it

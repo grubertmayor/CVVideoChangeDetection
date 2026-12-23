@@ -50,6 +50,7 @@ STATE_TEXT = {
     STATE_CATCHUP: 'наздоганяю',
     STATE_DEAD: 'з’єднання втрачено',
 }
+LOSS_SHOWN_TEXT = 'втрата пакетів'
 
 
 class PyAvOpenError(RuntimeError):
@@ -146,6 +147,8 @@ def ffmpeg_options(transport, udp_buffer_kb=4096, reorder_queue=64, max_delay_ms
     return options
 
 
+GOP_WINDOW = 5                        # S12 U1: key frames in the medians of GOP length and key-frame packets
+RTP_PAYLOAD_BYTES = 1400              # [ПРИПУЩЕННЯ] video bytes in one RTP packet (MTU 1500 minus headers)
 GAP_FACTOR = 1.5                      # S7 V7: a frame step this many times the usual one means a missing frame
 GAP_WINDOW = 50                       # frame steps in the median
 GAP_MIN_STEPS = 10                    # no gap rule before this many steps (the usual step is not known yet)
@@ -154,7 +157,7 @@ GAP_MIN_STEPS = 10                    # no gap rule before this many steps (the 
 class PyAvRtspCapture:
     def __init__(self, url, transport='tcp', open_timeout_ms=5000, read_timeout_ms=200, silence_timeout_ms=10000,
                  udp_buffer_kb=4096, reorder_queue=64, max_delay_ms=100, opener=None, clock=time.perf_counter,
-                 latency_guard_ms=0, catchup_timeout_ms=5000, gap_hold=True):
+                 latency_guard_ms=0, catchup_timeout_ms=5000, gap_hold=True, hide_ruined=False):
         self.url = url
         self.transport = transport
         self.read_timeout_s = max(0.01, read_timeout_ms / 1000.0)
@@ -171,6 +174,19 @@ class PyAvRtspCapture:
         self._state = STATE_OK
         self._waiting_since = None        # damage seen: no clean key frame yet since then
         self._need_key = True             # a new session: nothing before its first clean key frame (no reference)
+        # S12 U1: on UDP the picture keeps moving: damaged frames are shown (marked, never analysed); with
+        # hide_ruined only a frame known to be ruined as a whole (no usable key frame behind it) is held back
+        self.show_damage = transport == 'udp'
+        self.hide_ruined = bool(hide_ruined) and self.show_damage
+        self.frame_sink = None            # bench only: (frame, hidden) of every UDP frame after a loss (video_link_check)
+        self._ruined = False              # the key frame behind the current frames is missing or mostly lost
+        self._retrieved_damaged = False
+        self._frame_damaged = False
+        self._missed_seen = 0             # RTP packets missed (FFmpeg's count) up to the previous packet
+        self._missed_since_key = 0
+        self._frames_since_key = None
+        self._gops = collections.deque(maxlen=GOP_WINDOW)          # frames between key frames
+        self._key_packets = collections.deque(maxlen=GOP_WINDOW)   # RTP packets of a whole key frame
         self._last_packet_at = clock()
         self.error = None
         self.counters = FfmpegLogCounters()
@@ -192,7 +208,8 @@ class PyAvRtspCapture:
         self._frame_steps = collections.deque(maxlen=GAP_WINDOW)
         self._stats = {'pts_gaps': 0, 'corrupt_frames': 0,
                        'demuxed': 0, 'skipped': 0, 'catchups': 0, 'decoded': 0, 'delivered': 0, 'held_back': 0, 'episodes': 0, 'wait_s': [],
-                       'decode_exceptions': 0}
+                       'decode_exceptions': 0, 'shown_damaged': 0, 'hidden_ruined': 0, 'ruined_keys': 0,
+                       'missing_keys': 0}
         self.router = LogRouter.install()
         opener = opener or self._open_av
         options = ffmpeg_options(transport, udp_buffer_kb, reorder_queue, max_delay_ms)
@@ -245,6 +262,8 @@ class PyAvRtspCapture:
                     self._stats['skipped'] += 1
                     mark = self.counters.sequence
                     continue
+                if self.show_damage:
+                    self._key_facts(packet)
                 try:
                     frames = packet.decode()
                 except Exception as exc:    # an FFmpegError on a damaged packet: damage like a logged error
@@ -268,15 +287,27 @@ class PyAvRtspCapture:
                         self._stats['pts_gaps'] += 1
                         self._damage(now, 'a frame is missing (PTS gap)')
                         damaged = True
-                    if self._waiting_since is not None or self._need_key:
+                    if self._waiting_since is not None or self._need_key or self._ruined:
                         if packet.is_keyframe and not damaged:
                             self._need_key = False
+                            self._ruined = False
                             if self._waiting_since is not None:
                                 self._recovered(now)
+                        elif self.show_damage:
+                            # S12 U1: shown as it is, marked damaged; hidden only when ruined as a whole
+                            hide = self.hide_ruined and (self._need_key or self._ruined)
+                            if self.frame_sink is not None:
+                                self.frame_sink(frame, hide)
+                            if hide:
+                                self._stats['hidden_ruined'] += 1
+                                continue
+                            self._stats['shown_damaged'] += 1
+                            self._deliver(frame, damaged=True)
+                            continue
                         else:
                             self._stats['held_back'] += 1
                             continue
-                    self._deliver(frame)
+                    self._deliver(frame, damaged=damaged)
             if not self._stop.is_set():
                 self._end('потік закінчився (сервер закрив сесію)')
         except Exception as exc:          # PyAV: TimeoutError (silence), ConnectionError, FFmpegError ...
@@ -387,11 +418,47 @@ class PyAvRtspCapture:
         with self._cond:
             self._state = STATE_OK
 
-    def _deliver(self, frame):
+    def _key_facts(self, packet):
+        """S12 U1, UDP: what the packets say about the key frame behind the coming frames. Ruined (until the next
+        whole key frame) when a key frame lost more RTP packets than arrived, or when the key frame is overdue
+        (more than a GOP + 2 frames since the last one) and at least half a key frame's packets went missing
+        meanwhile. Packet counts only, never the picture: a plain wall or a turn cannot trigger it."""
+        missed_total = self.counters.counts.get('rtp_missed', 0)
+        missed, self._missed_seen = max(0, missed_total - self._missed_seen), missed_total
+        if packet.is_keyframe:
+            if self._frames_since_key is not None:
+                self._gops.append(self._frames_since_key)
+            received = max(1, -(-int(packet.size or 0) // RTP_PAYLOAD_BYTES))
+            if missed > received:
+                self._ruined = True
+                self._stats['ruined_keys'] += 1
+            elif missed == 0:
+                self._key_packets.append(received)
+            self._frames_since_key = 0
+            self._missed_since_key = 0
+            return
+        if self._frames_since_key is None:
+            return
+        self._frames_since_key += 1
+        self._missed_since_key += missed
+        if self._ruined or len(self._gops) < 2 or not self._key_packets:
+            return
+        gop = sorted(self._gops)[len(self._gops) // 2]
+        key = sorted(self._key_packets)[len(self._key_packets) // 2]
+        if self._frames_since_key > gop + 2 and self._missed_since_key * 2 >= key:
+            self._ruined = True
+            self._stats['missing_keys'] += 1
+
+    def frame_damaged(self):
+        """S12 U1: the frame last retrieved is known to be damaged (shown, not for the detector)."""
+        return self._retrieved_damaged
+
+    def _deliver(self, frame, damaged=False):
         pts = getattr(frame, 'pts', None)
         pts_ms = pts * self._time_base * 1000.0 if pts is not None and self._time_base else 0.0
         with self._cond:
             self._frame = frame
+            self._frame_damaged = bool(damaged)
             self._frame_pts_ms = pts_ms
             self._sequence += 1
             self._stats['delivered'] += 1
@@ -421,6 +488,7 @@ class PyAvRtspCapture:
                 return False
             self._taken = self._sequence
             self._retrieved, self._retrieved_pts_ms = self._frame, self._frame_pts_ms
+            self._retrieved_damaged = self._frame_damaged
             self._frame = None
             return True
 
@@ -465,6 +533,8 @@ class PyAvRtspCapture:
             state = self._state
         if state != STATE_DEAD and age >= NO_SIGNAL_S:
             return STATE_NO_SIGNAL, STATE_TEXT[STATE_NO_SIGNAL].format(age)
+        if state == STATE_LOSS and self.show_damage:
+            return state, LOSS_SHOWN_TEXT        # S12 U1: the picture moves on, damage and all
         return state, STATE_TEXT[state]
 
     def stall_reason(self):

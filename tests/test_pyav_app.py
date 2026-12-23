@@ -50,7 +50,8 @@ class OpenTest(WatchdogTestCase):
         make.assert_called_once_with(URL, transport='udp', open_timeout_ms=4000,
                                      silence_timeout_ms=20000,     # S12 R1: rtsp_old_session_keep_s
                                      udp_buffer_kb=2048, latency_guard_ms=600,
-                                     catchup_timeout_ms=5000, gap_hold=True)
+                                     catchup_timeout_ms=5000, gap_hold=True,
+                                     hide_ruined=False)             # S12 U1: off by default
 
     def test_failure_never_falls_back(self):
         from pyav_capture import PyAvOpenError

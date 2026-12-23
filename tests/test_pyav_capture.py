@@ -51,11 +51,12 @@ class FakeContainer:
 
 
 class CaptureTest(WatchdogTestCase):
-    def open(self, packets, end=None, sar=None, **kw):
+    def open(self, packets, end=None, sar=None, transport='tcp', **kw):
+        # S12 U1: holding damaged frames is TCP behaviour now (UDP shows them: tests/test_s12_pyav_udp.py)
         from pyav_capture import PyAvRtspCapture
         container = FakeContainer(packets, end)
         container.streams.video[0].sample_aspect_ratio = sar
-        cap = PyAvRtspCapture('rtsp://cam/1', 'udp', opener=lambda *a: container, read_timeout_ms=200, **kw)
+        cap = PyAvRtspCapture('rtsp://cam/1', transport, opener=lambda *a: container, read_timeout_ms=200, **kw)
 
         def stop():
             cap._stop.set()

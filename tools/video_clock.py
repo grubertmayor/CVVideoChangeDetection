@@ -15,6 +15,7 @@ the frame index (a textured background that pans, moving boxes) and, in a strip 
 Cells are 1/32 of the frame width, so the code reads at any resolution the encoder keeps; at 300 kbit/s and
 640x360 a cell is 20 px, far larger than the codec's blocks.
 """
+import os
 import zlib
 
 import cv2
@@ -112,16 +113,44 @@ def _texture(width, height):
     return _TEXTURES[key]
 
 
+SCENE_ENV = 'FRAMEGUARD_BENCH_SCENE'   # S12 U1: 'drive' = the driving scene below (camera and checker alike)
+DRIVE_CYCLE = 600                       # frames: 40 s at 15 fps
+
+
+def _drive_phase(index):
+    """S12 U1 'drive' scene, a 600-frame cycle: 0-149 driving (pan 2 px/frame), 150-224 a fast turn (16 px/frame),
+    225-299 a plain wall, 300-449 driving with a sudden light change at 300 and back at 375, 450-599 driving."""
+    k = index % DRIVE_CYCLE
+    if 150 <= k < 225:
+        return 'turn', k
+    if 225 <= k < 300:
+        return 'wall', k
+    if 300 <= k < 375:
+        return 'bright', k
+    return 'drive', k
+
+
 def render_scene(index, width, height):
     """The deterministic grey scene for frame `index` (without the code strip): a background that pans 2 px a
     frame and back, and three boxes moving on their own paths. Periodic in INDEX_MOD: the strip carries the
-    index modulo 2**16, and the smear check re-renders from that."""
+    index modulo 2**16, and the smear check re-renders from that. With FRAMEGUARD_BENCH_SCENE=drive (S12 U1) a fast
+    turn, a plain wall and a sudden light change come in turn (_drive_phase)."""
     index = int(index) % INDEX_MOD
     texture = _texture(width, height)
     period = width                                     # the pan goes `width` px right, then back
-    step = (2 * int(index)) % (2 * period)
+    drive = os.environ.get(SCENE_ENV) == 'drive'
+    phase = _drive_phase(index)[0] if drive else 'drive'
+    travel = 2 * index
+    if drive:                                          # the turn adds 14 px a frame on top of the 2
+        turned = min(75, max(0, index % DRIVE_CYCLE - 150))
+        travel += 14 * (75 * (index // DRIVE_CYCLE) + turned)
+    step = travel % (2 * period)
     offset = step if step < period else 2 * period - step
     frame = np.ascontiguousarray(texture[:, offset:offset + width])
+    if phase == 'wall':
+        frame[:] = 128                                 # a plain wall: nothing but the boxes moves
+    elif phase == 'bright':
+        frame = cv2.convertScaleAbs(frame, alpha=1.0, beta=70)     # the sun comes out
     for k, (speed, shade, size) in enumerate(((3.0, 250, 0.16), (5.0, 15, 0.10), (2.0, 200, 0.22))):
         w = max(4, int(width * size))
         h = max(4, int(height * size * 1.2))
@@ -176,6 +205,26 @@ def smear_score(frame, index):
             if block.size:
                 worst = max(worst, float(block.mean()))
     return worst
+
+
+def damaged_share(frame, index):
+    """S12 U1: the share (0..1) of the 16 x 9 blocks below the strip that differ from the scene drawn for `index`
+    by more than SMEAR_BLOCK_MAD: 0 = clean, 1 = ruined as a whole."""
+    grey = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    height, width = grey.shape[:2]
+    top = strip_height(width) + int(40 * max(0.4, width / 1280.0)) + 8
+    expected = render_scene(index, width, height)
+    diff = np.abs(_thumb(grey[top:], width) - _thumb(expected[top:], width))
+    rows, cols = BLOCKS[1], BLOCKS[0]
+    h, w = diff.shape
+    off = total = 0
+    for r in range(rows):
+        for c in range(cols):
+            block = diff[r * h // rows:(r + 1) * h // rows, c * w // cols:(c + 1) * w // cols]
+            if block.size:
+                total += 1
+                off += float(block.mean()) > SMEAR_BLOCK_MAD
+    return off / total if total else 0.0
 
 
 def is_smeared(frame, code=None):

@@ -149,6 +149,7 @@ SOURCE_WIDGET_KEYS = frozenset({
     'rtsp_latency_guard_ms',
     'rtsp_catchup_timeout_s',
     'rtsp_gap_hold',
+    'rtsp_pyav_udp_hide_ruined',
     'capture_backend',
     'rtsp_udp_buffer_kb',
     'gst_latency_ms',
@@ -170,7 +171,7 @@ def camera_options(camera, options):
     if backend == 'pyav':
         keys.update(('rtsp_latency_guard_ms', 'rtsp_catchup_timeout_s', 'rtsp_gap_hold', 'rtsp_old_session_keep_s'))
         if camera.transport == 'udp':
-            keys.add('rtsp_udp_buffer_kb')
+            keys.update(('rtsp_udp_buffer_kb', 'rtsp_pyav_udp_hide_ruined'))
     elif backend == 'gstreamer':
         keys.update(('gst_latency_ms', 'gst_drop_on_latency', 'gst_decoder'))
         if camera.transport == 'udp':
@@ -892,6 +893,7 @@ class LatestFrameReader:
         self._condition = threading.Condition()
         self._stop_event = threading.Event()
         self._latest_frame = None
+        self._latest_damaged = False
         self._frame_sequence = 0
         self._generation = 0
         self._failure_count = 0
@@ -922,13 +924,16 @@ class LatestFrameReader:
                         # Only retrieve when we need it - keeps buffer empty
                         ret, frame = self.capture.retrieve()
                         error = None
+                        damaged = self._damaged_flag()
                     else:
                         ret, frame = False, None
                         error = None
+                        damaged = False
                     if ret:
                         self._exception_streak = 0
                 except Exception as exc:        # S12 B1: any capture error is a failed frame, never the end
                     ret, frame = False, None
+                    damaged = False
                     error = exc
                     self._exception_streak += 1
                     if not isinstance(exc, cv2.error):
@@ -953,6 +958,7 @@ class LatestFrameReader:
                             self._dropped_display_frames += 1
                         self._frame_sequence += 1
                         self._latest_frame = frame
+                        self._latest_damaged = damaged
                         self._latest_captured_at = captured_at
                         self._stream_lag_ms = stream_lag_ms
                         self._failure_count = 0
@@ -968,6 +974,11 @@ class LatestFrameReader:
             with self._condition:
                 self._stopped = True
                 self._condition.notify_all()
+
+    def _damaged_flag(self):
+        """S12 U1: PyAV says which frames it knows are damaged (UDP: shown, never analysed); others: False."""
+        known = getattr(self.capture, 'frame_damaged', None)
+        return bool(known()) if callable(known) else False
 
     def _measure_stream_lag(self, captured_at):
         """How far arrival has run ahead of the stream's own clock since the open, in ms.
@@ -1024,6 +1035,7 @@ class LatestFrameReader:
                 'broken': self._broken_locked(),
                 'captured_at': self._latest_captured_at if ret else 0.0,
                 'stream_lag_ms': self._stream_lag_ms if ret else None,
+                'damaged': self._latest_damaged if ret else False,
                 'dropped_frames': self._dropped_frames,
                 'dropped_display_frames': self._dropped_display_frames,
             }
@@ -1594,6 +1606,8 @@ class CaptureWorker(QThread):
                         latency_guard_ms=int(settings.get('rtsp_latency_guard_ms', 600)),
                         catchup_timeout_ms=int(1000 * float(settings.get('rtsp_catchup_timeout_s', 5.0))),
                         gap_hold=bool(settings.get('rtsp_gap_hold', True)),
+                        hide_ruined=bool(settings.get('rtsp_pyav_udp_hide_ruined',
+                                                      PARAM_SPECS['rtsp_pyav_udp_hide_ruined'].default)),
                     )
                 elif backend == 'gstreamer':
                     # strictly the chosen backend and transport: no fallback to FFmpeg or the other transport
@@ -2081,6 +2095,8 @@ class CaptureWorker(QThread):
 
                 if self.display_only:
                     continue                 # S10 U3: the reader keeps the newest frame for the screen
+                if frame_details['damaged']:
+                    continue                 # S12 U1: PyAV knows this frame is damaged: shown, never analysed
                 stride.set_max_stride(settings.get(
                     'analysis_max_stride', PARAM_SPECS['analysis_max_stride'].default))
                 # over budget: analyse every Nth frame (display is not affected);
@@ -4782,6 +4798,12 @@ class MainWindow(QMainWindow):
         self.rtsp_gap_hold.setChecked(bool(self.settings_values['rtsp_gap_hold']))
         self.rtsp_gap_hold.toggled.connect(lambda value: self._setting_changed('rtsp_gap_hold', bool(value)))
         self._add_source_row(rtsp_controls_layout, 'rtsp_gap_hold', self.rtsp_gap_hold)
+        self.rtsp_pyav_udp_hide_ruined = QCheckBox()
+        self.rtsp_pyav_udp_hide_ruined.setObjectName('sourceRtspPyavUdpHideRuined')
+        self.rtsp_pyav_udp_hide_ruined.setChecked(bool(self.settings_values['rtsp_pyav_udp_hide_ruined']))
+        self.rtsp_pyav_udp_hide_ruined.toggled.connect(
+            lambda value: self._setting_changed('rtsp_pyav_udp_hide_ruined', bool(value)))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_pyav_udp_hide_ruined', self.rtsp_pyav_udp_hide_ruined)
         srt_spec = PARAM_SPECS['srt_latency_ms']
         self.srt_latency = NoWheelSpinBox()
         self.srt_latency.setObjectName('sourceSrtLatency')
@@ -5675,6 +5697,7 @@ class MainWindow(QMainWindow):
         self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
         self._set_control_value(self.gst_drop_on_latency, self.settings_values['gst_drop_on_latency'])
         self._set_control_value(self.rtsp_gap_hold, self.settings_values['rtsp_gap_hold'])
+        self._set_control_value(self.rtsp_pyav_udp_hide_ruined, self.settings_values['rtsp_pyav_udp_hide_ruined'])
         self._set_control_value(self.gst_retransmission, self.settings_values['gst_retransmission'])
         self._set_control_value(self.srt_latency, self.settings_values['srt_latency_ms'])
         for key, field in self._param_controls.items():

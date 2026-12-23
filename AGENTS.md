@@ -130,6 +130,10 @@ A task that adds a setting is done only when all of this holds. Keep old setting
 Detector:
 - RTSP transport TCP/UDP is chosen strictly by the user in the GUI; no automatic fallback; on failure, only a hint to try
   the other one.
+- Video over TCP shows only clean frames; over UDP the picture keeps moving and may show damage (2026-12-23). PyAV
+  marks the damaged frames it knows of: they are shown but never analysed; hiding a frame ruined as a whole is
+  an option (`rtsp_pyav_udp_hide_ruined`, off by default) decided by lost packets only, never by the picture.
+- A video reconnect keeps the old session and opens a new one next to it; the first clean frame wins (S12 R1).
 - RTSP opens use the same timeout in the app and video_link_check (10 s by default). Migrate the old 5 s default once.
 - Alerts come from the tracker: the banner shows confirmed track ids while the tracker keeps them (`max_age` in frames);
   `alert_cooldown_s` default 0.1.

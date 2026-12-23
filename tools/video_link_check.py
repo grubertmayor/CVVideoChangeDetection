@@ -42,6 +42,8 @@ from tools.rtsp_check import saved_settings
 from tools import video_clock
 from video_stats import FrameStats, PacketStats, install_ffmpeg_log_counters
 
+_LOG = logging.getLogger('video_link_check')
+
 REPORT_EVERY_S = 10.0
 
 
@@ -305,6 +307,57 @@ class _LogCount(logging.Handler):
         self.lines.append(message)
 
 
+class HiddenJudge:
+    """S12 U1, bench only: how damaged the frames PyAV hid on UDP really were. A hidden frame's index comes from
+    its code strip, or (strip damaged) from its PTS against the last shown frame whose code read. Damage = share of
+    blocks off the drawn scene (video_clock.damaged_share): 0 good, <= LIGHT_SHARE light, above heavy."""
+
+    LIGHT_SHARE = 0.25          # [ПРИПУЩЕННЯ] up to a quarter of the picture off: lightly damaged
+
+    def __init__(self):
+        self.anchor = None      # (pts s, index) of the last frame whose code read
+        self.fps = 0.0
+        self.shares = []
+        self.unknown = 0
+        self.seen = 0
+
+    def attach(self, capture):
+        self.fps = float(getattr(capture, 'fps', 0.0) or 0.0)
+        return self
+
+    def __call__(self, frame, hidden):
+        self.seen += 1
+        try:
+            image = frame.to_ndarray(format='bgr24')
+            pts_s = float(frame.pts * frame.time_base) if frame.pts is not None and frame.time_base else None
+        except (AttributeError, TypeError, ValueError) as error:
+            _LOG.debug('hidden judge: %s', error)
+            return
+        code = video_clock.read_code(image)
+        index = None
+        if code is not None:
+            index = code[1]
+            if pts_s is not None and video_clock.smear_score(image, index) <= video_clock.SMEAR_BLOCK_MAD:
+                self.anchor = (pts_s, index)
+        elif self.anchor is not None and pts_s is not None and self.fps > 0:
+            index = (self.anchor[1] + int(round((pts_s - self.anchor[0]) * self.fps))) % video_clock.INDEX_MOD
+        if not hidden:
+            return
+        if index is None:
+            self.unknown += 1
+            return
+        self.shares.append(video_clock.damaged_share(image, index))
+
+    def summary(self):
+        shares = sorted(self.shares)
+        return {'hidden': len(shares) + self.unknown, 'unknown': self.unknown,
+                'good': sum(1 for s in shares if s == 0.0),
+                'light': sum(1 for s in shares if 0.0 < s <= self.LIGHT_SHARE),
+                'heavy': sum(1 for s in shares if s > self.LIGHT_SHARE),
+                'share_p50': shares[len(shares) // 2] if shares else None,
+                'share_min': shares[0] if shares else None}
+
+
 def run_app(url, transport, backend, seconds, say=print, settings=None, name=None, weak_link=False):
     import app
     from PySide6.QtCore import QCoreApplication
@@ -328,12 +381,16 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
     first = None
     last_report = start
     reopens_seen = 0
+    judge = HiddenJudge()
     try:
         worker.start()
         while time.perf_counter() - start < seconds and worker.isRunning():
             display = worker.take_display_frame()
             now = time.perf_counter()
             if TIMELINE is not None:                 # S12 N3: when each reopen happened (wall clock)
+                capture = getattr(worker, '_capture', None)
+                if hasattr(capture, 'frame_sink') and capture.frame_sink is None:
+                    capture.frame_sink = judge.attach(capture)   # S12 U1: what PyAV hid, against the bench scene
                 count = worker.take_metrics().get('reconnects', 0)
                 if count > reopens_seen:
                     TIMELINE['reopens'] += [round(time.time(), 4)] * (count - reopens_seen)
@@ -369,6 +426,8 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
             logging.getLogger('libav').removeHandler(counters)
             result['logs'] = counters.snapshot()
     metrics = worker.take_metrics()
+    if judge.seen:
+        result['hidden'] = judge.summary()
     result.update(frames=frames.snapshot(), reopens=metrics.get('reconnects', 0),
                   # S12 R1: full opens tried, those closed because the old session came back, link probes
                   attempts=metrics.get('reconnect_attempts', 0), needless_attempts=metrics.get('needless_attempts', 0),
