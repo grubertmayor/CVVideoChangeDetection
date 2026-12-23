@@ -263,9 +263,14 @@ class ReconnectScenarioTest(WatchdogTestCase):
         RcMappingStore(rig.folder).save(rig.key, _direct(deadband=0.2))     # edited in another console meanwhile
         rig.robot.outage(3.5)                       # LOST -> CONNECTED: the configuration is read again and finds it
         self.assertTrue(wait_for(lambda: 'мапінг каналів RC цього робота змінився' in rig.text(), 20), rig.text())
-        self.assertTrue(wait_for(lambda: rig.robot.rc_in[3] == 1500, 5), rig.text())    # neutral while blocked
+        # S12 B3: the operator drives: the mapping in use stays and the question waits for DISARM
+        self.assertTrue(wait_for(lambda: 'питання відкладено до DISARM' in rig.text(), 5), rig.text())
+        self.assertGreater(rig.robot.rc_in[3], 1700)
         rig.fake.set_axis(GUID, THR, 0.0)
-        rig.fake.set_axis(GUID, ARM, -1.0)
+        rig.fake.set_axis(GUID, ARM, -1.0)                                  # DISARM: the change applies, then the question
+        self.assertTrue(wait_for(lambda: rig.robot.rc_in[3] == 1500, 5), rig.text())
+        asked = rig.text().count('щоб прийняти новий мапінг') + 1          # the journal line said it was kept
+        self.assertTrue(wait_for(lambda: rig.text().count('щоб прийняти новий мапінг') >= asked, 5), rig.text())
         time.sleep(0.3)
         rig.fake.set_axis(GUID, ARM, 1.0)
         time.sleep(0.5)                              # the ARM edge reaches a teleop tick (40 ms) before the answer

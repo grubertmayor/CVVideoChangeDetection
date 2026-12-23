@@ -83,6 +83,15 @@ def connection_identity(status):
     return (status.transport, status.address, target.sysid, target.compid, target.autopilot, target.mav_type)
 
 
+DEFERRED_NOTE = 'питань чекає DISARM: {}'                                                  # S12 B3
+DEFERRED_JOURNAL = 'Оператор керує роботом: питання відкладено до DISARM, робот не зупиняю: {}'
+DEFERRED_ASK_AFTER_S = 2.0           # S12 B3: after a DISARM the kept questions wait this long (a quick re-ARM wins)
+def replan_question(prompt):
+    """S12 B3: a question _replan asks by itself whenever it is still needed."""
+    return (prompt in (MAPPING_ACK_PROMPT, loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
+            or prompt.startswith(GUESS_ACK_PROMPT[:30]))
+
+
 QUESTION_HOLD = 'спершу дайте відповідь на питання в консолі (Enter / Esc)'      # S6.10.3: ARM refused meanwhile
 STATUS_HZ = 5
 OTHER_PROGRAM_PROMPT = ('Цим роботом уже керує {} на цьому ПК. Якщо керувати звідси, команди надсилатимуть дві '
@@ -342,6 +351,8 @@ class TeleopTool:
         self.vehicle.on_other_robot(self._on_other_robot)
         self._last_connection = None         # S12 B2: (transport, address, sysid, compid, autopilot, type) last live
         self.link.subscribe('state', self._on_link_state)
+        self._deferred = {}                  # S12 B3: prompt -> _ask arguments kept while the operator drives
+        self.teleop.on_drive_end = self._on_drive_end
         # S6.6 / S7 V1: the tunnel to the robot (Tailscale direct / DERP relay by address or name, WireGuard
         # handshake age, else not checked), every 30 s on its own thread. The attribute keeps its S6.6 name.
         self.tailscale = None
@@ -664,17 +675,64 @@ class TeleopTool:
         self._replan()
 
     # -- typed lines (S6.7.4; S6.10.3: a visible input line, the status redraw paused, control held) ----------
-    def _ask(self, prompt, on_answer, lines=(), replace=False, label=loss_audit.PROMPT_LABEL, hold=True):
+    def _ask(self, prompt, on_answer, lines=(), replace=False, label=loss_audit.PROMPT_LABEL, hold=True,
+             defer=True):
         """Open a question: `lines` and the prompt printed once, then the input line `label + typed`. Another open
         question is kept unless replace (the P key, the stand test): the one not asked now is asked again by the
-        next _replan, which every answer runs. While it is open teleop sends neutral and refuses ARM (hold)."""
+        next _replan, which every answer runs. While it is open teleop sends neutral and refuses ARM (hold).
+        S12 B3: a question never stops a robot that is being driven: while the operator drives it waits for DISARM
+        (one journal line, a note in the status) unless defer=False (the operator's own key: asked without hold)."""
+        if hold and self.teleop.driving():
+            if defer:
+                self._defer(prompt, (prompt, on_answer, lines, replace, label, hold))
+                return
+            hold = False
         text = [stamp() + ' ' + prompt] + ([loss_audit.HOLD_TEXT] if hold else [])
         with self._lock:                 # the line, the console prompt and the hold change together (no race)
             if self._line is not None and (self._line[0] == prompt or not replace):
                 return
             self._line, self._typed = (prompt, on_answer), ''
+            self._deferred.pop(prompt, None)
+            note = self._deferred_note_locked()
             self.teleop.hold(QUESTION_HOLD if hold else None)
+            self._asking = (prompt, list(lines), hold)       # the window's dialog reads it in ask_open
             self.console.ask_open(list(lines) + text, label)
+        self.teleop.set_deferred_question(note)
+
+    def _defer(self, prompt, args):
+        with self._lock:
+            fresh = prompt not in self._deferred
+            self._deferred[prompt] = args
+            note = self._deferred_note_locked()
+        self.teleop.set_deferred_question(note)
+        if fresh:
+            self.journal.add(WARNING, 'teleop', DEFERRED_JOURNAL.format(prompt.split('\n')[0]))
+
+    def _deferred_note_locked(self):
+        return DEFERRED_NOTE.format(len(self._deferred)) if self._deferred else None
+
+    def _on_drive_end(self):
+        """S12 B3 (tick thread): driving ended; the questions kept for DISARM are asked a little later, unless the
+        operator arms again at once (SF DISARM -> ARM after the robot disarmed itself needs no question)."""
+        timer = threading.Timer(DEFERRED_ASK_AFTER_S, self._ask_deferred)
+        timer.daemon = True
+        timer.start()
+
+    def _ask_deferred(self):
+        if self._quit.is_set() or self.teleop.driving():
+            return
+        with self._lock:
+            waiting = bool(self._deferred)
+        if not waiting:
+            return
+        with self._lock:                 # _replan asks its own questions again, only if still needed
+            for prompt in [p for p in self._deferred if replan_question(p)]:
+                del self._deferred[prompt]
+        self._replan()
+        with self._lock:
+            pending = list(self._deferred.values())
+        for args in pending:
+            self._ask(*args)
 
     def _close_locked(self, result=None):
         """Close the open question: the line, the input line on the console, the hold. Caller holds self._lock."""
@@ -714,6 +772,7 @@ class TeleopTool:
             on_answer(answer)
         except Exception as exc:          # an answer must never stop the keys
             self.console.line('{} помилка: {}'.format(stamp(), exc))
+        self._ask_deferred()              # S12 B3: the next question kept for DISARM
 
     def _stand_key(self):
         """S: the stand test (S6.7.5) inside teleop; teleop sends nothing meanwhile; Space aborts it."""
@@ -787,7 +846,8 @@ class TeleopTool:
                                                 'програма не знає безпечних змін для цього робота'))
             return
         text = loss_audit.fix_text(audit)                    # the same text as robot_audit (S6.10.3)
-        self._ask(text[-1], lambda answer: self._apply_fix(audit, answer), lines=text[:-1], replace=True)
+        self._ask(text[-1], lambda answer: self._apply_fix(audit, answer), lines=text[:-1], replace=True,
+                  defer=False)                               # the operator's own key: asked, never held
 
     def _apply_fix(self, audit, answer):
         results = loss_audit.apply_fix(self.link, audit.fix, lambda: answer, self.journal)
@@ -848,6 +908,8 @@ class TeleopTool:
             line1 += ' | УВАГА: ' + tp.robot_blocked
         if tp.arm_refused:
             line1 += ' | ARM заборонено: ' + tp.arm_refused          # S6.9.1: why, until it is resolved
+        if tp.deferred:
+            line1 += ' | ' + tp.deferred                             # S12 B3: kept for DISARM, the robot drives on
         audit = getattr(self, '_audit', None)
         if audit is not None and audit.status_text:
             line1 += ' | ' + audit.status_text                   # S6.7.4: persistent until the audit is safe

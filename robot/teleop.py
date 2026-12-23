@@ -122,6 +122,9 @@ JOYSTICK_OFF_ARMED = 'пульт відключено, робот озброєн
 JOYSTICK_OFF_ARMED_JOURNAL = ('Пульт відключено, а робот озброєний: надсилаю нейтраль, доки пульт не повернеться або '
                               'робота не роззброєно (відключений пульт — не обрив зв’язку: зупинка, не роззброєння)')
 WORKING = ('manual_control', 'rc_override')
+DEFERRED_PLAN_NOTE = 'нові налаштування робота — після DISARM'                         # S12 B3
+DEFERRED_PLAN_JOURNAL = ('Налаштування робота змінились ({}), але оператор керує: схема, що працює, лишається до '
+                         'DISARM; нові застосую після нього')
 
 
 def command_magnitude(fields=None, rc=None, neutral=None):
@@ -183,6 +186,7 @@ class TeleopStatus:
     arm_refused: str = None            # S6.9.1: the plan refuses ARM (the program's guess, robot not recognised)
     unverified: str = None             # S8.0: the operator's mapping is not stand-checked (ARM allowed): the warning
     aux: str = None                    # S8.4: the user functions «лампа ON · сирена off (не перевірено)»; '' = none
+    deferred: str = None               # S12 B3: what waits for DISARM (a question, the robot's new settings)
 
 
 def slew(prev, new, rate_per_s, dt):
@@ -278,6 +282,11 @@ class Teleop:
         self.aux = AuxSender(link, journal)
         self._aux_dropped = set()
         self._new_arm_required = False
+        # S12 B3: while the operator drives, a question or a re-read configuration never stops the robot
+        self._operator_armed = False     # our ARM was accepted and no DISARM / STOP asked since
+        self._deferred_plan = None       # (plan, robot) waiting for DISARM
+        self._deferred_question = None   # text of the question(s) the console keeps for DISARM (tool's note)
+        self.on_drive_end = None         # fn() after a DISARM / STOP request ended driving (tick thread)
         if getattr(getattr(link, 'settings', None), 'transport', None) == 'udp':
             link.udp_replacement_allowed = self._can_replace_udp
 
@@ -290,11 +299,40 @@ class Teleop:
         finally:
             self._lock.release()
 
+    def driving(self):
+        """S12 B3: the operator drives: our ARM (or software ARM) was accepted and not withdrawn, or the robot is armed
+        and no DISARM / STOP was asked; stays True during a link loss."""
+        with self._lock:
+            if self._operator_armed or self._software_armed:
+                return True
+            neutral = self._neutral
+        return self.link.status().armed is True and not neutral
+
     def set_plan(self, plan, robot=None):
         """S6.7.2: a robot.rc_override.ControlPlan (manual_control / rc_override / wait / blocked); thread-safe.
         A change of method or mapping drops a granted ARM: the sticks are neutral until the next ARM.
         robot (S9.0): the uid (config key) the plan is for; a working plan is remembered for it, and a later wait /
-        blocked plan for the same uid keeps sending its neutral while the robot may be armed."""
+        blocked plan for the same uid keeps sending its neutral while the robot may be armed.
+        S12 B3: while the operator drives, a plan for the same robot that would stop it (another method or mapping,
+        ARM refused, no method: a failed re-read) waits for DISARM; the plan in use stays. Another uid applies at once."""
+        driving = self.driving()
+        with self._lock:
+            old = self._plan
+            stops = old is not None and ((old.method, old.mapping) != (plan.method, plan.mapping)
+                                         or bool(plan.arm_refused) or plan.method not in WORKING)
+            if (driving and stops and robot is not None and robot == self._plan_robot
+                    and old.method in WORKING and not old.arm_refused):
+                fresh = self._deferred_plan is None or self._deferred_plan[0] != plan
+                self._deferred_plan = (plan, robot)
+                self._reconfirm = False          # the same uid: the robot is confirmed
+            else:
+                fresh = None
+                self._deferred_plan = None
+        if fresh is not None:
+            if fresh:
+                self.journal.add(WARNING, 'teleop', DEFERRED_PLAN_JOURNAL.format(plan.why or plan.arm_refused
+                                                                                 or plan.method))
+            return
         with self._lock:
             old, self._plan = self._plan, plan
             self._plan_robot = robot
@@ -338,7 +376,28 @@ class Teleop:
         with self._lock:
             self._new_arm_required = self._neutral = self._neutral_dropped()
             self._reconfirm = True
+            self._operator_armed = False
+            self._deferred_plan = None
         self.aux.suspend()
+
+    def set_deferred_question(self, text):
+        """S12 B3: the console keeps a question for DISARM (None: none); shown in status().deferred."""
+        with self._lock:
+            self._deferred_question = text or None
+
+    def _end_drive(self):
+        """S12 B3: a DISARM / STOP request ended driving: the plan that waited applies, the console may ask."""
+        with self._lock:
+            self._operator_armed = False
+            deferred, self._deferred_plan = self._deferred_plan, None
+        if deferred is not None:
+            self.set_plan(*deferred)
+        callback = self.on_drive_end
+        if callback is not None:
+            try:
+                callback()
+            except Exception as exc:               # a consumer's bug must not stop the control loop
+                self._errors('drive-end', 'drive end callback failed: %s', exc)
 
     def _plan_now(self):
         with self._lock:
@@ -496,6 +555,7 @@ class Teleop:
                 self._disarm_intent_last_t = time.perf_counter()
                 self._enqueue(('disarm',))           # DISARM is never blocked; retries are intent-driven
                 self.aux.stop()                        # S8.4: only stop_off functions go off
+                self._end_drive()
         if self._tick_n % CHECK_EVERY == 0:
             self._watch_mode(profile, now)
             try:
@@ -903,6 +963,7 @@ class Teleop:
                     self._neutral, self._disarm_result = False, None
                     self._new_arm_required = False
                     self._software_armed = True
+                    self._operator_armed = True
                     self._last_command, self._last_result = 'ARM (програмний)', 'ACCEPTED'
                 self.journal.add(INFO, 'teleop', 'керування дозволено (програмний ARM)')
                 self._warn_unverified()
@@ -910,6 +971,7 @@ class Teleop:
                 with self._lock:
                     self._neutral, self._disarm_result = False, None
                     self._new_arm_required = False
+                    self._operator_armed = not self._disarm_intent
                 self._warn_unverified()
         elif kind == 'disarm':
             if self._software_arm():
@@ -1028,7 +1090,10 @@ class Teleop:
                        software_arm=self._plan is not None and self._plan.method == 'rc_override'
                        and self._plan.arm == 'software',
                        arm_refused=self._plan.arm_refused if self._plan is not None else None,
-                       unverified=self._plan.unverified if self._plan is not None else None)
+                       unverified=self._plan.unverified if self._plan is not None else None,
+                       deferred='; '.join(x for x in (
+                           DEFERRED_PLAN_NOTE if self._deferred_plan is not None else None,
+                           self._deferred_question) if x) or None)
             disarm_result = self._disarm_result
         out['aux'] = self.aux.status_text()
         ivals = sorted(b - a for a, b in zip(times, times[1:]))

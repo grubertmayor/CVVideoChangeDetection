@@ -1,0 +1,57 @@
+# S12 progress: nothing blocks driving, Starlink link model, fast reconnect
+
+Task: `docs/robot-s12-starlink-prompt.md`. Branch `feature/s12-starlink`. Every number below was measured on this PC
+unless marked otherwise.
+
+## B1. Video reader must not die silently
+
+Reproduced: an exception of `grab`/`retrieve` other than `cv2.error` ended `LatestFrameReader`'s thread; with packets
+still coming (PyAV), the worker reopened only after `NO_CLEAN_FRAME_FACTOR` x stall (2.4 s at a 0.5 s stall in the test;
+10 s at the 2 s default).
+Now: any exception is a failed frame, logged rate-limited with addresses masked; 3 in a row, or a reader thread that
+ended without a stop, reopen at once (test: < 1.0 s, main and extra camera). One bad frame: no reopen.
+
+## B2. Drive at once after a reconnect to the same address
+
+Reproduced: RC override after LOST -> CONNECTED always went through `reconfirm()` (trim, ARM refused) until the board
+uid was read again.
+Now: same transport + address + sysid + compid + autopilot + vehicle type as the last live connection -> no
+`reconfirm`, user functions not suspended. The uid is still asked (AUTOPILOT_VERSION 4 x 0.5 s, was 2 x 1 s). Another uid
+on that address -> `on_other_robot`: neutral at once, new ARM required after its configuration. A new UDP source is
+probed every 0.4 s (was 1.0 s).
+
+## B3. Questions and warnings never stop driving
+
+«Driving» = our ARM / software ARM accepted and no DISARM / STOP asked since, or the robot reports armed and no
+DISARM / STOP was asked (also during a link loss). A question kept while driving is asked 2 s after the DISARM unless the
+operator armed again in that time (B4: SF DISARM -> ARM after a self-disarm needs no question).
+
+Every place that sends neutral, refuses ARM or stops sending:
+
+| # | Where | Reason | Before | After |
+|---|-------|--------|--------|-------|
+| 1 | tools/teleop `_ask` -> `Teleop.hold` | another control program on this PC (run lock) | neutral, ARM dropped | while driving: kept for DISARM, journal line + note; before the first drive: as before |
+| 2 | same | another GCS sends control (window only) | neutral, ARM dropped | same as 1 |
+| 3 | same | changed RC mapping (MappingGuard) | neutral, ARM dropped | same as 1; the mapping in use stays until DISARM |
+| 4 | same | link-loss audit critical, needs «так» | neutral, ARM dropped | same as 1 (one-time question before the first drive stays) |
+| 5 | same | forced ARM needs «так» | neutral, ARM dropped | same as 1 (one-time, before the first drive) |
+| 6 | same | program's guess of the wheel channels needs «так» | neutral, ARM dropped | same as 1 (one-time, before the first drive) |
+| 7 | same, P key (fix) | operator's own key | neutral, ARM dropped | while driving: asked without hold; else as before |
+| 8 | `Teleop.set_plan` | another method / mapping (re-read) | ARM dropped, neutral | same uid while driving: plan in use stays until DISARM; another uid: as before |
+| 9 | `Teleop.set_plan` | plan with `arm_refused` (identity doubt, guess, mapping change) | ARM dropped, trim | same as 8 |
+| 10 | `Teleop._tick` keep plan | wait / blocked plan (failed or partial re-read) | neutral by the last working plan | same uid while driving: sticks by the plan in use; after DISARM: neutral as before (S9.0, never silent) |
+| 11 | `Teleop.reconfirm` | new connection (RC override) | trim, ARM refused until uid read | same address + robot: nothing (B2); else as before |
+| 12 | `Teleop.other_robot` (new) | another board uid on the same address | (none: the same plan went on) | neutral, new ARM after its configuration |
+| 13 | `Teleop._on_target` | unverified UDP replacement source | neutral, new ARM, wait config | stays (another uid / unknown board) |
+| 14 | `Teleop._tick` DISARM / STOP | operator | neutral, DISARM repeated | stays |
+| 15 | `Teleop._tick` `_tcp_hold` | TCP: silence from the robot | one neutral, then no stick commands | stays (link loss; R2 revisits) |
+| 16 | `Teleop._tick` joystick lost | radio unplugged | neutral, then silence if disarmed | stays |
+| 17 | `Teleop._tick` reverse pending | operator flipped the reverse switch | neutral until sticks centred | stays: the operator's own switch; avoids a jump in direction |
+| 18 | `_arm_block_reason` | question open / plan wait or blocked / arm_refused / reconfirm / ack_needed | ARM refused | stays; while driving no new question opens (1-7), so this never stops a drive |
+| 19 | `_arm_block_reason` | no live link / joystick off / sticks off centre at a manual ARM | ARM refused | stays |
+| 20 | `_execute` ARM | request older than 1 s, MANUAL not set or set > 2 s after the request, DISARM meanwhile | ARM refused | stays: ARM is a one-shot action on a live link, never late |
+| 21 | `Teleop._watch_battery` | low / critical battery | journal + status only | unchanged (B5 proves it) |
+| 22 | `Teleop._watch_quality` | bad link quality | journal only | unchanged |
+| 23 | tools/teleop S key | stand check | software STOP, plan blocked | stays: the stand check |
+| 24 | `_tick` no MANUAL_CONTROL in the profile | unknown scheme before the first drive | no sending | stays |
+| 25 | window (ui) | STOP button / Space / Pause | STOP request | stays (operator) |

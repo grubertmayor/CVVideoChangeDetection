@@ -180,7 +180,9 @@ class QuestionLifecycleTest(WatchdogTestCase):
         out, holds = [], []
         tool._lock, tool._line, tool._typed = threading.Lock(), None, ''
         tool.console = Console(out.append, in_place=False)
-        tool.teleop = types.SimpleNamespace(hold=holds.append)
+        tool.teleop = types.SimpleNamespace(hold=holds.append, driving=lambda: False,       # S12 B3: not driving
+                                            set_deferred_question=lambda _text: None)
+        tool._deferred = {}
         return tool, holds
 
     def test_close_clears_the_line_and_the_hold(self):

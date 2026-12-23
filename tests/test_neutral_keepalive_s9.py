@@ -45,8 +45,27 @@ class KeepNeutralTest(Base):
         self.control.set(throttle=0.5)
         self.assertTrue(wait_for(lambda: self.last() is not None and getattr(self.last(), 'chan3_raw', 0) > 1600, 2))
 
+    def _stop_driving(self):
+        """S12 B3: the operator's DISARM ends driving (the stub robot stays armed: it may be armed)."""
+        from robot.control_input import STOP
+        self.control.request(STOP)
+        self.assertTrue(wait_for(lambda: not self.teleop.driving(), 1))
+
+    def test_while_driving_a_blocked_reread_keeps_the_plan_in_use(self):
+        """S12 B3 (user, 2026-12-23): a re-read that failed never stops a robot that is being driven."""
+        self._drive()
+        self.teleop.reconfirm()                          # LOST -> CONNECTED
+        t0 = time.perf_counter()
+        self.teleop.set_plan(_blocked(), robot='uid-A')  # the re-read timed out: «мотори: не знайдено»
+        time.sleep(1.0)
+        after = [(t, m) for t, m in self.link.sent if t > t0 + 0.03]
+        self.assertTrue(all(_chans(m) == (1700, 1500) for _t, m in after), [_chans(m) for _t, m in after][:5])
+        self.assertLess(max(intervals([t for t, _m in self.link.sent if t > t0 - 0.2])), MAX_GAP)
+        self.assertIn('DISARM', self.teleop.status().deferred)
+
     def test_armed_reconnect_then_blocked_config_keeps_sending_trim(self):
         self._drive()
+        self._stop_driving()                             # S12 B3: not driving, the robot may still be armed
         self.teleop.reconfirm()                          # LOST -> CONNECTED
         t0 = time.perf_counter()
         self.teleop.set_plan(_blocked(), robot='uid-A')  # the re-read timed out: «мотори: не знайдено»
@@ -66,6 +85,7 @@ class KeepNeutralTest(Base):
     def test_sticks_stay_blocked_and_arm_is_refused(self):
         self._drive()
         self.teleop.set_plan(_blocked(), robot='uid-A')
+        self._stop_driving()                             # S12 B3: the blocked plan applies at DISARM
         self.control.set(throttle=0.9)
         time.sleep(0.3)
         self.assertEqual(_chans(self.last()), (1500, 1500))
@@ -80,6 +100,7 @@ class KeepNeutralTest(Base):
         self.teleop.set_plan(ControlPlan('manual_control'), robot='uid-A')
         self.control.set(throttle=0.5)
         self.assertTrue(wait_for(lambda: self.last() is not None and getattr(self.last(), 'z', 0) == 500, 2))
+        self._stop_driving()                             # S12 B3: while driving the wait plan would wait for DISARM
         t0 = time.perf_counter()
         self.teleop.set_plan(WAIT_CONFIG, robot='uid-A')
         time.sleep(0.8)
@@ -187,7 +208,7 @@ class Bucefal2ReplicaTest(WatchdogTestCase):
                 disarmed_at = time.perf_counter() - t0
             time.sleep(0.05)
         self.assertIsNone(disarmed_at, 'disarmed {:.2f} s after the block'.format(disarmed_at or 0))
-        self.assertEqual(robot.rc_in[3], 1500)                               # stopped by trim, not by a failsafe
+        self.assertGreater(robot.rc_in[3], 1600)        # S12 B3: the operator drives on; the block waits for DISARM
         self.assertEqual(robot.mode, 0)                                      # still MANUAL
 
 
