@@ -42,6 +42,7 @@ class KeepNeutralTest(Base):
         self.teleop.set_plan(plan or _rc_plan(), robot=key)
         with self.teleop._lock:
             self.teleop._neutral = False                 # ARM granted earlier
+            self.teleop._operator_armed = True           # S12 B8: by the operator, in this session
         self.control.set(throttle=0.5)
         self.assertTrue(wait_for(lambda: self.last() is not None and getattr(self.last(), 'chan3_raw', 0) > 1600, 2))
 

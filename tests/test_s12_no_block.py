@@ -3,6 +3,7 @@
 While the operator drives (ARM given and not withdrawn, also during a link loss): no hold; a question waits for DISARM
 (one journal line, a visible note); a re-read configuration of the same robot that would stop it waits for DISARM too.
 Another board uid still applies at once."""
+import dataclasses
 import time
 
 from tests import WatchdogTestCase
@@ -120,3 +121,33 @@ class QuestionDuringDrivingTests(WatchdogTestCase):
         tool._ask('P: записати?', lambda _a: None, replace=True, defer=False)
         self.assertIsNotNone(tool._line)
         self.assertIsNone(tool.teleop._question)
+
+
+class ArmedAtStartTests(WatchdogTestCase):
+    """S12 B8: «driving» means the operator's ARM was accepted in this session; a robot armed before the program started
+    (by another program, a transmitter, an earlier session) is not driven by us, so a question opens at once."""
+
+    def test_a_robot_armed_before_the_start_is_not_driven_by_us(self):
+        from robot import profiles
+        from robot.settings import TeleopSettings
+        from robot.teleop import Teleop
+        from tests.test_teleop import StubControl, StubJournal, StubLink, StubTelemetry
+        link = StubLink(profiles.ARDUPILOT_ROVER)
+        link.armed = True
+        teleop = Teleop(link, StubTelemetry(), StubJournal(), StubControl(), TeleopSettings(control_rate_hz=25))
+        self.addCleanup(teleop.close)
+        teleop.set_plan(ControlPlan('rc_override', TANK, arm='autopilot'), robot=KEY)
+        self.assertFalse(teleop.driving())
+        teleop.set_plan(ControlPlan('rc_override', OTHER, arm='autopilot'), robot=KEY)
+        self.assertIs(teleop._plan_now().mapping, OTHER)            # nothing waits for DISARM
+        self.assertIsNone(teleop.status().deferred)
+
+    def test_the_question_opens_at_once_and_the_sticks_stay_neutral(self):
+        from tools import teleop as tool_module
+        tool = QuestionDuringDrivingTests.tool(self)
+        real = tool.teleop.link.status
+        tool.teleop.link.status = lambda: dataclasses.replace(real(), armed=True, vehicle_state_stale=False)
+        tool._ask(tool_module.OTHER_PROGRAM_PROMPT.format('інша програма'), lambda _a: None)
+        self.assertIsNotNone(tool._line)                            # visible at once
+        self.assertEqual(tool.teleop._question, tool_module.QUESTION_HOLD)
+        self.assertIsNone(tool.teleop.status().deferred)

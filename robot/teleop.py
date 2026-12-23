@@ -287,6 +287,7 @@ class Teleop:
         self._new_arm_required = False
         # S12 B3: while the operator drives, a question or a re-read configuration never stops the robot
         self._operator_armed = False     # our ARM was accepted and no DISARM / STOP asked since
+        self._operator_armed_at = 0.0    # S12 B8: perf_counter of that ACK (an older HEARTBEAT says nothing after it)
         self._deferred_plan = None       # (plan, robot) waiting for DISARM
         self._deferred_question = None   # text of the question(s) the console keeps for DISARM (tool's note)
         self.on_drive_end = None         # fn() after a DISARM / STOP request ended driving (tick thread)
@@ -307,13 +308,19 @@ class Teleop:
             self._lock.release()
 
     def driving(self):
-        """S12 B3: the operator drives: our ARM (or software ARM) was accepted and not withdrawn, or the robot is armed
-        and no DISARM / STOP was asked; stays True during a link loss."""
+        """S12 B3/B8: the operator drives: the operator's ARM (or software ARM) was accepted in this session and not
+        withdrawn; stays True during a link loss. A robot armed before the program started is not driven by us, and a
+        robot a fresh HEARTBEAT shows disarmed has nothing to wait for."""
         with self._lock:
-            if self._operator_armed or self._software_armed:
+            if self._software_armed:
                 return True
-            neutral = self._neutral
-        return self.link.status().armed is True and not neutral
+            if not self._operator_armed:
+                return False
+            since_arm = time.perf_counter() - self._operator_armed_at
+        status = self.link.status()
+        fresh = (not status.vehicle_state_stale and status.vehicle_state_age_s is not None
+                 and status.vehicle_state_age_s < since_arm)
+        return not (status.armed is False and fresh)
 
     def set_plan(self, plan, robot=None):
         """S6.7.2: a robot.rc_override.ControlPlan (manual_control / rc_override / wait / blocked); thread-safe.
@@ -1010,6 +1017,7 @@ class Teleop:
                     self._neutral, self._disarm_result = False, None
                     self._new_arm_required = False
                     self._operator_armed = not self._disarm_intent
+                    self._operator_armed_at = time.perf_counter()
                 self._armed_seen = True        # S12 B4: the ACK counts as armed even before a HEARTBEAT shows it
                 self._warn_unverified()
         elif kind == 'disarm':
