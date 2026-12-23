@@ -224,3 +224,12 @@ only the injected packet and delegates all other operations. Both the exact erro
 heartbeat are still required. After e742855's changes all three cases passed separately and the focused
 72-test rerun including the fake robot and bench camera exited 0. No second full run. No hardware checks.
 
+
+## Active video profiles and TX12 camera switching
+
+- 03f3c2b protects active video profiles and prevents stale camera saves. Empty IP tiles indicate disconnected video.
+- f55b0be routes mapped camera presses through video.swap once, including simultaneous B0/B4 on TX12.
+  Four FileJoystickSource scenarios failed on 03f3c2b and passed with the fix. The tests used a separate
+  control process, local fake robot and stubbed camera capture. No physical hardware or full suite.
+- Final focused runs passed 9 camera/profile tests in 86.100 s and 15 remote, binding and documentation
+  tests in 80.888 s.

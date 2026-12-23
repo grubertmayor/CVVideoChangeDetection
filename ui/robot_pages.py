@@ -363,7 +363,7 @@ class ProfilePage(Page):
                     'Схема коліс зберігається.',
                     self.edit, row=2)
         self.button('Видалити…', 'Питає «Так»; мапінг робота лишається. Консоль: pixi run robot_profile remove НАЗВА',
-                    lambda: self.pages.need_profile() and self.run('robot_profile', ['remove', name()]), row=2)
+                    self.remove, row=2)
         self.button('Експорт…', 'Профілі у файл; адреси — лише якщо дозволите. Консоль: pixi run robot_profile export ФАЙЛ', self.export,
                     row=2)
         self.button('Імпорт…', 'Профілі з файлу експорту. Консоль: pixi run robot_profile import ФАЙЛ', self.import_, row=2)
@@ -403,8 +403,21 @@ class ProfilePage(Page):
     def add(self):
         self._form(None)
 
+    def _video_busy(self, *, importing=False):
+        window = self.pages.window
+        if window.ip_video_connected() and (importing or window.cameras.profile == self.pages.profile):
+            message = 'Спершу натисніть „Відключити відео“'
+            self.live.setText(message)
+            self.pages.say(message)
+            return True
+        return False
+
+    def remove(self):
+        if self.pages.need_profile() and not self._video_busy():
+            self.run('robot_profile', ['remove', self.pages.profile])
+
     def edit(self):
-        if self.pages.need_profile():
+        if self.pages.need_profile() and not self._video_busy():
             if self.pages.robot_connected():
                 self.pages.say(BUSY)
                 return
@@ -448,6 +461,8 @@ class ProfilePage(Page):
         self.run('robot_profile', words)
 
     def import_(self):
+        if self._video_busy(importing=True):
+            return
         path, _filter = QFileDialog.getOpenFileName(self, 'Імпорт профілів', '', 'JSON (*.json)')
         if path:
             self.run('robot_profile', ['import', path])

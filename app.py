@@ -2607,7 +2607,7 @@ class DisplayScaler:
 
 
 class VideoCanvas(QWidget):
-    def __init__(self):
+    def __init__(self, empty_text=S.EMPTY_CANVAS):
         super().__init__()
         self.setMinimumSize(520, 360)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -2637,7 +2637,7 @@ class VideoCanvas(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         self._empty_label = QLabel(
-            S.EMPTY_CANVAS,
+            empty_text,
             self,
         )
         self._empty_label.setObjectName('mutedLabel')
@@ -3563,6 +3563,7 @@ class MainWindow(QMainWindow):
         self._show_session_profile(profile)
         self.robot_pages.set_profile(profile)
         self.canvas.setMinimumSize(160, 90)    # S10 U3: a tile of any layout; the classic window keeps 520x360
+        self.canvas._empty_label.setText(S.IP_EMPTY_CANVAS)
         self._load_cameras(profile, cli_only=cli_only)
         self.page_stack.setCurrentWidget(page)
         self._apply_param_level()
@@ -3717,7 +3718,7 @@ class MainWindow(QMainWindow):
             camera, url, transport,
             lambda source, rtsp_transport: CaptureWorker('rtsp', source, '', self._capture_settings(), None, None,
                                                          self.selected_algorithm, rtsp_transport),
-            VideoCanvas, DisplayScaler, self._extra_state_text,
+            lambda: VideoCanvas(S.IP_EMPTY_CANVAS), DisplayScaler, self._extra_state_text,
             lambda text, name=camera.name: self.journal.add(JOURNAL_WARNING, 'камера {}'.format(name), text))
 
     @staticmethod
@@ -3841,7 +3842,7 @@ class MainWindow(QMainWindow):
 
     def _connect_cameras(self):
         """«Підключити відео»: the detector camera (and the extra cameras unless paused)."""
-        if self.cameras.profile != self.ip_profile and (self.worker is None or not self.worker.isRunning()):
+        if self.cameras.profile != self.ip_profile and not self.ip_video_connected():
             self._load_cameras(self.ip_profile)                  # a profile chosen while the video ran
         self._apply_pending_detector()                          # «Камера для детекції» chosen while it ran
         setup = self.cameras.setup
@@ -3908,10 +3909,12 @@ class MainWindow(QMainWindow):
         if name == self._detector_camera().name and self.worker is not None and self.worker.isRunning():
             self.worker.switch_transport(transport)
 
-    def _camera_menu_main(self, name):
+    def _camera_menu_main(self, name, *, from_catalog=False):
         if self.cameras.setup.get(name) is not None:           # the detector stays on its camera
             self.cameras.make_main(name)
             self._show_camera_tiles()
+            if not from_catalog:
+                self.journal.operator(SOURCE_SCREEN, 'основна камера: {}'.format(name))
 
     def _camera_menu_reconnect(self, name):
         if name == self._detector_camera().name:
@@ -4009,6 +4012,7 @@ class MainWindow(QMainWindow):
 
     def _enter_classic_mode(self):
         self.canvas.setMinimumSize(520, 360)
+        self.canvas._empty_label.setText(S.EMPTY_CANVAS)
         self._panels.restore_all()
         self.connect_rtsp_button.show()
         self._unregister_global_hotkey()
@@ -4017,6 +4021,9 @@ class MainWindow(QMainWindow):
     def _show_session_profile(self, profile):
         self.ip_page.top_bar.profile_label.setText(profile or 'без робота')
         self.robot_pages.profile_page.set_profiles(self._profile_names, profile)
+
+    def ip_video_connected(self):
+        return self.cameras.connected or (self.worker is not None and self.worker.isRunning())
 
     def _ip_profile_chosen(self, profile):
         if self.robot_ui.controller.client is not None:
@@ -4029,7 +4036,7 @@ class MainWindow(QMainWindow):
         self._show_session_profile(profile)
         self.robot_ui.update_buttons()
         self.robot_pages.set_profile(profile)
-        if self.worker is None or not self.worker.isRunning():
+        if not self.ip_video_connected():
             self._load_cameras(profile)
         else:
             self.ip_page.camera_editor.setEnabled(profile == self.cameras.profile and not self.cameras.cli_only)

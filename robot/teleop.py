@@ -203,6 +203,7 @@ class Teleop:
         self.link = link
         self.telemetry = telemetry
         self.journal = journal
+        self.on_camera_swap = None  # optional non-blocking sink for the window process
         self.control = control_source
         self.settings = (settings or TeleopSettings()).validate()
         self._period = 1.0 / self.settings.control_rate_hz
@@ -741,8 +742,8 @@ class Teleop:
             self._operator(source, 'ARM (запит)')
         elif kind == 'disarm':
             self._operator(source, 'DISARM')
-        elif kind == CAMERA_SWAP_REQUEST:
-            self._operator(source, 'камери поміняно')
+        elif kind == CAMERA_SWAP_REQUEST and self.on_camera_swap is not None:
+            self.on_camera_swap(source or JOYSTICK)
 
     def _arm_block_reason(self, c, state):
         reason = None

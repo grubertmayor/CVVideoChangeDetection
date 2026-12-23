@@ -164,6 +164,8 @@ class ActionCatalog(QObject):
         if action.startswith('camera.main:') or action == 'video.swap':
             names = self.cameras()
             if action == 'video.swap':
+                # The profile moves the main camera to the front. Tile order stays stable.
+                names = list(page.cameras_view.tiles)
                 if len(names) < 2:
                     return False, 'потрібні дві камери'
                 current = page.cameras_view.main
@@ -172,7 +174,9 @@ class ActionCatalog(QObject):
                 name = action.split(':', 1)[1]
                 if name not in names:
                     return False, 'камери {} немає'.format(name)
-            w._camera_menu_main(name)
+            w._camera_menu_main(name, from_catalog=True)
+            if page.cameras_view.main != name:
+                return False, 'не вдалося вибрати камеру {}'.format(name)
             return True, 'основна камера: {}'.format(name)
         if action == 'video.pause_extras':
             page.pause_extras_box.toggle()

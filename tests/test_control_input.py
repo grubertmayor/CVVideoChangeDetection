@@ -826,7 +826,7 @@ class CameraToggleTest(WatchdogTestCase):
         rig.connect()
         held, released = press(rig, SA)
         self.assertEqual((held.camera_swapped, released.camera_swapped), (True, False))
-        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['camera_swap_request'] * 2)
+        self.assertEqual([k for k, _t in rig.mapper.take_requests()], ['camera_swap_request'])
 
 
 class ModeAuxTest(WatchdogTestCase):

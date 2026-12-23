@@ -82,6 +82,8 @@ class ActionBindings(QObject):
         self.timer.start()
         QApplication.instance().installEventFilter(self)
         window.robot_ui.controller.joy.connect(self._joy)
+        self._mapped_swaps = set()
+        window.robot_ui.controller.cameraSwap.connect(self._camera_swap)
         window.actions.stop_handlers.append(self.catalog.cancel_macro)
         window.robot_ui.controller.status.connect(lambda status: status is None and self.release_all('joy:'))
 
@@ -169,8 +171,16 @@ class ActionBindings(QObject):
         self._control(control, kind == QEvent.Type.KeyPress)
         return True
 
-    def _joy(self, control, down):
+    def _camera_swap(self, source):
+        if not self.capturing and self.window.page_stack.currentWidget() is self.window.ip_page:
+            self.catalog.run('video.swap', source)
+
+    def _joy(self, control, down, camera_swap=False):
         control = 'joy:' + control
+        if down and camera_swap:
+            self._mapped_swaps.add(control)
+        else:
+            self._mapped_swaps.discard(control)
         if self.capturing:
             if down:
                 self.captured.emit(control)
@@ -194,6 +204,8 @@ class ActionBindings(QObject):
         for kind, control in events:
             want, phase = ('hold', 'end') if kind == 'release' else (kind, 'start' if kind == 'hold' else 'press')
             for binding in [b for b in self.bindings if b.control == control and b.kind == want]:
+                if binding.action == 'video.swap' and control in self._mapped_swaps:
+                    continue
                 self.catalog.run(binding.action, control_text(control), phase=phase)
 
 

@@ -49,8 +49,8 @@ class ScriptedRemote:
         self.axes = {ARM: SF_UP, MODE: -1.0, ESTOP: -1.0, THR: 0.0, STR: 0.0}
         self.write()
 
-    def write(self):
-        data = {'device': TX12, 'axes': {str(k): v for k, v in self.axes.items()}, 'buttons': {}}
+    def write(self, buttons=None):
+        data = {'device': TX12, 'axes': {str(k): v for k, v in self.axes.items()}, 'buttons': buttons or {}}
         tmp = self.path + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(data, f)
@@ -76,6 +76,105 @@ def start_bench_camera(case, folder):
     camera.start()
     case.addCleanup(lambda: (camera.stop_event.set(), camera.join(10)))
     return 'rtsp://127.0.0.1:{}/weak'.format(RTSP_PORT)
+
+
+class CameraSwapProcessTests(WatchdogTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        super().setUp()
+        import app
+        from tests.robot_helpers import start_robot
+        from tests.test_robot_link import free_port
+        from robot.robot_profiles import ProfileStore, RobotProfile
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        path = os.path.join(folder, 'remote.json')
+        self.enterContext(mock.patch.dict(os.environ, FRAMEGUARD_TEST_JOYSTICK_FILE=path,
+                                          FRAMEGUARD_ROBOT_SETTINGS_DIR=folder, FRAMEGUARD_RUNS_DIR=folder))
+        self.remote = ScriptedRemote(path)
+        robot = start_robot('--prearm-seconds', '0')
+        self.addCleanup(robot.stop)
+        ProfileStore().add(RobotProfile('swap', 'udp', '127.0.0.1', robot.port, local_port=free_port()))
+        w = self.window = app.MainWindow(None, None)
+        self.addCleanup(w.close)
+        w.show()
+        w.source_type_combo.setCurrentIndex(w.source_type_combo.findData('rtsp'))
+        w._confirm_selection()
+        w._ip_profile_chosen('swap')
+        self.controller = w.robot_ui.controller
+        self.addCleanup(self.controller.disconnect_robot)
+
+    def connect(self, count, button=0):
+        from robot.cameras import Camera
+        from robot.control_input import MappingStore
+        from robot.settings import default_robot_settings_dir
+        from tests.test_control_input import mapping
+        entry = dict(source=dict(kind='button', index=button), on=[1], label='SA')
+        MappingStore(default_robot_settings_dir()).save(mapping(aux={'camera_swap': entry}))
+        w = self.window
+        w.cameras.set_cameras([Camera(name, hd_url='rtsp://localhost/' + name, role='extra' if i else 'main')
+                               for i, name in enumerate(('front', 'rear', 'side')[:count])])
+        w._load_cameras('swap')
+        self.view = w.ip_page.cameras_view
+        w.ip_page.connect_robot_button.click()
+        self.assertTrue(wait(lambda: (w.robot_ui.status or {}).get('joystick') and
+                             w.robot_ui.status.get('link') == 'CONNECTED', 20), self.journal())
+        self.client = self.controller.client
+        self.extras = dict(w.cameras.extras)
+        self.start = self.enterContext(mock.patch.object(w, '_start_worker'))
+        self.extra_start = self.enterContext(mock.patch('ui.extra_camera.ExtraCamera.start'))
+        w._connect_cameras()
+        self.start.assert_called_once()
+        self.assertEqual(self.extra_start.call_count, count - 1)
+        self.start.reset_mock()
+        self.extra_start.reset_mock()
+
+    def journal(self):
+        return '\n'.join(e.line() for e in self.window.journal.entries())
+
+    def press(self, buttons, expected):
+        before = self.journal().count('Пульт: SA →')
+        changes = self.journal().count('основна камера:')
+        self.remote.write(dict.fromkeys(buttons, True))
+        self.assertTrue(wait(lambda: self.journal().count('Пульт: SA →') > before, 3), self.journal())
+        wait(lambda: False, 0.65)
+        self.assertEqual(self.view.main, expected)
+        self.remote.write(dict.fromkeys(buttons, False))
+        wait(lambda: False, 0.25)
+        self.assertEqual(self.view.main, expected)
+        self.assertEqual(self.journal().count('Пульт: SA →'), before + 1)
+        self.assertEqual(self.journal().count('основна камера:'), changes + int(bool(self.extras)))
+        self.assertEqual(self.window.cameras.setup.detector().name, 'front')
+        self.assertEqual(self.window.cameras.extras, self.extras)
+        self.assertIs(self.controller.client, self.client)
+        self.assertTrue(self.controller.connected)
+        self.start.assert_not_called()
+        self.extra_start.assert_not_called()
+
+    def test_two_presses_and_hold(self):
+        self.connect(2)
+        self.press([0], 'rear')
+        self.assertIn('Пульт: SA → основна камера: rear', self.journal())
+        self.press([0], 'front')
+
+    def test_three_cameras_remapped(self):
+        self.connect(3, button=7)
+        for name in ('rear', 'side', 'front'):
+            self.press([7], name)
+
+    def test_single_camera_reason(self):
+        self.connect(1)
+        self.press([0], 'front')
+        self.assertIn('потрібні дві камери', self.journal())
+
+    def test_duplicate_bindings_and_tx12_mirror(self):
+        from ui.bindings import Binding
+        self.connect(2)
+        for button in ('B0', 'B4'):
+            self.window.action_bindings.bindings = [Binding('joy:' + button, 'press', 'video.swap')]
+            self.press([0, 4], 'rear' if button == 'B0' else 'front')
 
 
 class FileJoystickTests(WatchdogTestCase):

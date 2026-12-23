@@ -116,6 +116,7 @@ MONITORING_NO_CHANGE = 'Спостереження · підтвердженої
 NEW_OBJECT_BANNER = 'Новий рухомий об’єкт · {}'
 NEW_OBJECT_ALERT = 'Виявлено новий рухомий об’єкт (#{})'
 NEW_OBJECT_LABEL = 'НОВИЙ ОБ’ЄКТ'
+IP_EMPTY_CANVAS = 'Відео не підключено'
 EMPTY_CANVAS = 'Виберіть веб-камеру, RTSP-потік або відеофайл, щоб почати'
 FRAME_NONE = 'Кадр —'
 FRAME = 'Кадр {:,}'

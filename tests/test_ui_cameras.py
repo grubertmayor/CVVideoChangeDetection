@@ -9,7 +9,7 @@ from tests import WatchdogTestCase
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 import app  # noqa: E402
 from app import MainWindow  # noqa: E402
@@ -78,6 +78,57 @@ class CameraWindowTests(WatchdogTestCase):
         editor.show_button.setChecked(True)
         self.assertEqual(editor.table.item(0, 2).text(), 'rtsp://admin@10.0.0.5/102')   # no password shown
         self.assertIn('SD', view.tiles['front'].title.text())
+
+    def test_live_profile_changes_are_blocked_before_stream_toggle(self):
+        self.open_profile()
+        w = self.window
+        page = w.robot_pages.profile_page
+        w._connect_cameras()  # only extras running with our stubbed detector worker
+        for action in ('url', 'rename', 'remove', 'import'):
+            with self.subTest(action=action), patch.object(page.pages, 'say') as say, patch.object(
+                    page, 'run') as run, patch(
+                    'ui.robot_pages.QFileDialog.getOpenFileName', return_value=('profiles.json', '')):
+                if action == 'remove':
+                    next(b for b in page.findChildren(QPushButton) if b.text() == 'Видалити…').click()
+                elif action == 'import':
+                    page.import_()
+                else:
+                    def fill(form):
+                        if action == 'url':
+                            form.camera_editor.table.item(0, 1).setText('rtsp://changed/live')
+                        else:
+                            form.name.setText('changed')
+                        form.save.click()
+                        return form.result()
+                    with patch('ui.robot_pages.ConnectionDialog.exec', fill):
+                        page.edit()
+                    if 'changed' in self.store.names():
+                        self.store.rename('changed', 'cams1')
+                        self.fail('Renamed an active video profile')
+                    w._camera_menu_stream('front')
+                    self.assertEqual(self.store.get('cams1').cameras[0], w.cameras.setup.get('front'))
+                say.assert_called_once_with('Спершу натисніть „Відключити відео“')
+                run.assert_not_called()
+
+    def test_main_worker_alone_blocks_profile_edit(self):
+        self.open_profile()
+        page = self.window.robot_pages.profile_page
+        with patch.object(self.window, 'worker', Mock()), patch.object(page, '_form') as form:
+            page.edit()
+            form.assert_not_called()
+            self.assertEqual(page.live.text(), 'Спершу натисніть „Відключити відео“')
+
+    def test_stale_camera_session_cannot_overwrite_replaced_profile(self):
+        self.open_profile()
+        profile = self.store.get('cams1')
+        self.store.add(profile.with_camera_setup(CameraSetup((SIDE,))), overwrite=True)
+        self.window.cameras.toggle('front')
+        self.assertEqual(self.store.get('cams1').cameras, (SIDE,))
+
+    def test_ip_empty_tiles(self):
+        self.open_profile()
+        for canvas in [self.window.canvas, *(e.canvas for e in self.window.cameras.extras.values())]:
+            self.assertEqual(canvas._empty_label.text(), 'Відео не підключено')
 
     def test_every_camera_fits_its_tile(self):
         self.open_profile()
