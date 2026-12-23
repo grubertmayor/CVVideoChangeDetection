@@ -26,6 +26,7 @@ import ctypes
 import json
 import os
 import statistics
+import socket
 import subprocess
 import sys
 import time
@@ -171,7 +172,6 @@ def summarise(cell, video, timeline, control, proxy, outages_down, outages_up, t
         # S12 R1: full opens tried and those wasted (the old session came back first)
         'video_attempts': (video or {}).get('attempts'), 'video_needless_attempts': (video or {}).get('needless_attempts'),
         'video_probes': (video or {}).get('probes'),
-        'video_hidden': (video or {}).get('hidden'),      # S12 U1: what PyAV hid, judged against the scene
     })
     if trace_known:
         rec = video_recovery(frames, outages_down)
@@ -287,6 +287,22 @@ def table(rows):
 
 
 # -- running ---------------------------------------------------------------------------------------------------
+def port_free(port, wait_s=5.0):
+    """True when nothing listens on 127.0.0.1:port (a plain bind, no address reuse), waiting up to wait_s."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        probe = socket.socket()
+        try:
+            probe.bind(('127.0.0.1', int(port)))
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.5)
+        finally:
+            probe.close()
+
+
 def run_cell(args, camera, link, mode, run_dir, repeat=0):
     name, _, extra = link.partition(':')
     backend, transport = mode.rsplit('-', 1)
@@ -301,6 +317,9 @@ def run_cell(args, camera, link, mode, run_dir, repeat=0):
     proxy = None
     port = args.rtsp_port
     if name != 'none':
+        if not port_free(args.proxy_port):
+            # S12: an orphan proxy (a bench that crashed) took every cell on this port through its own link
+            raise SystemExit('link_bench: port {} is taken by another process; stop it first'.format(args.proxy_port))
         proxy = _start(['tools.sim.rtsp_impair_proxy', '--upstream', 'rtsp://127.0.0.1:{}'.format(args.rtsp_port),
                         '--listen', str(args.proxy_port), '--report-s', '1'] + video_impair_args(args, impair),
                        run_dir / 'proxy.log')
@@ -343,6 +362,8 @@ def run_cell(args, camera, link, mode, run_dir, repeat=0):
     if proxy is not None:
         _stop(proxy)
         counters = proxy_counters(run_dir / 'proxy.log')
+        if not counters.get('sessions'):
+            print('!! the proxy saw no session: this cell did not go through its link', flush=True)
     load = (lambda p: json.loads(p.read_text(encoding='utf-8')) if p.exists() else None)
     video_json, timeline, control_json = load(paths['video']), load(paths['timeline']), load(paths['control'])
     span = (t0 + 2.0, t1)
@@ -352,6 +373,8 @@ def run_cell(args, camera, link, mode, run_dir, repeat=0):
             'seed': seed, 'video_loss_scale': args.video_loss_scale, 'seconds': round(t1 - t0, 1), 'settings': args.set,
             'outages': [(round(a - t0, 2), round(b - a, 2)) for a, b in down]}
     row = summarise(cell, video_json, timeline, control_json, counters, down, up, name in TRACE_LINKS)
+    if proxy is not None and not counters.get('sessions'):
+        row['video_error'] = row.get('video_error') or 'the proxy saw no session'
     row['video_cpu_pct'] = None if video_cpu is None else round(100.0 * video_cpu / max(1.0, t1 - t0), 1)
     row['control_cpu_pct'] = (None if control_cpu is None or not control_json
                               else round(100.0 * control_cpu / max(1.0, args.seconds + START_AHEAD_S + 3.0), 1))

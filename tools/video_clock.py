@@ -207,26 +207,6 @@ def smear_score(frame, index):
     return worst
 
 
-def damaged_share(frame, index):
-    """S12 U1: the share (0..1) of the 16 x 9 blocks below the strip that differ from the scene drawn for `index`
-    by more than SMEAR_BLOCK_MAD: 0 = clean, 1 = ruined as a whole."""
-    grey = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    height, width = grey.shape[:2]
-    top = strip_height(width) + int(40 * max(0.4, width / 1280.0)) + 8
-    expected = render_scene(index, width, height)
-    diff = np.abs(_thumb(grey[top:], width) - _thumb(expected[top:], width))
-    rows, cols = BLOCKS[1], BLOCKS[0]
-    h, w = diff.shape
-    off = total = 0
-    for r in range(rows):
-        for c in range(cols):
-            block = diff[r * h // rows:(r + 1) * h // rows, c * w // cols:(c + 1) * w // cols]
-            if block.size:
-                total += 1
-                off += float(block.mean()) > SMEAR_BLOCK_MAD
-    return off / total if total else 0.0
-
-
 def is_smeared(frame, code=None):
     """True when the frame's code does not read or the frame differs from its expected scene."""
     code = read_code(frame) if code is None else code

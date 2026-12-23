@@ -77,3 +77,19 @@ class LinkBenchNumbersTests(WatchdogTestCase):
                          ['--profile', 'starlink-fit', '--loss-scale', '0.33'])
         self.assertEqual(link_bench.video_impair_args(link_bench.parse_args([]), ['--profile', 'starlink-fit']),
                          ['--profile', 'starlink-fit'])
+
+
+class PortGuardTests(WatchdogTestCase):
+    def test_a_taken_proxy_port_is_found(self):
+        import socket
+        from tools.sim import link_bench
+        held = socket.socket()
+        held.bind(('127.0.0.1', 0))
+        held.listen(1)
+        self.addCleanup(held.close)
+        self.assertFalse(link_bench.port_free(held.getsockname()[1], wait_s=0.2))
+        free = socket.socket()
+        free.bind(('127.0.0.1', 0))
+        port = free.getsockname()[1]
+        free.close()
+        self.assertTrue(link_bench.port_free(port, wait_s=0.2))
