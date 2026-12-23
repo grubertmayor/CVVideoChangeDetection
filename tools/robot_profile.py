@@ -54,7 +54,7 @@ def parse_args(argv=None):
     add.add_argument('name', help='назва профілю, наприклад robot1 (літери, цифри, _ . -)')
     add.add_argument('connection', nargs='*', help='udp ЛОКАЛЬНИЙ_ПОРТ [АДРЕСА ПОРТ] (без аргументів — udp 14550), АДРЕСА ПОРТ (визначити), serial [ПОРТ] (визначити), ТРАНСПОРТ '
                                                    'АДРЕСА ПОРТ або tcp:АДРЕСА:ПОРТ (як є)')
-    add.add_argument('--sysid', type=int, default=0, help='sysid робота (типово 0 — перший, що відповість)')
+    add.add_argument('--sysid', type=int, default=0, help='sysid робота (0 (за замовчуванням) — перший, що відповість)')
     add.add_argument('--notes', default='', help='примітка')
     add.add_argument('--force', action='store_true', help='замінити профіль з такою назвою')
     detect = sub.add_parser('detect', help='визначити підключення профілю ще раз (після зміни мережі); замінює '
@@ -70,7 +70,7 @@ def parse_args(argv=None):
     remove.add_argument('name')
     export = sub.add_parser('export', help='записати профілі у файл (без адрес, якщо не --with-addresses)')
     export.add_argument('file')
-    export.add_argument('names', nargs='*', help='лише ці профілі (типово всі)')
+    export.add_argument('names', nargs='*', help='лише ці профілі, всі (за замовчуванням)')
     export.add_argument('--with-addresses', action='store_true',
                         help='записати й адреси, порти, URL камер (файл покаже, де роботи)')
     imp = sub.add_parser('import', help='додати профілі з файлу export')

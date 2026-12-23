@@ -3608,7 +3608,7 @@ class MainWindow(QMainWindow):
         self.show_advanced_params.setObjectName('showAdvancedParams')
         self.show_advanced_params.setToolTip('[NEW] Розширені параметри (ті, що рідко треба міняти) у вкладці '
                                              'Детектор. Вимкнено — лише основні. Вікно веб-камери / файлу показує '
-                                             'всі, як і раніше. Типово: вимкнено.')
+                                             'всі, як і раніше. Вимкнено (за замовчуванням).')
         self.show_advanced_params.toggled.connect(self._apply_param_level)
         page.detector_right.addWidget(self.show_advanced_params)
 
@@ -4693,7 +4693,7 @@ class MainWindow(QMainWindow):
         self.output_fps_spin.setSpecialValueText('як у джерела')
         fps_tip = ('[NEW] Частота кадрів файлу AVI з позначками (як --fps у консолі). 0 = як у відеофайлу '
                    '(30 к/с, якщо файл її не повідомляє). Більше — відео пройде швидше, менше — повільніше; '
-                   'обробка від цього не змінюється. Діапазон 0–120 к/с, типово 0. Відео у вікні обробляється '
+                   'обробка від цього не змінюється. Діапазон 0–120 к/с, 0 (за замовчуванням). Відео у вікні обробляється '
                    'один раз (як --no-loop).')
         self.output_fps_spin.setToolTip(fps_tip)
         fps_label.setToolTip(fps_tip)

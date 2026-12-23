@@ -76,6 +76,18 @@ class ArgFormTests(WatchdogTestCase):
         self.assertEqual(argv_of(parser, {}), [])
         self.assertIn('--amplitude: amp', form.controls['amplitude'][1].toolTip())
 
+    def test_default_is_a_value_including_the_advanced_help(self):
+        from ui.tool_runner import parser_of
+        form = ArgForm(parser_of('teleop'))
+        rate = form.controls['rate'][1]
+        self.assertEqual(rate.placeholderText(), '25 Гц (за замовчуванням)')
+        self.assertIn('25 Гц (за замовчуванням)', rate.toolTip())
+        self.assertEqual(form.controls['reverse_steering'][1].itemText(0), 'camera (за замовчуванням)')
+        for action, widget in form.controls.values():
+            self.assertNotIn('типово', widget.toolTip().lower(), action.dest)
+            self.assertNotIn('%(default)', widget.toolTip(), action.dest)
+        self.assertEqual(form.argv(), [])
+
     def test_yes_no_questions(self):
         self.assertTrue(yes_no('Видалити профіль? Мапінг робота лишається. Введіть «так»: '))
         self.assertFalse(yes_no('Введіть sysid потрібного: '))

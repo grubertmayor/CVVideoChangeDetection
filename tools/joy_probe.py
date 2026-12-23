@@ -520,23 +520,23 @@ def parse_args(argv=None):
     parser.add_argument('--kind', choices=AUX_KINDS, default=None,
                         help='NEW. Вид функції для --learn-aux: toggle — натискання вмикає / вимикає; hold — '
                              'увімкнено, поки утримується; levels — перемикач на 2-3 рівні; analog — повзунок '
-                             '0..100 %%. Типово — за контролом: кнопка → toggle, перемикач на 3 → levels, на 2 → '
+                             '0..100 %%. За органом керування (за замовчуванням): кнопка → toggle, перемикач на 3 → levels, на 2 → '
                              'hold, повзунок → analog')
     parser.add_argument('--aux-list', action='store_true', help='NEW. Показати додаткові функції пульта')
     parser.add_argument('--aux-remove', default=None, metavar='НАЗВА',
                         help='NEW. Прибрати додаткову функцію з пульта (питає «так»)')
     parser.add_argument('--seconds', type=float, default=30.0,
-                        help='час живого перегляду, с (типово 30; 0 — до Ctrl+C)')
+                        help='час живого перегляду, с (30 (за замовчуванням); 0 — до Ctrl+C)')
     parser.add_advanced('--with-deadman', action='store_true',
                         help='--learn питає ще й орган «мертвої руки» (dead-man)')
-    parser.add_advanced('--mapping-dir', default='', help='де лежать joystick_<GUID>.json (типово — тека '
-                                                          'налаштувань робота)')
+    parser.add_advanced('--mapping-dir', default='', help='де лежать joystick_<GUID>.json, тека '
+                                                          'налаштувань робота (за замовчуванням)')
     parser.add_advanced('--learn-seconds', type=float, default=4.0, help='--learn / --calibrate: час на рух, с '
-                                                                         '(типово 4)')
+                                                                         '4 с (за замовчуванням)')
     parser.add_advanced('--rest-seconds', type=float, default=1.5,
-                        help='--learn / --calibrate: час «руки геть», с (типово 1.5)')
+                        help='--learn / --calibrate: час «руки геть», с, 1.5 (за замовчуванням)')
     parser.add_advanced('--expo-levels', default='0,0.4,0.8', metavar='OFF,MID,STRONG',
-                        help='рівні SB у живому перегляді, як teleop --expo-levels (типово 0,0.4,0.8; S4.6.7)')
+                        help='рівні SB у живому перегляді, як teleop --expo-levels (0,0.4,0.8 (за замовчуванням); S4.6.7)')
     args = parser.parse_args(argv)
     try:
         args.expo_levels = JoystickSettings(expo_levels=parse_expo_levels(args.expo_levels)).validate().expo_levels

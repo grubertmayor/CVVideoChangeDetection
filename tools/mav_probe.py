@@ -371,16 +371,16 @@ def parse_args(argv=None):
                     epilog='Коди виходу: 0 — зв’язок був увесь час, 2 — не підключився, 3 — був LOST, '
                            '6 — неправильні параметри. Розширені параметри: --help-advanced.')
     parser.add_argument('connection', nargs='+', help=CONNECTION_HELP.format(' | '.join(TRANSPORTS)))
-    parser.add_argument('--seconds', type=float, default=30.0, help='час роботи, с (типово 30; 0 — до Ctrl+C)')
+    parser.add_argument('--seconds', type=float, default=30.0, help='час роботи, с (30 (за замовчуванням); 0 — до Ctrl+C)')
     parser.add_argument('--telemetry', action='store_true',
                         help='попросити потоки телеметрії і друкувати рядок телеметрії щосекунди (лише читання)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
                         help='журнал подій JSON Lines, новий файл на кожен запуск; {date}, {time} і {robot} '
-                             'підставляються (типово '
-                             + DEFAULT_JOURNAL_FILE + ')')
+                             'підставляються, '
+                             + DEFAULT_JOURNAL_FILE + ' (за замовчуванням)')
     parser.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
-    parser.add_advanced('--gcs-sysid', type=int, default=None, help='наш system id (типово 255)')
-    parser.add_advanced('--gcs-compid', type=int, default=None, help='наш component id (типово 25)')
+    parser.add_advanced('--gcs-sysid', type=int, default=None, help='наш system id (25 Гц (за замовчуванням)5)')
+    parser.add_advanced('--gcs-compid', type=int, default=None, help='наш component id, 25 Гц (за замовчуванням)')
     parser.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
     args = parser.parse_args(argv)
     if args.journal is not None:

@@ -65,7 +65,7 @@ def build_parser():
     parser.add_argument('--json', default=None, help='записати підсумок у JSON-файл')
     parser.add_argument('--label', default='', help='позначка рядка підсумку (для таблиць стенду)')
     parser.add_argument('--settings', choices=('saved', 'defaults'), default='saved',
-                        help='налаштування застосунку: збережені (типово) або типові (стенд)')
+                        help='налаштування застосунку: збережені (за замовчуванням) або типові (стенд)')
     parser.add_argument('--weak-link', action='store_true',
                         help="«слабкий зв'язок»: камера профілю з роллю sub (під-потік), детектор у її розмірі")
     parser.add_argument('--set', action='append', default=[], metavar='КЛЮЧ=ЗНАЧЕННЯ',

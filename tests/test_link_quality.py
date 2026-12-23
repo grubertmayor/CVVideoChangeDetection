@@ -104,7 +104,7 @@ class GradeTest(WatchdogTestCase):
         for name, tip in LINK_QUALITY_TOOLTIPS.items():
             self.assertTrue(tip.startswith('NEW.'), name)
             self.assertIn('Діапазон', tip, name)
-            self.assertIn('типово', tip, name)
+            self.assertIn('(за замовчуванням)', tip, name)
             self.assertRegex(tip, '[а-яіїєґ]', name)
 
 
@@ -242,4 +242,4 @@ class QualityDocsTest(WatchdogTestCase):
         for name, tip in LINK_QUALITY_TOOLTIPS.items():
             self.assertTrue(tip.startswith('NEW.'), name)
             self.assertIn('Діапазон', tip, name)
-            self.assertIn('типово', tip, name)
+            self.assertIn('(за замовчуванням)', tip, name)

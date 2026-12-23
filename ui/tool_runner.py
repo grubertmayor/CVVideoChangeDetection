@@ -288,6 +288,18 @@ def _advanced_actions(parser):
     return {id(action): text for action, text in getattr(parser, '_advanced', [])}
 
 
+def default_text(action):
+    value = action.default
+    if value in (None, '', [], argparse.SUPPRESS):
+        return ''
+    if isinstance(value, (list, tuple)):
+        value = ','.join(map(str, value))
+    elif isinstance(value, float):
+        value = format(value, 'g')
+    unit = ' Гц' if action.dest in ('rate', 'servo_rate_hz', 'gcs_heartbeat_hz') else ''
+    return '{}{} (за замовчуванням)'.format(value, unit)
+
+
 class ArgForm(QWidget):
     """Every option of an argparse parser (skip: dests left out, e.g. the connection the page fills itself)."""
 
@@ -317,6 +329,9 @@ class ArgForm(QWidget):
                     or action.option_strings[0] == '--help-advanced' or type(action).__name__ == '_AdvancedHelp'):
                 continue
             text = advanced.get(id(action), action.help if action.help != argparse.SUPPRESS else '') or ''
+            if '%(default)' in text:
+                text = text % {'default': action.default}
+            text = text.replace('%%', '%')
             widget = self._control(action)
             name = max(action.option_strings, key=len)
             widget.setToolTip('{}: {}'.format(name, text))
@@ -334,15 +349,12 @@ class ArgForm(QWidget):
             return box
         if action.choices:
             combo = QComboBox()
-            combo.addItem('(типово{})'.format(': {}'.format(action.default) if action.default not in (None, '') else ''),
-                          None)
+            combo.addItem(default_text(action) or 'Не вказано', None)
             for choice in action.choices:
                 combo.addItem(str(choice), str(choice))
             return combo
         edit = QLineEdit()
-        if action.default not in (None, '', [], argparse.SUPPRESS):
-            edit.setPlaceholderText('типово {}'.format(action.default if not isinstance(action.default, tuple)
-                                                       else ','.join(str(x) for x in action.default)))
+        edit.setPlaceholderText(default_text(action))
         if action.nargs == '?':
             edit.setPlaceholderText((edit.placeholderText() + '; «*» — без значення').strip('; '))
         return edit

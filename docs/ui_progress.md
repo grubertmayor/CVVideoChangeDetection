@@ -124,6 +124,7 @@ each item, full suite at the group boundary.
 | D3 Service arguments | done | 056c380 | Read-only mask with eye for editing, real arguments for launches and credential URLs via environment. One failure before, 20 passed after, six after review. Group D used targeted tests only. |
 | E1 Profile form | done | 98dd500 | Create and edit the connection, sysid, notes and cameras together. Renaming preserves the mapping and updates the session. Edit failed before, 61 passed after plus 14 focused checks. |
 | E2 Session label | done | 8ff35f3 | One profile selector in Robot, session name links there from every tab. New check failed before. 81 tests in 282.769 s, OK with two global hotkey skips. |
+| E3 Checkboxes | done | af27392 | Compared the old style and 12 rendered checkboxes after styling. S11_checkboxes.png covers standalone controls, lists and tables. |
 
 ## S11 C video measurements
 
