@@ -23,12 +23,20 @@ class DeadLinkCase(LinkCase):
         self.assertFalse(alive.reconnecting)
         armed, mode = alive.armed, alive.mode_name
 
+        # Stop between heartbeats, when other traffic still arrives (the S7 silence rule).
+        self.assertTrue(wait_for(lambda: (s := link.status()).heartbeat_age_s > 0.45 and s.rx_silence_s < 0.15, 3))
         t_stop = time.perf_counter()
         robot.stop()
-        last_hb = time.perf_counter() - link.status().heartbeat_age_s
         self.wait_state(link, LinkState.LOST, timeout=5)
-        lost_at = rec.state_time(LinkState.LOST, after=t_stop)
-        self.assertLess(lost_at - last_hb, 3.0 + 0.3)
+        lost_at = wait_for(lambda: rec.state_time(LinkState.LOST, after=t_stop), 1)
+        self.assertIsNotNone(lost_at)
+        # State and callback are published separately. Measure the same 300 ms deadline
+        # against the last target packet, including packets in flight at stop().
+        stamp = time.perf_counter()
+        status = link.status()
+        last_rx = stamp - status.rx_silence_s
+        self.assertGreaterEqual(status.rx_silence_s, 3.0)
+        self.assertLess(lost_at - last_rx, 3.0 + 0.3)
         # never back to CONNECTING / WAITING_HEARTBEAT once the vehicle was heard
         with rec.lock:
             after = [new for t, (_old, new) in rec.states if t >= t_stop]

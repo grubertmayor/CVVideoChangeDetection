@@ -369,8 +369,7 @@ LAST_SOURCE_KEY = 'ui/last_source'        # S10 U2: the start window's last choi
 HUD_KBPS_KEY = 'ui/hud_kbps'              # S10 U3: kbit/s on the video (display only)
 ROI_HINT_CLASSIC = ('R або подвійний клік - режим редагування · ЛКМ+перетягування - додати · ПКМ - видалити · '
                     'потім «Ігнорувати вибрані зони»')
-ROI_HINT_IP = ('Подвійний клік - режим редагування зон · ЛКМ+перетягування - додати · ПКМ - видалити · потім '
-               '«Ігнорувати вибрані зони» (R тут - «Готовність»)')
+ROI_HINT_IP = ROI_HINT_CLASSIC
 CHECK_URL_VARIABLE = 'FRAMEGUARD_CAMERA_URL'     # «Перевірити потік…»: the URL goes to the child by the environment
 LAST_PROFILE_KEY = 'ui/last_profile'
 
@@ -3548,7 +3547,6 @@ class MainWindow(QMainWindow):
         self.page_stack.setCurrentWidget(page)
         self._apply_param_level()
         self._register_global_hotkey()
-        self.roi_shortcut.setEnabled(False)    # S10 U4: R = «Готовність» here; ROI: its button, double-click
         self.roi_hint.setText(ROI_HINT_IP)
         self.robot_ui.update_buttons()
 
@@ -4801,7 +4799,7 @@ class MainWindow(QMainWindow):
         self.ip_page.settings_video.addWidget(self.rtsp_controls)
         self.ip_page.settings_video.addStretch(1)
         self.robot_ui = RobotControl(self)          # S10 U4: the robot process, its chips, HUD, row, questions
-        self.readiness_shortcut = self.robot_ui.shortcut     # R in the IP window (ROI's R is off there)
+        self.readiness_shortcut = self.robot_ui.shortcut     # G in IP mode; R always edits ROI
         self.robot_pages = RobotPages(self)         # S10 U5: the seven steps of the Робот tab
         self.robot_ui.attach_pages(self.robot_pages)
         self.action_bindings = ActionBindings(self)  # S10 U6: catalog actions on keys / remote buttons, macros

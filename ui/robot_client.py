@@ -49,8 +49,9 @@ def end_process(process, wait_s=KILL_WAIT_S):
 
 
 class RobotClient:
-    def __init__(self, argv, popen=None, module='robot.teleop_process'):
+    def __init__(self, argv, popen=None, module='robot.teleop_process', joy_ready=None):
         self.argv = list(argv)
+        self._joy_ready = joy_ready
         self.module = module
         self._popen = popen or (lambda *a, **k: subprocess.Popen(*a, **k))
         self.process = None
@@ -89,6 +90,8 @@ class RobotClient:
                 if event.get('ev') == 'exit':
                     exited = True
                 self._events.put(event)
+                if event.get('ev') == 'joy' and self._joy_ready is not None:
+                    self._joy_ready()   # wake the GUI; the queue still owns ordering and delivery
         except (OSError, ValueError) as error:
             log.warning('robot process output unreadable: %s', error)
         finally:

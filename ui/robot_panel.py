@@ -47,11 +47,13 @@ class RobotController(QObject):
     readiness = Signal(dict)
     exited = Signal(int, list)
     joy = Signal(str, bool)              # S10 U6: a remote button / hat direction pressed (True) or released
+    _joy_ready = Signal()
 
     def __init__(self, journal, client_factory=None, parent=None):
         super().__init__(parent)
         self.journal = journal
-        self._factory = client_factory or (lambda argv: RobotClient(argv))
+        self._joy_ready.connect(self.poll, Qt.ConnectionType.QueuedConnection)
+        self._factory = client_factory or (lambda argv: RobotClient(argv, joy_ready=self._joy_ready.emit))
         self.client = None
         self.profile = ''
         self.timer = QTimer(self)
@@ -315,7 +317,7 @@ class ReadinessPanel(QFrame):
         head.addWidget(self.title, 1)
         again = QToolButton()
         again.setText('⟳')
-        again.setToolTip('Перевірити ще раз (клавіша R).')
+        again.setToolTip('Перевірити ще раз (клавіша G, якщо її не призначено іншій дії).')
         again.clicked.connect(self.refresh)
         close = QToolButton()
         close.setObjectName('readinessClose')

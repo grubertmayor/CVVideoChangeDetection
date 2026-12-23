@@ -2,7 +2,7 @@
 
     store = BindingStore()                                 # ui_bindings.json in the robot settings folder (this PC)
     store.save([Binding('key:F2', 'press', 'detector.toggle')])
-    problem, warnings = check(binding, bindings, joy_used={'B5': 'arm'}, window_keys={'key:R': 'Готовність'})
+    problem, warnings = check(binding, bindings, joy_used={'B5': 'arm'}, window_keys={'key:G': 'Готовність'})
     tracker = PressTracker(); tracker.feed('key:F2', True, t) -> [('press', 'key:F2')]; tracker.tick(t)
     macros = macros_from_json(data)                        # a profile's 'macros' (per robot)
 

@@ -126,6 +126,7 @@ each item, full suite at the group boundary.
 | E2 Session label | done | 8ff35f3 | One profile selector in Robot, session name links there from every tab. New check failed before. 81 tests in 282.769 s, OK with two global hotkey skips. |
 | E3 Checkboxes | done | af27392 | Compared the old style and 12 rendered checkboxes after styling. S11_checkboxes.png covers standalone controls, lists and tables. |
 | E5 Default values | done | d9e1603 | Show values and units including advanced command help. No setting changed. The rate placeholder failed before, 27 checks passed after. |
+| E7 Status geometry | done | e0bef54 | The 1280 px long-text case expanded to 34488 px before. Nine indicators now fit with tooltips. Three checks passed, geometry rechecked after the final layout. S11_chips.png. |
 
 ## S11 C video measurements
 
@@ -177,4 +178,25 @@ with PYTHONUTF8=1 (Windows tool output did not decode), and both passed individu
 Windows decoding. The remaining source UI test passed at 911899c because it asserted the old 5 s default.
 Changed that expectation to 10 s. C2 rerun including the corrected test, 96 of 97 passed in 40.737 s.
 The Git token check passed alone in 0.371 s. No second full run for a test-only correction.
+
+## S11 E8 measurements
+
+Windows offscreen MainWindow, separate teleop process, local fake_robot, FileJoystickSource, B21 bound to
+video.hud. Time from publishing a new joystick file (atomic replace) to the actual HUD visibility setting change
+in the window, using perf_counter. Five warmups, 100 measured presses with intervening releases per build,
+seed 11, nearest-rank p95. The regular 100 ms status timer stays in place. A queued signal wakes the GUI on joy.
+
+| Build | Median ms | p95 ms | Max ms |
+|---|---:|---:|---:|
+| e0bef54 | 68.55 | 105.62 | 121.23 |
+| E8 | 9.83 | 25.19 | 31.50 |
+
+An earlier coarse observation after the event loop returned (all other pending UI events included) gave
+126.52 / 60.63 ms p95. On the paired run above that later timestamp gave 106.88 / 29.86 ms.
+
+Ten consecutive fresh processes ran test_link_impairment_s7 and test_link_dead together, 16 tests per run,
+all passed. Seconds per run were 15.647, 18.101, 17.712, 15.527, 18.419, 15.813, 15.619, 14.774, 14.928, 14.650.
+Before correction the schedule epochs differed by 2.448 ms. A stop between heartbeats yielded 3.440 s from
+heartbeat to LOST. The test now uses the last target packet and checks the same 300 ms upper tolerance and
+the 3 s lower bound. The link itself was unchanged.
 

@@ -242,7 +242,9 @@ class RobotWindowTests(WatchdogTestCase):
         panel.buttons[1].click()
         self.assertEqual(page.robot_steps.currentItem().data(Qt.ItemDataRole.UserRole), view.STEP_FAILSAFE)
         page.tabs.setCurrentIndex(0)
-        QTest.keyClick(self.window, Qt.Key.Key_R)
+        self.assertTrue(self.window.roi_shortcut.isEnabled())
+        self.assertEqual(self.window.roi_shortcut.key().toString(), 'R')
+        QTest.keyClick(self.window, Qt.Key.Key_G)
         self.assertEqual(client.sent[-1], {'cmd': 'readiness'})
 
     def test_a_question_is_a_dialog_and_its_answer_goes_back(self):

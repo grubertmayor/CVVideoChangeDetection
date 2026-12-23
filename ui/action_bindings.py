@@ -44,7 +44,7 @@ from ui.journal_model import SOURCE_SCREEN, WARNING
 
 log = logging.getLogger(__name__)
 TICK_MS = 50
-WINDOW_KEYS = {'key:R': 'Готовність'}
+WINDOW_KEYS = {'key:G': 'Готовність', 'key:R': 'Редагування зон'}
 MODIFIER_KEYS = (Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta, Qt.Key.Key_AltGr)
 TEXT_INPUTS = (QLineEdit, QAbstractSpinBox, QPlainTextEdit, QTextEdit)
 
@@ -218,6 +218,7 @@ class BindingDialog(QDialog):
                              'подвійне — два натискання за 0,4 с [ПРИПУЩЕННЯ].')
         self.capture = QPushButton('Натисніть, потім клавішу або кнопку пульта…')
         self.capture.setCheckable(True)
+        self._capture_connected = False
         self.capture.toggled.connect(self._capture)
         self.control_label = QLabel('—')
         self.notes = QLabel('')
@@ -237,14 +238,14 @@ class BindingDialog(QDialog):
         self._update()
 
     def _capture(self, on):
+        if self._capture_connected == on:
+            return
         self.bindings.capturing = on
         if on:
             self.bindings.captured.connect(self._captured)
         else:
-            try:
-                self.bindings.captured.disconnect(self._captured)
-            except (RuntimeError, TypeError):
-                pass
+            self.bindings.captured.disconnect(self._captured)
+        self._capture_connected = on
 
     def _captured(self, control):
         self.control = control
