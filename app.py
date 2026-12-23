@@ -595,6 +595,7 @@ MTU_HINT_EMPTY_SESSIONS = 2    # S7 V4: TCP sessions in a row that opened but br
 MTU_HINT = ('підключалось, але відео не надходило ({} сесії поспіль): схоже на «чорну діру» MTU — '
             'виміряйте: pixi run path_mtu_check <робот>, див. docs/weak_link_setup.md, розділ 2')
 NO_CLEAN_FRAME_FACTOR = 5      # PyAV: reopen after 5 x the stall timeout with packets but no clean frame
+READER_EXCEPTIONS_REOPEN = 3   # S12 B1: capture exceptions in a row that reopen at once (one is skipped)
 PYAV_MISSING = ('PyAV (av) не встановлено в цьому Python: бекенд PyAV недоступний. Встановіть: pixi run '
                 'robot_deps, або виберіть інший бекенд захоплення у формі.')
 
@@ -835,6 +836,7 @@ class LatestFrameReader:
         self._frame_sequence = 0
         self._generation = 0
         self._failure_count = 0
+        self._exception_streak = 0     # S12 B1: capture exceptions in a row
         self._error = None
         self._stopped = False
         self.last_read_ms = 0.0
@@ -864,9 +866,15 @@ class LatestFrameReader:
                     else:
                         ret, frame = False, None
                         error = None
-                except cv2.error as exc:
+                    if ret:
+                        self._exception_streak = 0
+                except Exception as exc:        # S12 B1: any capture error is a failed frame, never the end
                     ret, frame = False, None
                     error = exc
+                    self._exception_streak += 1
+                    if not isinstance(exc, cv2.error):
+                        _log_rate_limited('reader-exception', 'Video reader: %s: %s', type(exc).__name__,
+                                          mask_camera_text(str(exc), ''))
                 captured_at = time.perf_counter() if ret else 0.0
                 self.last_read_ms = (time.perf_counter() - _t0) * 1000.0
                 stream_lag_ms = self._measure_stream_lag(captured_at) if ret else None
@@ -954,11 +962,18 @@ class LatestFrameReader:
                 'generation': self._generation,
                 'failure_count': self._failure_count,
                 'error': self._error,
+                'broken': self._broken_locked(),
                 'captured_at': self._latest_captured_at if ret else 0.0,
                 'stream_lag_ms': self._stream_lag_ms if ret else None,
                 'dropped_frames': self._dropped_frames,
                 'dropped_display_frames': self._dropped_display_frames,
             }
+
+    def _broken_locked(self):
+        """S12 B1: the reader cannot go on: its thread ended without a stop, or the capture raised
+        READER_EXCEPTIONS_REOPEN times in a row. One bad frame is not enough."""
+        ended = self._stopped and not self._stop_event.is_set()
+        return ended or self._exception_streak >= READER_EXCEPTIONS_REOPEN
 
     def read_display(self, last_sequence=0):
         """Return the newest full-res frame for display without blocking."""
@@ -1850,7 +1865,8 @@ class CaptureWorker(QThread):
                 if not ret:
                     frames_since_good += 1
                     stall_s = max(0.1, float(settings.get('rtsp_stall_timeout_ms', 2000)) / 1000.0)
-                    stalled = is_rtsp and _rtsp_stalled(self._capture, now - last_good_frame_time, stall_s)
+                    stalled = is_rtsp and (frame_details['broken']
+                                           or _rtsp_stalled(self._capture, now - last_good_frame_time, stall_s))
                     if failure_count == 0 and not stalled:
                         continue
                     if self._snapshots is not None:
