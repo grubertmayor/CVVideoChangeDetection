@@ -3390,26 +3390,10 @@ class MainWindow(QMainWindow):
             source_label,
             lambda field=self.source_type_combo: field.currentText(),
         )
-        # S10 U2: IP mode: which robot (its cameras, link, parameters), or cameras only
-        self.ip_profile_row = QWidget()
-        self.ip_profile_row.setObjectName('ipProfileRow')
-        ip_row = QHBoxLayout(self.ip_profile_row)
-        ip_label = QLabel(S.ROBOT)
-        ip_row.addWidget(ip_label)
-        self.ip_profile_combo = QComboBox()
-        self.ip_profile_combo.setObjectName('ipProfileCombo')
-        self.ip_profile_combo.setToolTip(
-            'Профіль робота: його камери, зв’язок і параметри керування. «{}» — лише камери, зі своїм '
-            'списком камер. Профілі створює «pixi run robot_profile add» (у вкладці Робот — згодом).'.format(
-                S.NO_ROBOT))
-        ip_row.addWidget(self.ip_profile_combo, 1)
-        card_layout.addWidget(self.ip_profile_row)
         self.last_choice_label = QLabel('')
         self.last_choice_label.setObjectName('hintLabel')
         card_layout.addWidget(self.last_choice_label)
         self._fill_start_choices()
-        self.source_type_combo.currentIndexChanged.connect(self._update_start_choices)
-        self._update_start_choices()
 
         algorithm_row_widget = QWidget()
         algorithm_row = QHBoxLayout(algorithm_row_widget)
@@ -3514,7 +3498,7 @@ class MainWindow(QMainWindow):
         self.alert_banner.style().polish(self.alert_banner)
         self.canvas.clear_frame()
         if self.selected_source_type == 'rtsp':
-            profile = self.ip_profile_combo.currentData() or ''
+            profile = self._last_profile
             self._remember_start_choice('rtsp', profile)
             self._enter_ip_mode(profile)
         else:
@@ -3523,28 +3507,20 @@ class MainWindow(QMainWindow):
 
     # -- S10 U2: start choices and the two windows ------------------------------------------------------------
     def _fill_start_choices(self):
-        """The robot list of the start window and the last choice («Останній: …»)."""
+        """Remember only a profile still present in the store."""
         store = ProfileStore()
         names = store.names()
         if store.warning:
             LOG.warning('%s', store.warning)
-        self.ip_profile_combo.clear()
-        self.ip_profile_combo.addItem(S.NO_ROBOT, '')
-        for name in names:
-            self.ip_profile_combo.addItem(name, name)
+        self._profile_names = names
         source = str(self.settings_store.value(LAST_SOURCE_KEY, '') or '')
         profile = str(self.settings_store.value(LAST_PROFILE_KEY, '') or '')
         if source and self.selected_source_type is None:
             index = self.source_type_combo.findData(source)
             if index >= 0:
                 self.source_type_combo.setCurrentIndex(index)
-        index = self.ip_profile_combo.findData(profile)
-        if index >= 0:
-            self.ip_profile_combo.setCurrentIndex(index)
+        self._last_profile = profile if profile in names else ''
         self.last_choice_label.setText(last_choice_text(source, profile, names) if source else '')
-
-    def _update_start_choices(self, *_args):
-        self.ip_profile_row.setVisible(self.source_type_combo.currentData() == 'rtsp')
 
     def _remember_start_choice(self, source, profile):
         self.settings_store.setValue(LAST_SOURCE_KEY, source)
@@ -3565,7 +3541,7 @@ class MainWindow(QMainWindow):
         self.connect_rtsp_button.hide()        # Керування's «Підключити відео» does it
         self.rtsp_controls.show()
         self.ip_profile = profile
-        page.top_bar.set_profiles(self.ip_profile_combo_names(), profile)
+        self._show_session_profile(profile)
         self.robot_pages.set_profile(profile)
         self.canvas.setMinimumSize(160, 90)    # S10 U3: a tile of any layout; the classic window keeps 520x360
         self._load_cameras(profile)
@@ -3716,8 +3692,6 @@ class MainWindow(QMainWindow):
             self._show_addresses(self.privacy_page.show_addresses.isChecked())
 
     def _service_profile_added(self):
-        self._fill_start_choices()
-        self.ip_page.top_bar.set_profiles(self.ip_profile_combo_names(), self.ip_profile)
         self.robot_pages.profiles_changed()
 
     def _make_extra_camera(self, camera, url, transport):
@@ -3954,18 +3928,19 @@ class MainWindow(QMainWindow):
         self._unregister_global_hotkey()
         self.page_stack.setCurrentWidget(self.configuration_page)
 
-    def ip_profile_combo_names(self):
-        return [self.ip_profile_combo.itemData(i) for i in range(1, self.ip_profile_combo.count())]
+    def _show_session_profile(self, profile):
+        self.ip_page.top_bar.profile_label.setText(profile or 'без робота')
+        self.robot_pages.profile_page.set_profiles(self._profile_names, profile)
 
     def _ip_profile_chosen(self, profile):
         if self.robot_ui.controller.client is not None:
             # never another robot under a running control session: «Відключити робота» first
-            self.ip_page.top_bar.set_profiles(self.ip_profile_combo_names(), self.ip_profile)
+            self._show_session_profile(self.ip_profile)
             self.journal.add(JOURNAL_WARNING, 'робот', 'інший профіль — після «Відключити робота»')
             return
         self.ip_profile = profile
         self._remember_start_choice('rtsp', profile)
-        self.ip_page.top_bar.set_profiles(self.ip_profile_combo_names(), profile)   # chosen elsewhere: shown here
+        self._show_session_profile(profile)
         self.robot_ui.update_buttons()
         self.robot_pages.set_profile(profile)
         if self.worker is None or not self.worker.isRunning():
@@ -3975,7 +3950,7 @@ class MainWindow(QMainWindow):
         self.journal.operator(SOURCE_SCREEN, 'профіль: {}'.format(profile or S.NO_ROBOT))
 
     def _manage_profiles(self):
-        self.ip_page.tabs.setCurrentIndex(TAB_ROBOT)
+        self.ip_page.show_robot_step('profile')
 
     def _register_global_hotkey(self):
         if self.global_hotkey.registered or not self._global_hotkey_enabled:
@@ -4849,7 +4824,6 @@ class MainWindow(QMainWindow):
         self.ip_page.pause_extras_box.toggled.connect(self._camera_pause_extras)
         self.ip_page.camera_editor.saved.connect(self._camera_list_saved)
         self.ip_page.top_bar.startScreen.connect(self._show_selection_page)
-        self.ip_page.top_bar.profileChosen.connect(self._ip_profile_chosen)
         self.ip_page.top_bar.manageProfiles.connect(self._manage_profiles)
         self.page_stack.addWidget(self.ip_page)
         self.setCentralWidget(self.page_stack)

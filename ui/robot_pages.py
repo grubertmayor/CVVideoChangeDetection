@@ -55,7 +55,7 @@ from ui.tool_runner import ArgForm, ToolRunner, parser_of
 log = logging.getLogger(__name__)
 SOURCE = 'робот'
 BUSY = 'робот зараз під керуванням («Підключити робота»): спершу «Відключити робота» — роботом керує одна програма'
-NO_PROFILE = 'робота не вибрано: оберіть профіль угорі ліворуч'
+NO_PROFILE = 'робота не вибрано: оберіть профіль у Робот → Профіль'
 WHEELS_UP = 'Колеса підняті? Робот стоїть на підставці, колеса не торкаються землі, поруч нікого.'
 CONTROL_SKIP = ('connection', 'journal', 'record', 'seconds', 'observe_after_quit', 'mapping_dir', 'show_addresses')
 
@@ -331,6 +331,11 @@ class ProfilePage(Page):
                          'Назва робота замість адреси: усі кроки нижче й «Підключити робота» беруть адресу звідси. '
                          'Адресу показано приховано; «👁» — показати на цьому екрані (не в журналі й не у файлах). '
                          'Камери робота — у списку нижче (для режиму «без робота» — Налаштування → Камери).')
+        self.profile_combo = QComboBox()
+        self.profile_combo.setObjectName('sessionProfile')
+        self.profile_combo.setToolTip('Робот цього сеансу, його камери й параметри. Змінюйте після відключення робота.')
+        self.profile_combo.activated.connect(lambda _index: pages.window._ip_profile_chosen(self.profile_combo.currentData()))
+        self.layout_.insertWidget(1, self.profile_combo)
         self.eye = QToolButton()
         self.eye.setObjectName('profileEye')
         self.eye.setText('👁 Показати адресу')
@@ -363,6 +368,13 @@ class ProfilePage(Page):
         self.cameras_slot = QVBoxLayout()
         self.layout_.insertLayout(self.layout_.count() - 1, self.cameras_slot)
         self.runner.finished.connect(lambda _code: self.pages.profiles_changed())
+
+    def set_profiles(self, names, current):
+        self.profile_combo.clear()
+        self.profile_combo.addItem('без робота, лише камери', '')
+        for name in names:
+            self.profile_combo.addItem(name, name)
+        self.profile_combo.setCurrentIndex(max(0, self.profile_combo.findData(current)))
 
     def refresh(self):
         name = self.pages.profile
@@ -727,7 +739,7 @@ class RobotPages(QObject):
         self.camera_hint = QWidget()
         hint = QVBoxLayout(self.camera_hint)
         label = QLabel('Камери робота налаштовуються в Робот → Профіль. Тут — камери режиму «без робота» (оберіть '
-                       '«без робота» угорі ліворуч).')
+                       '«без робота» у Робот → Профіль).')
         label.setWordWrap(True)
         go = QPushButton('Відкрити Робот → Профіль')
         go.clicked.connect(lambda: page.show_robot_step(view.STEP_PROFILE))
@@ -759,13 +771,12 @@ class RobotPages(QObject):
         return True
 
     def profiles_changed(self):
-        """After add / rename / remove / import: the lists of the start window and the top bar."""
+        """Refresh the only profile selector after a change to the store."""
         window = self.window
         window._fill_start_choices()
-        names = window.ip_profile_combo_names()
-        if self.profile and self.profile not in names:
+        if self.profile and self.profile not in window._profile_names:
             window._ip_profile_chosen('')
-        window.ip_page.top_bar.set_profiles(names, window.ip_profile)
+        window._show_session_profile(window.ip_profile)
         self.profile_page.refresh()
 
     # -- the window's events -----------------------------------------------------------------------------------

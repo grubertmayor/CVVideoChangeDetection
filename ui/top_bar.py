@@ -1,16 +1,13 @@
 """S10 U2: the top bar of the IP-camera / robot window (Appendix A §2), on every tab.
 
-    [Робот: robot2 ▾] ● Відео: 2/3 · 240 мс ● Зв'язок: … ● Пульт: … | ARM … | … ● ЗАПИС · Детекція · Тривога [ СТОП ]
+    [Робот: robot2] ● Відео: 2/3 · 240 мс ● Зв'язок: … ● Пульт: … | ARM … | … ● ЗАПИС · Детекція · Тривога [ СТОП ]
 
 Each indicator is a QLabel chip with a `state` property (ok / warn / bad / off) the stylesheet colours. The robot
-indicators come from the robot process (S10 U4, ui.robot_view); a click on one leads to its place in the Робот tab. The profile list ends with «Керувати профілями…».
+indicators come from the robot process. A click on the session name opens the profile page.
 """
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
-from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton
 
-NO_ROBOT = 'без робота, лише камери'
-MANAGE_PROFILES = 'Керувати профілями…'
-MANAGE = '__manage__'
 OK, WARN, BAD, OFF = 'ok', 'warn', 'bad', 'off'
 
 STYLE = """
@@ -53,6 +50,9 @@ class _Clicks(QObject):
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
             name = watched.property('chipName')
+            if name == 'profile':
+                self.bar.manageProfiles.emit()
+                return True
             if name:
                 self.bar.chipClicked.emit(name)
                 return True
@@ -62,7 +62,6 @@ class _Clicks(QObject):
 class TopBar(QFrame):
     stopClicked = Signal()
     chipClicked = Signal(str)            # link / remote / arm / battery: S10 U4
-    profileChosen = Signal(str)          # profile name, '' = no robot
     manageProfiles = Signal()
     startScreen = Signal()
 
@@ -78,14 +77,8 @@ class TopBar(QFrame):
         self.start_button.setToolTip('Повернутися на стартовий екран (вибір джерела). Відео спершу треба зупинити.')
         self.start_button.clicked.connect(self.startScreen)
         layout.addWidget(self.start_button)
-        layout.addWidget(QLabel('Робот:'))
-        self.profile_combo = QComboBox()
-        self.profile_combo.setObjectName('topProfileCombo')
-        self.profile_combo.setToolTip('Профіль робота цього сеансу: його камери, зв’язок і параметри. '
-                                      '«{}» — лише камери.'.format(NO_ROBOT))
-        self.profile_combo.setMinimumWidth(130)
-        self.profile_combo.activated.connect(self._profile_activated)
-        layout.addWidget(self.profile_combo)
+        self.profile_label = chip('без робота', 'topProfile', 'Відкрити Робот → Профіль, щоб змінити робота сеансу.')
+        layout.addWidget(self.profile_label)
         self.video_chip = chip('● Відео: —', 'topVideo', 'Скільки показаних камер мають відео, і затримка потоку.')
         self.link_chip = chip("● Зв'язок: —", 'topLink', "Зв'язок із роботом і RTT (після підключення робота).")
         self.remote_chip = chip('● Пульт: —', 'topRemote', 'Пульт (джойстик), який читає програма.')
@@ -100,7 +93,8 @@ class TopBar(QFrame):
                        self.battery_chip, self.record_chip, _separator(), self.detection_chip, self.alarm_chip):
             layout.addWidget(widget)
         self._clicks = _Clicks(self)
-        for name, label in (('link', self.link_chip), ('remote', self.remote_chip), ('arm', self.arm_chip),
+        for name, label in (('profile', self.profile_label), ('link', self.link_chip), ('remote', self.remote_chip),
+                            ('arm', self.arm_chip),
                             ('battery', self.battery_chip)):
             label.setProperty('chipName', name)
             label.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -114,34 +108,6 @@ class TopBar(QFrame):
         self.stop_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)     # Space must never «click» a focused button
         self.stop_button.clicked.connect(self.stopClicked)
         layout.addWidget(self.stop_button)
-
-    def set_profiles(self, names, current):
-        """names: the saved profiles; current: the session's profile ('' = no robot)."""
-        blocked = self.profile_combo.blockSignals(True)
-        try:
-            self.profile_combo.clear()
-            self.profile_combo.addItem(NO_ROBOT, '')
-            for name in names:
-                self.profile_combo.addItem(name, name)
-            self.profile_combo.addItem(MANAGE_PROFILES, MANAGE)
-            index = self.profile_combo.findData(current)
-            self.profile_combo.setCurrentIndex(index if index >= 0 else 0)
-            self._current = self.profile_combo.currentData()
-        finally:
-            self.profile_combo.blockSignals(blocked)
-
-    def _profile_activated(self, _index):
-        data = self.profile_combo.currentData()
-        if data == MANAGE:
-            # the choice stays as it was: managing is a separate place (Робот → Профіль, U5)
-            blocked = self.profile_combo.blockSignals(True)
-            self.profile_combo.setCurrentIndex(max(0, self.profile_combo.findData(self._current)))
-            self.profile_combo.blockSignals(blocked)
-            self.manageProfiles.emit()
-            return
-        if data != self._current:
-            self._current = data
-            self.profileChosen.emit(data)
 
 
 def _separator():

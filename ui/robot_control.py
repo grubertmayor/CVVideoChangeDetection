@@ -64,7 +64,7 @@ class RobotControl(QObject):
     def connect(self):
         profile = self.window.ip_profile
         if not profile:
-            self.journal.add(WARNING, 'робот', 'робота не вибрано: оберіть профіль угорі ліворуч')
+            self.journal.add(WARNING, 'робот', 'робота не вибрано: оберіть профіль у Робот → Профіль')
             return False
         self.journal.operator(SOURCE_SCREEN, 'підключити робота {}'.format(profile))
         ok = self.controller.connect_robot(profile)

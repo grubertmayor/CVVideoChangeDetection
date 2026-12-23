@@ -59,8 +59,8 @@ class CameraWindowTests(WatchdogTestCase):
         window = self.window
         window._fill_start_choices()          # first: it restores the last choice of the start window
         window.source_type_combo.setCurrentIndex(window.source_type_combo.findData('rtsp'))
-        window.ip_profile_combo.setCurrentIndex(window.ip_profile_combo.findData(profile))
         window._confirm_selection()
+        window._ip_profile_chosen(profile)
         QApplication.processEvents()
         self.assertIs(window.page_stack.currentWidget(), window.ip_page)
         self.assertEqual(window.cameras.profile, profile)

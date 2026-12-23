@@ -209,7 +209,7 @@ class FirstRobotEndToEndTest(WatchdogTestCase):
         profile = ProfileStore().get('e2e')
         self.assertEqual((profile.transport, profile.local_port, profile.host, profile.port),
                          ('udp', 14550, '127.0.0.1', self.robot.port))
-        combo = window.ip_page.top_bar.profile_combo                 # the operator picks it in the top bar
+        combo = profile_page.profile_combo
         index = combo.findData('e2e')
         self.assertGreaterEqual(index, 0, [combo.itemText(i) for i in range(combo.count())])
         combo.setCurrentIndex(index)

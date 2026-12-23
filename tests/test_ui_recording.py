@@ -159,8 +159,8 @@ class WindowRecordingTests(WatchdogTestCase):
         self.window.show()
         combo = self.window.source_type_combo
         combo.setCurrentIndex(combo.findData('rtsp'))
-        self.window.ip_profile_combo.setCurrentIndex(0)           # «без робота, лише камери»
         self.window._confirm_selection()
+        self.window._ip_profile_chosen('')
         QApplication.processEvents()
         self.control = self.window.video_record
         self.settings = self.control.settings_widget
