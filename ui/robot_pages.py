@@ -1,7 +1,7 @@
 """S10 U5: the seven steps of the Робот tab (Профіль, Зв'язок, Пульт, Безпека обриву, Схема коліс, Функції і кнопки,
 Параметри керування). Each page shows what the robot process reports live (RobotController.status) and runs the
 console tools of the robot work in their own process (ui.tool_runner): the same code and the same answers as in the
-console, every key reachable (the tool's own options under «Параметри інструмента»).
+console. Conditional forms send only options for the selected action.
 
     pages = RobotPages(window)        # window: app.MainWindow (ip_page, journal, robot_ui, cameras)
     pages.set_profile('robot1')       # the top bar's robot
@@ -32,18 +32,20 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QFileDialog,
     QGroupBox,
+    QHeaderView,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QTableWidget,
+    QTableWidgetItem,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from robot import privacy
+from robot import aux_outputs, privacy
 from robot.robot_profiles import ProfileStore, check_name, profile_from_words
 from ui.camera_list import CameraListEditor
 from robot.secret_arg import by_env
@@ -450,19 +452,102 @@ class ProfilePage(Page):
             self.run('robot_profile', ['import', path])
 
 
+def _choices(items):
+    combo = QComboBox()
+    for text, value in items:
+        combo.addItem(text, value)
+    return combo
+
+
+def _action(text, slot, help_text):
+    button = QPushButton(text)
+    button.setToolTip(help_text)
+    button.clicked.connect(lambda _checked=False: slot())
+    return button
+
+
+class StepOptions(ArgForm):
+    """Keep the tool's parser, including advanced controls, but send only this step's options."""
+    COMMON = {'sysid', 'mapping_dir', 'show_addresses', 'redetect_hint_s'}
+
+    def __init__(self, page, tool, skip):
+        super().__init__(parser_of(tool), skip=skip)
+        page.forms[tool] = self
+        page.extra.addWidget(self)
+        self.active = None
+        for key, text in {'kind': 'Режим керування', 'import_file': 'Файл імпорту',
+                          'export': 'Файл експорту', 'copy_from': 'Профіль або файл'}.items():
+            if key in self.controls:
+                widget = self.controls[key][1]
+                self.basic.labelForField(widget).setText(text)
+                if key == 'kind':
+                    for value, title in ((None, 'Як на пульті'), ('toggle', 'Перемикач'), ('hold', 'Утримання'),
+                                         ('levels', 'Рівні'), ('analog', 'Плавно')):
+                        widget.setItemText(widget.findData(value), title)
+
+    def select(self, keys=(), common=True):
+        active = set(keys) | (self.COMMON if common else set())
+        if active == self.active:
+            return
+        self.active = active
+        for key, (_, widget) in self.controls.items():
+            form = self.advanced if self.advanced.indexOf(widget) >= 0 else self.basic
+            form.setRowVisible(widget, key in self.active)
+        self.setVisible(bool(self.active))
+
+    def values(self):
+        return {key: value for key, value in super().values().items() if key in self.active}
+
+
 class LinkPage(Page):
     def __init__(self, pages):
         super().__init__(pages, view.STEP_LINK,
                          "Зв'язок з автопілотом: стан, RTT, втрати, тунель, інші програми керування. «Перевірити "
                          "зв'язок» слухає робота й нічого не надсилає; «MTU шляху» — чи проходять великі пакети "
                          "(відео) тунелем.")
+        self.find_button = self.button('Знайти робота', 'Перевірити варіанти підключення поточного профілю. '
+                                       'Заміна підключення лише після підтвердження.', self.find)
         self.button("Перевірити зв'язок", 'Сигнал життя, RTT, втрати, хто ще керує (лише слухає). Консоль: pixi run mav_probe НАЗВА',
                     lambda: self.pages.need_profile() and self.run('mav_probe', [self.pages.profile]))
         self.button('Перевірити MTU шляху', 'Найбільший пакет без фрагментації до робота. Консоль: pixi run path_mtu_check НАЗВА',
                     lambda: self.pages.need_profile() and self.run('path_mtu_check', [self.pages.profile]))
         self.finish_rows()
-        self.options('mav_probe')
-        self.options('path_mtu_check', skip=('targets',))
+        self.results = QTableWidget(0, 5)
+        self.requested_profile = None
+        self.results.setHorizontalHeaderLabels(['Варіант', 'Відповідь', 'Робот', 'RTT', 'Пояснення'])
+        self.results.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.results.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.results.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.results.setMinimumHeight(160)
+        self.results.hide()
+        self.extra.addWidget(self.results)
+        self.runner.rowsReceived.connect(self._results)
+        self.runner.finished.connect(lambda _code: self.pages.profile_page.refresh())
+        self.options('mav_probe', title="Параметри перевірки зв'язку")
+        self.options('path_mtu_check', skip=('targets',), title='Параметри перевірки MTU')
+
+    def find(self):
+        if self.pages.need_profile() and not self.runner.running:
+            self.requested_profile = self.pages.profile
+            self.run('robot_profile', ['detect', self.pages.profile], drives=True)
+
+    def _results(self, rows):
+        if self.requested_profile != self.pages.profile:
+            return
+        self.results.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            for column, text in enumerate(row):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                self.results.setItem(index, column, item)
+        self.results.show()
+        self.results.resizeRowsToContents()
+
+    def run(self, *args, **kwargs):
+        if not self.runner.running:
+            self.results.hide()
+            self.results.setRowCount(0)
+        return super().run(*args, **kwargs)
 
     def set_status(self, s):
         if s is None:
@@ -509,18 +594,36 @@ class FailsafePage(Page):
         super().__init__(pages, view.STEP_FAILSAFE,
                          "Що робить робот, коли зв'язок обірвався: зупиняється, чи їде далі з останньою командою. "
                          "«Виправити» змінює параметри автопілота (дії при обриві): спершу питає.")
-        self.button('Перевірити (без змін)', 'Аудит і пропоновані зміни, нічого не пише. Консоль: pixi run robot_audit НАЗВА --check',
-                    lambda: self.pages.need_profile() and self.run('robot_audit', [self.pages.profile, '--check']))
-        self.fix_button = self.button('Виправити…', 'Як P у консолі: показати зміни, «Так» — записати в автопілот.',
-                                      self.fix, name='failsafeFix')
-        self.finish_rows()
-        self.options('robot_audit')
+        self.action = _choices([('Перевірити без змін', 'check'), ('Переглянути й виправити', 'fix')])
+        self.buttons.addWidget(self.action)
+        self.options_form = StepOptions(self, 'robot_audit', ('connection', 'check'))
+        self.warning = QLabel('Спершу перегляньте перелік змін. Щоб записати параметри, введіть «так» у відповідь '
+                              'на запит. FS_ACTION змінюється лише вручну.')
+        self.warning.setWordWrap(True)
+        self.check_button = _action('Перевірити (без змін)', self.check, 'Лише аудит. Нічого не записується.')
+        self.fix_button = _action('Виправити…', self.fix, 'Переглянути пропозиції перед записом в автопілот.')
+        self.fix_button.setObjectName('failsafeFix')
+        for widget in (self.warning, self.check_button, self.fix_button):
+            self.extra.addWidget(widget)
+        self.action.currentIndexChanged.connect(self._fields)
+        self._fields()
+
+    def _fields(self):
+        fix = self.action.currentData() == 'fix'
+        self.options_form.select(common=not (fix and self.pages.robot_connected()))
+        self.check_button.setVisible(not fix)
+        self.warning.setVisible(fix)
+        self.fix_button.setVisible(fix)
+
+    def check(self):
+        if self.pages.need_profile():
+            self.run('robot_audit', [self.pages.profile, '--check'])
 
     def fix(self):
         if not self.pages.need_profile():
             return
         if not confirm(self, 'Безпека обриву', 'Змінити параметри автопілота так, щоб обрив зв’язку зупиняв робота?\n'
-                       'Перед записом буде показано кожну зміну й ще раз спитано «Так».'):
+                       'Перед записом буде показано кожну зміну й запропоновано ввести «так».'):
             return
         if self.pages.robot_connected():
             self.pages.send('fix')                         # the control process: its question becomes a dialog
@@ -528,6 +631,7 @@ class FailsafePage(Page):
         self.run('robot_audit', [self.pages.profile], drives=True)
 
     def set_status(self, s):
+        self._fields()
         if s is None or s.get('audit_level') is None:
             self.live.setText('Аудит ще не зроблено: «Перевірити» або «Підключити робота».')
             return
@@ -542,27 +646,189 @@ class FailsafePage(Page):
 
 
 class WheelsPage(Page):
+    CHANNELS = {'throttle': 'Газ', 'steering': 'Кермо', 'left': 'Лівий бік', 'right': 'Правий бік'}
+
     def __init__(self, pages):
         super().__init__(pages, view.STEP_WHEELS,
-                         'Який канал RC крутить які колеса. «Із параметрів» читає автопілот і нічого не рухає; '
-                         '«Перевірка на підставці» крутить колеса — лише з піднятими колесами.')
-        name = lambda: self.pages.profile           # noqa: E731
-        self.button('Показати мапінг', 'Консоль: pixi run robot_setup НАЗВА --show',
-                    lambda: self.pages.need_profile() and self.run('robot_setup', [name(), '--show'],
-                                                                   with_options=False))
-        self.button('Із параметрів', 'Кандидати з параметрів, колеса не рухаються. Консоль: pixi run robot_setup НАЗВА --from-params',
-                    lambda: self.pages.need_profile() and self.run('robot_setup', [name(), '--from-params'],
-                                                                   with_options=False))
-        self.stand_button = self.button('Перевірка на підставці…', 'Колеса крутяться по черзі; спершу питає '
-                                        '«Колеса підняті?». Консоль: S у керуванні або pixi run robot_setup НАЗВА --check', self.stand,
-                                        name='standCheck')
-        self.button('Пошук каналів…', 'Майстер на підставці — які канали крутять колеса (колеса '
-                    'крутяться). Консоль: pixi run robot_setup НАЗВА', self.wizard, row=2)
-        self.button('Забути мапінг…', 'Питає «Так». Консоль: pixi run robot_setup НАЗВА --forget',
-                    lambda: self.pages.need_profile() and self.run('robot_setup', [name(), '--forget'],
-                                                                   with_options=False), row=2)
+                         'Читання параметрів і ручне введення не рухають коліс. Перед перевіркою на підставці '
+                         'підніміть колеса над землею.')
+        self.button('Показати мапінг', 'Переглянути збережену схему.', lambda: self._stored('--show'))
+        self.button('Забути мапінг…', 'Потрібне підтвердження.', lambda: self._stored('--forget'))
+        self.transfer = _choices([('Налаштувати схему', ''), ('Копіювати схему з профілю', 'copy_from'),
+                                  ('Імпорт із файлу', 'import_file'), ('Експорт до файлу', 'export')])
+        self.buttons.addWidget(self.transfer)
         self.finish_rows()
-        self.options('robot_setup')
+        self.fields = QFormLayout()
+        self.extra.addLayout(self.fields)
+        self.method = _choices([('З параметрів робота', 'params'), ('Вручну', 'manual'),
+                                ('Перевірка на підставці', 'stand')])
+        self.fields.addRow('1. Спосіб', self.method)
+        self.scheme = _choices([('Газ + кермо', 'direct'), ('Танк (лівий + правий)', 'tank')])
+        self.fields.addRow('2. Схема', self.scheme)
+        self.channels = {}
+        for key, title in self.CHANNELS.items():
+            edit = QLineEdit()
+            edit.setPlaceholderText('Канал RC або кілька через кому, наприклад 1,3')
+            edit.textChanged.connect(self._summary)
+            self.fields.addRow(title, edit)
+            self.channels[key] = edit
+        self.reverse = QLineEdit()
+        self.reverse.setPlaceholderText('Номери каналів через кому, якщо потрібен реверс')
+        self.reverse.textChanged.connect(self._summary)
+        self.fields.addRow('Реверс', self.reverse)
+        self.read_button = _action('Зчитати параметри', self.read, 'Показати до трьох варіантів без руху коліс.')
+        self.fields.addRow(self.read_button)
+        self.candidates = QComboBox()
+        self.candidates.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.candidates.setMinimumContentsLength(20)
+        self.fields.addRow('2. Схема', self.candidates)
+        self.accept_button = _action('Прийняти', self.accept, 'Переглянути підсумок вибраного варіанта.')
+        self.fields.addRow(self.accept_button)
+        self.stand_button = _action('Перевірити збережену схему…', self.stand, 'Перевірити напрямки по черзі.')
+        self.stand_button.setObjectName('standCheck')
+        self.wizard_button = _action('Пошук каналів…', self.wizard, 'Визначити ролі каналів із піднятими колесами.')
+        self.options_form = StepOptions(self, 'robot_setup', ('connection', 'manual', *self.CHANNELS, 'reverse',
+                                                             'from_params', 'check', 'show', 'forget'))
+        self.summary = QLabel()
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary.setWordWrap(True)
+        self.save_button = _action('Зберегти', self.save, 'Зберегти схему цього робота без перевірки напрямків.')
+        self.save_button.setObjectName('primaryButton')
+        self.transfer_button = _action('Виконати', self._transfer, 'Виконати обрану операцію зі схемою.')
+        for widget in (self.summary, self.save_button, self.stand_button, self.wizard_button, self.transfer_button):
+            self.extra.addWidget(widget)
+        self.accepted = None
+        self.requested_profile = None
+        self.runner.rowsReceived.connect(self._candidates)
+        self.runner.finished.connect(self._clear)
+        self.method.currentIndexChanged.connect(self._fields)
+        self.transfer.currentIndexChanged.connect(self._fields)
+        self.scheme.currentIndexChanged.connect(self._fields)
+        self.candidates.currentIndexChanged.connect(self._selection)
+        self._fields()
+
+    def _stored(self, flag):
+        if self.pages.need_profile():
+            self.run('robot_setup', [self.pages.profile, flag], with_options=False)
+
+    def _transfer(self):
+        key = self.transfer.currentData()
+        if not self.options_form.values().get(key):
+            self.runner.state.setText('Введіть джерело або шлях до файлу.')
+        elif self.pages.need_profile():
+            self.run('robot_setup', [self.pages.profile])
+
+    def _fields(self):
+        from robot.rc_override import ROLES
+        transfer = self.transfer.currentData()
+        method = None if transfer else self.method.currentData()
+        manual, stand = method == 'manual', method == 'stand'
+        self.fields.setRowVisible(self.method, not transfer)
+        self.fields.setRowVisible(self.scheme, manual)
+        self.fields.setRowVisible(self.reverse, manual)
+        for key, edit in self.channels.items():
+            self.fields.setRowVisible(edit, manual and key in ROLES[self.scheme.currentData()])
+        has_choices = method == 'params' and self.candidates.count() > 0
+        self.read_button.setVisible(method == 'params' and not has_choices)
+        self.fields.setRowVisible(self.candidates, has_choices)
+        self.accept_button.setVisible(has_choices)
+        self.stand_button.setVisible(stand)
+        self.wizard_button.setVisible(stand)
+        self.transfer_button.setVisible(bool(transfer))
+        self.summary.setVisible(manual or has_choices)
+        self.save_button.setVisible(manual or has_choices)
+        if transfer:
+            keys = [transfer] + (['with_identity'] if transfer == 'export' else [])
+        elif manual:
+            keys = ['pwm', 'deadband', 'allow_special']
+        elif stand:
+            keys = ['channels', 'pulse', 'amplitude', 'rc_arm']
+        else:
+            keys = []
+        self.options_form.select(keys)
+        self._summary()
+
+    def read(self):
+        if self.pages.need_profile() and not self.runner.running:
+            self.requested_profile = self.pages.profile
+            if self.run('robot_setup', [self.pages.profile, '--from-params']):
+                for widget in (self.method, self.transfer, self.options_form, self.read_button):
+                    widget.setEnabled(False)
+
+    def _candidates(self, rows):
+        self.candidates.clear()
+        for index, (text,) in enumerate(rows, 1):
+            self.candidates.addItem('{}. {}'.format(index, text), index)
+        self._fields()
+
+    def _selection(self):
+        self.accepted = None
+        self.candidates.setToolTip(self.candidates.currentText())
+        self._summary()
+
+    def accept(self):
+        self.accepted = self.candidates.currentData()
+        self._summary()
+
+    def _clear(self):
+        self.requested_profile = None
+        self.candidates.clear()
+        for widget in (self.method, self.transfer, self.options_form, self.read_button):
+            widget.setEnabled(True)
+        self._fields()
+
+    def _manual(self):
+        from robot.rc_override import ROLES, manual_mapping
+        from tools.robot_setup import channel_list
+        scheme = self.scheme.currentData()
+        args = ['--manual', scheme]
+        roles = {}
+        for role in ROLES[scheme]:
+            text = self.channels[role].text().strip()
+            if not text:
+                raise ValueError('Укажіть канал для «{}».'.format(self.CHANNELS[role]))
+            try:
+                roles[role] = channel_list(text)
+            except ValueError:
+                raise ValueError('Введіть номери каналів через кому.') from None
+            args.extend(['--' + role, text])
+        reverse = self.reverse.text().strip()
+        if reverse:
+            args.extend(['--reverse', reverse])
+        try:
+            reversed_channels = channel_list(reverse)
+        except ValueError:
+            raise ValueError('Введіть номери каналів реверсу через кому.') from None
+        mapping, _warnings = manual_mapping(scheme, roles, reversed_channels)
+        return args, mapping.describe().partition(': ')[2]
+
+    def _summary(self):
+        if self.method.currentData() == 'manual':
+            try:
+                _, description = self._manual()
+            except ValueError as error:
+                self.save_button.setEnabled(False)
+                self.summary.setText('3. Підсумок · {}'.format(error))
+                return
+            self.save_button.setEnabled(True)
+            text = '{} · {}'.format(self.scheme.currentText(), description)
+        else:
+            self.save_button.setEnabled(self.accepted is not None)
+            text = self.candidates.currentText()
+            if self.accepted is None:
+                text += ' · натисніть «Прийняти»'
+        self.summary.setText('3. Підсумок · ' + text)
+
+    def save(self):
+        if not self.pages.need_profile():
+            return
+        if self.method.currentData() == 'manual':
+            args, _ = self._manual()
+            self.run('robot_setup', [self.pages.profile] + args)
+        elif self.requested_profile != self.pages.profile:
+            self.runner.state.setText('Вибрано інший профіль. Скасуйте попередній пошук і зчитайте параметри знову.')
+        elif self.accepted is not None:
+            self.runner.reply('так' if self.accepted == 1 else str(self.accepted))
 
     def _wheels_up(self):
         return confirm(self, 'Перевірка на підставці', WHEELS_UP)
@@ -590,49 +856,116 @@ class WheelsPage(Page):
 
 
 class FunctionsPage(Page):
+    TRANSFER = ('copy_from', 'import_file', 'export')
+    NAMED = ('add', 'show', 'remove', 'check', 'learn')
+
     def __init__(self, pages):
         super().__init__(pages, view.STEP_FUNCTIONS,
-                         'Додаткові функції робота (лампа, сирена, ...): куди кожна йде на цьому роботі, і якою '
-                         'кнопкою вмикається. «Перевірити» вмикає функцію на роботі — спершу питає.')
-        name = lambda: self.pages.profile           # noqa: E731
-        self.button('Що є на роботі', 'Читає параметри, нічого не пише. Консоль: pixi run robot_aux НАЗВА discover',
-                    lambda: self.pages.need_profile() and self.run('robot_aux', [name(), 'discover'],
-                                                                   with_options=False))
-        self.button('Список', 'Консоль: pixi run robot_aux НАЗВА list', lambda: self.pages.need_profile() and self.run(
-            'robot_aux', [name(), 'list'], with_options=False))
-        self.button('Перевірити функцію…', 'Стани по черзі, «спрацювало?». Консоль: pixi run robot_aux НАЗВА check ФУНКЦІЯ', self.check)
-        self.button('Додати функцію…', 'Канал RC, реле, вихід сервоприводу або команда. Консоль: pixi run robot_aux '
-                    'НАЗВА add ФУНКЦІЯ rc 9 1100 1900', self.add, row=2)
-        self.button('Кнопка на пульті…', 'Яким органом пульта вмикати. Консоль: pixi run joy_probe --learn-aux ФУНКЦІЯ',
-                    self.learn, row=2)
-        self.finish_rows()
-        self.options('robot_aux', skip=('words',))
-        self.bindings_slot = QVBoxLayout()                  # U6: the action catalog and its bindings
+                         'Виберіть дію з функцією робота. Перевірка вмикає вихід лише після підтвердження.')
+        self.action = _choices([('Що є на роботі', 'discover'), ('Список', 'list'), ('Показати функцію', 'show'),
+                                ('Додати функцію', 'add'), ('Перевірити функцію…', 'check'),
+                                ('Кнопка на пульті…', 'learn'), ('Видалити функцію…', 'remove'),
+                                ('Скопіювати з профілю', 'copy_from'), ('Імпорт із файлу', 'import_file'),
+                                ('Експорт до файлу', 'export')])
+        self.fields = QFormLayout()
+        self.extra.addLayout(self.fields)
+        self.fields.addRow('Дія', self.action)
+        self.function_name = QLineEdit()
+        self.function_name.setPlaceholderText('Наприклад, лампа')
+        self.fields.addRow('Назва функції', self.function_name)
+        self.output_type = _choices([('Виберіть вихід', ''), ('Канал RC', 'rc'), ('Сервопривід', 'servo'),
+                                     ('Реле', 'relay'), ('Команда MAVLink', 'command')])
+        self.fields.addRow('Вихід', self.output_type)
+        self.number = QSpinBox()
+        self.number_label = QLabel()
+        self.fields.addRow(self.number_label, self.number)
+        self.pwm = QLineEdit()
+        self.pwm.setPlaceholderText('Два або три значення через пробіл, наприклад 1100 1900')
+        self.fields.addRow('PWM, мкс', self.pwm)
+        self.commands = QLineEdit()
+        self.commands.setPlaceholderText('Набір параметрів для кожного стану, наприклад 0,0 1,0')
+        self.fields.addRow('Параметри команди', self.commands)
+        self.options_form = StepOptions(self, 'robot_aux', ('words',))
+        self.execute = _action('', self._run, 'Запустити вибрану дію з видимими параметрами.')
+        self.execute.setObjectName('primaryButton')
+        self.extra.addWidget(self.execute)
+        self.action.currentIndexChanged.connect(self._fields)
+        self.output_type.currentIndexChanged.connect(self._output_changed)
+        self._fields()
+        self.bindings_slot = QVBoxLayout()
         self.layout_.insertLayout(self.layout_.count() - 1, self.bindings_slot)
 
-    def _ask_name(self, title):
-        name, ok = QInputDialog.getText(self, title, 'Назва функції (наприклад лампа):')
-        return name.strip() if ok else ''
+    def _output_changed(self):
+        self.options_form.controls['allow_special'][1].setChecked(False)
+        self._fields()
+        if self.output_type.currentData():
+            self.number.setValue(self.number.minimum())
 
-    def check(self):
-        if not self.pages.need_profile():
+    def _fields(self):
+        action = self.action.currentData()
+        adding = action == 'add'
+        output = self.output_type.currentData() if adding else ''
+        self.fields.setRowVisible(self.function_name, action in self.NAMED)
+        self.fields.setRowVisible(self.output_type, adding)
+        self.fields.setRowVisible(self.number, bool(output))
+        self.fields.setRowVisible(self.pwm, output in ('rc', 'servo'))
+        self.fields.setRowVisible(self.commands, output == 'command')
+        keys = []
+        if output:
+            lo, hi = aux_outputs.NUMBER_RANGE[output]
+            self.number.setRange(lo - 1, hi)
+            self.number.setSpecialValueText('Виберіть номер')
+            self.number.setToolTip('Діапазон від {} до {}. Виберіть номер для цієї функції.'.format(lo, hi))
+            self.number_label.setText('Номер · ' + self.output_type.currentText())
+            keys = ['stop_off', 'not_when_disarmed', 'on_link_loss', 'startup']
+            if output in ('rc', 'servo'):
+                keys.extend(['kind', 'allow_special'])
+        elif action == 'check':
+            keys = ['pause']
+        elif action in self.TRANSFER:
+            keys = [action] + ([] if action == 'export' else ['allow_special'])
+        self.options_form.select(keys, common=action != 'learn' and (not adding or bool(output)))
+        self.execute.setVisible(not adding or bool(output))
+        self.execute.setText(self.action.currentText())
+
+    def _run(self):
+        action = self.action.currentData()
+        if action != 'learn' and not self.pages.need_profile():
             return
-        name = self._ask_name('Перевірити функцію')
-        if name and confirm(self, 'Перевірка функції', 'Функцію «{}» буде ввімкнено на роботі по черзі в кожному '
-                                                         'стані. Продовжити?'.format(name)):
-            self.run('robot_aux', [self.pages.profile, 'check', name], drives=True)
-
-    def add(self):
-        if not self.pages.need_profile():
-            return
-        words, ok = QInputDialog.getText(self, 'Додати функцію', 'НАЗВА ВИХІД ... (наприклад «лампа rc 9 1100 1900»):')
-        if ok and words.strip():
-            self.run('robot_aux', [self.pages.profile, 'add'] + words.split())
-
-    def learn(self):
-        name = self._ask_name('Кнопка на пульті')
-        if name:
-            self.run('joy_probe', ['--learn-aux', name], with_options=False)
+        args = [self.pages.profile]
+        options = self.options_form.values()
+        if action in self.TRANSFER:
+            if not options.get(action):
+                self.runner.state.setText('Введіть джерело або шлях до файлу.')
+                return
+        else:
+            args.append(action)
+        if action in self.NAMED:
+            try:
+                name = aux_outputs.check_name(self.function_name.text().strip())
+                args.append(name)
+                if action == 'add':
+                    output = self.output_type.currentData()
+                    if self.number.value() == self.number.minimum():
+                        self.runner.state.setText('Виберіть номер виходу.')
+                        return
+                    words = [output, str(self.number.value())]
+                    if output in ('rc', 'servo'):
+                        words.extend(self.pwm.text().split())
+                    elif output == 'command':
+                        words.extend(self.commands.text().split())
+                    aux_outputs.parse_output(name, words, kind=options.get('kind'))
+                    args.extend(words)
+            except ValueError as error:
+                self.runner.state.setText(privacy.mask(error))
+                return
+            if action == 'learn':
+                self.run('joy_probe', ['--learn-aux', name], with_options=False)
+                return
+            if action == 'check' and not confirm(self, 'Перевірка функції',
+                                                  'Увімкнути «{}» на роботі по черзі в кожному стані?'.format(name)):
+                return
+        self.run('robot_aux', args, drives=action == 'check')
 
     def set_status(self, s):
         rows = (s or {}).get('aux_rows') or []
@@ -773,6 +1106,9 @@ class RobotPages(QObject):
     # -- the window's events -----------------------------------------------------------------------------------
     def set_profile(self, profile):
         self.profile = profile or ''
+        link = self.pages[view.STEP_LINK]
+        if link.requested_profile != self.profile:
+            link.results.hide()
         self.profile_page.refresh()
         self.pages[view.STEP_PARAMS].load()
         if self.bindings_section is not None:

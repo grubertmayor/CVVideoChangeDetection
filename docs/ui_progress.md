@@ -128,6 +128,7 @@ each item, full suite at the group boundary.
 | E5 Default values | done | d9e1603 | Show values and units including advanced command help. No setting changed. The rate placeholder failed before, 27 checks passed after. |
 | E7 Status geometry | done | e0bef54 | The 1280 px long-text case expanded to 34488 px before. Nine indicators now fit with tooltips. Three checks passed, geometry rechecked after the final layout. S11_chips.png. |
 | E8 Keyboard, joystick and flaky tests | done | 3911c99 | G opens readiness unless user-bound, R edits ROI. Five failures before, 19 focused checks passed after. Both link modules passed ten consecutive runs. HUD action p95 105.62 to 25.19 ms, 100 presses each. |
+| E6 Cameras and shared video options | done | 6f3e7ac | Three initial failures. 66/70 passed, remaining four and the updated capture double passed separately. Profile migration, DPAPI, isolated CLI camera and selective reconnect covered. |
 
 ## S11 C video measurements
 

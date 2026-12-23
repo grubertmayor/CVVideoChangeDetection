@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from robot.aux_functions import NOT_CONFIGURED
+from robot.link_loss_audit import WRITE_PROMPT
 from ui import robot_view as view
 from ui.journal_model import ERROR, INFO, WARNING
 from ui.robot_client import RobotClient
@@ -386,7 +387,7 @@ class QuestionDialog(QDialog):
             layout.addWidget(hold)
         self.text = None
         buttons = QHBoxLayout()
-        if event.get('yes_no', True):
+        if event.get('yes_no', True) and self.prompt != WRITE_PROMPT:
             self.yes = QPushButton('Так')
             self.yes.setObjectName('primaryButton')
             self.yes.clicked.connect(lambda: self._answer('так'))
@@ -398,6 +399,7 @@ class QuestionDialog(QDialog):
             self.yes = QPushButton('Відповісти')
             self.yes.setObjectName('primaryButton')
             self.yes.clicked.connect(lambda: self._answer(self.text.text()))
+            self.text.returnPressed.connect(self.yes.click)
         self.no = QPushButton('Скасувати')
         self.no.clicked.connect(lambda: self._answer(''))
         for button in (self.yes, self.no):

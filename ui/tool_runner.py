@@ -49,6 +49,7 @@ def yes_no(prompt):
 class ToolRunner(QFrame):
     finished = Signal(int)                   # the tool's exit code
     lineAdded = Signal(str)
+    rowsReceived = Signal(list)
 
     def __init__(self, parent=None, journal=None, source='інструмент'):
         super().__init__(parent)
@@ -63,6 +64,7 @@ class ToolRunner(QFrame):
         self.output.setMaximumBlockCount(3000)
         self._history = deque(maxlen=self.output.maximumBlockCount())
         self._question = ''
+        self._rows = None
         self.output.setMinimumHeight(140)
         layout.addWidget(self.output, 1)
         self.ask_row = QWidget()
@@ -132,6 +134,7 @@ class ToolRunner(QFrame):
             return False
         self.plain = plain
         self.tool = tool
+        self._rows = None
         self.exit_code = None
         process = QProcess(self)
         process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -161,6 +164,12 @@ class ToolRunner(QFrame):
     def _redisplay(self):
         self.output.setPlainText('\n'.join(self._display(line) for line in self._history))
         self.prompt.setText(self._display(self._question))
+        if self._rows and self.tool == 'robot_profile':
+            self._display_rows()
+
+    def _display_rows(self):
+        values = self._rows['rows' if self.eye.isChecked() else 'masked']
+        self.rowsReceived.emit([[self._display(cell) for cell in row] for row in values])
 
     def _line(self, text):
         text = privacy.redact(text)
@@ -191,6 +200,9 @@ class ToolRunner(QFrame):
             kind = event.get('ev')
             if kind == 'say':
                 self._line(event.get('text', ''))
+            elif kind == 'rows' and isinstance(event.get('masked'), list) and isinstance(event.get('rows'), list):
+                self._rows = event
+                self._display_rows()
             elif kind == 'ask':
                 self._ask(event.get('prompt', ''))
             elif kind == 'exit':
@@ -200,7 +212,15 @@ class ToolRunner(QFrame):
         self._line('? ' + prompt)
         self._question = privacy.redact(prompt)
         self.prompt.setText(self._display(self._question))
-        simple = yes_no(prompt)
+        if self._rows and self.tool == 'robot_setup':
+            # The wheel form confirms a particular numbered candidate. Keep Cancel available.
+            self._question = 'Прийміть варіант вище й натисніть «Зберегти» або скасуйте вибір.'
+            self.prompt.setText(self._question)
+            for widget in (self.yes, self.answer, self.send):
+                widget.hide()
+            self.ask_row.show()
+            return
+        simple = yes_no(prompt) and self.tool != 'robot_audit'
         self.yes.setVisible(simple)
         self.answer.setVisible(not simple)
         self.send.setVisible(not simple)

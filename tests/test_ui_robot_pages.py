@@ -299,10 +299,145 @@ class RobotPagesWindowTests(WatchdogTestCase):
         self.assertTrue(self.pages.profile_page.isAncestorOf(editor))
         self.assertEqual(page.settings_tabs.indexOf(editor), -1)
 
+    def test_manual_wheel_branches_only_send_the_selected_channels(self):
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_WHEELS]
+        self.assertEqual([page.method.itemText(i) for i in range(3)],
+                         ['З параметрів робота', 'Вручну', 'Перевірка на підставці'])
+        self.assertTrue(page.scheme.isHidden())
+        page.method.setCurrentIndex(1)
+        self.assertFalse(page.scheme.isHidden())
+        self.assertTrue(page.stand_button.isHidden())
+        self.assertTrue(page.channels['left'].isHidden())
+        page.channels['throttle'].setText('3')
+        page.channels['steering'].setText('1')
+        self.assertIn('Газ', page.summary.text())
+        page.save_button.click()
+        page.scheme.setCurrentIndex(1)
+        self.assertTrue(page.channels['throttle'].isHidden())
+        page.channels['left'].setText('1,3')
+        page.channels['right'].setText('5,6')
+        page.reverse.setText('6')
+        page.save_button.click()
+        self.assertEqual(self.runs, [
+            ['robot_setup', 'rob5', '--manual', 'direct', '--throttle', '3', '--steering', '1'],
+            ['robot_setup', 'rob5', '--manual', 'tank', '--left', '1,3', '--right', '5,6', '--reverse', '6']])
+        page.method.setCurrentIndex(2)
+        self.assertFalse(page.stand_button.isHidden())
+        self.assertTrue(page.save_button.isHidden())
+
+    def test_a_candidate_is_not_saved_until_accepted_and_confirmed(self):
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_WHEELS]
+        page.read_button.click()
+        self.assertEqual(self.runs, [['robot_setup', 'rob5', '--from-params']])
+        page.runner.rowsReceived.emit([['газ RC3'], ['лівий RC1, правий RC2']])
+        with patch.object(page.runner, 'reply') as reply:
+            page.candidates.setCurrentIndex(1)
+            page.accept_button.click()
+            self.assertIn('лівий RC1', page.summary.text())
+            reply.assert_not_called()
+            self.pages.set_profile('other5')
+            page.save_button.click()
+            reply.assert_not_called()
+            self.assertIn('профіль', page.runner.state.text())
+            self.pages.set_profile('rob5')
+            page.save_button.click()
+            reply.assert_called_once_with('2')
+
+    def test_function_fields_follow_action_and_output_type(self):
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_FUNCTIONS]
+        self.assertTrue(page.function_name.isHidden())
+        page.action.setCurrentIndex(page.action.findData('add'))
+        self.assertFalse(page.function_name.isHidden())
+        page.function_name.setText('лампа')
+        self.assertTrue(page.pwm.isHidden())
+        page.output_type.setCurrentIndex(page.output_type.findData('rc'))
+        self.assertFalse(page.pwm.isHidden())
+        page.number.setValue(9)
+        page.pwm.setText('1100 1900')
+        page.execute.click()
+        page.options_form.set_values({'kind': 'analog', 'allow_special': True})
+        page.output_type.setCurrentIndex(page.output_type.findData('relay'))
+        self.assertTrue(page.pwm.isHidden())
+        page.execute.click()
+        self.assertEqual(len(self.runs), 1)
+        page.number.setValue(0)
+        page.execute.click()
+        page.action.setCurrentIndex(page.action.findData('list'))
+        self.assertTrue(page.output_type.isHidden())
+        page.execute.click()
+        self.assertEqual(self.runs, [['robot_aux', 'rob5', 'add', 'лампа', 'rc', '9', '1100', '1900'],
+                                    ['robot_aux', 'rob5', 'add', 'лампа', 'relay', '0'],
+                                    ['robot_aux', 'rob5', 'list']])
+
+    def test_failsafe_check_never_writes_and_fix_needs_typed_confirmation(self):
+        from robot import link_loss_audit
+        from ui.robot_panel import QuestionDialog
+        from types import SimpleNamespace
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_FAILSAFE]
+        self.assertTrue(page.fix_button.isHidden())
+        page.check_button.click()
+        self.assertEqual(self.runs, [['robot_audit', 'rob5', '--check']])
+        page.action.setCurrentIndex(1)
+        self.assertFalse(page.fix_button.isHidden())
+        with patch.object(robot_pages, 'confirm', return_value=False):
+            page.fix_button.click()
+        self.assertEqual(len(self.runs), 1)
+        page.runner.tool = 'robot_audit'
+        page.runner._ask(link_loss_audit.PROMPT_LABEL)
+        self.assertTrue(page.runner.yes.isHidden())
+        self.assertFalse(page.runner.answer.isHidden())
+        prompt = link_loss_audit.fix_text(SimpleNamespace(fix=[], fix_note=''))[-1]
+        question = QuestionDialog({'prompt': prompt, 'yes_no': True})
+        self.assertIsNotNone(question.text)
+        self.assertEqual(question.text.text(), '')
+
+    def test_find_robot_table_uses_the_masked_probe_results_even_on_failure(self):
+        import json
+        from unittest.mock import Mock
+        from robot import autodetect
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_LINK]
+        page.find_button.click()
+        self.assertEqual(self.runs, [['robot_profile', 'detect', 'rob5']])
+        probe = autodetect.ProbeResult('tcp_client', '203.0.113.7', 15876, why='Немає відповіді', rtt_s=0.042)
+        result = autodetect.Detection('стенд', [probe])
+        events = []
+        with patch.object(autodetect, 'detect', return_value=result):
+            code = tool_host.run('robot_profile', ['detect', 'rob5'], events.append, queue.Queue())
+        self.assertNotEqual(code, 0)
+        raw = ''.join(json.dumps(e) + '\n' for e in events).encode()
+        with patch.object(page.runner, 'process', Mock(readAll=lambda: raw)):
+            page.runner._read()
+        table = page.results
+        self.assertEqual((table.columnCount(), table.rowCount()), (5, 1))
+        self.assertNotIn('203.0.113.7', table.item(0, 0).text())
+        self.assertNotIn('15876', table.item(0, 0).text())
+        self.assertEqual(table.item(0, 3).text(), '42 мс')
+        self.assertIn('Немає відповіді', table.item(0, 4).text())
+        page.runner.tool = 'robot_profile'
+        page.runner.eye.click()
+        self.assertIn('203.0.113.7', table.item(0, 0).text())
+        page.runner.eye.click()
+        self.assertNotIn('203.0.113.7', table.item(0, 0).text())
+        self.pages.set_profile('')
+        self.assertTrue(table.isHidden())
+        page.runner.eye.click()
+        self.assertTrue(table.isHidden())
+
     def test_stand_test_asks_wheels_up_and_goes_to_the_running_process(self):
         page = self.open()
         self.record_runs()
         wheels = self.pages.pages[view.STEP_WHEELS]
+        wheels.method.setCurrentIndex(2)
         with patch.object(robot_pages, 'confirm', return_value=False) as asked:
             wheels.stand_button.click()
         self.assertEqual(asked.call_args[0][2], robot_pages.WHEELS_UP)
@@ -313,7 +448,9 @@ class RobotPagesWindowTests(WatchdogTestCase):
         page.connect_robot_button.click()
         with patch.object(robot_pages, 'confirm', return_value=True):
             wheels.stand_button.click()
-            self.pages.pages[view.STEP_FAILSAFE].fix_button.click()
+            failsafe = self.pages.pages[view.STEP_FAILSAFE]
+            failsafe.action.setCurrentIndex(1)
+            failsafe.fix_button.click()
         self.assertEqual([s['cmd'] for s in self.clients[0].sent], ['stand', 'fix'])
         self.assertEqual(len(self.runs), 1)
 

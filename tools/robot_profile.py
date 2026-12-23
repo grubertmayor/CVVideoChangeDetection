@@ -79,12 +79,13 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
-def main(argv=None, say=print, ask=input):
+def main(argv=None, say=print, ask=input, rows=None):
     try:
         args = parse_args(argv)
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
     raw_say = say
+    args.rows = rows
 
     def say(text):                   # S6.10.2: addresses masked unless --show-addresses
         raw_say(privacy.mask(text, show=args.show_addresses))
@@ -100,7 +101,7 @@ def main(argv=None, say=print, ask=input):
             say('Увага: ' + store.warning)
 
 
-def _detect_words(words, sysid, say, ask, **options):
+def _detect_words(words, sysid, say, ask, rows=None, **options):
     """S9.2: run the detection (the table to `say`); several robots: ask which sysid. Returns the Detection."""
     kind = autodetect.detection_words(words)
     if kind is not None and kind[0] == 'network':
@@ -108,6 +109,13 @@ def _detect_words(words, sysid, say, ask, **options):
     say('Визначаю підключення «{}» (до ~{:.0f} с)...'.format(' '.join(w for w in words if w != 'auto'),
                                                              autodetect.AutodetectSettings().timeout_s))
     detection = autodetect.detect(words, sysid=sysid, **options)
+    if rows is not None:
+        for probe in detection.probes:
+            if probe.method != 'serial':
+                privacy.register(probe.host, probe.port)
+                if probe.method == 'udp':
+                    privacy.register('', probe.local_port)
+        rows([row[:4] + (row[5],) for row in detection.rows()])
     if detection.chosen is not None and detection.needs_sysid:
         for line in detection.table():
             say(line)
@@ -157,7 +165,7 @@ def _detect(args, store, say, ask):
         options.update(local_port=old.local_port, bind_host=old.bind_host)
         if not old.typed and not old.host:
             words = [str(old.local_port)]
-    detection = _detect_words(words, old.sysid, say, ask, **options)
+    detection = _detect_words(words, old.sysid, say, ask, rows=getattr(args, 'rows', None), **options)
     new = rp.profile_from_detection(old.name, detection, words, sysid=old.sysid, notes=old.notes)
     new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control, macros=old.macros,
                               stream_options=old.stream_options)

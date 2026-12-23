@@ -224,12 +224,13 @@ def _force_ok(args, config, ask, say):
     return True
 
 
-def main(argv=None, ask=input, say=print):
+def main(argv=None, ask=input, say=print, rows=None):
     try:
         args = parse_args(argv)
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
     raw_say, raw_ask = say, ask
+    args.rows = rows
 
     def say(text):                   # S6.10.2: masked (--show-addresses: the console of this run only)
         raw_say(privacy.mask(text, show=args.show_addresses))
@@ -364,6 +365,8 @@ def _from_params(args, store, config, ask, say):
     if old is not None:
         say('Зараз збережено: {} ({}) — буде замінено'.format(old.describe(), old.origin()))
     n = len(result.candidates)
+    if getattr(args, 'rows', None) is not None:
+        args.rows([[c.text()] for c in result.candidates])
     answer = ask('Введіть «так», щоб зберегти варіант 1{}, або будь-що інше — нічого не зберігати: '.format(
         ', номер 2..{} — інший'.format(n) if n > 1 else '')).strip()
     if loss_audit.confirmed(answer):

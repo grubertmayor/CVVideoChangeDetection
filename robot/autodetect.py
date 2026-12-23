@@ -130,9 +130,9 @@ class Detection:
                 ', '.join('sysid {} ({})'.format(v.sysid, v.type_name) for v in self.vehicles))
         return 'робота не знайдено ({}): що перевірено — у таблиці вище'.format(self.typed)
 
-    def table(self):
-        """Ukrainian lines: one per variant, then the pick and the notes (the caller masks them)."""
-        rows = [('варіант', 'відповідь', 'робот', 'RTT', 'час', 'чому / що')]
+    def rows(self):
+        """Shared probe values for the console and the Link page. The caller masks them."""
+        rows = []
         for p in self.probes:
             robots = ', '.join('sysid {} {}'.format(v.sysid, v.type_name) for v in p.vehicles) or '—'
             host = ANY_SOURCE if p.method == 'udp' and p.ok else None
@@ -142,6 +142,11 @@ class Detection:
             rows.append((label, STATUS_TEXT.get(p.status, p.status), robots,
                          '{:.0f} мс'.format(p.rtt_s * 1000) if p.rtt_s is not None else '—',
                          '{:.1f} с'.format(p.elapsed_s) if p.elapsed_s is not None else '—', p.why or ''))
+        return rows
+
+    def table(self):
+        """Ukrainian lines: one per variant, then the pick and the notes (the caller masks them)."""
+        rows = [('варіант', 'відповідь', 'робот', 'RTT', 'час', 'чому / що')] + self.rows()
         widths = [max(len(r[i]) for r in rows) for i in range(5)]
         lines = ['  '.join(r[i].ljust(widths[i]) for i in range(5)) + '  ' + r[5] for r in rows]
         if self.found:
