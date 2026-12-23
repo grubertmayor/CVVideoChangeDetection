@@ -52,6 +52,11 @@ def confirmed(answer):
 FS_ACTIONS = {0: 'нічого', 1: 'RTL', 2: 'HOLD', 3: 'SmartRTL або RTL', 4: 'SmartRTL або HOLD', 5: 'Terminate',
               6: 'Loiter або HOLD'}
 TERMINATE = 5                     # FS_ACTION 5: Terminate, a disarm in Rover
+# S12 B5: Rover BATT_FS_LOW_ACT / BATT_FS_CRT_ACT
+BATTERY_ACTIONS = {0: 'нічого', 1: 'RTL', 2: 'HOLD', 3: 'SmartRTL або RTL', 4: 'SmartRTL або HOLD', 5: 'DISARM'}
+BATTERY_SUFFIXES = ('_FS_LOW_ACT', '_FS_CRT_ACT', '_ARM_VOLT', '_ARM_MAH', '_LOW_VOLT', '_LOW_MAH', '_CRT_VOLT',
+                    '_CRT_MAH')
+BATTERY_PREFIXES = ('BATT_', 'BATT2_')
 ROVER_FIXED_RC_LOSS_S = 0.5       # S7 C2: Rover before 4.7 starts its RC failsafe 0.5 s after the last RC input
 SET_TIMEOUT_S = 2.0
 SET_ATTEMPTS = 3
@@ -74,8 +79,13 @@ class Audit:
     mode_change: str = None       # «HOLD через 2.5 с» or None
     text: str = ''                # the journal line
     receiver_text: str = ''       # with a receiver that keeps sending
-    fix: tuple = ()               # ParamChange
+    fix: tuple = ()               # ParamChange (link loss first, then S12 B5: the battery's «only warn»)
     fix_note: str = ''
+
+    @property
+    def link_fix(self):
+        """S12 B5: the link-loss changes only (without the battery's)."""
+        return tuple(c for c in self.fix if not c.name.startswith(BATTERY_PREFIXES))
 
     @property
     def status_text(self):
@@ -161,7 +171,49 @@ def audit_config(config, aux_rc=()):
         audit = _audit_passthrough(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text, override_time)
     if gcs_text:
         audit = dataclasses.replace(audit, text=audit.text + '. ' + gcs_text)
+    battery_text, battery_fix = battery_audit(params)
+    if battery_text:
+        fix = audit.fix + battery_fix
+        audit = dataclasses.replace(audit, text=audit.text + '. ' + battery_text, fix=fix,
+                                    fix_note=audit.fix_note or _fix_note(fix))
     return audit
+
+
+def battery_audit(params):
+    """S12 B5: what the autopilot itself does on a low battery (its own failsafe, ARM refused below a level), as
+    (text, fix to «only warn»). Our program only warns, whatever this says. Missing parameters: ('', ())."""
+    parts, fix, seen = [], [], False
+    for prefix, label in (('BATT', 'батарея'), ('BATT2', 'батарея 2')):
+        if prefix == 'BATT2' and not int(_num(params, 'BATT2_MONITOR', 0)):
+            continue
+        names = [prefix + s for s in BATTERY_SUFFIXES]
+        if not any(n in params for n in names):
+            continue
+        seen = True
+        own = []
+        for level, word in (('LOW', 'низький'), ('CRT', 'критичний')):
+            action = int(_num(params, '{}_FS_{}_ACT'.format(prefix, level), 0))
+            armed = (_num(params, '{}_{}_VOLT'.format(prefix, level), 0) > 0
+                     or _num(params, '{}_{}_MAH'.format(prefix, level), 0) > 0)
+            if action and armed:
+                own.append('{} заряд → {}'.format(word, BATTERY_ACTIONS.get(action, str(action))))
+                fix.append(ParamChange('{}_FS_{}_ACT'.format(prefix, level), action, 0,
+                                       '{} заряд: лише попередження'.format(word)))
+        volt, mah = _num(params, prefix + '_ARM_VOLT', 0), _num(params, prefix + '_ARM_MAH', 0)
+        if volt > 0:
+            own.append('ARM заборонено нижче {} В'.format(_fmt(volt)))
+            fix.append(ParamChange(prefix + '_ARM_VOLT', volt, 0, 'ARM за будь-якої напруги (попередження лишається)'))
+        if mah > 0:
+            own.append('ARM заборонено, якщо лишилось менше {} мА·год'.format(_fmt(mah)))
+            fix.append(ParamChange(prefix + '_ARM_MAH', mah, 0, 'ARM за будь-якого заряду (попередження лишається)'))
+        if own:
+            parts.append('{}: {}'.format(label, ', '.join(own)))
+    if not seen:
+        return '', ()
+    if not parts:
+        return 'Батарея (автопілот): лише попереджає', ()
+    return 'Батарея (автопілот): {}; програма лише попереджає, P — «лише попередження»'.format(
+        '; '.join(parts)), tuple(fix)
 
 
 def _rover_version(firmware):

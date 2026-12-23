@@ -81,3 +81,13 @@ What the operator does after an outage, per robot setting:
 | FS_ACTION 2 HOLD / other mode | SF: DISARM → ARM (the program sets MANUAL and arms) |
 | FS_ACTION 5 Terminate | SF: DISARM → ARM (one ARM) |
 | RC override with software ARM (robot1) | nothing (the autopilot's armed state is not used) |
+
+## B5. Battery: warning only
+
+Our program: proven by `tests/test_s12_battery.py` (low 3.45 V/cell and critical 3.2 V/cell): ARM sent, sticks at
+the robot, user functions see the ARM, no neutral, no DISARM. Unchanged code: battery was already journal + status only.
+The autopilot: BATT_MONITOR / BATT2_MONITOR are read with the configuration; a monitored battery's BATTn_FS_LOW_ACT,
+BATTn_FS_CRT_ACT (only when its LOW/CRT threshold is set), BATTn_ARM_VOLT, BATTn_ARM_MAH are read once (optional: never
+a partial read, never asked again on a reconnect). The audit text says what the robot does («батарея: низький заряд →
+HOLD, ARM заборонено нижче 11 В»); the P key / robot_audit / «Виправити…» offer «лише попередження» (the actions and
+ARM limits to 0) with «так». The one-time re-ARM offer of B4 writes only the link-loss change.

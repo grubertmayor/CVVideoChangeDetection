@@ -593,11 +593,12 @@ class TeleopTool:
             # S8.0: the program's guess drives only after the stand check (S) or the operator's «так»
             wanted = (guess_prompt(plan.mapping, plan.params_choice),           # S9.3: confidence and reasons
                       lambda answer, guess=plan.mapping, key=config.key: self._on_guess_ack(answer, key, guess))
-        elif (audit is not None and audit.level == 'rearm' and audit.fix and plan.method in WORKING_METHODS
+        elif (audit is not None and audit.level == 'rearm' and audit.link_fix and plan.method in WORKING_METHODS
               and not self.ack_store.acked(config.key + loss_audit.REARM_SUFFIX)):
             # S12 B4: the robot would disarm / leave MANUAL on a link loss: the fix is offered once, never a block
-            wanted = (loss_audit.rearm_prompt(audit), lambda answer, a=audit, key=config.key: self._on_rearm(
-                answer, key, a), loss_audit.fix_text(audit)[:-1])
+            link_only = dataclasses.replace(audit, fix=audit.link_fix)     # S12 B5: never the battery's here
+            wanted = (loss_audit.rearm_prompt(audit), lambda answer, a=link_only, key=config.key: self._on_rearm(
+                answer, key, a), loss_audit.fix_text(link_only)[:-1])
         with self._lock:                 # S6.10.3: a risk question no longer needed (the audit became safe) closes
             if (self._line is not None and (self._line[0] in (loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
                                             or self._line[0].startswith(GUESS_ACK_PROMPT[:30])

@@ -76,7 +76,15 @@ DETAIL_PARAMS = (tuple('SERVO{}_{}'.format(i, s) for i in range(1, N_SERVO + 1)
                          for s in ('MIN', 'TRIM', 'MAX', 'REVERSED', 'OPTION', 'DZ')))
 # S9.3 robot.mapping_from_params: the other stick channels and the frame (no wheel movement needed)
 MAPPING_PARAMS = ('RCMAP_YAW', 'FRAME_CLASS', 'MOT_STR_THR_MIX')
-PARAM_NAMES = tuple(dict.fromkeys(PROBE_PARAMS + KEY_PARAMS + DETAIL_PARAMS + MAPPING_PARAMS))
+# S12 B5: the autopilot's own battery protection (the audit tells it). Optional: a missing one is no partial read and
+# is never asked again on a reconnect; a battery's parameters are asked only when its monitor is on (ArduPilot hides
+# them otherwise).
+BATTERY_MONITORS = ('BATT_MONITOR', 'BATT2_MONITOR')
+BATTERY_DETAIL = {m: tuple(m.split('_')[0] + s for s in ('_FS_LOW_ACT', '_FS_CRT_ACT', '_ARM_VOLT', '_ARM_MAH',
+                                                          '_LOW_VOLT', '_LOW_MAH', '_CRT_VOLT', '_CRT_MAH'))
+                  for m in BATTERY_MONITORS}
+BATTERY_PARAMS = BATTERY_MONITORS + sum(BATTERY_DETAIL.values(), ())
+PARAM_NAMES = tuple(dict.fromkeys(PROBE_PARAMS + KEY_PARAMS + DETAIL_PARAMS + MAPPING_PARAMS + BATTERY_MONITORS))
 
 WINDOW = 6                         # requests in flight (ArduPilot queues 20, drops the rest)
 REPLY_TIMEOUT_S = 1.5
@@ -611,15 +619,21 @@ class VehicleConfigWatch:
                 if names:
                     values, failed = reader.read([n for n in names if n not in params], self._stop)
                     params.update(values)
+                if names:                                # S12 B5: a battery's details only when it is monitored
+                    wanted = [n for m in BATTERY_MONITORS if int(params.get(m) or 0)
+                              for n in BATTERY_DETAIL[m] if n not in params]
+                    if wanted and not self._stop.is_set():
+                        values, _failed = reader.read(wanted, self._stop)
+                        params.update(values)
                 # S11 A4: re-read missing required params once more before giving up.
-                missing = tuple(n for n in PARAM_NAMES if n not in params)
+                missing = tuple(n for n in PARAM_NAMES if n not in params and n not in BATTERY_PARAMS)
                 if missing and not self._stop.is_set():
                     values2, failed2 = reader.read(list(missing), self._stop)
                     params.update(values2)
                     failed = {**failed, **failed2}
                 if self._stop.is_set():
                     return
-                missing = tuple(n for n in PARAM_NAMES if n not in params)
+                missing = tuple(n for n in PARAM_NAMES if n not in params and n not in BATTERY_PARAMS)
                 # Missing because the param does not exist is normal (firmware differs); no answer = partial read.
                 partial = any(failed.get(n) != 'не існує' for n in missing)
                 doubt = self._identity_doubt(key, identity, known, params)
