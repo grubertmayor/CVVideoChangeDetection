@@ -80,23 +80,28 @@ class CameraSession:
         return 'профіль «{}»'.format(self.profile) if self.profile else 'без робота'
 
     # -- the list ----------------------------------------------------------------------------------------
-    def set_cameras(self, cameras):
-        """The cameras as typed: passwords go to DPAPI, the list (without them) is saved. ValueError (Ukrainian)."""
+    def prepare_setup(self, setup, cameras):
+        """Protect credentials and retain layout and detector only for cameras still present."""
         stored = []
         for camera in cameras:
             stored.append(dataclasses.replace(camera, hd_url=self.secrets.save_url(camera.hd_url),
                                               sd_url=self.secrets.save_url(camera.sd_url)))
         names = {c.name for c in stored}
-        rects = tuple((name, rect) for name, rect in self.setup.layout.rects if name in names)
-        detector = self.setup.detector_camera if self.setup.detector_camera in names else ''
+        rects = tuple((name, rect) for name, rect in setup.layout.rects if name in names)
+        detector = setup.detector_camera if setup.detector_camera in names else ''
+        return dataclasses.replace(setup, cameras=tuple(stored), layout=dataclasses.replace(setup.layout, rects=rects),
+                                   detector_camera=detector)
+
+    def set_cameras(self, cameras):
+        """The cameras as typed: passwords go to DPAPI, the list (without them) is saved. ValueError (Ukrainian)."""
+        setup = self.prepare_setup(self.setup, cameras)
         self.disconnect_extras()
-        self.setup = dataclasses.replace(self.setup, cameras=tuple(stored),
-                                         layout=dataclasses.replace(self.setup.layout, rects=rects),
-                                         detector_camera=detector)
+        self.setup = setup
         self._build_extras()
         if self.connected:
             self.connect_extras()
-        self.journal.operator(SOURCE_SCREEN, 'камери ({}): {}'.format(self.where(), ', '.join(names) or 'немає'))
+        self.journal.operator(SOURCE_SCREEN, 'камери ({}): {}'.format(
+            self.where(), ', '.join(c.name for c in setup.cameras) or 'немає'))
         return self.save()
 
     def _build_extras(self):

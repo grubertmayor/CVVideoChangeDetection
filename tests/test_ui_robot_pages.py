@@ -194,6 +194,66 @@ class RobotPagesWindowTests(WatchdogTestCase):
     def journal_text(self):
         return '\n'.join(entry.line() for entry in self.window.journal.entries())
 
+    def test_create_profile_passes_setup_and_no_secrets_in_argv(self):
+        from tools import robot_profile
+        self.open()
+        page = self.pages.profile_page
+        store = ProfileStore()
+        self.addCleanup(lambda: 'created5' in store.names() and store.remove('created5'))
+        def fill(dialog):
+            dialog.name.setText('created5')
+            dialog.sysid.setValue(7)
+            dialog.notes.setText('bench')
+            dialog.camera_editor.add_row(None)
+            dialog.camera_editor.table.item(0, 1).setText('rtsp://user:example@standcam/x')
+            dialog.save.click()
+            return dialog.result()
+        with patch.object(robot_pages.ConnectionDialog, 'exec', fill), patch.object(page.runner, 'run') as run:
+            page.add()
+        _, argv = run.call_args.args
+        env = run.call_args.kwargs['env']
+        self.assertNotIn('standcam', str(argv))
+        self.assertNotIn('example', str(env))
+        with patch.dict(os.environ, env):
+            self.assertEqual(robot_profile.main(argv, say=lambda *_: None), 0)
+        profile = store.get('created5')
+        self.assertEqual((profile.sysid, profile.notes, profile.cameras[0].hd_url), (7, 'bench', 'rtsp://user@standcam/x'))
+
+    def test_edit_profile_renames_without_losing_the_mapping_or_cameras(self):
+        from robot.cameras import Camera
+        from robot.rc_override import ChannelMap, RcMapping, RcMappingStore
+        from tools.robot_profile import robots_of
+        store = ProfileStore()
+        original = RobotProfile('rob5', 'tcp_client', '203.0.113.7', 5760,
+                                cameras=(Camera('front', 'rtsp://standcam/x', 'main'),),
+                                control=(('rate', '30'),))
+        store.add(original, overwrite=True)
+        self.addCleanup(lambda: 'renamed5' in store.names() and store.remove('renamed5'))
+        key = 'sysid1-203.0.113.7:5760'
+        mappings = RcMappingStore()
+        mapping = RcMapping('direct', (ChannelMap(3, 'throttle'), ChannelMap(1, 'steering')), source='user')
+        mappings.save(key, mapping)
+        self.open()
+        page = self.pages.profile_page
+        def fill(dialog):
+            self.assertEqual(dialog.tcp_host.text(), original.host)
+            self.assertEqual(dialog.camera_editor.cameras(), original.cameras)
+            dialog.name.setText('renamed5')
+            dialog.sysid.setValue(1)
+            dialog.notes.setText('test')
+            dialog.save.click()
+            return dialog.result()
+        with patch.object(robot_pages.ConnectionDialog, 'exec', fill):
+            page.edit()
+        self.assertNotIn('rob5', store.names())
+        updated = store.get('renamed5')
+        self.assertEqual((updated.notes, updated.sysid, updated.cameras, updated.control),
+                         ('test', 1, original.cameras, original.control))
+        self.assertIn(key, robots_of(updated, None))
+        self.assertEqual(mappings.load(key).describe(), mapping.describe())
+        self.assertEqual(self.window.settings_store.value('ui/last_profile'), updated.name)
+        self.assertEqual(self.pages.profile, updated.name)
+
     def test_detected_udp_hidden_until_eye(self):
         ProfileStore().add(RobotProfile('rob5', 'udp', 'bench-tunnel', 18347, local_port=15876,
                                        detected=True, typed='bench-tunnel 18347'), overwrite=True)

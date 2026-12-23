@@ -17,6 +17,8 @@ Rules of the pages:
   console teleop included; a key typed on the console overrides one for that run.
 """
 import dataclasses
+import json
+from html import escape
 import logging
 
 from PySide6.QtCore import QObject, Qt
@@ -42,7 +44,8 @@ from PySide6.QtWidgets import (
 )
 
 from robot import privacy
-from robot.robot_profiles import ProfileStore, check_name
+from robot.robot_profiles import ProfileStore, check_name, profile_from_words
+from ui.camera_list import CameraListEditor
 from robot.secret_arg import by_env
 from robot.settings import SERIAL_BAUD_RANGE
 from ui import robot_view as view
@@ -164,9 +167,10 @@ class Page(QScrollArea):
 
 class ConnectionDialog(QDialog):
     """Build explicit robot_profile arguments. Saving never starts a network probe."""
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, profile=None):
         super().__init__(parent)
-        self.setWindowTitle('Додати профіль')
+        self.original = profile
+        self.setWindowTitle('Редагувати профіль' if profile else 'Створити профіль')
         layout = QVBoxLayout(self)
         form = QFormLayout()
         layout.addLayout(form)
@@ -219,6 +223,18 @@ class ConnectionDialog(QDialog):
                              'Діапазон {}..{} бод, типово 57600 бод.'.format(*SERIAL_BAUD_RANGE))
         serial.addRow('Порт', self.device)
         serial.addRow('Швидкість', self.baud)
+        self.sysid = QSpinBox()
+        self.sysid.setRange(0, 255)
+        self.sysid.setToolTip('[NEW] Ідентифікатор робота від 0 до 255. 0 (за замовчуванням) — перший, хто відповість.')
+        self.notes = QLineEdit()
+        self.notes.setToolTip('[NEW] Примітка до профілю. Порожньо за замовчуванням. Не вводьте паролі.')
+        details = QFormLayout()
+        details.addRow('Ідентифікатор робота (sysid)', self.sysid)
+        details.addRow('Примітка', self.notes)
+        layout.addLayout(details)
+        self.camera_editor = CameraListEditor()
+        self.camera_editor.save_button.hide()
+        layout.addWidget(self.camera_editor)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
         buttons.addStretch()
@@ -233,8 +249,57 @@ class ConnectionDialog(QDialog):
         self.kind.currentIndexChanged.connect(self._update)
         for field in (self.name, self.remote, self.tcp_host, self.device):
             field.textChanged.connect(self._update)
+        if profile:
+            self.name.setText(profile.name)
+            self.sysid.setValue(profile.sysid)
+            self.notes.setText(profile.notes)
+            self.camera_editor.set_cameras(profile.cameras)
+            if profile.transport == 'serial':
+                self.kind.setCurrentIndex(2)
+                self.device.setText(profile.host)
+                self.baud.setValue(profile.port)
+            elif profile.transport == 'tcp_client':
+                self.kind.setCurrentIndex(1)
+                self.tcp_host.setText(profile.host)
+                self.tcp_port.setValue(profile.port)
+            else:
+                self.local_port.setValue(profile.local_port)
+                self.remote.setText(profile.host)
+                if profile.port:
+                    self.remote_port.setValue(profile.port)
+            self.eye = QToolButton()
+            self.eye.setText('👁 Показати й змінити підключення')
+            self.eye.setCheckable(True)
+            self.eye.setToolTip('Показати адреси й порти цього профілю для редагування.')
+            self.eye.toggled.connect(stack.setVisible)
+            self.eye.toggled.connect(self.kind.setEnabled)
+            stack.hide()
+            self.kind.setEnabled(False)
+            layout.insertWidget(1, self.eye)
+        self.initial_words = self.words()
         self._update()
-        self.setMinimumWidth(510)
+        self.resize(830, 620)
+
+    def accept(self):
+        try:
+            self.typed_cameras = self.camera_editor.cameras()
+            name = self.name.text().strip()
+            if self.original and self.words() == self.initial_words:
+                profile = dataclasses.replace(self.original, name=name, sysid=self.sysid.value(), notes=self.notes.text())
+            else:
+                profile = profile_from_words(name, self.words(), self.sysid.value(), self.notes.text())
+                if self.original:
+                    profile = dataclasses.replace(profile, control=self.original.control, macros=self.original.macros,
+                                                  bind_host=self.original.bind_host if profile.transport == 'udp'
+                                                  else profile.bind_host)
+            profile.settings()
+            if (not self.original or name != self.original.name) and name in ProfileStore().names():
+                raise ValueError('профіль «{}» уже є'.format(name))
+            self.profile = profile
+        except ValueError as error:
+            self.camera_editor.error_label.setText(privacy.mask(error))
+            return
+        super().accept()
 
     def _update(self):
         self.remote_port.setEnabled(bool(self.remote.text().strip()))
@@ -284,9 +349,10 @@ class ProfilePage(Page):
         self.button('Що відомо про робота', 'Профіль, ідентифікатор плати, мапінг RC. Консоль: pixi run robot_profile show НАЗВА',
                     lambda: self.pages.need_profile() and self.run('robot_profile', ['show', name()]))
         self.button('Усі профілі', 'Консоль: pixi run robot_profile list', lambda: self.run('robot_profile', ['list']))
-        self.button('Додати профіль…', 'Назва та підключення через UDP, TCP або COM-порт. '
+        self.button('Створити профіль…', 'Назва та підключення через UDP, TCP або COM-порт. '
                     'Консоль: pixi run robot_profile add НАЗВА udp ПОРТ [АДРЕСА ПОРТ]', self.add, row=2)
-        self.button('Перейменувати…', 'Мапінг робота не змінюється. Консоль: pixi run robot_profile rename СТАРА НОВА', self.rename, row=2)
+        self.button('Редагувати профіль…', 'Назва, підключення, sysid, примітка й камери. Схема коліс зберігається.',
+                    self.edit, row=2)
         self.button('Видалити…', 'Питає «Так»; мапінг робота лишається. Консоль: pixi run robot_profile remove НАЗВА',
                     lambda: self.pages.need_profile() and self.run('robot_profile', ['remove', name()]), row=2)
         self.button('Експорт…', 'Профілі у файл; адреси — лише якщо дозволите. Консоль: pixi run robot_profile export ФАЙЛ', self.export,
@@ -313,24 +379,46 @@ class ProfilePage(Page):
         if profile.detected:
             lines.append(privacy.mask(profile.detected_text(show=self.eye.isChecked()), show=self.eye.isChecked()))
         if profile.notes:
-            lines.append('примітка: ' + profile.notes)
+            lines.append('примітка: ' + escape(privacy.mask(profile.notes, show=self.eye.isChecked())))
         if profile.control:
             lines.append('параметри керування: {}'.format(len(profile.control)))
         self.live.setText('<br>'.join(lines))
 
     def add(self):
-        dialog = ConnectionDialog(self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            connection, env = by_env(' '.join(dialog.words()), 'FRAMEGUARD_TOOL_SECRET_1')
-            self.run('robot_profile', ['add', dialog.name.text().strip(), connection], env=env)
-        dialog.deleteLater()
+        self._form(None)
 
-    def rename(self):
-        if not self.pages.need_profile():
-            return
-        new, ok = QInputDialog.getText(self, 'Перейменувати', 'Нова назва для «{}»:'.format(self.pages.profile))
-        if ok and new.strip():
-            self.run('robot_profile', ['rename', self.pages.profile, new.strip()])
+    def edit(self):
+        if self.pages.need_profile():
+            if self.pages.robot_connected():
+                self.pages.say(BUSY)
+                return
+            self._form(self.pages.profile)
+
+    def _form(self, name):
+        store = ProfileStore()
+        window = self.pages.window
+        dialog = None
+        try:
+            original = store.get(name) if name else None
+            dialog = ConnectionDialog(self, original)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            setup = window.cameras.prepare_setup((original or dialog.profile).camera_setup, dialog.typed_cameras)
+            profile = dialog.profile.with_camera_setup(setup)
+            if not original:
+                connection, env = by_env(' '.join(dialog.words()), 'FRAMEGUARD_TOOL_SECRET_1')
+                env['FRAMEGUARD_PROFILE_DETAILS'] = json.dumps(dict(notes=profile.notes,
+                                                                    cameras=[c.to_json() for c in profile.cameras]))
+                self.run('robot_profile', ['add', profile.name, connection, '--sysid', str(profile.sysid)], env=env)
+                return
+            store.add(profile, previous=original)
+            window._fill_start_choices()
+            window._ip_profile_chosen(profile.name)
+        except (OSError, KeyError, ValueError) as error:
+            self.runner._line('Профіль не збережено: {}'.format(error))
+        finally:
+            if dialog:
+                dialog.deleteLater()
 
     def export(self):
         path, _filter = QFileDialog.getSaveFileName(self, 'Експорт профілів', 'robot_profiles_export.json',

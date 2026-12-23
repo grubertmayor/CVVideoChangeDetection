@@ -259,12 +259,16 @@ class ProfileStore:
             json.dump(data, f, indent=1, ensure_ascii=False)
         os.replace(tmp, self.path)
 
-    def add(self, profile, overwrite=False):
+    def add(self, profile, overwrite=False, previous=None):
         """Save a RobotProfile (validated); ValueError if the name exists and not overwrite."""
         check_name(profile.name)
         profile.settings()
         with self._lock:
             profiles, ok = self._read()
+            if previous is not None:
+                if profiles.get(previous.name) != previous:
+                    raise ValueError('профіль змінився, відкрийте його ще раз')
+                del profiles[previous.name]
             if profile.name in profiles and not overwrite:
                 raise ValueError('профіль «{}» уже є; щоб замінити: --force'.format(profile.name))
             profiles[profile.name] = profile

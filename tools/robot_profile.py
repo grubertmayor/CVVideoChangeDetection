@@ -122,8 +122,10 @@ def _detect_words(words, sysid, say, ask, **options):
 
 
 def _add(args, store, say, ask):
+    details = {}
     if args.connection == ['env:FRAMEGUARD_TOOL_SECRET_1']:
         args.connection = from_env(args.connection[0]).split()
+        details = json.loads(os.environ.get('FRAMEGUARD_PROFILE_DETAILS', '{}'))
     if args.connection and autodetect.detection_words(args.connection) is not None:          # S9.2: HOST PORT / serial
         rp.check_name(args.name)
         if not args.force and args.name in store.all():
@@ -134,6 +136,9 @@ def _add(args, store, say, ask):
                                             sysid=args.sysid, notes=args.notes)
     else:
         profile = rp.profile_from_words(args.name, args.connection, sysid=args.sysid, notes=args.notes)
+    if details:
+        from robot.cameras import cameras_from_json
+        profile = dataclasses.replace(profile, notes=details['notes'], cameras=cameras_from_json(details['cameras']))
     store.add(profile, overwrite=args.force)
     say('Профіль «{}» збережено: {}{}{}'.format(profile.name, profile.connection(),
                                                ', sysid {}'.format(profile.sysid) if profile.sysid else '',
