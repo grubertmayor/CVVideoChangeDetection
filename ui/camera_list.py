@@ -1,4 +1,4 @@
-"""S10 U3: Налаштування → Камери: the cameras of the robot profile (or of «без робота»): name, HD / SD URL, role,
+"""S11 E6: Робот → Профіль: the cameras of the robot profile (or of «без робота»): name, HD / SD URL, role,
 transport. A typed password is never kept in the list: robot.camera_secrets stores it (Windows DPAPI) and the table
 shows the URL without it. S10 U3 review: the addresses are masked (robot.privacy) until the eye button is pressed;
 that shows them on this screen only (the journal and the files stay masked) and makes them editable."""
@@ -147,7 +147,7 @@ class CameraListEditor(QWidget):
                 if item is None:
                     continue
                 real = item.data(REAL) or ''
-                item.setText(real if show else privacy.mask(real))
+                item.setText(split_password(real)[0] if show else privacy.mask(real))
                 flags = item.flags()
                 item.setFlags(flags | Qt.ItemFlag.ItemIsEditable if show else flags & ~Qt.ItemFlag.ItemIsEditable)
         finally:
@@ -163,6 +163,7 @@ class CameraListEditor(QWidget):
             self._rendering = True
             try:
                 item.setData(REAL, item.text())
+                item.setText(split_password(item.data(REAL))[0])
             finally:
                 self._rendering = False
 

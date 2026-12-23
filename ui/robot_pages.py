@@ -290,6 +290,7 @@ class ConnectionDialog(QDialog):
                 profile = profile_from_words(name, self.words(), self.sysid.value(), self.notes.text())
                 if self.original:
                     profile = dataclasses.replace(profile, control=self.original.control, macros=self.original.macros,
+                                                  stream_options=self.original.stream_options,
                                                   bind_host=self.original.bind_host if profile.transport == 'udp'
                                                   else profile.bind_host)
             profile.settings()
@@ -330,7 +331,7 @@ class ProfilePage(Page):
         super().__init__(pages, view.STEP_PROFILE,
                          'Назва робота замість адреси: усі кроки нижче й «Підключити робота» беруть адресу звідси. '
                          'Адресу показано приховано; «👁» — показати на цьому екрані (не в журналі й не у файлах). '
-                         'Камери робота — у списку нижче (для режиму «без робота» — Налаштування → Камери).')
+                         'Камери поточного профілю, зокрема «без робота», — у списку нижче.')
         self.profile_combo = QComboBox()
         self.profile_combo.setObjectName('sessionProfile')
         self.profile_combo.setToolTip('Робот цього сеансу, його камери й параметри. Змінюйте після відключення робота.')
@@ -736,17 +737,7 @@ class RobotPages(QObject):
                       view.STEP_PARAMS: ParamsPage(self)}
         for step, widget in self.pages.items():
             page.set_robot_page(step, widget)
-        self.camera_hint = QWidget()
-        hint = QVBoxLayout(self.camera_hint)
-        label = QLabel('Камери робота налаштовуються в Робот → Профіль. Тут — камери режиму «без робота» (оберіть '
-                       '«без робота» у Робот → Профіль).')
-        label.setWordWrap(True)
-        go = QPushButton('Відкрити Робот → Профіль')
-        go.clicked.connect(lambda: page.show_robot_step(view.STEP_PROFILE))
-        hint.addWidget(label)
-        hint.addWidget(go, 0, Qt.AlignmentFlag.AlignLeft)
-        hint.addStretch(1)
-        self.camera_hint.setObjectName('robotCamerasHint')
+        self.profile_page.cameras_slot.addWidget(page.camera_editor)
 
     def attach_bindings(self, section):
         """S10 U6: «Дії програми» and «Макроси» under the robot's functions."""
@@ -784,26 +775,8 @@ class RobotPages(QObject):
         self.profile = profile or ''
         self.profile_page.refresh()
         self.pages[view.STEP_PARAMS].load()
-        self.place_cameras()
         if self.bindings_section is not None:
             self.bindings_section.refresh()
-
-    def place_cameras(self):
-        """The camera list: Робот → Профіль for a robot, Налаштування → Камери for «без робота»."""
-        page = self.window.ip_page
-        editor = page.camera_editor
-        tabs = page.settings_tabs
-        index = max(tabs.indexOf(editor), tabs.indexOf(self.camera_hint))
-        if self.profile:
-            if tabs.indexOf(editor) >= 0:
-                tabs.removeTab(index)
-                tabs.insertTab(index, self.camera_hint, 'Камери')
-                self.profile_page.cameras_slot.addWidget(editor)
-                editor.show()
-        elif tabs.indexOf(self.camera_hint) >= 0:
-            tabs.removeTab(index)
-            self.profile_page.cameras_slot.removeWidget(editor)
-            tabs.insertTab(index, editor, 'Камери')
 
     def set_status(self, status):
         for step, page in self.pages.items():

@@ -93,7 +93,7 @@ class RtspSourceBlockTests(WatchdogTestCase):
         self.window.close()
         QApplication.processEvents()
 
-    def test_rtsp_url_transport_and_timeout_are_visible_in_source_block(self):
+    def test_video_exposes_timeout_while_cli_inputs_stay_hidden(self):
         url = self.window.findChild(QLineEdit, 'sourceRtspUrl')
         transport = self.window.findChild(QComboBox, 'sourceRtspTransport')
         timeout = self.window.findChild(QDoubleSpinBox, 'sourceRtspOpenTimeout')
@@ -101,9 +101,12 @@ class RtspSourceBlockTests(WatchdogTestCase):
         self.assertIsNotNone(url)
         self.assertIsNotNone(transport)
         self.assertIsNotNone(timeout)
-        for widget in (url, transport, timeout):
-            self.assertFalse(widget.isHidden(), widget.objectName())
+        for widget in (url, transport):
+            self.assertFalse(widget.isVisibleTo(self.window))
             self.assertTrue(widget.isEnabled(), widget.objectName())
+        self.assertTrue(self.window.rtsp_controls.isAncestorOf(timeout))
+        self.assertFalse(timeout.isHidden())
+        self.assertTrue(timeout.isEnabled())
         self.assertIn('rtsp://user:password@host:554/path', url.toolTip())
         self.assertEqual([transport.itemData(i) for i in range(transport.count())],
                          ['tcp', 'udp'])
@@ -142,6 +145,7 @@ HIDDEN_BY_DESIGN = {
     'page:selection': 'The start form is hidden after a source is chosen.',
     'page:configuration': 'The configuration page is hidden while the start form is shown.',
     'sourceControls:camera': 'Only the selected source block is shown.',
+    'sessionCameraArguments': 'S11 E6: CLI-only values outside the profile editor.',
     'sourceControls:video': 'Only the selected source block is shown.',
     'card:videoOutput': 'Video output belongs only to video-file sessions.',
     'alarmMutedLabel': 'P1.11: shown in the status bar only while the alarm sound is muted.',

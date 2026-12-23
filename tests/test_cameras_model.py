@@ -128,6 +128,27 @@ class ProfileCamerasTests(WatchdogTestCase):
         self.assertNotIn('10.9.8.7', text)
         self.assertIn('"front"', text)
 
+    def test_no_robot_migrates_once_without_losing_layout_or_password(self):
+        secrets = camera_secrets.CameraSecrets(self.directory)
+        legacy = NoRobotCameras(self.directory)
+        camera = Camera('front', secrets.save_url(URL_HD), 'main', secrets.save_url(URL_SD), 'udp', 'hd')
+        setup = CameraSetup((camera,), Layout('main_side'), 'front', True)
+        legacy.save(setup)
+        store = ProfileStore(self.directory)
+        profile = store.get('')
+        self.assertEqual(profile.camera_setup, setup)
+        self.assertFalse(profile.transport)
+        with self.assertRaises(ValueError):
+            profile.settings()
+        self.assertNotIn('', store.names())
+        with open(store.path, encoding='utf-8') as stream:
+            self.assertNotIn('s3cret', stream.read())
+        if sys.platform == 'win32':
+            self.assertEqual(camera_secrets.CameraSecrets(self.directory).full_url(profile.cameras[0].hd_url), URL_HD)
+        store.add(profile.with_camera_setup(CameraSetup()), overwrite=True)
+        self.assertEqual(ProfileStore(self.directory).get('').camera_setup, CameraSetup())
+        self.assertEqual(legacy.load(), setup)
+
     def test_no_robot_cameras_are_saved(self):
         store = NoRobotCameras(self.directory)
         self.assertEqual(store.load(), CameraSetup())

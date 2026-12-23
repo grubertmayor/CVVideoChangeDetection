@@ -127,6 +127,7 @@ each item, full suite at the group boundary.
 | E3 Checkboxes | done | af27392 | Compared the old style and 12 rendered checkboxes after styling. S11_checkboxes.png covers standalone controls, lists and tables. |
 | E5 Default values | done | d9e1603 | Show values and units including advanced command help. No setting changed. The rate placeholder failed before, 27 checks passed after. |
 | E7 Status geometry | done | e0bef54 | The 1280 px long-text case expanded to 34488 px before. Nine indicators now fit with tooltips. Three checks passed, geometry rechecked after the final layout. S11_chips.png. |
+| E8 Keyboard, joystick and flaky tests | done | 3911c99 | G opens readiness unless user-bound, R edits ROI. Five failures before, 19 focused checks passed after. Both link modules passed ten consecutive runs. HUD action p95 105.62 to 25.19 ms, 100 presses each. |
 
 ## S11 C video measurements
 

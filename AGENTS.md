@@ -135,6 +135,8 @@ Detector:
 - `blob_merge_distance` default 16; `min_area_px` is in PROCESSING pixels (no source scaling; default 80). Old saved
   `min_area` (source pixels) is converted once on load.
 - The detector works on the stream that is shown; it never opens its own stream.
+- Cameras belong to profiles, including the connectionless «без робота» profile. Applying shared HD/SD stream
+  options preserves each camera's identity, URLs, role, credentials and transport.
 
 Robot safety:
 - Link loss (LOST = 3 s of total silence): the robot stops but is not disarmed; when the link returns it obeys the sticks

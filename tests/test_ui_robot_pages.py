@@ -288,16 +288,16 @@ class RobotPagesWindowTests(WatchdogTestCase):
         self.assertIn('10.20.30.40', profile.live.text())
         self.assertNotIn('10.20.30.40', self.journal_text())
 
-    def test_robot_cameras_live_in_the_profile_settings_cameras_for_no_robot(self):
+    def test_all_cameras_live_in_the_profile_including_no_robot(self):
         page = self.open()
         editor = page.camera_editor
         self.assertTrue(self.pages.profile_page.isAncestorOf(editor))
         self.assertEqual(page.settings_tabs.indexOf(editor), -1)
-        self.assertGreaterEqual(page.settings_tabs.indexOf(self.pages.camera_hint), 0)
+        self.assertNotIn('Камери', [page.settings_tabs.tabText(i) for i in range(page.settings_tabs.count())])
         self.window._ip_profile_chosen('')              # the top bar's «без робота»
         self.assertEqual(self.window.ip_profile, '')
-        self.assertGreaterEqual(page.settings_tabs.indexOf(editor), 0)
-        self.assertEqual(page.settings_tabs.tabText(page.settings_tabs.indexOf(editor)), 'Камери')
+        self.assertTrue(self.pages.profile_page.isAncestorOf(editor))
+        self.assertEqual(page.settings_tabs.indexOf(editor), -1)
 
     def test_stand_test_asks_wheels_up_and_goes_to_the_running_process(self):
         page = self.open()

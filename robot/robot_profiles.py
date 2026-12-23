@@ -65,6 +65,7 @@ class RobotProfile:
 
     local_port: int = 14550
     bind_host: str = '0.0.0.0'
+    stream_options: tuple = ()       # shared by every camera and both streams, never endpoints
 
     def __post_init__(self):
         # Normalize v1 entries and older callers, keeping the built-in simulator ephemeral.
@@ -85,6 +86,8 @@ class RobotProfile:
 
     def settings(self, **overrides):
         """LinkSettings for this profile; a target_sysid override of 0 keeps the profile's sysid."""
+        if not self.name:
+            raise ValueError('профіль «без робота» не має підключення')
         overrides = dict(overrides)
         if not overrides.get('target_sysid'):
             overrides['target_sysid'] = self.sysid
@@ -100,6 +103,8 @@ class RobotProfile:
     def to_json(self):
         data = {'transport': self.transport, 'host': self.host, 'port': self.port, 'sysid': self.sysid,
                 'notes': self.notes, 'cameras': [c.to_json() for c in self.cameras]}
+        if self.stream_options:
+            data['stream_options'] = dict(self.stream_options)
         if self.transport == 'udp':
             data.update(local_port=self.local_port, bind_host=self.bind_host)
         if self.layout != Layout():       # S10 U3 keys only when used
@@ -134,9 +139,16 @@ class RobotProfile:
                       Layout.from_json(data.get('layout')), str(data.get('detector_camera', '') or ''),
                       bool(data.get('extra_paused', False)), _control_from_json(data.get('control')),
                       _macros_from_json(data.get('macros')), int(data.get('local_port', 14550)),
-                      str(data.get('bind_host', '0.0.0.0')))
-        profile.settings()                # validates transport / host / port / sysid
+                      str(data.get('bind_host', '0.0.0.0')), tuple(data.get('stream_options', {}).items()))
+        profile.validate()
         return profile
+
+    def validate(self):
+        if self.name:
+            check_name(self.name)
+            self.settings()
+        elif self.name != '' or self.transport or self.host or self.port or self.sysid:
+            raise ValueError('профіль «без робота» не може мати підключення')
 
 
 def _control_from_json(data):
@@ -205,7 +217,7 @@ class ProfileStore:
             try:
                 if not isinstance(entry, dict):
                     raise ValueError('запис має бути об’єктом JSON')
-                profiles[name] = RobotProfile.from_json(check_name(name), entry)
+                profiles[name] = RobotProfile.from_json(name, entry)
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 self.warning = 'профіль {!r} у {} пропущено: {}'.format(name, self.path, exc)
                 log.warning(self.warning)
@@ -218,14 +230,25 @@ class ProfileStore:
         return {}, False
 
     def all(self):
+        """Connection choices for robot tools. The empty name is reserved for cameras only."""
         with self._lock:
-            return self._read()[0]
+            profiles = self._read()[0]
+            profiles.pop('', None)
+            return profiles
 
     def names(self):
         return sorted(self.all())
 
+    def stream_options(self, name):
+        """Read-only checks must not trigger camera migration or any other writes."""
+        with self._lock:
+            profile = self._read()[0].get(name)
+            return dict(profile.stream_options) if profile else {}
+
     def get(self, name):
         """The profile, or ValueError listing the known names (Ukrainian)."""
+        if name == '':
+            return self._camera_profile()
         profiles = self.all()
         if name in profiles:
             return profiles[name]
@@ -233,6 +256,31 @@ class ProfileStore:
         problem = '; увага: ' + self.warning if self.warning else ''
         raise ValueError('профіль «{}» не знайдено (відомі: {}){}. Додати: {} {} <транспорт> <адреса> <порт>'.format(
             name, known, problem, ADD_HINT, name))
+
+    def _camera_profile(self):
+        """Import cameras.json once. An empty saved camera list still counts as migrated."""
+        from robot.cameras import NoRobotCameras
+        from robot.camera_secrets import CameraSecrets
+        with self._lock:
+            profiles, ok = self._read()
+            if '' in profiles:
+                return profiles['']
+            if not ok:
+                raise ValueError(self.warning)
+            directory = os.path.dirname(self.path)
+            legacy = NoRobotCameras(directory)
+            profile = RobotProfile('', '', '', 0)
+            if not os.path.exists(legacy.path):
+                return profile
+            setup = legacy.load()
+            if legacy.warning:
+                raise ValueError(legacy.warning)
+            secrets = CameraSecrets(directory)
+            cameras = tuple(dataclasses.replace(c, hd_url=secrets.save_url(c.hd_url), sd_url=secrets.save_url(c.sd_url))
+                            for c in setup.cameras)
+            profiles[''] = profile.with_camera_setup(dataclasses.replace(setup, cameras=cameras))
+            self._write(profiles, ok)
+            return profiles['']
 
     def find(self, transport, host, port, local_port=14550, bind_host='0.0.0.0'):
         """Names of the profiles with this connection (sorted)."""
@@ -261,8 +309,7 @@ class ProfileStore:
 
     def add(self, profile, overwrite=False, previous=None):
         """Save a RobotProfile (validated); ValueError if the name exists and not overwrite."""
-        check_name(profile.name)
-        profile.settings()
+        profile.validate()
         with self._lock:
             profiles, ok = self._read()
             if previous is not None:
@@ -276,6 +323,7 @@ class ProfileStore:
         return profile
 
     def rename(self, old, new):
+        check_name(old)
         check_name(new)
         with self._lock:
             profiles, ok = self._read()
@@ -287,6 +335,7 @@ class ProfileStore:
             self._write(profiles, ok)
 
     def remove(self, name):
+        check_name(name)
         with self._lock:
             profiles, ok = self._read()
             if name not in profiles:

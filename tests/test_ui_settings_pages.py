@@ -181,7 +181,7 @@ class WindowSettingsTests(WatchdogTestCase):
     def test_the_settings_tabs(self):
         tabs = self.window.ip_page.settings_tabs
         self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                         ['Відео', 'Камери', 'Вивід', 'Перевірка відео', 'Конфіденційність', 'Файли', 'Сервіс'])
+                         ['Відео', 'Вивід', 'Перевірка відео', 'Конфіденційність', 'Файли', 'Сервіс'])
 
     def test_show_addresses_opens_the_eye_buttons_and_is_saved(self):
         privacy = self.window.privacy_page

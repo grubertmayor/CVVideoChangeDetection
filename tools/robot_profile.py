@@ -159,7 +159,8 @@ def _detect(args, store, say, ask):
             words = [str(old.local_port)]
     detection = _detect_words(words, old.sysid, say, ask, **options)
     new = rp.profile_from_detection(old.name, detection, words, sysid=old.sysid, notes=old.notes)
-    new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control, macros=old.macros)
+    new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control, macros=old.macros,
+                              stream_options=old.stream_options)
     if new.settings() == old.settings():
         store.add(new, overwrite=True)
         say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection()))

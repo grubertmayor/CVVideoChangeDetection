@@ -1,20 +1,20 @@
 """S10 U3: the cameras of the IP window: where they come from, the shown streams, SRT gateways, extra cameras.
 
     session = CameraSession(journal, make_extra)       # make_extra(camera, url, transport) -> ExtraCamera
-    session.load('robot1')        # the profile's cameras ('' = «без робота»: cameras.json)
+    session.load('robot1')        # the profile's cameras ('' = «без робота»)
     url, transport = session.source(session.setup.detector())     # the password from DPAPI; SRT: local RTSP
     session.toggle('front')       # HD <-> SD, saved for the camera
     session.connect_extras(); session.disconnect_extras()
 
-Every change of the list, a stream, the layout or the pause is saved where the cameras came from (the robot profile,
-or cameras.json); passwords never go there (robot.camera_secrets).
+Every change of the list, a stream, the layout or the pause is saved in the profile.
+Passwords stay in robot.camera_secrets.
 """
 import dataclasses
 import logging
 import re
 
 from robot.camera_secrets import CameraSecrets
-from robot.cameras import CameraSetup, Layout, NoRobotCameras, migrate_weak_link
+from robot.cameras import CameraSetup, Layout, migrate_weak_link
 from robot.robot_profiles import ProfileStore
 from robot.srt_relay import FIRST_PORT, RelayError, SrtRelay
 from ui.journal_model import ERROR, INFO, SOURCE_SCREEN, WARNING
@@ -24,13 +24,14 @@ SOURCE = 'камери'
 
 
 class CameraSession:
-    def __init__(self, journal, make_extra, secrets=None, profiles=None, no_robot=None, srt_latency_ms=400):
+    def __init__(self, journal, make_extra, secrets=None, profiles=None, srt_latency_ms=400):
         # srt_latency_ms: a number or a callable read whenever a gateway starts (the setting may change)
         self.journal = journal
         self.make_extra = make_extra
         self.secrets = secrets or CameraSecrets()
         self.profiles = profiles or ProfileStore()
-        self.no_robot = no_robot or NoRobotCameras()
+        self.stream_options = {}
+        self.cli_only = False
         self.srt_latency_ms = srt_latency_ms
         self.profile = ''
         self.setup = CameraSetup()
@@ -39,21 +40,20 @@ class CameraSession:
         self.connected = False           # «Підключити відео» pressed: rebuilt extra cameras reconnect
 
     # -- loading and saving -----------------------------------------------------------------------------
-    def load(self, profile, weak_link_mode=False):
+    def load(self, profile, weak_link_mode=False, cli_only=False):
         """The cameras of `profile` ('' = «без робота»). weak_link_mode: an old saved «слабкий зв'язок» on:
         every camera shows SD and the extra cameras are paused (saved at once). Returns True if it migrated."""
         self.stop_all()                  # the old profile's gateways too (their ports are reused)
         self.profile = profile or ''
-        if self.profile:
-            try:
-                setup = self.profiles.get(self.profile).camera_setup
-            except (KeyError, ValueError) as error:
-                self.journal.add(WARNING, SOURCE, 'профіль «{}»: {}'.format(self.profile, error))
-                setup = CameraSetup()
-        else:
-            setup = self.no_robot.load()
-            if self.no_robot.warning:
-                self.journal.add(WARNING, SOURCE, self.no_robot.warning)
+        self.cli_only = cli_only
+        try:
+            saved = self.profiles.get(self.profile)
+            setup = CameraSetup() if cli_only else saved.camera_setup
+            self.stream_options = dict(saved.stream_options)
+        except (OSError, KeyError, ValueError) as error:
+            self.journal.add(WARNING, SOURCE, '{}: {}'.format(self.where(), error))
+            setup = CameraSetup()
+            self.stream_options = {}
         migrated = bool(weak_link_mode and setup.cameras)
         self.setup = migrate_weak_link(setup, migrated)
         if migrated:
@@ -64,12 +64,11 @@ class CameraSession:
         return migrated
 
     def save(self):
+        if self.cli_only:
+            return True                # never replace the saved camera list with a CLI session
         try:
-            if self.profile:
-                profile = self.profiles.get(self.profile)
-                self.profiles.add(profile.with_camera_setup(self.setup), overwrite=True)
-            else:
-                self.no_robot.save(self.setup)
+            profile = self.profiles.get(self.profile)
+            self.profiles.add(profile.with_camera_setup(self.setup), overwrite=True)
         except (OSError, KeyError, ValueError) as error:
             self.journal.add(ERROR, SOURCE, 'камери не збережено: {}'.format(error))
             log.warning('cameras not saved: %s', error)
@@ -78,6 +77,11 @@ class CameraSession:
 
     def where(self):
         return 'профіль «{}»'.format(self.profile) if self.profile else 'без робота'
+
+    def save_stream_options(self, options):
+        profile = self.profiles.get(self.profile)
+        self.profiles.add(dataclasses.replace(profile, stream_options=tuple(sorted(options.items()))), overwrite=True)
+        self.stream_options = dict(options)
 
     # -- the list ----------------------------------------------------------------------------------------
     def prepare_setup(self, setup, cameras):
@@ -120,13 +124,13 @@ class CameraSession:
         if camera.transport != 'srt':
             return full, camera.transport
         relay = self.relays.get(camera.name)
-        if relay is not None and relay.source != full:
+        latency = self.srt_latency_ms() if callable(self.srt_latency_ms) else self.srt_latency_ms
+        if relay is not None and (relay.source != full or relay.latency_ms != int(latency)):
             relay.stop()
             relay = None
         if relay is None:
             index = [c.name for c in self.setup.cameras].index(camera.name) if camera in self.setup.cameras else 0
             name = re.sub(r'[^A-Za-z0-9_-]', '', camera.name) or 'cam'
-            latency = self.srt_latency_ms() if callable(self.srt_latency_ms) else self.srt_latency_ms
             try:
                 relay = SrtRelay(full, FIRST_PORT + index, '{}{}'.format(name, index), int(latency))
             except RelayError as error:
@@ -226,8 +230,8 @@ class CameraSession:
         for name, extra in self.extras.items():
             camera = self.setup.get(name)
             if not camera.url:
-                self.journal.add(WARNING, SOURCE, 'камера {}: немає URL {} — задайте його в Налаштування → '
-                                                  'Камери'.format(name, camera.url_role.upper()))
+                self.journal.add(WARNING, SOURCE, 'камера {}: немає URL {} — задайте його в Робот → '
+                                                  'Профіль'.format(name, camera.url_role.upper()))
                 continue
             url, transport = self.source(camera)
             if url is None:

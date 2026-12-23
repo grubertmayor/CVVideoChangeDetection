@@ -311,7 +311,6 @@ class IpPage(QWidget):
         self.settings_video.setContentsMargins(12, 12, 12, 12)
         self.settings_tabs.addTab(_scroll(video), 'Відео')
         self.camera_editor = CameraListEditor()      # S10 U3: the cameras of the robot / «без робота»
-        self.settings_tabs.addTab(self.camera_editor, 'Камери')
         layout.addWidget(self.settings_tabs, 1)
         return tab
 

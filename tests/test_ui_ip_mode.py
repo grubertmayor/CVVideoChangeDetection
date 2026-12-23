@@ -103,7 +103,8 @@ class IpModeTests(WatchdogTestCase):
         self.assertTrue(contains(page.detector_tab, self.window.start_detection_button))
         self.assertTrue(contains(page.detector_tab, self.window.save_parameters_button))
         self.assertTrue(contains(page.detector_tab, self.window.screenshot_card))
-        self.assertTrue(contains(page.settings_tab, self.window.rtsp_url))
+        self.assertFalse(contains(page.settings_tab, self.window.rtsp_url))
+        self.assertTrue(contains(page.robot_tab, page.camera_editor))
         self.assertTrue(contains(page.settings_tab, self.window.capture_backend))
         self.assertTrue(contains(page.control_tab, self.window.canvas))
         self.assertTrue(contains(page.control_tab, self.window.alert_banner))
@@ -152,8 +153,11 @@ class IpModeTests(WatchdogTestCase):
 
     def test_space_in_a_text_field_types_and_still_stops(self):
         self.choose('rtsp', '')
-        self.window.ip_page.tabs.setCurrentIndex(3)
-        field = self.window.rtsp_url
+        page = self.window.ip_page
+        page.tabs.setCurrentWidget(page.settings_tab)
+        page.settings_tabs.setCurrentIndex(page.settings_tabs.count() - 1)
+        self.window.service_page.eye.setChecked(True)
+        field = self.window.service_page.args
         field.setText('ab')
         field.setFocus()
         field.end(False)
