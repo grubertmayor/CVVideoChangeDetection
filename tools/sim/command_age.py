@@ -234,6 +234,8 @@ def run(a, log=print):
         thread.start()
         link = MavLink(LinkSettings(transport='{}_client'.format(a.transport), host='127.0.0.1', port=relay.port,
                                     timesync_interval_s=a.timesync_s if a.timesync_s > 0 else 1e9))
+        states = []           # S12 N3 (--events): (perf time, new state) of the program's link state
+        link.subscribe('state', lambda old, new, *rest: states.append((time.perf_counter(), new.value)))
         attitude = []
         if a.telemetry:                  # S6.5: our streams (trim on) as teleop asks for them
             from robot.settings import TelemetrySettings
@@ -282,6 +284,12 @@ def run(a, log=print):
         side.close()
     applied = [(t, kk) for t, kk in resolve(sent, side.applied) if t >= start]
     row = analyse(sent, applied, 1.0 / a.rate_hz)
+    if getattr(a, 'events', False):   # S12 N3: wall clock times for the bench (one clock with the video and the proxy)
+        wall = time.time() - time.perf_counter()
+        row['events'] = {'start': round(start + wall, 4), 'end': round(start + elapsed + wall, 4),
+                         'applied': [round(t + wall, 4) for t, kk in applied if kk is not None],
+                         'states': [(round(t + wall, 4), s) for t, s in states],
+                         'connects': status.connects}
     row.update(telemetry_staleness(attitude) if a.telemetry else {})
     row.update({'traffic_' + key + '_per_s': v for key, v in traffic.items()})
     row.update(rate_hz=a.rate_hz, timesync_s=a.timesync_s, telemetry=a.telemetry, attitude_hz=a.attitude_hz)
@@ -312,6 +320,9 @@ def parse_args(argv=None):
     p.add_argument('--fresh-only', action='store_true',
                    help='fake: the robot rejects MANUAL_CONTROL older than the last applied (S6.2 (c))')
     p.add_argument('--out', default=None, help='also write the row as JSON here')
+    p.add_argument('--events', action='store_true',
+                   help='S12 N3: also write the wall clock time of every command the robot applied and of every '
+                        'link state change (for tools/sim/link_bench)')
     add_impairment_arguments(p)
     return parse_impairment_args(p, argv)
 

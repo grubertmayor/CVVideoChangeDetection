@@ -317,6 +317,7 @@ class Session(threading.Thread):
                 self.counters.add('udp recv errors')
                 return
             self.counters.add('udp {} packets'.format(direction))
+            self.counters.add('udp {} bytes'.format(direction), len(data))
             if not imp.submit(('udp', send_sock, dest, data), now, size=len(data) + 28):
                 self.counters.add('udp {} dropped'.format(direction))
 

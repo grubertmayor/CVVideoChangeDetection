@@ -44,6 +44,8 @@ ride_report = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m t
 fit_link = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.fit_link"
 # S12 N2: check the Starlink link model against the rides, write the 120-s stress trace
 link_model = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.link_model"
+# S12 N3: video and control over one link model at once (bench cameras, proxies, fake robot; loopback only)
+link_bench = { cmd = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.link_bench", env = { QT_QPA_PLATFORM = "offscreen", PYTHONPATH = "." } }
 onvif_read = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.onvif_read"
 # ArduPilot Rover SITL (Windows, Cygwin build from Mission Planner); no Python env needed
 sim_rover = "cmd /c tools\\sim\\run_ardupilot_rover.bat"
