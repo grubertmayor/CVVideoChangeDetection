@@ -75,6 +75,9 @@ class FakeCaptureWorker:
     def isRunning(self):
         return False
 
+    def take_display_frame(self):
+        return None
+
 
 class LegacyAlgorithmCardRemovalTests(WatchdogTestCase):
     @classmethod
@@ -214,7 +217,7 @@ class RtspSourceOwnershipTests(WatchdogTestCase):
                     self.window.params_panel.findChild(QWidget, 'paramControl:' + key)
                 )
 
-    def test_ip_camera_inputs_own_transport_and_timeout(self):
+    def test_only_timeout_belongs_to_video_and_transport_remains_available_to_cli(self):
         transport = self.window.findChild(QComboBox, 'sourceRtspTransport')
         timeout = self.window.findChild(QDoubleSpinBox, 'sourceRtspOpenTimeout')
         url = self.window.findChild(QLineEdit, 'sourceRtspUrl')
@@ -222,7 +225,7 @@ class RtspSourceOwnershipTests(WatchdogTestCase):
         for widget in (url, transport, timeout):
             with self.subTest(widget=widget.objectName()):
                 self.assertIsNotNone(widget)
-                self.assertFalse(widget.isHidden())
+                self.assertEqual(self.window.rtsp_controls.isAncestorOf(widget), widget is timeout)
                 self.assertTrue(widget.isEnabled())
         self.assertEqual(
             [transport.itemData(i) for i in range(transport.count())],

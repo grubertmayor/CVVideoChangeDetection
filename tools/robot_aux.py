@@ -88,19 +88,19 @@ def parse_args(argv=None):
     p.add_advanced('--allow-special', action='store_true',
                    help='NEW. add: дозволити канал / вихід керування, ARM або режиму (з попередженням)')
     p.add_advanced('--stop-off', action='store_true',
-                   help='NEW. add: СТОП (Пробіл) і DISARM вимикають цю функцію (захват, механізм). Типово ні: '
+                   help='NEW. add: СТОП (Пробіл) і DISARM вимикають цю функцію (захват, механізм). Ні (за замовчуванням): '
                         'світло лишається')
     p.add_advanced('--not-when-disarmed', action='store_true',
-                   help='NEW. add: не надсилати, поки робот не озброєний. Типово надсилається завжди (світло на '
+                   help='NEW. add: не надсилати, поки робот не озброєний. Надсилається завжди (за замовчуванням) (світло на '
                         'стоянці)')
     p.add_advanced('--on-link-loss', choices=[x for x in ao.LINK_LOSS if x], default='',
                    help='NEW. add: що, на вашу думку, робот робить з функцією при обриві: hold — тримає, off — '
-                        'вимикає, trim — нейтраль, unknown. Лише для довідки й аудиту; типово — за типом виходу')
+                        'вимикає, trim — нейтраль, unknown. Лише для довідки й аудиту; за типом виходу (за замовчуванням)')
     p.add_advanced('--startup', type=float, default=None, metavar='ЧАСТКА',
                    help='NEW. add: стан, який надіслати при підключенні: 0 — вимк, 1 — увімк, 0.5 — середина / '
-                        'середній рівень, 0..1. Типово не надсилати (робот лишається як був)')
+                        'середній рівень, 0..1. Не надсилати (за замовчуванням) (робот лишається як був)')
     p.add_advanced('--pause', type=float, default=PAUSE_S,
-                   help='check: скільки тримати кожен стан, 0.2..10 с (типово {:.0f})'.format(PAUSE_S))
+                   help='check: скільки тримати кожен стан, 0.2..10 с, {:.0f} (за замовчуванням)'.format(PAUSE_S))
     p.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
     p.add_advanced('--mapping-dir', default='', help=MAPPING_DIR_HELP)
     p.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)

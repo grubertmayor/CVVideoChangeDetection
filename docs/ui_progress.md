@@ -122,6 +122,15 @@ each item, full suite at the group boundary.
 | D1 Output privacy | done | d6cfe96 | Mask tool output and status, register form endpoints and keep secrets hidden when revealing addresses. Three failures before, 46 passed after including rtsp_check on a closed local port. |
 | D2 Endpoint rules | done | 4adebe1 | Keep OpenCV stamps, local defaults and localhost visible. Mask other listener ports before probing. Seven failures before, 43/44 passed, busy port passed separately and all eight MaskTest cases passed. |
 | D3 Service arguments | done | 056c380 | Read-only mask with eye for editing, real arguments for launches and credential URLs via environment. One failure before, 20 passed after, six after review. Group D used targeted tests only. |
+| E1 Profile form | done | 98dd500 | Create and edit the connection, sysid, notes and cameras together. Renaming preserves the mapping and updates the session. Edit failed before, 61 passed after plus 14 focused checks. |
+| E2 Session label | done | 8ff35f3 | One profile selector in Robot, session name links there from every tab. New check failed before. 81 tests in 282.769 s, OK with two global hotkey skips. |
+| E3 Checkboxes | done | af27392 | Compared the old style and 12 rendered checkboxes after styling. S11_checkboxes.png covers standalone controls, lists and tables. |
+| E5 Default values | done | d9e1603 | Show values and units including advanced command help. No setting changed. The rate placeholder failed before, 27 checks passed after. |
+| E7 Status geometry | done | e0bef54 | The 1280 px long-text case expanded to 34488 px before. Nine indicators now fit with tooltips. Three checks passed, geometry rechecked after the final layout. S11_chips.png. |
+| E8 Keyboard, joystick and flaky tests | done | 3911c99 | G opens readiness unless user-bound, R edits ROI. Five failures before, 19 focused checks passed after. Both link modules passed ten consecutive runs. HUD action p95 105.62 to 25.19 ms, 100 presses each. |
+| E6 Cameras and shared video options | done | 6f3e7ac | Three initial failures. 66/70 passed, remaining four and the updated capture double passed separately. Profile migration, DPAPI, isolated CLI camera and selective reconnect covered. |
+| E4 Guided robot setup | done | 8b3a842 | Five red tests, 34 checks OK including a simulated ride (shell returned 1 after the summary). Two profile-switch failures corrected, four checks OK. S11_wheels.png, S11_link.png, S11_failsafe.png, S11_functions.png. |
+| E verification | done | e742855 | Localized two texts, verified E6 ownership of transport, isolated one simulated send failure. 72 targeted checks passed in 112.636 s. |
 
 ## S11 C video measurements
 
@@ -173,4 +182,45 @@ with PYTHONUTF8=1 (Windows tool output did not decode), and both passed individu
 Windows decoding. The remaining source UI test passed at 911899c because it asserted the old 5 s default.
 Changed that expectation to 10 s. C2 rerun including the corrected test, 96 of 97 passed in 40.737 s.
 The Git token check passed alone in 0.371 s. No second full run for a test-only correction.
+
+## S11 E8 measurements
+
+Windows offscreen MainWindow, separate teleop process, local fake_robot, FileJoystickSource, B21 bound to
+video.hud. Time from publishing a new joystick file (atomic replace) to the actual HUD visibility setting change
+in the window, using perf_counter. Five warmups, 100 measured presses with intervening releases per build,
+seed 11, nearest-rank p95. The regular 100 ms status timer stays in place. A queued signal wakes the GUI on joy.
+
+| Build | Median ms | p95 ms | Max ms |
+|---|---:|---:|---:|
+| e0bef54 | 68.55 | 105.62 | 121.23 |
+| E8 | 9.83 | 25.19 | 31.50 |
+
+An earlier coarse observation after the event loop returned (all other pending UI events included) gave
+126.52 / 60.63 ms p95. On the paired run above that later timestamp gave 106.88 / 29.86 ms.
+
+Ten consecutive fresh processes ran test_link_impairment_s7 and test_link_dead together, 16 tests per run,
+all passed. Seconds per run were 15.647, 18.101, 17.712, 15.527, 18.419, 15.813, 15.619, 14.774, 14.928, 14.650.
+Before correction the schedule epochs differed by 2.448 ms. A stop between heartbeats yielded 3.440 s from
+heartbeat to LOST. The test now uses the last target packet and checks the same 300 ms upper tolerance and
+the 3 s lower bound. The link itself was unchanged.
+
+## S11 D and E verification
+
+D merged as a5e5a50 with targeted tests only. E started at a5e5a50. One full run after E4 at 8b3a842,
+with CPU load samples 15, 14, 8, 9 and 14 percent. The baseline at 3c2fcfa was supplied, not rerun.
+
+| Build | Tests | Seconds | Failures | Errors | Skipped |
+|---|---:|---:|---:|---:|---:|
+| 3c2fcfa | 2156 | 2278 | 7 | 2 | 1 |
+| 8b3a842 | 2181 | 2314.294 | 4 | 2 | 1 |
+
+The process returned 0xC0000409 after printing the summary. Each of the six failures or errors was rerun
+in its own process. Three Git checks returned 128 only during the suite and passed alone (HEAD defaults,
+tracked stream tokens and ignored simulator directories).
+
+The backend placement, Ukrainian labels and relay send-error tests failed alone but passed in an isolated
+copy of a5e5a50. The relay test replaced a socket used by a concurrent select loop. The new double refuses
+only the injected packet and delegates all other operations. Both the exact error count and subsequent
+heartbeat are still required. After e742855's changes all three cases passed separately and the focused
+72-test rerun including the fake robot and bench camera exited 0. No second full run. No hardware checks.
 

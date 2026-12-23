@@ -6,7 +6,7 @@
     camera.switched()                # the same camera showing the other stream
 
     setup = CameraSetup(cameras=(front, rear), layout=Layout('main_side'), detector_camera='front')
-    store = NoRobotCameras()         # cameras.json in the robot settings folder: the «без робота» list
+    store = NoRobotCameras()         # legacy cameras.json, imported once by ProfileStore.get('')
 
 A profile (robot.robot_profiles) carries a CameraSetup in its `cameras`, `layout`, `detector_camera` keys. Old files
 load: a camera {"name", "url", "role"} becomes hd_url = url; a role "sub" camera (S7 V6 «слабкий зв'язок») becomes

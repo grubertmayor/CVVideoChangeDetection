@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSlider,
     QToolButton,
     QVBoxLayout,
@@ -23,9 +24,11 @@ from PySide6.QtWidgets import (
 )
 
 from robot.aux_functions import NOT_CONFIGURED
+from robot.link_loss_audit import WRITE_PROMPT
 from ui import robot_view as view
 from ui.journal_model import ERROR, INFO, WARNING
 from ui.robot_client import RobotClient
+from ui.top_bar import ElidedLabel
 
 log = logging.getLogger(__name__)
 POLL_MS = 100
@@ -45,11 +48,13 @@ class RobotController(QObject):
     readiness = Signal(dict)
     exited = Signal(int, list)
     joy = Signal(str, bool)              # S10 U6: a remote button / hat direction pressed (True) or released
+    _joy_ready = Signal()
 
     def __init__(self, journal, client_factory=None, parent=None):
         super().__init__(parent)
         self.journal = journal
-        self._factory = client_factory or (lambda argv: RobotClient(argv))
+        self._joy_ready.connect(self.poll, Qt.ConnectionType.QueuedConnection)
+        self._factory = client_factory or (lambda argv: RobotClient(argv, joy_ready=self._joy_ready.emit))
         self.client = None
         self.profile = ''
         self.timer = QTimer(self)
@@ -250,8 +255,8 @@ def hud_menu_button(on_change, settings):
     button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
     button.setToolTip('[NEW] Стан робота поверх основної камери: зв’язок і RTT, ARM, РЕВЕРС, згладжування, '
                       '«(не перевірено)», газ і кермо, затримка стік → мотор, функції, чому робот не їде. '
-                      'Показувати: так / ні (типово так); розмір: малий / середній / великий (типово середній); '
-                      'прозорість фону: 40 / 60 / 80 % (типово 60 % [ПРИПУЩЕННЯ]).')
+                      'Показувати: так / ні, так (за замовчуванням); розмір: малий / середній / великий, середній (за замовчуванням); '
+                      'прозорість фону: 40 / 60 / 80 % (60 % (за замовчуванням) [ПРИПУЩЕННЯ]).')
     menu = QMenu(button)
     menu.setObjectName('hudMenu')
     visible = menu.addAction('Показувати HUD')
@@ -274,15 +279,14 @@ def hud_menu_button(on_change, settings):
     return button
 
 
-class ReadinessLine(QLabel):
-    """A readiness line: wrapped text, a click leads to its step."""
+class ReadinessLine(ElidedLabel):
+    """A readiness line with details on hover and a click leading to its step."""
     clicked = Signal(str)
 
     def __init__(self, text, step, parent=None):
         super().__init__(text, parent)
         self.setObjectName('readinessLine')
         self.step = step
-        self.setWordWrap(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def mouseReleaseEvent(self, event):
@@ -314,7 +318,7 @@ class ReadinessPanel(QFrame):
         head.addWidget(self.title, 1)
         again = QToolButton()
         again.setText('⟳')
-        again.setToolTip('Перевірити ще раз (клавіша R).')
+        again.setToolTip('Перевірити ще раз (клавіша G, якщо її не призначено іншій дії).')
         again.clicked.connect(self.refresh)
         close = QToolButton()
         close.setObjectName('readinessClose')
@@ -327,16 +331,23 @@ class ReadinessPanel(QFrame):
         self.verdict = QLabel('')
         self.verdict.setObjectName('hintLabel')
         layout.addWidget(self.verdict)
-        self.rows = QVBoxLayout()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        self.rows = QVBoxLayout(content)
+        self.rows.setContentsMargins(0, 0, 0, 0)
+        self.rows.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.rows.setSpacing(2)
-        layout.addLayout(self.rows)
-        layout.addStretch(1)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
         self.buttons = []
         self.hide()
 
     def set_lines(self, lines):
         for button in self.buttons:
             self.rows.removeWidget(button)
+            button.hide()
             button.deleteLater()
         self.buttons = []
         verdict, state = view.readiness_verdict(lines)
@@ -376,7 +387,7 @@ class QuestionDialog(QDialog):
             layout.addWidget(hold)
         self.text = None
         buttons = QHBoxLayout()
-        if event.get('yes_no', True):
+        if event.get('yes_no', True) and self.prompt != WRITE_PROMPT:
             self.yes = QPushButton('Так')
             self.yes.setObjectName('primaryButton')
             self.yes.clicked.connect(lambda: self._answer('так'))
@@ -388,6 +399,7 @@ class QuestionDialog(QDialog):
             self.yes = QPushButton('Відповісти')
             self.yes.setObjectName('primaryButton')
             self.yes.clicked.connect(lambda: self._answer(self.text.text()))
+            self.text.returnPressed.connect(self.yes.click)
         self.no = QPushButton('Скасувати')
         self.no.clicked.connect(lambda: self._answer(''))
         for button in (self.yes, self.no):

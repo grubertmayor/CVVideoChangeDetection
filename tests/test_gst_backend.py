@@ -130,14 +130,21 @@ class BackendChoiceUiTests(WatchdogTestCase):
             window._apply_gstreamer_status(status)
         return window
 
-    def test_choice_sits_next_to_the_transport_and_is_saved(self):
+    def test_backend_is_saved_in_video_and_transport_belongs_to_the_profile(self):
         window = self._window(gst_support.GstStatus(True, 'GStreamer 1.28.9'))
         try:
             combo = window.findChild(QComboBox, 'sourceCaptureBackend')
             self.assertIsNotNone(combo)
             self.assertEqual(combo.currentData(), 'pyav')                    # S7 V2: the new default
-            transport_row = window.rtsp_transport.parentWidget()
-            self.assertIs(combo.parentWidget(), transport_row)
+            self.assertTrue(window.ip_page.settings_tab.isAncestorOf(combo))
+            self.assertTrue(window.rtsp_controls.isAncestorOf(combo))
+            self.assertEqual(combo.parentWidget().objectName(), 'sourceWidget:capture_backend')
+            self.assertFalse(window.ip_page.settings_tab.isAncestorOf(window.rtsp_transport))
+            editor = window.ip_page.camera_editor
+            self.assertTrue(window.robot_pages.profile_page.isAncestorOf(editor))
+            editor.add_row(None)
+            transport = editor.table.cellWidget(0, 4)
+            self.assertEqual([transport.itemData(i) for i in range(transport.count())], ['tcp', 'udp', 'srt'])
             combo.setCurrentIndex(combo.findData('gstreamer'))
             self.assertEqual(window._settings_snapshot()['capture_backend'], 'gstreamer')
             self.settings.sync()

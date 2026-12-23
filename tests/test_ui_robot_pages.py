@@ -76,6 +76,18 @@ class ArgFormTests(WatchdogTestCase):
         self.assertEqual(argv_of(parser, {}), [])
         self.assertIn('--amplitude: amp', form.controls['amplitude'][1].toolTip())
 
+    def test_default_is_a_value_including_the_advanced_help(self):
+        from ui.tool_runner import parser_of
+        form = ArgForm(parser_of('teleop'))
+        rate = form.controls['rate'][1]
+        self.assertEqual(rate.placeholderText(), '25 Гц (за замовчуванням)')
+        self.assertIn('25 Гц (за замовчуванням)', rate.toolTip())
+        self.assertEqual(form.controls['reverse_steering'][1].itemText(0), 'camera (за замовчуванням)')
+        for action, widget in form.controls.values():
+            self.assertNotIn('типово', widget.toolTip().lower(), action.dest)
+            self.assertNotIn('%(default)', widget.toolTip(), action.dest)
+        self.assertEqual(form.argv(), [])
+
     def test_yes_no_questions(self):
         self.assertTrue(yes_no('Видалити профіль? Мапінг робота лишається. Введіть «так»: '))
         self.assertFalse(yes_no('Введіть sysid потрібного: '))
@@ -179,8 +191,8 @@ class RobotPagesWindowTests(WatchdogTestCase):
         window = self.window
         window._fill_start_choices()
         window.source_type_combo.setCurrentIndex(window.source_type_combo.findData('rtsp'))
-        window.ip_profile_combo.setCurrentIndex(window.ip_profile_combo.findData(profile))
         window._confirm_selection()
+        window._ip_profile_chosen(profile)
         QApplication.processEvents()
         return window.ip_page
 
@@ -193,6 +205,66 @@ class RobotPagesWindowTests(WatchdogTestCase):
 
     def journal_text(self):
         return '\n'.join(entry.line() for entry in self.window.journal.entries())
+
+    def test_create_profile_passes_setup_and_no_secrets_in_argv(self):
+        from tools import robot_profile
+        self.open()
+        page = self.pages.profile_page
+        store = ProfileStore()
+        self.addCleanup(lambda: 'created5' in store.names() and store.remove('created5'))
+        def fill(dialog):
+            dialog.name.setText('created5')
+            dialog.sysid.setValue(7)
+            dialog.notes.setText('bench')
+            dialog.camera_editor.add_row(None)
+            dialog.camera_editor.table.item(0, 1).setText('rtsp://user:example@standcam/x')
+            dialog.save.click()
+            return dialog.result()
+        with patch.object(robot_pages.ConnectionDialog, 'exec', fill), patch.object(page.runner, 'run') as run:
+            page.add()
+        _, argv = run.call_args.args
+        env = run.call_args.kwargs['env']
+        self.assertNotIn('standcam', str(argv))
+        self.assertNotIn('example', str(env))
+        with patch.dict(os.environ, env):
+            self.assertEqual(robot_profile.main(argv, say=lambda *_: None), 0)
+        profile = store.get('created5')
+        self.assertEqual((profile.sysid, profile.notes, profile.cameras[0].hd_url), (7, 'bench', 'rtsp://user@standcam/x'))
+
+    def test_edit_profile_renames_without_losing_the_mapping_or_cameras(self):
+        from robot.cameras import Camera
+        from robot.rc_override import ChannelMap, RcMapping, RcMappingStore
+        from tools.robot_profile import robots_of
+        store = ProfileStore()
+        original = RobotProfile('rob5', 'tcp_client', '203.0.113.7', 5760,
+                                cameras=(Camera('front', 'rtsp://standcam/x', 'main'),),
+                                control=(('rate', '30'),))
+        store.add(original, overwrite=True)
+        self.addCleanup(lambda: 'renamed5' in store.names() and store.remove('renamed5'))
+        key = 'sysid1-203.0.113.7:5760'
+        mappings = RcMappingStore()
+        mapping = RcMapping('direct', (ChannelMap(3, 'throttle'), ChannelMap(1, 'steering')), source='user')
+        mappings.save(key, mapping)
+        self.open()
+        page = self.pages.profile_page
+        def fill(dialog):
+            self.assertEqual(dialog.tcp_host.text(), original.host)
+            self.assertEqual(dialog.camera_editor.cameras(), original.cameras)
+            dialog.name.setText('renamed5')
+            dialog.sysid.setValue(1)
+            dialog.notes.setText('test')
+            dialog.save.click()
+            return dialog.result()
+        with patch.object(robot_pages.ConnectionDialog, 'exec', fill):
+            page.edit()
+        self.assertNotIn('rob5', store.names())
+        updated = store.get('renamed5')
+        self.assertEqual((updated.notes, updated.sysid, updated.cameras, updated.control),
+                         ('test', 1, original.cameras, original.control))
+        self.assertIn(key, robots_of(updated, None))
+        self.assertEqual(mappings.load(key).describe(), mapping.describe())
+        self.assertEqual(self.window.settings_store.value('ui/last_profile'), updated.name)
+        self.assertEqual(self.pages.profile, updated.name)
 
     def test_detected_udp_hidden_until_eye(self):
         ProfileStore().add(RobotProfile('rob5', 'udp', 'bench-tunnel', 18347, local_port=15876,
@@ -216,21 +288,156 @@ class RobotPagesWindowTests(WatchdogTestCase):
         self.assertIn('10.20.30.40', profile.live.text())
         self.assertNotIn('10.20.30.40', self.journal_text())
 
-    def test_robot_cameras_live_in_the_profile_settings_cameras_for_no_robot(self):
+    def test_all_cameras_live_in_the_profile_including_no_robot(self):
         page = self.open()
         editor = page.camera_editor
         self.assertTrue(self.pages.profile_page.isAncestorOf(editor))
         self.assertEqual(page.settings_tabs.indexOf(editor), -1)
-        self.assertGreaterEqual(page.settings_tabs.indexOf(self.pages.camera_hint), 0)
+        self.assertNotIn('Камери', [page.settings_tabs.tabText(i) for i in range(page.settings_tabs.count())])
         self.window._ip_profile_chosen('')              # the top bar's «без робота»
         self.assertEqual(self.window.ip_profile, '')
-        self.assertGreaterEqual(page.settings_tabs.indexOf(editor), 0)
-        self.assertEqual(page.settings_tabs.tabText(page.settings_tabs.indexOf(editor)), 'Камери')
+        self.assertTrue(self.pages.profile_page.isAncestorOf(editor))
+        self.assertEqual(page.settings_tabs.indexOf(editor), -1)
+
+    def test_manual_wheel_branches_only_send_the_selected_channels(self):
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_WHEELS]
+        self.assertEqual([page.method.itemText(i) for i in range(3)],
+                         ['З параметрів робота', 'Вручну', 'Перевірка на підставці'])
+        self.assertTrue(page.scheme.isHidden())
+        page.method.setCurrentIndex(1)
+        self.assertFalse(page.scheme.isHidden())
+        self.assertTrue(page.stand_button.isHidden())
+        self.assertTrue(page.channels['left'].isHidden())
+        page.channels['throttle'].setText('3')
+        page.channels['steering'].setText('1')
+        self.assertIn('Газ', page.summary.text())
+        page.save_button.click()
+        page.scheme.setCurrentIndex(1)
+        self.assertTrue(page.channels['throttle'].isHidden())
+        page.channels['left'].setText('1,3')
+        page.channels['right'].setText('5,6')
+        page.reverse.setText('6')
+        page.save_button.click()
+        self.assertEqual(self.runs, [
+            ['robot_setup', 'rob5', '--manual', 'direct', '--throttle', '3', '--steering', '1'],
+            ['robot_setup', 'rob5', '--manual', 'tank', '--left', '1,3', '--right', '5,6', '--reverse', '6']])
+        page.method.setCurrentIndex(2)
+        self.assertFalse(page.stand_button.isHidden())
+        self.assertTrue(page.save_button.isHidden())
+
+    def test_a_candidate_is_not_saved_until_accepted_and_confirmed(self):
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_WHEELS]
+        page.read_button.click()
+        self.assertEqual(self.runs, [['robot_setup', 'rob5', '--from-params']])
+        page.runner.rowsReceived.emit([['газ RC3'], ['лівий RC1, правий RC2']])
+        with patch.object(page.runner, 'reply') as reply:
+            page.candidates.setCurrentIndex(1)
+            page.accept_button.click()
+            self.assertIn('лівий RC1', page.summary.text())
+            reply.assert_not_called()
+            self.pages.set_profile('other5')
+            page.save_button.click()
+            reply.assert_not_called()
+            self.assertIn('профіль', page.runner.state.text())
+            self.pages.set_profile('rob5')
+            page.save_button.click()
+            reply.assert_called_once_with('2')
+
+    def test_function_fields_follow_action_and_output_type(self):
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_FUNCTIONS]
+        self.assertTrue(page.function_name.isHidden())
+        page.action.setCurrentIndex(page.action.findData('add'))
+        self.assertFalse(page.function_name.isHidden())
+        page.function_name.setText('лампа')
+        self.assertTrue(page.pwm.isHidden())
+        page.output_type.setCurrentIndex(page.output_type.findData('rc'))
+        self.assertFalse(page.pwm.isHidden())
+        page.number.setValue(9)
+        page.pwm.setText('1100 1900')
+        page.execute.click()
+        page.options_form.set_values({'kind': 'analog', 'allow_special': True})
+        page.output_type.setCurrentIndex(page.output_type.findData('relay'))
+        self.assertTrue(page.pwm.isHidden())
+        page.execute.click()
+        self.assertEqual(len(self.runs), 1)
+        page.number.setValue(0)
+        page.execute.click()
+        page.action.setCurrentIndex(page.action.findData('list'))
+        self.assertTrue(page.output_type.isHidden())
+        page.execute.click()
+        self.assertEqual(self.runs, [['robot_aux', 'rob5', 'add', 'лампа', 'rc', '9', '1100', '1900'],
+                                    ['robot_aux', 'rob5', 'add', 'лампа', 'relay', '0'],
+                                    ['robot_aux', 'rob5', 'list']])
+
+    def test_failsafe_check_never_writes_and_fix_needs_typed_confirmation(self):
+        from robot import link_loss_audit
+        from ui.robot_panel import QuestionDialog
+        from types import SimpleNamespace
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_FAILSAFE]
+        self.assertTrue(page.fix_button.isHidden())
+        page.check_button.click()
+        self.assertEqual(self.runs, [['robot_audit', 'rob5', '--check']])
+        page.action.setCurrentIndex(1)
+        self.assertFalse(page.fix_button.isHidden())
+        with patch.object(robot_pages, 'confirm', return_value=False):
+            page.fix_button.click()
+        self.assertEqual(len(self.runs), 1)
+        page.runner.tool = 'robot_audit'
+        page.runner._ask(link_loss_audit.PROMPT_LABEL)
+        self.assertTrue(page.runner.yes.isHidden())
+        self.assertFalse(page.runner.answer.isHidden())
+        prompt = link_loss_audit.fix_text(SimpleNamespace(fix=[], fix_note=''))[-1]
+        question = QuestionDialog({'prompt': prompt, 'yes_no': True})
+        self.assertIsNotNone(question.text)
+        self.assertEqual(question.text.text(), '')
+
+    def test_find_robot_table_uses_the_masked_probe_results_even_on_failure(self):
+        import json
+        from unittest.mock import Mock
+        from robot import autodetect
+        self.open()
+        self.record_runs()
+        page = self.pages.pages[view.STEP_LINK]
+        page.find_button.click()
+        self.assertEqual(self.runs, [['robot_profile', 'detect', 'rob5']])
+        probe = autodetect.ProbeResult('tcp_client', '203.0.113.7', 15876, why='Немає відповіді', rtt_s=0.042)
+        result = autodetect.Detection('стенд', [probe])
+        events = []
+        with patch.object(autodetect, 'detect', return_value=result):
+            code = tool_host.run('robot_profile', ['detect', 'rob5'], events.append, queue.Queue())
+        self.assertNotEqual(code, 0)
+        raw = ''.join(json.dumps(e) + '\n' for e in events).encode()
+        with patch.object(page.runner, 'process', Mock(readAll=lambda: raw)):
+            page.runner._read()
+        table = page.results
+        self.assertEqual((table.columnCount(), table.rowCount()), (5, 1))
+        self.assertNotIn('203.0.113.7', table.item(0, 0).text())
+        self.assertNotIn('15876', table.item(0, 0).text())
+        self.assertEqual(table.item(0, 3).text(), '42 мс')
+        self.assertIn('Немає відповіді', table.item(0, 4).text())
+        page.runner.tool = 'robot_profile'
+        page.runner.eye.click()
+        self.assertIn('203.0.113.7', table.item(0, 0).text())
+        page.runner.eye.click()
+        self.assertNotIn('203.0.113.7', table.item(0, 0).text())
+        self.pages.set_profile('')
+        self.assertTrue(table.isHidden())
+        page.runner.eye.click()
+        self.assertTrue(table.isHidden())
 
     def test_stand_test_asks_wheels_up_and_goes_to_the_running_process(self):
         page = self.open()
         self.record_runs()
         wheels = self.pages.pages[view.STEP_WHEELS]
+        wheels.method.setCurrentIndex(2)
         with patch.object(robot_pages, 'confirm', return_value=False) as asked:
             wheels.stand_button.click()
         self.assertEqual(asked.call_args[0][2], robot_pages.WHEELS_UP)
@@ -241,7 +448,9 @@ class RobotPagesWindowTests(WatchdogTestCase):
         page.connect_robot_button.click()
         with patch.object(robot_pages, 'confirm', return_value=True):
             wheels.stand_button.click()
-            self.pages.pages[view.STEP_FAILSAFE].fix_button.click()
+            failsafe = self.pages.pages[view.STEP_FAILSAFE]
+            failsafe.action.setCurrentIndex(1)
+            failsafe.fix_button.click()
         self.assertEqual([s['cmd'] for s in self.clients[0].sent], ['stand', 'fix'])
         self.assertEqual(len(self.runs), 1)
 

@@ -1,8 +1,8 @@
 """S10 U10: the window end to end, offscreen, without hardware: fake_robot (ArduPilot-like, pass-through outputs) and
 a bench camera (MediaMTX + an FFmpeg-encoded clock stream).
 
-Робот → Профіль → «Додати профіль…» (the program finds the connection itself), Схема коліс → «Із параметрів» →
-«Так», Функції → «Додати функцію…» (лампа on RC 9), the camera, «Підключити відео» + «Підключити робота», ARM with
+Робот → Профіль → «Створити профіль…», Схема коліс → «З параметрів робота» → «Прийняти» → «Зберегти»,
+Функції → «Додати функцію» (лампа on RC 9), the camera, «Підключити відео» + «Підключити робота», ARM with
 the remote (a scripted remote: FRAMEGUARD_TEST_JOYSTICK_FILE), «лампа» from the screen, «Запис відео» for 20 s,
 СТОП, Журнал → Поїздки → «Звіт поїздки».
 """
@@ -21,7 +21,7 @@ from tests.test_control_input import ARM, ESTOP, GUID, MODE, STR, THR, TX12, but
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PySide6.QtWidgets import QApplication, QInputDialog, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MEDIAMTX = ROOT / '.bench' / 'mediamtx' / 'mediamtx.exe'
@@ -159,7 +159,12 @@ class FirstRobotEndToEndTest(WatchdogTestCase):
             QApplication.processEvents()
             if not page.runner.ask_row.isHidden() and answers:
                 answer = answers.pop(0)
-                page.runner.yes.click() if answer == 'так' else page.runner.reply(answer)
+                if answer == 'candidate':
+                    self.assertGreater(page.candidates.count(), 0)
+                    page.accept_button.click()
+                    page.save_button.click()
+                else:
+                    page.runner.yes.click() if answer == 'так' else page.runner.reply(answer)
             time.sleep(0.02)
         QApplication.processEvents()
         page.runner.finished.disconnect(codes.append)
@@ -209,22 +214,26 @@ class FirstRobotEndToEndTest(WatchdogTestCase):
         profile = ProfileStore().get('e2e')
         self.assertEqual((profile.transport, profile.local_port, profile.host, profile.port),
                          ('udp', 14550, '127.0.0.1', self.robot.port))
-        combo = window.ip_page.top_bar.profile_combo                 # the operator picks it in the top bar
+        combo = profile_page.profile_combo
         index = combo.findData('e2e')
         self.assertGreaterEqual(index, 0, [combo.itemText(i) for i in range(combo.count())])
         combo.setCurrentIndex(index)
         combo.activated.emit(index)
         self.assertEqual(pages.profile, 'e2e')
 
-        # 2. Схема коліс → «Із параметрів» → «Так»: the mapping the robot's parameters say, accepted once
+        # 2. Select and save the first candidate from the robot's parameters.
         wheels = pages.pages['wheels']
-        out = self.run_page_tool(wheels, self.button(wheels, 'Із параметрів').click, answers=['так'])
+        out = self.run_page_tool(wheels, wheels.read_button.click, answers=['candidate'])
         self.assertIn('direct: газ RC3; кермо RC1', out)
 
         # 3. Функції → «Додати функцію…»: «лампа» on RC 9
         functions = pages.pages['functions']
-        with mock.patch.object(QInputDialog, 'getText', return_value=('лампа rc 9 1100 1900', True)):
-            self.run_page_tool(functions, functions.add, answers=['так', 'так'])
+        functions.action.setCurrentIndex(functions.action.findData('add'))
+        functions.function_name.setText('лампа')
+        functions.output_type.setCurrentIndex(functions.output_type.findData('rc'))
+        functions.number.setValue(9)
+        functions.pwm.setText('1100 1900')
+        self.run_page_tool(functions, functions.execute.click, answers=['так', 'так'])
 
         # 4. the camera of the robot, and the video settings: recording allowed, into the test folder
         from robot.cameras import Camera

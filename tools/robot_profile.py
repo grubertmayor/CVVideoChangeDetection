@@ -54,7 +54,7 @@ def parse_args(argv=None):
     add.add_argument('name', help='назва профілю, наприклад robot1 (літери, цифри, _ . -)')
     add.add_argument('connection', nargs='*', help='udp ЛОКАЛЬНИЙ_ПОРТ [АДРЕСА ПОРТ] (без аргументів — udp 14550), АДРЕСА ПОРТ (визначити), serial [ПОРТ] (визначити), ТРАНСПОРТ '
                                                    'АДРЕСА ПОРТ або tcp:АДРЕСА:ПОРТ (як є)')
-    add.add_argument('--sysid', type=int, default=0, help='sysid робота (типово 0 — перший, що відповість)')
+    add.add_argument('--sysid', type=int, default=0, help='sysid робота (0 (за замовчуванням) — перший, що відповість)')
     add.add_argument('--notes', default='', help='примітка')
     add.add_argument('--force', action='store_true', help='замінити профіль з такою назвою')
     detect = sub.add_parser('detect', help='визначити підключення профілю ще раз (після зміни мережі); замінює '
@@ -70,7 +70,7 @@ def parse_args(argv=None):
     remove.add_argument('name')
     export = sub.add_parser('export', help='записати профілі у файл (без адрес, якщо не --with-addresses)')
     export.add_argument('file')
-    export.add_argument('names', nargs='*', help='лише ці профілі (типово всі)')
+    export.add_argument('names', nargs='*', help='лише ці профілі, всі (за замовчуванням)')
     export.add_argument('--with-addresses', action='store_true',
                         help='записати й адреси, порти, URL камер (файл покаже, де роботи)')
     imp = sub.add_parser('import', help='додати профілі з файлу export')
@@ -79,12 +79,13 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
-def main(argv=None, say=print, ask=input):
+def main(argv=None, say=print, ask=input, rows=None):
     try:
         args = parse_args(argv)
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
     raw_say = say
+    args.rows = rows
 
     def say(text):                   # S6.10.2: addresses masked unless --show-addresses
         raw_say(privacy.mask(text, show=args.show_addresses))
@@ -100,7 +101,7 @@ def main(argv=None, say=print, ask=input):
             say('Увага: ' + store.warning)
 
 
-def _detect_words(words, sysid, say, ask, **options):
+def _detect_words(words, sysid, say, ask, rows=None, **options):
     """S9.2: run the detection (the table to `say`); several robots: ask which sysid. Returns the Detection."""
     kind = autodetect.detection_words(words)
     if kind is not None and kind[0] == 'network':
@@ -108,6 +109,13 @@ def _detect_words(words, sysid, say, ask, **options):
     say('Визначаю підключення «{}» (до ~{:.0f} с)...'.format(' '.join(w for w in words if w != 'auto'),
                                                              autodetect.AutodetectSettings().timeout_s))
     detection = autodetect.detect(words, sysid=sysid, **options)
+    if rows is not None:
+        for probe in detection.probes:
+            if probe.method != 'serial':
+                privacy.register(probe.host, probe.port)
+                if probe.method == 'udp':
+                    privacy.register('', probe.local_port)
+        rows([row[:4] + (row[5],) for row in detection.rows()])
     if detection.chosen is not None and detection.needs_sysid:
         for line in detection.table():
             say(line)
@@ -122,8 +130,10 @@ def _detect_words(words, sysid, say, ask, **options):
 
 
 def _add(args, store, say, ask):
+    details = {}
     if args.connection == ['env:FRAMEGUARD_TOOL_SECRET_1']:
         args.connection = from_env(args.connection[0]).split()
+        details = json.loads(os.environ.get('FRAMEGUARD_PROFILE_DETAILS', '{}'))
     if args.connection and autodetect.detection_words(args.connection) is not None:          # S9.2: HOST PORT / serial
         rp.check_name(args.name)
         if not args.force and args.name in store.all():
@@ -134,6 +144,9 @@ def _add(args, store, say, ask):
                                             sysid=args.sysid, notes=args.notes)
     else:
         profile = rp.profile_from_words(args.name, args.connection, sysid=args.sysid, notes=args.notes)
+    if details:
+        from robot.cameras import cameras_from_json
+        profile = dataclasses.replace(profile, notes=details['notes'], cameras=cameras_from_json(details['cameras']))
     store.add(profile, overwrite=args.force)
     say('Профіль «{}» збережено: {}{}{}'.format(profile.name, profile.connection(),
                                                ', sysid {}'.format(profile.sysid) if profile.sysid else '',
@@ -152,9 +165,10 @@ def _detect(args, store, say, ask):
         options.update(local_port=old.local_port, bind_host=old.bind_host)
         if not old.typed and not old.host:
             words = [str(old.local_port)]
-    detection = _detect_words(words, old.sysid, say, ask, **options)
+    detection = _detect_words(words, old.sysid, say, ask, rows=getattr(args, 'rows', None), **options)
     new = rp.profile_from_detection(old.name, detection, words, sysid=old.sysid, notes=old.notes)
-    new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control, macros=old.macros)
+    new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control, macros=old.macros,
+                              stream_options=old.stream_options)
     if new.settings() == old.settings():
         store.add(new, overwrite=True)
         say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection()))

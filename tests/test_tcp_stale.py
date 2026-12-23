@@ -77,7 +77,7 @@ class StaleTcpTest(LinkCase):
         LinkSettings(tcp_stale_reconnect_s=0).validate()           # 0 = off
         for name in ('tcp_stale_reconnect_s', 'tcp_hold_silence_s'):
             self.assertTrue(LINK_TOOLTIPS[name].startswith('NEW.'))
-            self.assertIn('типово', LINK_TOOLTIPS[name])
+            self.assertIn('(за замовчуванням)', LINK_TOOLTIPS[name])
 
 
 class HoldUnitTest(WatchdogTestCase):

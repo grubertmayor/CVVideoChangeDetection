@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 import app  # noqa: E402
 from app import MainWindow  # noqa: E402
 from robot.camera_secrets import CameraSecrets  # noqa: E402
-from robot.cameras import Camera, CameraSetup, Layout, NoRobotCameras  # noqa: E402
+from robot.cameras import Camera, CameraSetup, Layout  # noqa: E402
 from robot.robot_profiles import ProfileStore, RobotProfile  # noqa: E402
 from ui.camera_layout import CameraArea, preset_rects  # noqa: E402
 from ui.extra_camera import ExtraCamera  # noqa: E402
@@ -55,12 +55,15 @@ class CameraWindowTests(WatchdogTestCase):
         self.window.close()
         QApplication.processEvents()
 
+    def save_solo(self, setup):
+        self.store.add(RobotProfile('', '', '', 0).with_camera_setup(setup), overwrite=True)
+
     def open_profile(self, profile='cams1'):
         window = self.window
         window._fill_start_choices()          # first: it restores the last choice of the start window
         window.source_type_combo.setCurrentIndex(window.source_type_combo.findData('rtsp'))
-        window.ip_profile_combo.setCurrentIndex(window.ip_profile_combo.findData(profile))
         window._confirm_selection()
+        window._ip_profile_chosen(profile)
         QApplication.processEvents()
         self.assertIs(window.page_stack.currentWidget(), window.ip_page)
         self.assertEqual(window.cameras.profile, profile)
@@ -125,6 +128,49 @@ class CameraWindowTests(WatchdogTestCase):
                                  'Перевірити потік…', 'Перепідключити'])
         menu.actions()[0].trigger()
         self.assertEqual(ProfileStore().get('cams1').camera_setup.main().name, 'rear')
+
+    def test_apply_video_options_only_reopens_affected_cameras_and_survives_reload(self):
+        self.open_profile()
+        w = self.window
+        before = self.store.get('cams1')
+        # Pin the backend and starting values even after a legacy FFmpeg session.
+        w.capture_backend.setCurrentIndex(w.capture_backend.findData('pyav'))
+        w.rtsp_open_timeout.setValue(10)
+        w.rtsp_udp_buffer.setValue(4096)
+        w.video_apply.click()
+        rear, side = w.cameras.extras['rear'], w.cameras.extras['side']
+        self.assertFalse(w.ip_page.settings_tab.isAncestorOf(w.rtsp_url))
+        self.assertFalse(w.ip_page.settings_tab.isAncestorOf(w.rtsp_transport))
+        self.assertFalse(w.ip_page.settings_tab.isAncestorOf(w.rtsp_sub_url))
+        with patch.object(w, 'worker', Mock()) as front, patch.object(rear, 'worker', Mock()) as back, \
+                patch.object(side, 'worker', Mock()) as other:
+            front.isRunning.return_value = True
+            w.rtsp_udp_buffer.setValue(8192)
+            front.update_settings.assert_not_called()
+            w.video_apply.click()
+            other.switch_stream.assert_called_once()
+            front.switch_stream.assert_not_called()
+            back.switch_stream.assert_not_called()
+            self.assertEqual(other.update_settings.call_args.args[0]['rtsp_udp_buffer_kb'], 8192)
+            w.video_apply.click()
+            other.switch_stream.assert_called_once()
+            w.rtsp_open_timeout.setValue(12.5)
+            w.video_apply.click()
+            front.switch_stream.assert_called_once()
+            back.switch_stream.assert_called_once()
+            self.assertEqual(other.switch_stream.call_count, 2)
+            for part in ('front', 'rear', 'side', 'HD', 'SD', '12.5'):
+                self.assertIn(part, w.video_result.text())
+        saved = self.store.get('cams1')
+        self.assertEqual(saved.camera_setup, before.camera_setup)
+        self.assertEqual(dict(saved.stream_options)['rtsp_open_timeout_s'], 12.5)
+        from tools.rtsp_check import saved_settings
+        self.assertEqual(saved_settings()['rtsp_open_timeout_s'], 12.5)
+        w._ip_profile_chosen('')
+        self.assertNotIn('rtsp_open_timeout_s', dict(self.store.get('').stream_options))
+        w._ip_profile_chosen('cams1')
+        self.assertEqual(w.rtsp_open_timeout.value(), 12.5)
+        self.assertEqual(w.rtsp_udp_buffer.value(), 8192)
 
     def test_transport_is_saved_and_only_the_chosen_camera_reopens(self):
         self.open_profile()
@@ -194,6 +240,7 @@ class CameraWindowTests(WatchdogTestCase):
         editor = self.window.ip_page.camera_editor
         editor.show_button.setChecked(True)
         editor.table.item(1, 1).setText('rtsp://viewer:pa55@10.0.0.6/1')
+        self.assertNotIn('pa55', editor.table.item(1, 1).text())
         editor.save_button.click()
         with open(ProfileStore().path, encoding='utf-8') as f:
             self.assertNotIn('pa55', f.read())
@@ -201,8 +248,8 @@ class CameraWindowTests(WatchdogTestCase):
 
     def test_srt_camera_runs_through_the_gateway(self):
         srt = Camera('cam', hd_url='srt://10.0.0.9:8890?streamid=read:cam', transport='srt', shown='hd')
-        NoRobotCameras().save(CameraSetup((srt,)))
-        self.addCleanup(lambda: NoRobotCameras().save(CameraSetup()))
+        self.save_solo(CameraSetup((srt,)))
+        self.addCleanup(self.save_solo, CameraSetup())
         process = Mock()
         process.poll.return_value = None
         with patch('robot.srt_relay.subprocess.Popen', return_value=process) as popen, \
@@ -224,11 +271,11 @@ class CameraWindowTests(WatchdogTestCase):
         self.assertIn('SRT-шлюз камери cam0 зупинився', '\n'.join(e.line() for e in self.window.journal.entries()))
 
     def test_an_old_weak_link_setting_moves_into_the_cameras(self):
-        NoRobotCameras().save(CameraSetup((FRONT, REAR)))
-        self.addCleanup(lambda: NoRobotCameras().save(CameraSetup()))
+        self.save_solo(CameraSetup((FRONT, REAR)))
+        self.addCleanup(self.save_solo, CameraSetup())
         self.window._setting_changed('weak_link_mode', True)
         self.open_profile('')
-        setup = NoRobotCameras().load()
+        setup = self.store.get('').camera_setup
         self.assertEqual([c.shown for c in setup.cameras], ['sd', 'sd'])
         self.assertTrue(setup.extra_paused)
         self.assertFalse(self.window.settings_values['weak_link_mode'])
@@ -275,27 +322,40 @@ class CameraWindowTests(WatchdogTestCase):
         self.assertFalse(self.window.cameras.connected)
 
     def test_a_profile_chosen_while_running_loads_after_disconnect(self):
-        NoRobotCameras().save(CameraSetup((Camera('solo', hd_url='rtsp://10.0.0.9/1', shown='hd'),)))
-        self.addCleanup(lambda: NoRobotCameras().save(CameraSetup()))
+        self.save_solo(CameraSetup((Camera('solo', hd_url='rtsp://10.0.0.9/1', shown='hd'),)))
+        self.addCleanup(self.save_solo, CameraSetup())
         self.open_profile()
         worker = Mock()
         worker.isRunning.return_value = True
         self.window.worker = worker
         self.window._ip_profile_chosen('')
         self.assertEqual(self.window.cameras.profile, 'cams1')
+        self.assertFalse(self.window.ip_page.camera_editor.isEnabled())
         self.window.ip_page.disconnect_video_button.click()
         self.window.worker = None
         self.assertEqual(self.window.cameras.profile, '')
+        self.assertTrue(self.window.ip_page.camera_editor.isEnabled())
         self.assertEqual(list(self.window.ip_page.cameras_view.tiles), ['solo'])
 
+    def test_cli_camera_does_not_use_or_overwrite_the_saved_solo_list(self):
+        self.save_solo(CameraSetup((FRONT, SIDE)))
+        self.addCleanup(self.save_solo, CameraSetup())
+        window = MainWindow(app.parse_arguments(['--rtsp', 'rtsp://camera.example/live']), None)
+        self.addCleanup(window.close)
+        QApplication.processEvents()
+        self.assertEqual(window._detector_camera().url, 'rtsp://camera.example/live')
+        self.assertFalse(window.cameras.extras)
+        window._camera_pause_extras(True)
+        self.assertEqual(self.store.get('').camera_setup, CameraSetup((FRONT, SIDE)))
+
     def test_a_camera_without_url_does_not_start(self):
-        NoRobotCameras().save(CameraSetup((Camera('blank'),)))
-        self.addCleanup(lambda: NoRobotCameras().save(CameraSetup()))
+        self.save_solo(CameraSetup((Camera('blank'),)))
+        self.addCleanup(self.save_solo, CameraSetup())
         self.open_profile('')
         with patch.object(app.QMessageBox, 'warning') as warn:
             self.window.ip_page.connect_video_button.click()
         self.assertEqual(self.started, [])
-        self.assertIn('Налаштування → Камери', warn.call_args.args[2])
+        self.assertIn('Робот → Профіль', warn.call_args.args[2])
 
     def test_an_old_weak_link_without_a_list_opens_the_typed_camera_in_sd(self):
         self.window._setting_changed('weak_link_mode', True)          # saved by an S7 session

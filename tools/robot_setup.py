@@ -144,19 +144,19 @@ def parse_args(argv=None):
     p.add_argument('--import', dest='import_file', default='', metavar='FILE',
                    help='як --copy-from FILE: мапінг з файлу --export, не перевірений (S6.10.5)')
     p.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
-    p.add_advanced('--channels', default='', help='канали RC для пошуку, наприклад 1,3,5,6 (типово — прохідні канали; '
+    p.add_advanced('--channels', default='', help='канали RC для пошуку, наприклад 1,3,5,6 (прохідні канали (за замовчуванням); '
                                                   'невідомий робот: 1..8, крім каналів режиму й опцій)')
     p.add_advanced('--mapping-dir', default='', help=MAPPING_DIR_HELP)
-    p.add_advanced('--pulse', type=float, default=1.0, help='тривалість кожного імпульсу, 0.3..3 с (типово 1)')
+    p.add_advanced('--pulse', type=float, default=1.0, help='тривалість кожного імпульсу, 0.3..3 с, 1 (за замовчуванням)')
     p.add_advanced('--pwm', action='append', default=[], help='RC:MIN:TRIM:MAX для одного каналу (можна кілька '
-                                                              'разів; типово RCn_MIN/TRIM/MAX робота)')
+                                                              'разів; RCn_MIN/TRIM/MAX робота (за замовчуванням))')
     p.add_advanced('--deadband', action='append', default=[],
                    help='мертва зона ESC: 0.25 для всіх каналів або RC:ЧАСТКА (можна кілька разів), 0..0.5 '
                         'пів-ходу (S6.8.3)')
     p.add_advanced('--allow-special', action='store_true',
                    help='дозволити канал з RCn_OPTION або MODE_CH (перемикачі ARM, режиму)')
     p.add_advanced('--amplitude', type=float, default=STEP_SHARE * 100,
-                   help='імпульс, відсоток пів-ходу, {:.0f}..{:.0f} (типово {:.0f})'.format(
+                   help='імпульс, відсоток пів-ходу, {:.0f}..{:.0f}, {:.0f} (за замовчуванням)'.format(
                        AMPLITUDE_RANGE[0] * 100, AMPLITUDE_RANGE[1] * 100, STEP_SHARE * 100))
     p.add_advanced('--arm', dest='rc_arm', choices=RC_ARM_MODES, default='auto',
                    help='ARM на час перевірки, як teleop --arm: auto, software, autopilot, force (21196, питає «так» '
@@ -224,12 +224,13 @@ def _force_ok(args, config, ask, say):
     return True
 
 
-def main(argv=None, ask=input, say=print):
+def main(argv=None, ask=input, say=print, rows=None):
     try:
         args = parse_args(argv)
     except SystemExit as exc:
         return EXIT_SETUP if exc.code else EXIT_OK
     raw_say, raw_ask = say, ask
+    args.rows = rows
 
     def say(text):                   # S6.10.2: masked (--show-addresses: the console of this run only)
         raw_say(privacy.mask(text, show=args.show_addresses))
@@ -364,6 +365,8 @@ def _from_params(args, store, config, ask, say):
     if old is not None:
         say('Зараз збережено: {} ({}) — буде замінено'.format(old.describe(), old.origin()))
     n = len(result.candidates)
+    if getattr(args, 'rows', None) is not None:
+        args.rows([[c.text()] for c in result.candidates])
     answer = ask('Введіть «так», щоб зберегти варіант 1{}, або будь-що інше — нічого не зберігати: '.format(
         ', номер 2..{} — інший'.format(n) if n > 1 else '')).strip()
     if loss_audit.confirmed(answer):

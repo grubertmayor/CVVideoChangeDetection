@@ -50,7 +50,7 @@ POSITIONAL_LABELS = {'url': 'Адреса камери', 'device': 'Камера
 SECRET_ENV = 'FRAMEGUARD_TOOL_SECRET_{}'          # one variable per secret field of a run
 SECRET_DESTS = {'url', 'device', 'password'}       # values that may hold a password: by the environment only
 PRIVACY_KEY = 'privacy/show_addresses'
-SIM_PROFILES = (('sim', 'udp_client', '127.0.0.1', 14560, 'fake_robot (типово udp:14560)'),
+SIM_PROFILES = (('sim', 'udp_client', '127.0.0.1', 14560, 'fake_robot, udp:14560 (за замовчуванням)'),
                 ('sitl', 'tcp_client', '127.0.0.1', 5760, 'ArduPilot Rover SITL (sim_rover, tcp:5760)'))
 SERVICE_COMMANDS = {
     # name -> (program, fixed args, what it is)
@@ -240,7 +240,7 @@ class PrivacyPage(QWidget):
         self.show_addresses.setChecked(value if isinstance(value, bool) else str(value).lower() in ('true', '1'))
         self.show_addresses.setToolTip('[NEW] Кнопки «око» (камери, профіль робота) відкриваються самі: адреси й '
                                        'порти видно на цьому екрані. Журнал, логи й файли — завжди без адрес. '
-                                       'Типово: вимкнено.')
+                                       'Вимкнено (за замовчуванням).')
         self.show_addresses.toggled.connect(self._changed)
         layout.addWidget(self.show_addresses)
         masked = QCheckBox('Маскувати пароль RTSP у журналі, логах і файлах')

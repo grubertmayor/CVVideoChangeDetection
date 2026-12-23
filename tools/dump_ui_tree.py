@@ -143,7 +143,8 @@ FEATURES = {
     'rtsp_sub_url': ("sub-stream URL for «слабкий зв'язок» (not saved)", 'Робот → Профіль → камери (SD URL); U3'),
     'weak_link': ("weak_link_mode: open the sub stream, detector at its native size (<= 640 px)",
                   'прибрати; HD/SD на камеру + «пауза додаткових камер» + кбіт/с у HUD (U3)'),
-    'rtsp_transport': ('rtsp_transport TCP / UDP (strict)', VIDEO + '; транспорт камери в профілі (U3)'),
+    'rtsp_transport': ('rtsp_transport TCP / UDP (strict)', 'Робот → Профіль → Камери → Транспорт'),
+    'video_apply': ('apply HD/SD options to this profile', VIDEO + ' → Застосувати'),
     'capture_backend': ('capture_backend PyAV / FFmpeg / GStreamer', VIDEO),
     'connect_rtsp_button': ('open the RTSP stream', 'Керування → «Підключити відео» (U3/U4)'),
     'start_detection_button': ('enable detection (warm-up, then detecting)',
@@ -174,7 +175,8 @@ FEATURES = {
                'Керування → камери (подвійний клік лишається для ROI)'),
 }
 # widgets sharing a row with another setting's widget: their own key
-ATTR_KEYS = {'capture_backend': 'capture_backend', 'processing_mode_combo': 'processing_max_dimension'}
+ATTR_KEYS = {'capture_backend': 'capture_backend', 'processing_mode_combo': 'processing_max_dimension',
+             'rtsp_transport': 'rtsp_transport'}
 SECTION_RESET = ('reset one parameter section to defaults', DETECTOR + ' → «Скинути розділ»')
 
 

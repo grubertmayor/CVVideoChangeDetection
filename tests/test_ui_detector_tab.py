@@ -104,8 +104,8 @@ class DetectorTabWindowTests(WatchdogTestCase):
         window = self.window
         window._fill_start_choices()
         window.source_type_combo.setCurrentIndex(window.source_type_combo.findData('rtsp'))
-        window.ip_profile_combo.setCurrentIndex(window.ip_profile_combo.findData(profile))
         window._confirm_selection()
+        window._ip_profile_chosen(profile)
         QApplication.processEvents()
 
     WHOLE = ('MOG2', 'OC-SORT')                  # algorithm subsections with no basic row: shown whole

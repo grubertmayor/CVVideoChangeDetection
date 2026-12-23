@@ -1,5 +1,5 @@
 """S10 U4: the robot part of the IP window wired together: RobotController (the process), the top bar's robot chips,
-the HUD over the main camera, the robot row of Керування, the readiness panel, the questions, R = readiness.
+the HUD over the main camera, the robot row of Керування, the readiness panel, the questions, G = readiness.
 
     robot = RobotControl(window)      # window: app.MainWindow with its ip_page, journal, actions, settings_store
     robot.attach_hud()                # after the camera tiles change
@@ -41,7 +41,7 @@ class RobotControl(QObject):
         page.readiness_panel.stepChosen.connect(page.show_robot_step)
         page.functions_bar.changed.connect(self._function)
         page.top_bar.chipClicked.connect(lambda name: page.show_robot_step(view.CHIP_STEP.get(name, view.STEP_LINK)))
-        self.shortcut = QShortcut(QKeySequence('R'), page)
+        self.shortcut = QShortcut(QKeySequence('G'), page)
         self.shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.shortcut.activated.connect(lambda: self.readiness(SOURCE_KEYBOARD))
         window.actions.stop_handlers.append(self.controller.stop)
@@ -64,7 +64,7 @@ class RobotControl(QObject):
     def connect(self):
         profile = self.window.ip_profile
         if not profile:
-            self.journal.add(WARNING, 'робот', 'робота не вибрано: оберіть профіль угорі ліворуч')
+            self.journal.add(WARNING, 'робот', 'робота не вибрано: оберіть профіль у Робот → Профіль')
             return False
         self.journal.operator(SOURCE_SCREEN, 'підключити робота {}'.format(profile))
         ok = self.controller.connect_robot(profile)
@@ -88,7 +88,7 @@ class RobotControl(QObject):
         else:
             panel.verdict.setText('робот не підключений')
             if origin == SOURCE_KEYBOARD:
-                self.journal.operator(origin, 'R → готовність (робот не підключений)')
+                self.journal.operator(origin, 'G → готовність (робот не підключений)')
 
     def _redetect(self):
         """The robot never answered: stop trying with the saved connection, detect it again (Робот → Профіль)."""

@@ -57,6 +57,10 @@ def saved_settings():
     if not store.contains(RTSP_TIMEOUT_MIGRATION):
         migrate_rtsp_timeout(stored)
     stored = migrate_min_area_settings(migrate_morphology_settings(migrate_warmup_settings(stored)))
+    if store.value(app.LAST_SOURCE_KEY) == 'rtsp':
+        from robot.robot_profiles import ProfileStore
+        options = ProfileStore().stream_options(str(store.value(app.LAST_PROFILE_KEY, '') or ''))
+        stored.update({k: v for k, v in options.items() if k in app.VIDEO_OPTIONS})
     return app.sanitize_settings(dict(app.DEFAULT_SETTINGS, **stored))
 
 

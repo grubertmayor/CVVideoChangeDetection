@@ -34,9 +34,9 @@ class CheckTests(WatchdogTestCase):
         self.assertIn('СТОП', b.check(b.Binding('key:Space', 'press', 'video.hud'), none)[0])
         self.assertIn('ARM', b.check(b.Binding('joy:B5', 'press', 'video.hud'), none, {'B5': 'arm'})[0])
         self.assertIsNotNone(b.check(b.Binding('joy:A1', 'press', 'video.hud'), none, {'A1': 'throttle'})[0])
-        problem, warnings = b.check(b.Binding('key:R', 'press', 'video.hud'), none, window_keys={'key:R': 'Готовність'})
+        problem, warnings = b.check(b.Binding('key:G', 'press', 'video.hud'), none, window_keys={'key:G': 'Готовність'})
         self.assertIsNone(problem)
-        self.assertEqual(warnings, ['Клавіша R уже робить «Готовність» у вікні'])
+        self.assertEqual(warnings, ['Клавіша G уже робить «Готовність» у вікні'])
         problem, warnings = b.check(b.Binding('joy:B3', 'press', 'video.hud'), none, {'B3': 'camera_swap'},
                                     aux_controls={'B3': 'лампа'})
         self.assertIsNone(problem)
@@ -193,8 +193,8 @@ class WindowBindingTests(WatchdogTestCase):
         window = self.window
         window._fill_start_choices()
         window.source_type_combo.setCurrentIndex(window.source_type_combo.findData('rtsp'))
-        window.ip_profile_combo.setCurrentIndex(window.ip_profile_combo.findData(profile))
         window._confirm_selection()
+        window._ip_profile_chosen(profile)
         QApplication.processEvents()
         return window.ip_page
 
@@ -225,6 +225,29 @@ class WindowBindingTests(WatchdogTestCase):
             field.setFocus()
             QTest.keyClick(field, Qt.Key.Key_F2)                            # typing: not an action
             self.assertEqual(self.window.robot_ui.hud_settings['visible'], not visible)
+
+    def test_user_g_binding_precedes_readiness(self):
+        page = self.open()
+        binding = b.Binding('key:G', 'press', 'video.hud')
+        self.assertIn('Готовність', ' '.join(self.bindings.check(binding)[1]))
+        self.bindings.add(binding)
+        visible = self.window.robot_ui.hud_settings['visible']
+        with patch.object(ActionBindings, 'active', return_value=True):
+            QTest.keyClick(self.window, Qt.Key.Key_G)
+        self.assertEqual(self.window.robot_ui.hud_settings['visible'], not visible)
+        self.assertTrue(page.readiness_panel.isHidden())
+
+    def test_closing_without_capture_never_disconnects_an_absent_slot(self):
+        import warnings
+        from ui.action_bindings import BindingDialog
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter('always')
+            dialog = BindingDialog(self.bindings)
+            dialog.reject()
+            dialog.capture.click()
+            dialog.capture.click()
+            dialog.reject()
+        self.assertFalse([w for w in recorded if 'disconnect' in str(w.message)])
 
     def test_space_still_stops_while_a_binding_waits_for_a_key(self):
         self.open()

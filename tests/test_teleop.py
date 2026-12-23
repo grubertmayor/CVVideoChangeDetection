@@ -461,7 +461,7 @@ class ReverseTest(Base):
         with self.assertRaises(ValueError):
             TeleopSettings(reverse_steering='flip').validate()
         tip = TELEOP_TOOLTIPS['reverse_steering']
-        for word in ('NEW', 'camera', 'mirror', 'типово camera'):
+        for word in ('NEW', 'camera', 'mirror', 'camera (за замовчуванням)'):
             self.assertIn(word, tip)
 
 

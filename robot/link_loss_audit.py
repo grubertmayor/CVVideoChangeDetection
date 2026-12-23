@@ -39,6 +39,8 @@ CRITICAL_RUN_ON_S = 1.5
 CONFIRM_WORD = 'так'
 CONFIRM_WORDS = ('так', 'nfr')    # S6.10.3: «так» typed with the Latin layout on the same keys counts too
 PROMPT_LABEL = 'Введіть «так» і Enter (Esc — скасувати): '
+WRITE_PROMPT = ('Нічого іншого не змінюється. Введіть «{}» і Enter, щоб записати; будь-що інше — скасувати.'
+                .format(CONFIRM_WORD))
 HOLD_TEXT = ('Поки питання відкрите, робот стоїть: нейтраль, ARM заблоковано; після відповіді — знову ARM '
              '(SF: DISARM → ARM).')
 
@@ -259,8 +261,7 @@ def fix_text(audit):
         lines.append('  {} {} → {}  ({})'.format(change.name, _fmt(change.old), _fmt(change.new), change.why))
     if audit.fix_note:
         lines.append(audit.fix_note)
-    lines.append('Нічого іншого не змінюється. Введіть «{}» і Enter, щоб записати; будь-що інше — скасувати.'.format(
-        CONFIRM_WORD))
+    lines.append(WRITE_PROMPT)
     return lines
 
 

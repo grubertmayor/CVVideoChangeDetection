@@ -47,9 +47,9 @@ class IpModeTests(WatchdogTestCase):
     def choose(self, source, profile=None):
         combo = self.window.source_type_combo
         combo.setCurrentIndex(combo.findData(source))
-        if profile is not None:
-            self.window.ip_profile_combo.setCurrentIndex(self.window.ip_profile_combo.findData(profile))
         self.window._confirm_selection()
+        if profile is not None:
+            self.window._ip_profile_chosen(profile)
         QApplication.processEvents()
 
     def journal_text(self):
@@ -59,32 +59,38 @@ class IpModeTests(WatchdogTestCase):
         combo = self.window.source_type_combo
         self.assertEqual([combo.itemData(i) for i in range(combo.count())], ['camera', 'video', 'rtsp'])
         self.assertEqual(combo.itemText(2), 'IP-камери і робот')
-        profiles = self.window.ip_profile_combo
+        self.assertFalse(hasattr(self.window, 'ip_profile_combo'))
+        self.choose('rtsp', '')
+        page = self.window.ip_page
+        self.assertFalse(hasattr(page.top_bar, 'profile_combo'))
+        self.assertEqual(page.top_bar.profile_label.text(), 'без робота')
+        page.show_robot_step('wheels')
+        QTest.mouseClick(page.top_bar.profile_label, Qt.MouseButton.LeftButton)
+        profiles = self.window.robot_pages.profile_page.profile_combo
+        self.assertTrue(profiles.isVisible())
         self.assertEqual(profiles.itemData(0), '')
         self.assertIn('без робота', profiles.itemText(0))
-        combo.setCurrentIndex(0)
-        self.assertTrue(self.window.ip_profile_row.isHidden())
-        combo.setCurrentIndex(2)
-        self.assertFalse(self.window.ip_profile_row.isHidden())
 
     def test_saved_profiles_are_listed_and_the_last_choice_is_shown(self):
         ProfileStore().add(RobotProfile('robot7', 'tcp_client', '127.0.0.1', 5760), overwrite=True)
         self.addCleanup(lambda: ProfileStore().remove('robot7'))
         window = MainWindow(None, None)
         try:
-            profiles = window.ip_profile_combo
-            self.assertGreaterEqual(profiles.findData('robot7'), 1)
             window.source_type_combo.setCurrentIndex(2)
-            profiles.setCurrentIndex(profiles.findData('robot7'))
             window._confirm_selection()
-            self.assertEqual(window.ip_page.top_bar.profile_combo.currentData(), 'robot7')
+            profiles = window.robot_pages.profile_page.profile_combo
+            self.assertGreaterEqual(profiles.findData('robot7'), 1)
+            profiles.setCurrentIndex(profiles.findData('robot7'))
+            profiles.activated.emit(profiles.currentIndex())
+            self.assertEqual(window.ip_page.top_bar.profile_label.text(), 'robot7')
         finally:
             window.close()
         again = MainWindow(None, None)
         try:
             self.assertIn('robot7', again.last_choice_label.text())
             self.assertEqual(again.source_type_combo.currentData(), 'rtsp')
-            self.assertEqual(again.ip_profile_combo.currentData(), 'robot7')
+            again._confirm_selection()
+            self.assertEqual(again.robot_pages.profile_page.profile_combo.currentData(), 'robot7')
         finally:
             again.close()
 
@@ -97,7 +103,8 @@ class IpModeTests(WatchdogTestCase):
         self.assertTrue(contains(page.detector_tab, self.window.start_detection_button))
         self.assertTrue(contains(page.detector_tab, self.window.save_parameters_button))
         self.assertTrue(contains(page.detector_tab, self.window.screenshot_card))
-        self.assertTrue(contains(page.settings_tab, self.window.rtsp_url))
+        self.assertFalse(contains(page.settings_tab, self.window.rtsp_url))
+        self.assertTrue(contains(page.robot_tab, page.camera_editor))
         self.assertTrue(contains(page.settings_tab, self.window.capture_backend))
         self.assertTrue(contains(page.control_tab, self.window.canvas))
         self.assertTrue(contains(page.control_tab, self.window.alert_banner))
@@ -146,8 +153,11 @@ class IpModeTests(WatchdogTestCase):
 
     def test_space_in_a_text_field_types_and_still_stops(self):
         self.choose('rtsp', '')
-        self.window.ip_page.tabs.setCurrentIndex(3)
-        field = self.window.rtsp_url
+        page = self.window.ip_page
+        page.tabs.setCurrentWidget(page.settings_tab)
+        page.settings_tabs.setCurrentIndex(page.settings_tabs.count() - 1)
+        self.window.service_page.eye.setChecked(True)
+        field = self.window.service_page.args
         field.setText('ab')
         field.setFocus()
         field.end(False)
@@ -224,7 +234,7 @@ class IpModeTests(WatchdogTestCase):
                         break
                     QApplication.processEvents()
                 self.assertIs(window.page_stack.currentWidget(), window.ip_page)
-                self.assertEqual(window.ip_page.top_bar.profile_combo.currentData(), '')
+                self.assertEqual(window.ip_page.top_bar.profile_label.text(), 'без робота')
             finally:
                 window.close()
         self.assertEqual(calls[0][:2], ('rtsp', 'rtsp://cam.example/live'))

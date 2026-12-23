@@ -142,9 +142,12 @@ class ReviewFixesTest(WatchdogTestCase):
         from tools.link_impairment import IMPAIRMENT_DEFAULTS, PROFILES, impairment_pair
         args = argparse.Namespace(**dict(IMPAIRMENT_DEFAULTS, **PROFILES['field-starlink']))
         up, down = impairment_pair(args)
+        self.assertEqual(up._t0, down._t0)
         self.assertEqual(up.phase_schedule(300.0), down.phase_schedule(300.0))
-        self.assertEqual([up.spike_extra_s(t / 10) for t in range(600)],
-                         [down.spike_extra_s(t / 10) for t in range(600)])
+        times = [up._t0 + t / 10 for t in range(600)]
+        spikes = [up.spike_extra_s(t) for t in times]
+        self.assertTrue(any(spikes))
+        self.assertEqual(spikes, [down.spike_extra_s(t) for t in times])
 
     def test_a_big_segment_during_a_stall_still_meets_the_black_hole(self):
         from tools.link_impairment import LinkImpairment

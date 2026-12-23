@@ -1,16 +1,14 @@
 """S10 U2: the top bar of the IP-camera / robot window (Appendix A §2), on every tab.
 
-    [Робот: robot2 ▾] ● Відео: 2/3 · 240 мс ● Зв'язок: … ● Пульт: … | ARM … | … ● ЗАПИС · Детекція · Тривога [ СТОП ]
+    [Робот: robot2] ● Відео: 2/3 · 240 мс ● Зв'язок: … ● Пульт: … | ARM … | … ● ЗАПИС · Детекція · Тривога [ СТОП ]
 
 Each indicator is a QLabel chip with a `state` property (ok / warn / bad / off) the stylesheet colours. The robot
-indicators come from the robot process (S10 U4, ui.robot_view); a click on one leads to its place in the Робот tab. The profile list ends with «Керувати профілями…».
+indicators come from the robot process. A click on the session name opens the profile page.
 """
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
-from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy
 
-NO_ROBOT = 'без робота, лише камери'
-MANAGE_PROFILES = 'Керувати профілями…'
-MANAGE = '__manage__'
 OK, WARN, BAD, OFF = 'ok', 'warn', 'bad', 'off'
 
 STYLE = """
@@ -25,11 +23,42 @@ QPushButton#stopButton:hover { background: #c41f34; }
 """
 
 
+class ElidedLabel(QLabel):
+    """Let Qt shrink the row while retaining the full accessible text."""
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(40)
+        self._hint = ''
+
+    def setToolTip(self, hint):
+        self._hint = hint
+        super().setToolTip(self.text() + '\n' + hint)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(self._hint)
+
+    def paintEvent(self, event):
+        rect = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        if text == self.text():
+            return super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setPen(self.palette().windowText().color())
+        painter.drawText(rect, self.alignment(), text)
+        painter.end()
+
+
 def chip(text, name, tooltip):
-    label = QLabel(text)
+    label = ElidedLabel(text)
     label.setObjectName(name)
     label.setProperty('chip', True)
     label.setProperty('state', OFF)
+    if name in ('topLink', 'topRemote', 'topArm', 'topBattery'):
+        tooltip += ' Натисніть, щоб відкрити відповідний крок у вкладці «Робот».'
     label.setToolTip(tooltip)
     return label
 
@@ -53,6 +82,9 @@ class _Clicks(QObject):
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
             name = watched.property('chipName')
+            if name == 'profile':
+                self.bar.manageProfiles.emit()
+                return True
             if name:
                 self.bar.chipClicked.emit(name)
                 return True
@@ -62,7 +94,6 @@ class _Clicks(QObject):
 class TopBar(QFrame):
     stopClicked = Signal()
     chipClicked = Signal(str)            # link / remote / arm / battery: S10 U4
-    profileChosen = Signal(str)          # profile name, '' = no robot
     manageProfiles = Signal()
     startScreen = Signal()
 
@@ -78,14 +109,9 @@ class TopBar(QFrame):
         self.start_button.setToolTip('Повернутися на стартовий екран (вибір джерела). Відео спершу треба зупинити.')
         self.start_button.clicked.connect(self.startScreen)
         layout.addWidget(self.start_button)
-        layout.addWidget(QLabel('Робот:'))
-        self.profile_combo = QComboBox()
-        self.profile_combo.setObjectName('topProfileCombo')
-        self.profile_combo.setToolTip('Профіль робота цього сеансу: його камери, зв’язок і параметри. '
-                                      '«{}» — лише камери.'.format(NO_ROBOT))
-        self.profile_combo.setMinimumWidth(130)
-        self.profile_combo.activated.connect(self._profile_activated)
-        layout.addWidget(self.profile_combo)
+        self.profile_label = chip('без робота', 'topProfile', 'Відкрити Робот → Профіль, щоб змінити робота сеансу.')
+        self.profile_label.setMaximumWidth(160)
+        layout.addWidget(self.profile_label)
         self.video_chip = chip('● Відео: —', 'topVideo', 'Скільки показаних камер мають відео, і затримка потоку.')
         self.link_chip = chip("● Зв'язок: —", 'topLink', "Зв'язок із роботом і RTT (після підключення робота).")
         self.remote_chip = chip('● Пульт: —', 'topRemote', 'Пульт (джойстик), який читає програма.')
@@ -96,17 +122,24 @@ class TopBar(QFrame):
         self.record_chip.hide()
         self.detection_chip = chip('Детекція: вимк', 'topDetection', 'Стан детектора на камері детекції.')
         self.alarm_chip = chip('Тривога: немає', 'topAlarm', 'Підтверджені нові об’єкти, поки трекер їх тримає.')
-        for widget in (self.video_chip, self.link_chip, self.remote_chip, _separator(), self.arm_chip,
-                       self.battery_chip, self.record_chip, _separator(), self.detection_chip, self.alarm_chip):
-            layout.addWidget(widget)
+        indicators = QGridLayout()
+        indicators.setVerticalSpacing(2)
+        indicators.setHorizontalSpacing(8)
+        for column, (control, video) in enumerate(((self.link_chip, self.video_chip),
+                                                   (self.remote_chip, self.detection_chip),
+                                                   (self.arm_chip, self.alarm_chip),
+                                                   (self.battery_chip, self.record_chip))):
+            indicators.addWidget(control, 0, column)
+            indicators.addWidget(video, 1, column)
+            indicators.setColumnStretch(column, (3, 3, 4, 2)[column])
+        layout.addLayout(indicators, 1)
         self._clicks = _Clicks(self)
-        for name, label in (('link', self.link_chip), ('remote', self.remote_chip), ('arm', self.arm_chip),
+        for name, label in (('profile', self.profile_label), ('link', self.link_chip), ('remote', self.remote_chip),
+                            ('arm', self.arm_chip),
                             ('battery', self.battery_chip)):
             label.setProperty('chipName', name)
             label.setCursor(Qt.CursorShape.PointingHandCursor)
-            label.setToolTip(label.toolTip() + ' Натисніть — відповідне місце у вкладці «Робот».')
             label.installEventFilter(self._clicks)
-        layout.addStretch(1)
         self.stop_button = QPushButton('СТОП')
         self.stop_button.setObjectName('stopButton')
         self.stop_button.setToolTip('Зупинити робота: нейтраль + DISARM. Те саме — Пробіл у цьому вікні '
@@ -114,38 +147,3 @@ class TopBar(QFrame):
         self.stop_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)     # Space must never «click» a focused button
         self.stop_button.clicked.connect(self.stopClicked)
         layout.addWidget(self.stop_button)
-
-    def set_profiles(self, names, current):
-        """names: the saved profiles; current: the session's profile ('' = no robot)."""
-        blocked = self.profile_combo.blockSignals(True)
-        try:
-            self.profile_combo.clear()
-            self.profile_combo.addItem(NO_ROBOT, '')
-            for name in names:
-                self.profile_combo.addItem(name, name)
-            self.profile_combo.addItem(MANAGE_PROFILES, MANAGE)
-            index = self.profile_combo.findData(current)
-            self.profile_combo.setCurrentIndex(index if index >= 0 else 0)
-            self._current = self.profile_combo.currentData()
-        finally:
-            self.profile_combo.blockSignals(blocked)
-
-    def _profile_activated(self, _index):
-        data = self.profile_combo.currentData()
-        if data == MANAGE:
-            # the choice stays as it was: managing is a separate place (Робот → Профіль, U5)
-            blocked = self.profile_combo.blockSignals(True)
-            self.profile_combo.setCurrentIndex(max(0, self.profile_combo.findData(self._current)))
-            self.profile_combo.blockSignals(blocked)
-            self.manageProfiles.emit()
-            return
-        if data != self._current:
-            self._current = data
-            self.profileChosen.emit(data)
-
-
-def _separator():
-    line = QLabel('|')
-    line.setObjectName('topSeparator')
-    line.setStyleSheet('color: #30445f;')
-    return line

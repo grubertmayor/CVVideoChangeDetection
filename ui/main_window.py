@@ -222,7 +222,7 @@ class IpPage(QWidget):
         self.record_video_button.setEnabled(False)          # ui.recording.VideoRecordControl drives it
         self.readiness_button = QPushButton('Готовність')
         self.readiness_button.setObjectName('readinessButton')
-        self.readiness_button.setToolTip('Панель «Готовність до поїздки» збоку від відео (клавіша R). Відкривається '
+        self.readiness_button.setToolTip('Панель «Готовність до поїздки» збоку від відео (G, якщо клавішу не призначено іншій дії). Відкривається '
                                          'сама після підключення і перед першим ARM; їхати не заважає.')
         for button in (self.connect_robot_button, self.disconnect_robot_button, self.redetect_button,
                        self.record_ride_button, self.record_video_button, self.readiness_button):
@@ -311,7 +311,6 @@ class IpPage(QWidget):
         self.settings_video.setContentsMargins(12, 12, 12, 12)
         self.settings_tabs.addTab(_scroll(video), 'Відео')
         self.camera_editor = CameraListEditor()      # S10 U3: the cameras of the robot / «без робота»
-        self.settings_tabs.addTab(self.camera_editor, 'Камери')
         layout.addWidget(self.settings_tabs, 1)
         return tab
 

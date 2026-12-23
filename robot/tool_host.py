@@ -49,6 +49,11 @@ def run(tool, argv, emit, answers):
     def say(*parts, **_kwargs):
         emit({'ev': 'say', 'text': privacy.redact(' '.join(str(p) for p in parts))})
 
+    def rows(values):
+        # Only the child knows every endpoint registered during discovery.
+        clean = [[privacy.redact(cell) for cell in row] for row in values]
+        emit({'ev': 'rows', 'masked': [[privacy.mask(cell) for cell in row] for row in clean], 'rows': clean})
+
     def ask(prompt=''):
         emit({'ev': 'ask', 'prompt': privacy.redact(str(prompt))})
         while True:                           # a timeout: Ctrl+C (interrupt_main) reaches a waiting tool
@@ -62,6 +67,8 @@ def run(tool, argv, emit, answers):
             kwargs[name] = say
     if 'ask' in parameters:
         kwargs['ask'] = ask
+    if 'rows' in parameters:
+        kwargs['rows'] = rows
     try:
         code = module.main(argv, **kwargs)
     except SystemExit as exc:

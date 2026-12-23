@@ -135,8 +135,8 @@ class RobotWindowTests(WatchdogTestCase):
         window = self.window
         window._fill_start_choices()
         window.source_type_combo.setCurrentIndex(window.source_type_combo.findData('rtsp'))
-        window.ip_profile_combo.setCurrentIndex(window.ip_profile_combo.findData(profile))
         window._confirm_selection()
+        window._ip_profile_chosen(profile)
         QApplication.processEvents()
         return window.ip_page
 
@@ -181,6 +181,40 @@ class RobotWindowTests(WatchdogTestCase):
         self.assertIs(hud.parentWidget(), self.window.canvas)        # the detector camera is the main one
         self.assertFalse(hud.isHidden())
 
+    def test_long_chips_fit_1280_and_readiness_keeps_the_full_text(self):
+        from PySide6.QtWidgets import QLabel
+        from ui.top_bar import TopBar, set_chip
+        from ui.robot_panel import ReadinessPanel
+        bar = TopBar()
+        self.addCleanup(bar.close)
+        bar.resize(1280, 64)
+        labels = [label for label in bar.findChildren(QLabel) if label.property('chip')]
+        self.assertEqual(len(labels), 9)
+        long = 'Нестабільний зв’язок ' * 15
+        for label in labels:
+            set_chip(label, long, 'bad')
+            label.show()
+        bar.show()
+        QApplication.processEvents()
+        self.assertEqual(bar.width(), 1280)
+        rects = [bar.start_button.geometry(), bar.stop_button.geometry()]
+        for label in labels:
+            self.assertGreater(label.width(), 20)
+            self.assertTrue(bar.rect().contains(label.geometry()))
+            self.assertFalse(any(rect.intersects(label.geometry()) for rect in rects))
+            self.assertIn(long, label.toolTip())
+            rects.append(label.geometry())
+        panel = ReadinessPanel()
+        self.addCleanup(panel.close)
+        panel.resize(300, 360)
+        panel.set_lines([('✗', 'зв’язок', long)] * 20)
+        panel.show()
+        QApplication.processEvents()
+        self.assertLessEqual(panel.height(), 360)
+        for line in panel.buttons:
+            self.assertIn(long, line.toolTip())
+            self.assertLess(line.width(), 300)
+
     def test_a_chip_click_opens_its_robot_step(self):
         page, _client = self.connect()
         QTest.mouseClick(page.top_bar.remote_chip, Qt.MouseButton.LeftButton)
@@ -208,7 +242,9 @@ class RobotWindowTests(WatchdogTestCase):
         panel.buttons[1].click()
         self.assertEqual(page.robot_steps.currentItem().data(Qt.ItemDataRole.UserRole), view.STEP_FAILSAFE)
         page.tabs.setCurrentIndex(0)
-        QTest.keyClick(self.window, Qt.Key.Key_R)
+        self.assertTrue(self.window.roi_shortcut.isEnabled())
+        self.assertEqual(self.window.roi_shortcut.key().toString(), 'R')
+        QTest.keyClick(self.window, Qt.Key.Key_G)
         self.assertEqual(client.sent[-1], {'cmd': 'readiness'})
 
     def test_a_question_is_a_dialog_and_its_answer_goes_back(self):

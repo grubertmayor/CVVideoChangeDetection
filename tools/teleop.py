@@ -1299,75 +1299,75 @@ def parse_args(argv=None):
                            '6 — неправильні параметри або немає пакетів. Розширені параметри: --help-advanced.')
     parser.add_argument('connection', nargs='+', help=CONNECTION_HELP.format(' | '.join(TRANSPORTS)))
     parser.add_argument('--device', default='', help="пульт: частина назви або GUID ('' — перший знайдений)")
-    parser.add_argument('--seconds', type=float, default=0.0, help='час роботи, с (типово 0 — до q / Ctrl+C)')
+    parser.add_argument('--seconds', type=float, default=0.0, help='час роботи, с (0 (за замовчуванням) — до q / Ctrl+C)')
     parser.add_argument('--reverse-steering', choices=('camera', 'mirror'), default=TeleopSettings.reverse_steering,
-                        help='кермо при REVERSE: camera — задня камера повертає за стіком (типово), mirror — знак '
+                        help='кермо при REVERSE: camera (за замовчуванням) — задня камера повертає за стіком, mirror — знак '
                              'керма навпаки (S4.6.4)')
     parser.add_argument('--journal', nargs='?', const=DEFAULT_JOURNAL_FILE, default=None, metavar='FILE',
-                        help='журнал подій JSON Lines, новий файл на кожен запуск (типово ' + DEFAULT_JOURNAL_FILE
-                             + ')')
+                        help='журнал подій JSON Lines, новий файл на кожен запуск, ' + DEFAULT_JOURNAL_FILE
+                             + ' (за замовчуванням)')
     parser.add_argument('--record', nargs='?', const='', default=None, metavar='FILE|DIR',
                         help='CSV-запис кожні 50 мс для вимірів; без назви або з текою — новий файл '
-                             '{дата}_{час}_{робот}.csv (типово в logs/robot), файл із назвою — як є, перезаписується (S6.10.9). '
+                             '{дата}_{час}_{робот}.csv, logs/robot (за замовчуванням), файл із назвою — як є, перезаписується (S6.10.9). '
                              'Що підвело в поїздці: pixi run ride_report ФАЙЛ.csv --journal ЖУРНАЛ.jsonl '
                              '(docs/weak_link_video.md)')
     parser.add_advanced('--arm', dest='rc_arm', choices=RC_ARM_MODES, default=TeleopSettings.rc_arm,
                         help='ARM для роботів з RC override: auto (програмний ARM, якщо виходи без ARM не '
                              'блокуються), software, autopilot (з перевірками автопілота), force (21196, питає «так» '
-                             'один раз на робота; S6.8.5). DISARM завжди роззброює озброєний автопілот. Типово auto')
+                             'один раз на робота; S6.8.5). DISARM завжди роззброює озброєний автопілот. auto (за замовчуванням)')
     parser.add_advanced('--force-arm', dest='arm_force', action='store_true',
                         help='ARM зі значенням 21196 в обхід перевірок автопілота (лише MANUAL_CONTROL; обійдені '
                              'проблеми — у журнал; S6.7.3)')
     parser.add_advanced('--control', choices=CONTROL_METHODS, default=TeleopSettings.control_method,
                         help='auto — з параметрів робота (функції ровера → MANUAL_CONTROL, прохідні канали → '
-                             'RC_CHANNELS_OVERRIDE), manual_control, rc_override (типово auto; S6.7.2)')
+                             'RC_CHANNELS_OVERRIDE), manual_control, rc_override (auto (за замовчуванням); S6.7.2)')
     parser.add_advanced('--expo-max', type=float, default=JoystickSettings.expo_max,
-                        help='expo з повзунком S1 угорі, 0..1 (типово 0.8; S4.6.5)')
+                        help='expo з повзунком S1 угорі, 0..1 (0.8 (за замовчуванням); S4.6.5)')
     parser.add_advanced('--expo-levels', type=expo_levels_arg, default=JoystickSettings.expo_levels,
                         metavar='OFF,MID,STRONG',
-                        help='expo положень SB вимк. / середній / сильний, кожне 0..1 (типово 0,0.4,0.8; S4.6.7)')
+                        help='expo положень SB вимк. / середній / сильний, кожне 0..1 (0,0.4,0.8 (за замовчуванням); S4.6.7)')
     parser.add_advanced('--throttle-slew', type=float, default=TeleopSettings.throttle_slew_per_s, metavar='PER_S',
-                        help='найбільший приріст газу за секунду, 0..20 (типово 0 — вимкнено; S4.6.5)')
+                        help='найбільший приріст газу за секунду, 0..20 (0 (за замовчуванням) — вимкнено; S4.6.5)')
     parser.add_advanced('--steering-slew', type=float, default=TeleopSettings.steering_slew_per_s, metavar='PER_S',
-                        help='найбільший приріст керма за секунду, 0..20 (типово 0 — вимкнено; S4.6.5)')
+                        help='найбільший приріст керма за секунду, 0..20 (0 (за замовчуванням) — вимкнено; S4.6.5)')
     parser.add_advanced('--battery-hysteresis', type=float, default=TelemetrySettings.battery_hysteresis_v,
                         metavar='V', help='попередження батареї: на скільки вольт на банку вище порогу, щоб рівень '
-                                          'повернувся вгору, 0..0.5 (типово 0.05; S5.3)')
+                                          'повернувся вгору, 0..0.5 (0.05 (за замовчуванням); S5.3)')
     parser.add_advanced('--battery-hold', type=float, default=TelemetrySettings.battery_hold_s, metavar='S',
-                        help='попередження батареї: скільки секунд рівень має триматися, 0..60 (типово 3; S5.3)')
+                        help='попередження батареї: скільки секунд рівень має триматися, 0..60 (3 (за замовчуванням); S5.3)')
     parser.add_advanced('--tcp-stale-reconnect', type=float, default=LinkSettings.tcp_stale_reconnect_s, metavar='S',
                         help='TCP: стільки секунд нічого від робота на відкритому сокеті → закрити його (старі '
-                             'команди відкинуто) і перепідключитися; 0 — вимкнено (типово %(default)s с)')
+                             'команди відкинуто) і перепідключитися; 0 — вимкнено, %(default)s с (за замовчуванням)')
     parser.add_advanced('--tcp-hold-silence', type=float, default=LinkSettings.tcp_hold_silence_s, metavar='S',
                         help='TCP: стільки секунд нічого від робота → одна нейтраль, далі без команд стіків, доки '
-                             'робот не відповість (без черги в сокеті); 0 — вимкнено (типово %(default)s с)')
+                             'робот не відповість (без черги в сокеті); 0 — вимкнено, %(default)s с (за замовчуванням)')
     parser.add_advanced('--servo-rate-hz', type=float, default=TelemetrySettings.rate_servo_hz, metavar='HZ',
-                        help='[NEW] частота SERVO_OUTPUT_RAW (виходи моторів), 0..20 Гц, 0 — не просити (типово '
-                             '%(default)s). Дає колонки servo_out / servo_age_ms у --record і «затримка стік → вихід '
+                        help='[NEW] частота SERVO_OUTPUT_RAW (виходи моторів), 0..20 Гц, 0 — не просити, '
+                             '%(default)s Гц (за замовчуванням). Дає колонки servo_out / servo_age_ms у --record і «затримка стік → вихід '
                              'мотора» в підсумку й готовності. Більше: точніша затримка (крок 1/частота), трафік '
                              '≈ 0.4 кбіт/с на кожен 1 Гц. Менше: менше трафіку, затримка грубіша')
     parser.add_advanced('--dscp-ef', action='store_true',
                         help='[NEW] позначати пакети MAVLink пріоритетом DSCP EF (46), відео — без позначки. '
                              'Допомагає, лише якщо роутер / тунель враховує DSCP (QoS); Windows без групової політики '
-                             'QoS може позначку не ставити. Типово вимкнено')
+                             'QoS може позначку не ставити. Вимкнено (за замовчуванням)')
     parser.add_advanced('--gcs-heartbeat-hz', type=float, default=LinkSettings.gcs_heartbeat_hz, metavar='HZ',
-                        help='[NEW] частота нашого HEARTBEAT, 0.5..10 Гц (типово %(default)s). ArduPilot вважає '
+                        help='[NEW] частота нашого HEARTBEAT, 0.5..10 Гц, %(default)s Гц (за замовчуванням). ArduPilot вважає '
                              '«наземна станція на зв’язку», поки приходять HEARTBEAT, MANUAL_CONTROL або '
                              'RC_CHANNELS_OVERRIDE з нашим sysid (SYSID_MYGCS); без стіків — лише HEARTBEAT. Більше: '
                              'GCS failsafe (FS_GCS_ENABLE) не спрацює від коротких втрат, трафік ≈ 0.5 кбіт/с на '
                              'кожен 1 Гц. Менше: трафіку менше, але на поганому зв’язку GCS failsafe ближче')
     parser.add_advanced('--observe-after-quit', type=float, default=0.0, metavar='S',
-                        help='тримати зв’язок і запис ще S секунд після зупинки teleop (типово 0)')
+                        help='тримати зв’язок і запис ще S секунд після зупинки teleop, 0 (за замовчуванням)')
     parser.add_advanced('--rate', type=float, default=TeleopSettings.control_rate_hz,
-                        help='команд керування за секунду, 10..50 (типово 25)')
+                        help='команд керування за секунду, 10..50, %(default)g Гц (за замовчуванням)')
     parser.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
     parser.add_advanced('--no-tailscale', '--no-tunnel-check', dest='tailscale', action='store_false',
                         help='не перевіряти тунель до робота (Tailscale: напряму / DERP; WireGuard: handshake; '
                              'кожні 30 с)')
     parser.add_advanced('--show-addresses', action='store_true', help=SHOW_ADDRESSES_HELP)
     parser.add_advanced('--redetect-hint-s', type=redetect_seconds, default=10.0, metavar='С', help=REDETECT_HELP)
-    parser.add_advanced('--mapping-dir', default='', help='тека мапінгів пульта й налаштувань робота (типово — тека '
-                                                          'налаштувань робота)')
+    parser.add_advanced('--mapping-dir', default='', help='тека мапінгів пульта й налаштувань робота, тека '
+                                                          'налаштувань робота (за замовчуванням)')
     args = parser.parse_args(argv)
     try:
         args.control_from_profile = apply_profile_control(parser, args, sys.argv[1:] if argv is None else argv,

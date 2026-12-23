@@ -113,7 +113,7 @@ class LinkImpairment:
                  rate_kbps=0.0, queue_ms=1000.0, competing_kbps=0.0, competing_fps=25.0, competing_gop=1,
                  competing_iframe=1.0, jitter_tau_s=0.0, in_order=False, reliable=False, min_rto_ms=300.0,
                  loss_phases=(), spike_every_s=0.0, spike_ms=(0.0, 0.0), spike_len_s=0.5, mtu_bytes=0,
-                 mtu_mode='drop', mtu_blackhole_timeouts=MTU_BLACKHOLE_TIMEOUTS, schedule_seed=None):
+                 mtu_mode='drop', mtu_blackhole_timeouts=MTU_BLACKHOLE_TIMEOUTS, schedule_seed=None, start_time=None):
         if delay_ms < 0 or jitter_ms < 0:
             raise ValueError('delay_ms and jitter_ms must be >= 0')
         for name, value in (('loss', loss), ('burst_loss', burst_loss), ('reorder_p', reorder_p)):
@@ -152,7 +152,7 @@ class LinkImpairment:
             raise ValueError('outage start must be finite and >= 0, duration >= 0: {}'.format(self.outages))
         self.blackout = False
         self.outage_dropped = 0
-        self._t0 = clock()
+        self._t0 = clock() if start_time is None else start_time
         # bursty loss (Gilbert-Elliott)
         self.burst_loss, self.burst_len, self.burst_share = burst_loss, float(burst_len), burst_share
         self._p_bad_good = 1.0 / self.burst_len
@@ -586,7 +586,8 @@ def impairment_pair(args):
     if get('outage_every_max') > 0:
         outages += interval_outages(args.seed, get('outage_every_min'), get('outage_every_max'), get('outage_min'),
                                     get('outage_max'))
-    common = dict(loss_phases=get('loss_phases'), spike_every_s=get('spike_every_s'), spike_ms=get('spike_ms'),
+    common = dict(start_time=time.perf_counter(),
+                  loss_phases=get('loss_phases'), spike_every_s=get('spike_every_s'), spike_ms=get('spike_ms'),
                   spike_len_s=get('spike_len_s'), mtu_bytes=get('mtu_bytes'), mtu_mode=get('mtu_mode'),
                   reliable=getattr(args, 'reliable', False), burst_loss=get('burst_loss'), burst_len=get('burst_len'), burst_share=get('burst_share'),
                   reorder_p=get('reorder_p'), reorder_ms=get('reorder_ms'), rate_kbps=get('rate_kbps'),
