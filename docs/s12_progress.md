@@ -387,17 +387,17 @@ typical480 · starlink-stress · gstreamer-tcp | 138/1862      | 100.9/58.8     
    N4, UDP with the video loss at a third of the model's:
 
 ```
-cell                                                    | delay p50/p95 | frozen/longest s | damaged | reopens (needless) tries/wasted | video rec 1/3/6/14 s  | cmd age p50/p95 | cmd gap s | ctl rec 1/3/6/14 s    | CONNECTED rec         | false LOST | CPU v/c % | kbit/s v/c
---------------------------------------------------------+---------------+------------------+---------+---------------------------------+-----------------------+-----------------+-----------+-----------------------+-----------------------+------------+-----------+-----------
-weak · starlink-replay x0.33 video loss · pyav-udp      | 180/197       | 57.7/15.1        | 0       | 1 (1)                           | 0.6 (0.9)/0.1/0.0/-   | 96/2336         | 6.7       | 0.1 (0.1)/0.1/0.1/-   | -/0.5/0.4/-           | 0          | 20/8      | 0/5       
-weak · starlink-replay x0.33 video loss · ffmpeg-udp    | 172/193       | 0.7/0.7          | 452     | 0 (0)                           | 0.1 (1.0)/0.1/0.6/-   | 92/2332         | 6.6       | 0.1 (0.2)/0.1/0.1/-   | -/1.2/1.1/-           | 0          | 28/6      | 0/5       
-weak · starlink-replay x0.33 video loss · gstreamer-udp | 181/233       | 33.5/15.1        | 406     | 3 (1)                           | 0.4 (0.9)/0.1/1.8/-   | 95/2325         | 6.6       | 0.1 (0.1)/0.1/0.1/-   | 0.4/0.2/1.1/-         | 0          | 27/6      | 0/5       
-weak · starlink-fit x0.33 video loss · pyav-udp         | 179/223       | 86.7/11.9        | 0       | 3 (1)                           | 0.8 (13.3)/-/0.5/-    | 112/982         | 6.5       | 0.2 (0.8)/-/0.1/-     | 1.1 (5.0)/-/0.5/-     | 0          | 16/7      | 0/5       
-weak · starlink-fit x0.33 video loss · ffmpeg-udp       | 174/201       | 2.4/1.1          | 497     | 0 (0)                           | 0.1 (1.1)/-/0.0/-     | 108/929         | 6.5       | 0.1 (0.8)/-/0.1/-     | 0.6 (1.1)/-/0.2/-     | 0          | 28/5      | 0/5       
-weak · starlink-fit x0.33 video loss · gstreamer-udp    | 175/215       | 34.4/17.6        | 252     | 2 (0)                           | 0.2 (16.1)/-/3.8/-    | 109/909         | 6.4       | 0.1 (0.8)/-/0.1/-     | 0.9 (4.1)/-/1.3/-     | 0          | 25/7      | 0/5       
-weak · starlink-stress x0.33 video loss · pyav-udp      | 173/197       | 74.5/14.4        | 0       | 1 (1)                           | 0.8 (3.7)/0.1/0.1/1.2 | 106/8097        | 14.0      | 0.2 (0.3)/0.1/0.1/0.1 | 0.4 (0.4)/0.9/0.8/0.8 | 0          | 17/8      | 0/5       
-weak · starlink-stress x0.33 video loss · ffmpeg-udp    | 177/231       | 6.6/2.1          | 370     | 0 (0)                           | 0.0 (1.5)/0.1/0.0/0.0 | 98/8088         | 14.0      | 0.3 (0.7)/0.1/0.1/0.1 | 0.2/0.8/0.7/0.7       | 0          | 27/8      | 0/5       
-weak · starlink-stress x0.33 video loss · gstreamer-udp | 181/214       | 31.9/17.2        | 267     | 2 (2)                           | 0.0 (0.6)/0.2/0.1/7.2 | 102/8092        | 14.0      | 0.3 (0.7)/0.1/0.1/0.1 | 0.4/0.9/0.8/0.8       | 0          | 26/10     | 0/5
+cell                                                    | delay p50/p95 | frozen/longest s | damaged | reopens (needless) tries/wasted | video rec 1/3/6/14 s    | cmd age p50/p95 | cmd gap s | ctl rec 1/3/6/14 s    | CONNECTED rec         | false LOST | CPU v/c % | kbit/s v/c
+--------------------------------------------------------+---------------+------------------+---------+---------------------------------+-------------------------+-----------------+-----------+-----------------------+-----------------------+------------+-----------+-----------
+weak · starlink-replay x0.33 video loss · pyav-udp      | 177/215       | 85.0/17.7        | 0       | 2 (1)                           | 0.9 (5.6)/4.4/9.3/-     | 100/2340        | 6.6       | 0.1 (0.2)/0.1/0.1/-   | -/0.6/0.4/-           | 0          | 16/7      | 268/5     
+weak · starlink-replay x0.33 video loss · ffmpeg-udp    | 178/230       | 19.9/9.2         | 367     | 2 (0)                           | 1.9 (2.2)/4.9/5.8/-     | 95/2315         | 6.6       | 0.1 (0.2)/0.1/0.1/-   | -/1.2/1.1/-           | 0          | 25/7      | 278/5     
+weak · starlink-replay x0.33 video loss · gstreamer-udp | 183/250       | 18.9/11.8        | 508     | 2 (0)                           | 1.6 (4.3)/3.3/5.2/-     | 95/2345         | 6.6       | 0.1 (0.2)/0.1/0.1/-   | 0.5/0.2/0.1/-         | 0          | 28/6      | 265/5     
+weak · starlink-fit x0.33 video loss · pyav-udp         | 185/336       | 80.0/15.8        | 0       | 1 (0)                           | 0.9 (15.4)/-/5.4/-      | 106/976         | 6.5       | 0.2 (0.8)/-/0.2/-     | 0.5 (0.9)/-/0.2/-     | 0          | 17/8      | 286/5     
+weak · starlink-fit x0.33 video loss · ffmpeg-udp       | 187/343       | 28.0/8.1         | 314     | 1 (0)                           | 1.0 (11.6)/-/4.8/-      | 110/970         | 6.4       | 0.2 (0.8)/-/0.1/-     | 0.3 (0.4)/-/0.2/-     | 0          | 22/6      | 288/5     
+weak · starlink-fit x0.33 video loss · gstreamer-udp    | 188/355       | 26.2/11.0        | 560     | 1 (0)                           | 1.1 (11.4)/-/4.7/-      | 110/960         | 6.4       | 0.2 (0.8)/-/0.1/-     | 0.5 (2.4)/-/0.2/-     | 0          | 26/6      | 277/5     
+weak · starlink-stress x0.33 video loss · pyav-udp      | 175/300       | 77.2/15.9        | 0       | 3 (0)                           | 1.4 (5.7)/6.2/4.1/4.1   | 98/8088         | 14.0      | 0.3 (0.7)/0.1/0.1/0.1 | 0.6 (0.6)/1.2/1.0/1.0 | 0          | 17/9      | 251/5     
+weak · starlink-stress x0.33 video loss · ffmpeg-udp    | 180/335       | 34.6/15.8        | 367     | 2 (0)                           | 0.5 (11.6)/1.1/4.9/3.9  | 106/8096        | 14.0      | 0.3 (0.7)/0.1/0.1/0.1 | 0.4/0.9/0.8/0.8       | 0          | 20/7      | 254/5     
+weak · starlink-stress x0.33 video loss · gstreamer-udp | 178/245       | 46.5/17.6        | 371     | 3 (0)                           | 3.5 (12.5)/13.0/5.0/3.7 | 106/8087        | 14.0      | 0.3 (0.7)/0.1/0.1/0.1 | 4.3 (6.4)/0.1/0.2/0.2 | 0          | 23/8      | 206/5
 ```
 
    `starlink-heavy` (one row per backend and transport; values are not tuned for video at 60 %):
@@ -405,18 +405,12 @@ weak · starlink-stress x0.33 video loss · gstreamer-udp | 181/214       | 31.9
 ```
 cell                                  | delay p50/p95 | frozen/longest s | damaged | reopens (needless) tries/wasted | video rec 1/3/6/14 s | cmd age p50/p95 | cmd gap s | ctl rec 1/3/6/14 s | CONNECTED rec | false LOST | CPU v/c % | kbit/s v/c
 --------------------------------------+---------------+------------------+---------+---------------------------------+----------------------+-----------------+-----------+--------------------+---------------+------------+-----------+-----------
-weak · starlink-heavy · pyav-tcp      | 184/486       | 28.5/9.6         | 0       | 1 (1)                           | -                    | 740/16029       | 21.7      | -                  | -             | 3          | 18/7      | 0/5       
-weak · starlink-heavy · pyav-udp      | 173/211       | 66.2/16.6        | 0       | 2 (2)                           | -                    | 95/215          | 0.8       | -                  | -             | 0          | 14/5      | 0/5       
-weak · starlink-heavy · ffmpeg-tcp    | 178/544       | 32.1/4.8         | 0       | 5 (5)                           | -                    | 662/18511       | 21.4      | -                  | -             | 4          | 18/6      | 0/5       
-weak · starlink-heavy · ffmpeg-udp    | 183/211       | 18.8/16.1        | 244     | 1 (1)                           | -                    | 89/218          | 0.8       | -                  | -             | 0          | 37/10     | 0/5       
-weak · starlink-heavy · gstreamer-tcp | 391/2953      | 41.7/11.8        | 0       | 4 (4)                           | -                    | 2998/32167      | 38.3      | -                  | -             | 6          | 22/7      | 0/5       
-weak · starlink-heavy · gstreamer-udp | 178/244       | 2.8/1.0          | 583     | 0 (0)                           | -                    | 89/219          | 0.8       | -                  | -             | 0          | 31/6      | 0/5       
-weak · starlink-heavy · pyav-tcp cmd gap 21.6799 false LOST 3 ctl connects 4 needless 3 reopens 1
-weak · starlink-heavy · pyav-udp cmd gap 0.7964 false LOST 0 ctl connects 1 needless 0 reopens 2
-weak · starlink-heavy · ffmpeg-tcp cmd gap 21.4052 false LOST 4 ctl connects 4 needless 3 reopens 5
-weak · starlink-heavy · ffmpeg-udp cmd gap 0.7938 false LOST 0 ctl connects 1 needless 0 reopens 1
-weak · starlink-heavy · gstreamer-tcp cmd gap 38.2528 false LOST 6 ctl connects 1 needless 0 reopens 4
-weak · starlink-heavy · gstreamer-udp cmd gap 0.8127 false LOST 0 ctl connects 1 needless 0 reopens 0
+weak · starlink-heavy · pyav-tcp      | 260/626       | 94.8/24.3        | 0       | 8 (8)                           | -                    | 373/15103       | 14.1      | -                  | -             | 5          | 10/6      | 203/5     
+weak · starlink-heavy · pyav-udp      | 173/188       | 98.7/24.1        | 0       | 1 (1)                           | -                    | 89/219          | 0.8       | -                  | -             | 0          | 12/7      | 266/5     
+weak · starlink-heavy · ffmpeg-tcp    | 414/2099      | 75.3/22.7        | 0       | 7 (7)                           | -                    | 501/16701       | 22.4      | -                  | -             | 2          | 13/7      | 190/5     
+weak · starlink-heavy · ffmpeg-udp    | 172/254       | 7.7/1.6          | 785     | 0 (0)                           | -                    | 88/218          | 0.8       | -                  | -             | 0          | 24/6      | 296/5     
+weak · starlink-heavy · gstreamer-tcp | 542/1626      | 60.7/25.2        | 0       | 6 (6)                           | -                    | 794/14883       | 17.3      | -                  | -             | 4          | 18/7      | 194/5     
+weak · starlink-heavy · gstreamer-udp | 191/271       | 11.3/1.4         | 719     | 0 (0)                           | -                    | 96/216          | 0.8       | -                  | -             | 0          | 39/10     | 295/5     
 ```
 
    What changed and what it shows (no setting changed yet):
@@ -427,12 +421,121 @@ weak · starlink-heavy · gstreamer-udp cmd gap 0.8127 false LOST 0 ctl connects
      the N3 TCP rows (frozen 30-66 s) were far too good; the TCP numbers to tune against are these.
    - Control over TCP suffers the same way: command age p95 7.4-31.7 s (N3 4.0-16 s), back to CONNECTED up to 31 s,
      false LOST 1-5 a cell. Control over UDP is unchanged (command age p95 0.9-8.1 s, gap = outage length).
-   - UDP at a third of the loss: FFmpeg keeps moving (frozen 0.7-6.6 s) with 370-497 damaged frames; GStreamer
-     frozen 32-34 s (it drops buffers flagged corrupt), 252-406 damaged; PyAV still frozen 58-87 s (it holds every
-     frame after a loss until a clean key frame: U1 changes this).
+   - UDP at a third of the loss: FFmpeg frozen 20-35 s with 314-367 damaged frames; GStreamer frozen 19-46 s
+     (it drops buffers flagged corrupt), 371-560 damaged; PyAV still frozen 77-85 s (it holds every frame after a
+     loss until a clean key frame: U1 changes this).
    - Heavy: control over UDP keeps driving: the longest gap between commands at the robot 0.8 s (the robot's
      failsafe times on the replica's parameters: FS_TIMEOUT 1.5 s, RC_OVERRIDE_TIME 3 s; never exceeded), no false
-     LOST, one connection, command age p95 0.2 s. Over TCP control breaks: gaps 21-38 s, 3-6 false LOST, 1-4
-     connections. Video: UDP shows damage (FFmpeg 244, GStreamer 583 frames) or freezes (PyAV 66 s); TCP frozen
-     29-42 s. The bench program stayed responsive (CPU of the video process ≤ 37 %).
-   - Bench time for N4: about 1.6 h (of 1 h): 35 min of cells measured R1 code by mistake and were repeated.
+     LOST, one connection, command age p95 0.2 s. Over TCP control breaks: gaps 14-22 s, 2-5 false LOST, 3-4
+     connections. Video: UDP shows damage (FFmpeg 785, GStreamer 719 frames) or freezes (PyAV 99 s); TCP frozen
+     61-95 s, all its reopens needless. No storm of reconnects (0-8 video reopens in 120 s); the bench program stayed
+     responsive (CPU of the video process ≤ 39 %).
+   - Bench time for N4: about 2.3 h (of 1 h): 35 min of cells measured R1 code by mistake, and the UDP ×0.33 and
+     heavy rows (40 min) went through an orphan proxy (see U1); both were repeated. The first version of this
+     section (b69565b) had those wrong UDP ×0.33 and heavy rows.
+
+## R1. Video: fast and light reconnect
+
+`video_reconnect.py` (Qt-free) + `CaptureWorker._race_rtsp`. Commits 3db8438 (race), de27e93 (probing).
+- Usual pauses are not outages: the threshold stays `rtsp_stall_timeout_ms` 2 s (N1: silences p95 0.70 s, max 1.66 s
+  on 2026-12-15; nothing between 1.7 and 3.6 s on 2026-12-20). Below it nothing happens (test: 20 pauses, 0 opens).
+- Make before break: after the threshold the old session stays and is watched; a new frame on it ends the race and
+  nothing visible changes (no tracker reset). A new session wins with its first clean frame; every other one is closed
+  in the background, so its frames never reach the screen or the detector.
+- The old session is given up separately: PyAV and GStreamer-UDP end a silent session only after
+  `rtsp_old_session_keep_s` [NEW, 20 s, ПРИПУЩЕННЯ: longer than the longest outage seen, 15.4 s]; OpenCV keeps its read
+  timeout (2 s): a longer one would block its reader thread past the reader's stop (5 s) and a release under a
+  running read is not safe in OpenCV.
+- Light: no full open goes into an outage. A tiny RTSP OPTIONS probe (~150 B, no credentials) every 0.5 s; a full
+  open starts when a probe got any answer (a refusal counts: the host is there), or after a whole open timeout
+  without one (a server that ignores OPTIONS still gets an open and its error text). At most 2 opens, 1.2 s apart;
+  failed ones back off as before (`rtsp_reconnect_backoff_max_s`); each keeps the whole `rtsp_open_timeout_s`.
+- A 453/503/reset answer to a second session: one session at a time for this camera until restart (old closed first).
+- Extra cameras start their reconnect after the main one (at most 10 s later). Paused extra cameras are
+  disconnected (S10), so they make no attempts.
+- OpenCV: `OPENCV_FFMPEG_CAPTURE_OPTIONS` is shared by parallel opens with the same options; an open with other
+  options waits until those end.
+- TEARDOWN: every close goes through the backend's release (FFmpeg/PyAV `close`, GStreamer state NULL), which sends
+  TEARDOWN when the link carries it; a dead session closes when its read times out.
+- The opening itself (130 ms RTT, weak camera, 5 opens each; `probesize` / `analyzeduration`):
+
+  | PyAV probing | open p50 | first frame p50 |
+  |---|---|---|
+  | 500 kB / 1 s (before) | 1.92 s | 2.35 s |
+  | 500 kB / 0 (FFmpeg's 5 s) | 3.59 s | 4.34 s |
+  | 32 kB / 0 | 1.59 s | 2.33 s |
+  | **4 kB / 0.5 s (now)** | 0.85 s | 1.35 s |
+  | 32 B / 0.5 s | 0.76 s | 1.34 s |
+
+  The rest of an open is 5 round trips (TCP connect, OPTIONS, DESCRIBE, SETUP, PLAY = 0.65 s at 130 ms; FFmpeg cannot
+  skip OPTIONS) and the wait for a key frame (GOP). OpenCV keeps 1 MB / 1 s (not measured; an unknown frame size may
+  fail its open), GStreamer does not probe.
+
+Tests (failed on the old code: 9 of 16): `tests/test_s12_video_reconnect.py`: 20 short pauses -> 0 opens; the old
+session revives -> nothing changes; a new one wins -> the old one closed after; staggered, never more than 2; no open
+while the probe gets no answer (an outage in the middle of the attempts); a camera that allows one session; a camera
+that answers after 3.5 s of a 5-s timeout (the 7-s case scaled); stop during a reconnect < 1.5 s; 50 cycles leak no
+thread and no session; PyAV keeps the session; parallel OpenCV options; the probe. Changed expectations:
+`test_reconnect` gaps 1.2 s (the stagger), PyAV / GStreamer get the keep time.
+
+Bench, `starlink-recovery` (520 s, 5 outages each of 1 / 3 / 6 / 14 s, 20 s apart), weak camera (GOP 1 s), video
+recovery p50 (worst) s per outage length, before = 40426fa, after = de27e93, same trace and seed:
+
+| mode | version | 1 s | 3 s | 6 s | 14 s | frozen s / 520 | reopens | opens tried / wasted | probes | video kbit/s | delay p95 ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ffmpeg-tcp | before | 1.8 (4.8) | 4.8 (4.8) | 4.8 (5.8) | 2.8 (3.8) | 201 | 19 | - | - | 231.9 | 202.0 |
+| ffmpeg-tcp | after | 1.5 (1.7) | 4.4 (4.5) | 3.4 (3.5) | 2.4 (3.4) | 196 | 20 | 30 / 0 | 148 | 269.5 | 193.0 |
+| gstreamer-tcp | before | 3.0 (3.0) | 2.0 (2.2) | 5.0 (5.0) | 3.0 (3.1) | 181 | 19 | - | - | 228.8 | 204.0 |
+| gstreamer-tcp | after | 1.9 (2.1) | 2.2 (4.2) | 2.3 (3.0) | 2.3 (5.2) | 169 | 14 | 36 / 12 | 199 | 255.7 | 207.0 |
+| pyav-tcp | before | 5.2 (5.3) | 4.2 (4.3) | 4.2 (4.3) | 4.2 (4.3) | 202 | 19 | - | - | 230.8 | 205.0 |
+| pyav-tcp | after | 2.9 (2.9) | 1.9 (2.1) | 1.9 (2.0) | 1.9 (2.9) | 164 | 20 | 40 / 0 | 194 | 259.6 | 196.0 |
+
+- PyAV: recovery 1.9-2.9 s p50 (worst 2.9 s) instead of 4.2-5.2 s; frozen 164 s of 520 instead of 202 (of which
+  120 s are the outages themselves). FFmpeg: 0.3-1.4 s shorter p50 (its open still probes 1 MB / 1 s). GStreamer:
+  shorter after 1 and 6 s, the worst after 3 and 14 s longer (4.2 / 5.2 s vs 2.2 / 3.1 s); 12 of 36 opens were
+  wasted: its old session came back after the race had started (rtspsrc keeps reading over TCP).
+- **Target not reached**: ≤ 1.5 s p95 after 3-14 s outages. A new session needs the probe's wait (≤ 0.5 s) + 5
+  round trips (0.65 s at 130 ms) + the next key frame (≤ 1 s at GOP 1 s): ≈ 1.4 s median, ≈ 2.1 s worst. Below
+  that only the old session can be faster, and a TCP session after a long cut waits for the sender's retransmission
+  timer, which neither the program nor the bench can shorten (the camera's TCP).
+- Cost: video kbit/s over the 520 s +12-17 % (231 -> 256-270: new sessions start with a key frame and the
+  handshake); 148-199 probes, ~150 B each way (≈ 60 kB). Needless reopens (no outage near): 0-1.
+- 2026-12-24 00:00-01:43, about 1.3 h of cells for R1 (the open check included); the first «after» run went through
+  an orphan proxy (see U1) and was repeated.
+
+## U1. TCP and UDP each do their own job
+
+Commits 87a6691 (show damage, the experiment), cac3753 (the experiment removed, bench port guard).
+- TCP, all backends: as before plus R1 (only clean frames; PyAV holds after a loss until a clean key frame).
+- UDP, FFmpeg and GStreamer: unchanged, the stream as it is (no new filter).
+- UDP, PyAV: the picture keeps moving; a damaged frame is shown and marked (`frame_damaged()`), the corner says
+  «втрата пакетів» (no «чекаю ключовий кадр»), no darkening; the age of a frozen picture stays as before. The
+  detector skips the marked frames (one check in the worker). OpenCV and GStreamer give no such flag: their
+  corrupt-frame filter works as before.
+- The experiment «hide frames ruined as a whole» (PyAV UDP only; facts used: a key frame that lost more RTP packets
+  than arrived, or a key frame overdue by GOP + 2 frames with at least half a key frame's packets lost; never the
+  picture) failed its acceptance on the bench: drive scene (fast turn, plain wall, light change), weak camera, model
+  loss, every hidden frame compared with the frame the camera drew (share of 16 × 9 blocks off):
+
+  | trace | hidden | good | light (≤ 25 % of blocks) | heavy | unknown (no index) |
+  |---|---|---|---|---|---|
+  | replay | 135 | 1 | 33 | 75 | 26 |
+  | fit | 157 | 3 | 59 | 85 | 10 |
+  | stress | 47 | 9 | 8 | 30 | 0 |
+
+  Good frames were hidden in every cell, so after this one attempt the code and its setting were removed, as the task
+  says; PyAV UDP shows the stream as it is.
+- PyAV UDP, frozen s of 120 / damaged frames shown (drive scene; before = N3 at the model's loss and the N4 rerun at
+  a third of it, pan scene):
+
+  | trace | before, model loss | after, model loss | before, x0.33 | after, x0.33 |
+  |---|---|---|---|---|
+  | replay | 105.3 / 0 | 15.2 / 641 of 972 | 85.0 / 0 | 14.3 / 361 |
+  | fit | 95.0 / 0 | 28.8 / 510 of 821 | 80.0 / 0 | 31.4 / 343 |
+  | stress | 97.3 / 0 | 32.3 / 442 of 891 | 77.2 / 0 | 29.9 / 271 |
+
+  The scene differs (drive vs pan); the frozen time is mostly the outages and the waits after them.
+- Found on the way: an orphan `rtsp_impair_proxy` (left at 23:45 by a bench run that crashed on a console encoding)
+  kept port 8664, and every cell run on that port afterwards went through its link instead of its own: the N4 UDP
+  ×0.33 and heavy rows, the first R1 «after» run and the first U1 ×0.33 run. All were repeated; `link_bench` now
+  refuses a taken port and marks a cell whose proxy saw no session.
