@@ -40,7 +40,7 @@ class LinkSettings:
     no_heartbeat_hint_s: float = 5.0    # no vehicle HEARTBEAT this long after connecting -> a hint
     tcp_connect_timeout_s: float = 3.0
     reconnect_min_s: float = 0.5        # TCP reconnect backoff, doubled up to reconnect_max_s
-    reconnect_max_s: float = 5.0
+    reconnect_max_s: float = 1.0        # S12 B6 [ПРИПУЩЕННЯ]: was 5 s (a long outage then cost up to 5 s more)
     # S6.9.2, TCP only (robot1 2026-12-12: an outage left a socket open and silent for 38 s; commands sent meanwhile
     # wait in the TCP buffers and arrive as a burst when it ends). NEW
     tcp_stale_reconnect_s: float = 5.0  # nothing from the vehicle on the open socket this long: close it, reconnect

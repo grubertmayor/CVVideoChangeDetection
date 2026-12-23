@@ -91,3 +91,11 @@ BATTn_FS_CRT_ACT (only when its LOW/CRT threshold is set), BATTn_ARM_VOLT, BATTn
 a partial read, never asked again on a reconnect). The audit text says what the robot does («батарея: низький заряд →
 HOLD, ARM заборонено нижче 11 В»); the P key / robot_audit / «Виправити…» offer «лише попередження» (the actions and
 ARM limits to 0) with «так». The one-time re-ARM offer of B4 writes only the link-loss change.
+
+## B6. TCP control reconnect without long pauses
+
+Reproduced: `reconnect_max_s` 5 s; a robot back after 12 s off was reached 1.68 s and 3.72 s after it came up (two
+runs of the test). Now 1.0 s [ПРИПУЩЕННЯ]: 0.70 / 0.74 / 0.76 s (three runs). Robot off for 12 s on Windows loopback:
+4 attempts (a refused connect itself takes ~2 s here), 3 journal lines, CPU 0.02-0.06 s of 12 s. Extrapolated to an
+hour: ≤ 3600 attempts (≈ 1200 on loopback, ≈ 900 with the 3 s connect timeout to an unreachable host), journal 3 +
+1 per 30 s = 123 lines, the log 1st/10th/100th/every 1000th. Not a setting in `params.py` (robot link settings).
