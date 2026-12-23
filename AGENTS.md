@@ -20,6 +20,7 @@ Ukrainian.
 - `pyav_capture.py`, `gst_capture.py`, `gst_support.py`: video capture backends (PyAV is the main one, plus GStreamer).
 - `corruption.py`, `exposure_guard.py`, `stabilizer.py`, `roi.py`: corrupt-frame filter, brightness-jump guard, ECC
   stabilization, ignore zones.
+- `video_reconnect.py`: make-before-break RTSP reconnect (link probe, staggered opens, the first clean frame wins).
 - `motion_confirmer.py`, `ocsort.py`, `analysis_stride.py`: statistical motion confirmation, OC-SORT tracker, adaptive
   analysis stride.
 - `alarm.py`, `event_snapshots.py`: alarm sound backends, per-track event screenshots.

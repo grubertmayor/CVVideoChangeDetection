@@ -145,6 +145,9 @@ def describe(result):
     if result.get('reopens') is not None:
         lines.append('перепідключень {} · перевищень затримки (behind) {}'.format(result['reopens'],
                                                                                  result.get('behind', 0)))
+    if result.get('attempts'):
+        lines.append('спроб підключення {} · зайвих (стара сесія повернулась) {} · проб зв’язку {}'.format(
+            result['attempts'], result.get('needless_attempts', 0), result.get('probes', 0)))
     return lines
 
 
@@ -365,7 +368,11 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
         if counters is not None:
             logging.getLogger('libav').removeHandler(counters)
             result['logs'] = counters.snapshot()
-    result.update(frames=frames.snapshot(), reopens=worker.take_metrics().get('reconnects', 0),
+    metrics = worker.take_metrics()
+    result.update(frames=frames.snapshot(), reopens=metrics.get('reconnects', 0),
+                  # S12 R1: full opens tried, those closed because the old session came back, link probes
+                  attempts=metrics.get('reconnect_attempts', 0), needless_attempts=metrics.get('needless_attempts', 0),
+                  probes=metrics.get('reconnect_probes', 0),
                   behind=log_count.behind, reopen_failed=log_count.reopen_failed, first_frame_s=first,
                   errors=errors, statuses=statuses[-20:])
     return result

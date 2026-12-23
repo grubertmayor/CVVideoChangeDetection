@@ -1,5 +1,6 @@
 import mkl_compat  # noqa: F401  (must precede numpy import)
 import argparse
+import contextlib
 import gc
 import json
 import os
@@ -104,6 +105,7 @@ from params import (
 from roi import RoiState, normalize_rects, _clamp
 from exposure_guard import WARMUP_REASON_EXPOSURE
 import gst_support
+import video_reconnect
 from rtsp_secrets import mask_rtsp_text, mask_rtsp_url  # noqa: F401  (re-exported)
 from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
 from gst_capture import GstreamerOpenError, GstRtspCapture
@@ -143,6 +145,7 @@ SOURCE_WIDGET_KEYS = frozenset({
     'rtsp_open_timeout_s',
     'rtsp_stall_timeout_ms',
     'rtsp_reconnect_backoff_max_s',
+    'rtsp_old_session_keep_s',
     'rtsp_latency_guard_ms',
     'rtsp_catchup_timeout_s',
     'rtsp_gap_hold',
@@ -165,13 +168,13 @@ def camera_options(camera, options):
     if camera.transport == 'srt':
         keys.add('srt_latency_ms')
     if backend == 'pyav':
-        keys.update(('rtsp_latency_guard_ms', 'rtsp_catchup_timeout_s', 'rtsp_gap_hold'))
+        keys.update(('rtsp_latency_guard_ms', 'rtsp_catchup_timeout_s', 'rtsp_gap_hold', 'rtsp_old_session_keep_s'))
         if camera.transport == 'udp':
             keys.add('rtsp_udp_buffer_kb')
     elif backend == 'gstreamer':
         keys.update(('gst_latency_ms', 'gst_drop_on_latency', 'gst_decoder'))
         if camera.transport == 'udp':
-            keys.add('gst_retransmission')
+            keys.update(('gst_retransmission', 'rtsp_old_session_keep_s'))
     return {key: options[key] for key in keys}
 
 LOG = logging.getLogger('app')
@@ -617,6 +620,56 @@ def _capture_state(capture):
         return None
 
 
+class _FfmpegOptionsEnv:
+    """S12 R1: OPENCV_FFMPEG_CAPTURE_OPTIONS is process-wide and read during the open. Opens with the same options
+    share it; an open with other options waits until those are done; the previous value comes back after the last."""
+
+    NAME = 'OPENCV_FFMPEG_CAPTURE_OPTIONS'
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._value = None
+        self._holders = 0
+        self._previous = None
+
+    @contextlib.contextmanager
+    def __call__(self, value):
+        with self._condition:
+            self._condition.wait_for(lambda: self._holders == 0 or self._value == value)
+            if self._holders == 0:
+                self._previous = os.environ.get(self.NAME)
+                self._value = value
+                os.environ[self.NAME] = value
+            self._holders += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._holders -= 1
+                if self._holders == 0:
+                    if self._previous is None:
+                        os.environ.pop(self.NAME, None)
+                    else:
+                        os.environ[self.NAME] = self._previous
+                    self._value = None
+                    self._condition.notify_all()
+
+
+_ffmpeg_capture_options = _FfmpegOptionsEnv()
+
+
+SWITCH_PENDING = object()      # S12 R1: a reconnect ended for an HD/SD or transport switch with no old session
+
+
+def _stall_reason(capture):
+    """'dead' / 'catchup' when the capture itself says its session is over (PyAV), else None."""
+    reason = getattr(capture, 'stall_reason', None)
+    if reason is None:
+        error = getattr(capture, 'error', None)            # GStreamer: rtspsrc posted an error or EOS
+        return 'dead' if isinstance(error, str) and error else None
+    return reason()
+
+
 def _rtsp_stalled(capture, frame_age_s, stall_s):
     """S7 V2/V3: when to reopen. A capture that sees its packets (PyAV) reopens only when its session died or
     no packet came for the stall timeout: waiting for a clean key frame after a loss is not a stall. Others
@@ -677,6 +730,12 @@ def reconnect_delay_s(attempt, cap_s):
 
 def _rtsp_open_timeout_ms(settings):
     return int(round(rtsp_open_seconds(settings) * 1000.0))
+
+
+def _old_session_keep_ms(settings):
+    """S12 R1: how long a silent session may live (never shorter than the stall timeout)."""
+    keep_s = float(settings.get('rtsp_old_session_keep_s', PARAM_SPECS['rtsp_old_session_keep_s'].default))
+    return int(max(keep_s * 1000.0, float(settings.get('rtsp_stall_timeout_ms', 2000))))
 
 
 SETTINGS_ORGANIZATION = 'CVVideoChangeDetection'
@@ -968,6 +1027,19 @@ class LatestFrameReader:
                 'dropped_frames': self._dropped_frames,
                 'dropped_display_frames': self._dropped_display_frames,
             }
+
+    def has_frame(self):
+        """S12 R1: a frame came on this reader (for a reconnect attempt: its session won)."""
+        with self._condition:
+            return self._frame_sequence > 0
+
+    def frame_sequence(self):
+        with self._condition:
+            return self._frame_sequence
+
+    def broken(self):
+        with self._condition:
+            return self._broken_locked()
 
     def _broken_locked(self):
         """S12 B1: the reader cannot go on: its thread ended without a stop, or the capture raised
@@ -1469,16 +1541,10 @@ class CaptureWorker(QThread):
             # 1080p H.264 well within a 66 ms frame period
             parameters.extend((cv2.CAP_PROP_N_THREADS, 1))
         # The options apply to this open only; other FFmpeg captures (video
-        # files) must not inherit them.
-        previous = os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS')
-        os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = self._rtsp_capture_options(transport, stall_ms, timeout_ms)
-        try:
+        # files) must not inherit them. S12 R1: opens run in parallel; OpenCV reads the variable somewhere inside
+        # the open, so opens with other options wait until no open with these is running
+        with _ffmpeg_capture_options(self._rtsp_capture_options(transport, stall_ms, timeout_ms)):
             capture = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
-        finally:
-            if previous is None:
-                os.environ.pop('OPENCV_FFMPEG_CAPTURE_OPTIONS', None)
-            else:
-                os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = previous
         if capture is not None and capture.isOpened():
             if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
                 capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -1521,7 +1587,9 @@ class CaptureWorker(QThread):
                         self.source,
                         transport=transport,
                         open_timeout_ms=timeout_ms,
-                        silence_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
+                        # S12 R1: a silent session is kept (a reconnect opens a new one next to it); it ends itself
+                        # only after this much silence
+                        silence_timeout_ms=_old_session_keep_ms(settings),
                         udp_buffer_kb=int(settings.get('rtsp_udp_buffer_kb', 4096)),
                         latency_guard_ms=int(settings.get('rtsp_latency_guard_ms', 600)),
                         catchup_timeout_ms=int(1000 * float(settings.get('rtsp_catchup_timeout_s', 5.0))),
@@ -1538,6 +1606,7 @@ class CaptureWorker(QThread):
                         retransmission=bool(settings.get('gst_retransmission', False)),
                         open_timeout_ms=timeout_ms,
                         stall_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
+                        udp_timeout_ms=_old_session_keep_ms(settings),
                     )
                 else:
                     capture = self._open_rtsp_once(transport, timeout_ms)
@@ -1904,9 +1973,21 @@ class CaptureWorker(QThread):
                                                   'video; a path MTU black hole is likely',
                                                   self._empty_tcp_sessions)
                             session_frames = 0
-                            reader = self._reconnect_rtsp(reader, 'stall')
+                            keep_old = not frame_details['broken'] and _stall_reason(self._capture) is None
+                            previous = reader
+                            reader = self._race_rtsp(reader, 'stall', keep_old)
                             if reader is None:
                                 break
+                            if reader is SWITCH_PENDING:
+                                reader = None             # the loop's top opens the asked stream / transport
+                                continue
+                            if reader is previous:
+                                # S12 R1: the old session came back first: nothing visible changes
+                                last_good_frame_time = time.perf_counter()
+                                frames_since_good = 0
+                                signal_lost = False
+                                recover_from = None
+                                continue
                             processor.reset_alerts()
                             last_sequence = 0
                             last_generation = 0
@@ -2198,6 +2279,122 @@ class CaptureWorker(QThread):
             return float(settings.get('rtsp_catchup_timeout_s', PARAM_SPECS['rtsp_catchup_timeout_s'].default))
         return LATENCY_GUARD_HOLD_S
 
+    def _probe_link(self, url, timeout_s, cancel):
+        """S12 R1: one RTSP OPTIONS probe (tests replace it)."""
+        return video_reconnect.options_probe(url, timeout_s, cancel)
+
+    def _race_rtsp(self, reader, reason, keep_old):
+        """S12 R1: reopen make-before-break (video_reconnect.ReconnectRace). The old session stays while new ones
+        are tried next to it; returns the reader that won (the old one when it came back first), or None on stop.
+        A camera that allows one session (or an HD/SD or transport switch asked meanwhile) goes the old way: the old
+        session is closed first."""
+        if video_reconnect.single_session(self.source):
+            return self._reconnect_rtsp(reader, reason)
+        transport = self._active_rtsp_transport or self.rtsp_transport
+        self.statusChanged.emit(rtsp_status(transport, 'перепідключення'))
+        self._reconnect_attempt = 0
+        old_reader, old_capture = (reader, self._capture) if keep_old else (None, None)
+        if not keep_old:
+            self._close_session(reader, self._capture)
+            self._reader = None
+            self._capture = None
+        old_sequence = old_reader.frame_sequence() if old_reader is not None else 0
+        settings = self._settings_snapshot()
+        race = video_reconnect.ReconnectRace(
+            self.source,
+            open_capture=lambda: self._open_rtsp_capture(report=False),
+            make_reader=LatestFrameReader,
+            release=lambda r, c: self._close_session(r, c),
+            open_timeout_s=rtsp_open_seconds(settings),
+            probe=self._probe_link,
+            backoff=lambda failures: reconnect_delay_s(
+                failures, float(settings.get('rtsp_reconnect_backoff_max_s', 4.0))),
+        )
+        main = video_reconnect.MainReconnect() if not self.display_only else contextlib.nullcontext()
+        waiting_since = time.perf_counter()
+        try:
+            with main:
+                while not self._stop_event.is_set():
+                    if self._pending_switch is not None or self._requested_transport not in (None, self.rtsp_transport):
+                        break                    # the switch path closes the old session and opens the asked one
+                    if old_reader is not None:
+                        if old_reader.frame_sequence() > old_sequence:
+                            self._race_done(race, old_reader, reason, needless=True)
+                            return old_reader
+                        if old_reader.broken() or _stall_reason(old_capture) == 'dead':
+                            self._close_session(old_reader, old_capture, background=True)
+                            old_reader = old_capture = None
+                            self._reader = None
+                            self._capture = None
+                    # extra cameras start after the main one (at most EXTRA_WAIT_MAX_S later)
+                    allowed = not (self.display_only and video_reconnect.main_reconnecting()
+                                   and time.perf_counter() - waiting_since < video_reconnect.EXTRA_WAIT_MAX_S)
+                    started = race.step(allowed=allowed)
+                    if started is not None:
+                        self._reconnect_attempt = started.number
+                        self.statusChanged.emit(rtsp_status(transport, 'перепідключення · спроба {}'.format(
+                            started.number)))
+                    if race.refusal is not None:
+                        # S12 R1: no room for a second session on this camera: one at a time until restart
+                        video_reconnect.remember_single_session(self.source)
+                        _log_rate_limited('rtsp-single', 'RTSP: the camera refused a second session (%s); one '
+                                          'session at a time from now on',
+                                          mask_camera_text(race.refusal, self.source, self.camera_name))
+                        race.close_all()
+                        if old_reader is None:
+                            return self._reopen_rtsp(None, reason, transport)
+                        self._reader = old_reader
+                        self._capture = old_capture
+                        return self._reopen_rtsp(old_reader, reason, transport)
+                    winner = race.winner()
+                    if winner is not None:
+                        if old_reader is not None:
+                            self._close_session(old_reader, old_capture, background=True)
+                        self._race_done(race, None, reason)
+                        self._capture = winner.capture
+                        self._reader = winner.reader
+                        self._last_display_sequence = 0
+                        with self._metrics_lock:
+                            self._metrics['reconnects'] += 1
+                        LOG.info('RTSP reopened after %d attempt(s), %d probe(s) (%s)', race.attempts_started,
+                                 race.probes_sent, reason)
+                        return winner.reader
+                    self._stop_event.wait(0.03)
+                race.close_all()
+                if self._stop_event.is_set():
+                    if old_reader is not None:
+                        self._close_session(old_reader, old_capture, background=True)
+                        self._reader = self._capture = None
+                    return None
+                # a switch was asked: the switch path closes the old session (if any) and opens the asked one
+                return old_reader if old_reader is not None else SWITCH_PENDING
+        finally:
+            self._reconnect_attempt = None
+            if race.attempts_started or race.probes_sent:
+                with self._metrics_lock:
+                    self._metrics['reconnect_attempts'] = (self._metrics.get('reconnect_attempts', 0)
+                                                           + race.attempts_started)
+                    self._metrics['reconnect_probes'] = self._metrics.get('reconnect_probes', 0) + race.probes_sent
+
+    def _race_done(self, race, old_reader, reason, needless=False):
+        race.close_all()
+        if needless and race.attempts_started:
+            with self._metrics_lock:
+                self._metrics['needless_attempts'] = self._metrics.get('needless_attempts', 0) + race.attempts_started
+            LOG.info('RTSP: the old session came back (%s); %d new attempt(s) closed', reason, race.attempts_started)
+
+    def _close_session(self, reader, capture, background=False):
+        """Stop a reader and release its capture (TEARDOWN where the link allows it)."""
+        def close():
+            if reader is not None and not reader.stop():
+                _log_rate_limited('reader-stop', 'Video reader did not stop in time; its capture is released')
+            if capture is not None:
+                capture.release()
+        if background:
+            video_reconnect.release_in_background(lambda _r, _c: close(), reader, capture)
+        else:
+            close()
+
     def _reconnect_rtsp(self, reader, reason):
         """Reopen the RTSP stream: first retry at once, then back off; never ends the worker.
 
@@ -2213,10 +2410,11 @@ class CaptureWorker(QThread):
             self._reconnect_attempt = None
 
     def _reopen_rtsp(self, reader, reason, transport, count=True):
-        if not reader.stop():
+        if reader is not None and not reader.stop():
             raise RuntimeError('Could not stop the reader thread.')
         self._reader = None
-        self._capture.release()
+        if self._capture is not None:
+            self._capture.release()
         self._capture = None
         attempt = 0
         while not self._stop_event.is_set():
@@ -4549,6 +4747,16 @@ class MainWindow(QMainWindow):
         self.rtsp_backoff.valueChanged.connect(
             lambda value: self._setting_changed('rtsp_reconnect_backoff_max_s', value))
         self._add_source_row(rtsp_controls_layout, 'rtsp_reconnect_backoff_max_s', self.rtsp_backoff)
+        keep_spec = PARAM_SPECS['rtsp_old_session_keep_s']
+        self.rtsp_old_session_keep = NoWheelDoubleSpinBox()
+        self.rtsp_old_session_keep.setObjectName('sourceRtspOldSessionKeep')
+        self.rtsp_old_session_keep.setRange(keep_spec.min, keep_spec.max)
+        self.rtsp_old_session_keep.setSingleStep(keep_spec.step)
+        self.rtsp_old_session_keep.setKeyboardTracking(False)
+        self.rtsp_old_session_keep.setValue(float(self.settings_values['rtsp_old_session_keep_s']))
+        self.rtsp_old_session_keep.valueChanged.connect(
+            lambda value: self._setting_changed('rtsp_old_session_keep_s', value))
+        self._add_source_row(rtsp_controls_layout, 'rtsp_old_session_keep_s', self.rtsp_old_session_keep)
         guard_spec = PARAM_SPECS['rtsp_latency_guard_ms']
         self.rtsp_latency_guard = NoWheelSpinBox()
         self.rtsp_latency_guard.setObjectName('sourceRtspLatencyGuard')
@@ -5459,6 +5667,7 @@ class MainWindow(QMainWindow):
         )
         self._set_control_value(self.capture_backend, self.settings_values['capture_backend'])
         self._set_control_value(self.rtsp_backoff, self.settings_values['rtsp_reconnect_backoff_max_s'])
+        self._set_control_value(self.rtsp_old_session_keep, self.settings_values['rtsp_old_session_keep_s'])
         self._set_control_value(self.rtsp_latency_guard, self.settings_values['rtsp_latency_guard_ms'])
         self._set_control_value(self.gst_latency, self.settings_values['gst_latency_ms'])
         self._set_control_value(self.rtsp_udp_buffer, self.settings_values['rtsp_udp_buffer_kb'])

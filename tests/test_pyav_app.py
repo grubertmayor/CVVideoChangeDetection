@@ -47,7 +47,8 @@ class OpenTest(WatchdogTestCase):
             opened = self._worker()._open_rtsp_capture()
         self.assertIs(opened, capture)
         ffmpeg.assert_not_called()
-        make.assert_called_once_with(URL, transport='udp', open_timeout_ms=4000, silence_timeout_ms=1500,
+        make.assert_called_once_with(URL, transport='udp', open_timeout_ms=4000,
+                                     silence_timeout_ms=20000,     # S12 R1: rtsp_old_session_keep_s
                                      udp_buffer_kb=2048, latency_guard_ms=600,
                                      catchup_timeout_ms=5000, gap_hold=True)
 

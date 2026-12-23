@@ -156,8 +156,9 @@ class StallReconnectTests(WatchdogTestCase):
         with LiveRun(opens, rtsp_reconnect_backoff_max_s=1.0) as run:
             self.assertTrue(run.wait_for(lambda: len(run.open_times) >= 5, 10), run.open_times)
             self.assertTrue(run.wait_for(lambda: run.worker.take_metrics().get('reconnects', 0) == 1, 5))
-        gaps = np.diff(run.open_times[1:])                # first retry immediate, then 0.5, 1.0, capped 1.0
-        np.testing.assert_allclose(gaps, [0.5, 1.0, 1.0], atol=0.25)
+        # S12 R1: opens are staggered ATTEMPT_STAGGER_S apart; the back-off (0.5, 1.0, capped 1.0) is shorter here
+        gaps = np.diff(run.open_times[1:])
+        np.testing.assert_allclose(gaps, [1.2, 1.2, 1.2], atol=0.25)
         self.assertEqual(run.errors, [])
 
     def test_stop_during_a_blocking_reopen_is_fast(self):

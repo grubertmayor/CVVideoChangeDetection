@@ -168,6 +168,9 @@ def summarise(cell, video, timeline, control, proxy, outages_down, outages_up, t
         'frozen_s': round(f.get('frozen_s', 0.0), 2), 'longest_freeze_s': round(f.get('longest_freeze_s', 0.0), 2),
         'damaged_shown': f.get('smeared', 0), 'frames_shown': f.get('frames', 0),
         'reopens': (video or {}).get('reopens'), 'video_error': (video or {}).get('error'),
+        # S12 R1: full opens tried and those wasted (the old session came back first)
+        'video_attempts': (video or {}).get('attempts'), 'video_needless_attempts': (video or {}).get('needless_attempts'),
+        'video_probes': (video or {}).get('probes'),
     })
     if trace_known:
         rec = video_recovery(frames, outages_down)
@@ -227,7 +230,8 @@ def proxy_counters(log_path):
 
 
 # -- the table -------------------------------------------------------------------------------------------------
-HEADER = ['cell', 'delay p50/p95', 'frozen/longest s', 'damaged', 'reopens (needless)', 'video rec 1/3/6/14 s',
+HEADER = ['cell', 'delay p50/p95', 'frozen/longest s', 'damaged', 'reopens (needless) tries/wasted',
+          'video rec 1/3/6/14 s',
           'cmd age p50/p95', 'cmd gap s', 'ctl rec 1/3/6/14 s', 'CONNECTED rec', 'false LOST', 'CPU v/c %',
           'kbit/s v/c']
 
@@ -262,7 +266,9 @@ def table_row(r):
             '{}/{}'.format(_fmt(r.get('delay_p50_ms')), _fmt(r.get('delay_p95_ms'))),
             '{}/{}'.format(_fmt(r.get('frozen_s'), '{:.1f}'), _fmt(r.get('longest_freeze_s'), '{:.1f}')),
             str(r.get('damaged_shown', '-')),
-            '{} ({})'.format(_fmt(r.get('reopens')), _fmt(r.get('video_needless_reopens'))),
+            '{} ({})'.format(_fmt(r.get('reopens')), _fmt(r.get('video_needless_reopens')))
+            + (' {}/{}'.format(r['video_attempts'], _fmt(r.get('video_needless_attempts')))
+               if r.get('video_attempts') is not None else ''),
             _rec(r.get('video_recovery')),
             '{}/{}'.format(_fmt(r.get('command_age_p50_ms')), _fmt(r.get('command_age_p95_ms'))),
             _fmt(r.get('command_gap_max_s'), '{:.1f}'),
