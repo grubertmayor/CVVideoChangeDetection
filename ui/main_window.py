@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QFrame,
     QTabWidget,
+    QToolButton,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -99,6 +100,87 @@ class SpaceStop(QObject):
                 and parent.window() is main)
 
 
+class VideoHost(QWidget):
+    """The camera area with a panel over its right side: showing the panel never moves or resizes a video
+    (S13 A6)."""
+
+    def __init__(self, area, panel):
+        super().__init__()
+        self.panel = panel
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(area)
+        panel.setParent(self)
+        panel.setAutoFillBackground(True)
+        panel.installEventFilter(self)
+        panel.hide()
+
+    def eventFilter(self, watched, event):
+        if watched is self.panel and event.type() == QEvent.Type.Show:
+            self._place()
+        return False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place()
+
+    def _place(self):
+        width = self.panel.maximumWidth()
+        self.panel.setGeometry(max(0, self.width() - width), 0, width, self.height())
+        self.panel.raise_()
+
+
+class FixedRow(QScrollArea):
+    """One row of controls that come and go: scrolls sideways, its height never changes (S13 A6)."""
+
+    def __init__(self, widget, height):
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setFixedHeight(height)
+        self.setMinimumWidth(40)
+        self.setWidget(widget)
+        self.arrows = []
+        for text, step in (('‹', -120), ('›', 120)):         # shown only when there is more on that side
+            arrow = QToolButton(self)
+            arrow.setObjectName('rowArrow')
+            arrow.setText(text)
+            arrow.setToolTip('Показати решту функцій робота')
+            arrow.setAutoRepeat(True)
+            arrow.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            arrow.setFixedSize(18, max(16, height - 4))
+            arrow.clicked.connect(lambda _on=False, step=step: self._scroll(step))
+            arrow.hide()
+            self.arrows.append(arrow)
+        bar = self.horizontalScrollBar()
+        bar.rangeChanged.connect(lambda *_range: self._show_arrows())
+        bar.valueChanged.connect(lambda _value: self._show_arrows())
+
+    def _scroll(self, step):
+        bar = self.horizontalScrollBar()
+        bar.setValue(bar.value() + step)
+
+    def _show_arrows(self):
+        bar = self.horizontalScrollBar()
+        left, right = self.arrows
+        right.move(self.width() - right.width(), 2)
+        left.move(0, 2)
+        for arrow, more in ((left, bar.value() > bar.minimum()), (right, bar.value() < bar.maximum())):
+            arrow.setVisible(more)
+            arrow.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._show_arrows()
+
+    def wheelEvent(self, event):
+        bar = self.horizontalScrollBar()
+        bar.setValue(bar.value() - (event.angleDelta().y() or event.angleDelta().x()) // 2)
+        event.accept()
+
+
 class IpPage(QWidget):
     def __init__(self, window, journal, actions, parent=None):
         super().__init__(parent)
@@ -134,17 +216,10 @@ class IpPage(QWidget):
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(8)
-        self.camera_area = QVBoxLayout()         # the camera(s)
-        self.camera_area.setContentsMargins(0, 0, 0, 0)
-        middle = QHBoxLayout()
-        middle.setSpacing(8)
-        middle.addLayout(self.camera_area, 1)
-        self.readiness_panel = ReadinessPanel()  # S10 U4: at the side of the video, never in the way of driving
-        middle.addWidget(self.readiness_panel)
-        layout.addLayout(middle, 1)
         self.cameras_view = CameraArea()         # S10 U3: one tile per shown camera, by the chosen layout
-        self.camera_area.addWidget(self.cameras_view, 1)
-        bottom = QFrame()
+        self.readiness_panel = ReadinessPanel()  # S10 U4: over the right side, never in the way of driving
+        layout.addWidget(VideoHost(self.cameras_view, self.readiness_panel), 1)
+        bottom = self.bottom_panel = QFrame()
         bottom.setObjectName('card')
         rows = QVBoxLayout(bottom)
         rows.setContentsMargins(12, 8, 12, 8)
@@ -232,8 +307,7 @@ class IpPage(QWidget):
         row.addLayout(self.hud_button_slot)
         row.addSpacing(12)
         self.functions_bar = FunctionsBar()
-        row.addWidget(self.functions_bar)
-        row.addStretch(1)
+        row.addWidget(FixedRow(self.functions_bar, self.connect_robot_button.sizeHint().height() + 8), 1)
         self.disconnect_robot_button.setEnabled(False)
         return row
 
@@ -322,6 +396,14 @@ class IpPage(QWidget):
         layout.addStretch(1)
         index = self.settings_tabs.addTab(_scroll(holder), title)
         return index
+
+    def showEvent(self, event):
+        """The bars around the video get their height once: what they show later never moves it (S13 A6)."""
+        super().showEvent(event)
+        for bar in (self.top_bar, self.bottom_panel):
+            if bar.minimumHeight() != bar.maximumHeight():
+                bar.ensurePolished()
+                bar.setFixedHeight(bar.sizeHint().height())
 
     def close_filters(self):
         app = QApplication.instance()

@@ -69,6 +69,28 @@ bgslibrary\.pixi\envs\default\Library\bin\gst-inspect-1.0.exe rtspsrc
 bgslibrary\.pixi\envs\default\Library\bin\gst-inspect-1.0.exe | Select-String "h264|h265"
 ```
 
+## Which decoder, and what it costs (S13 A7)
+
+A camera that does not write into its stream how many frames it reorders (H.264 SPS, VUI `bitstream_restriction`) makes a
+decoder that follows the standard wait until its picture buffer is full. Measured on this PC with
+`pixi run gst_decoder_bench`: 16 fps, P frames only, level 4.0, `pic_order_cnt_type 0`, ms from the access unit in to the
+picture out:
+
+| Decoder | 320x240 main / high | 640x480 main / high | Frames held |
+|---|---|---|---|
+| `avdec_h264` (software) | 17 / 13 | 26 / 27 | 0 |
+| `d3d11h264dec` before S13 (`compliance` auto) | 73 / 73 | 72 / 77 | 1 |
+| `d3d11h264dec` now (`compliance=flexible`) | 6 / 5 | 8 / 8 | 0 |
+| `qsvh264dec` (Quick Sync) | 1145 / 1147 | 1151 / 1150 | 18 |
+
+- «авто» is the **software** decoder. When the stream does say its order (x264 `zerolatency`), d3d11 still keeps one frame
+  (64 ms) and the software decoder none (3 ms), so no hardware decoder is as fast on every stream.
+- «апаратний» takes d3d11, then NVIDIA, d3d12 and Quick Sync last (no property against its delay). d3d11 / d3d12 get
+  `compliance=flexible`, NVIDIA `max-display-delay=0` [not validated: no NVIDIA card on this PC].
+- With real B-frames `flexible` keeps the order (0 steps back in 64 frames).
+- The delay of the decoder in use is measured on the live stream and shown under the choice in Налаштування → Відео; more
+  than 2 held frames, or more than 45 ms for a hardware decoder, is a warning there and one journal line.
+
 ## Undo
 
 Copy `datasets\gstreamer_backup\pixi.toml` and `pixi.lock` back into

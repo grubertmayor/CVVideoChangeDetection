@@ -14,7 +14,7 @@ cv2.VideoCapture (FFmpeg) already has it; GstRtspCapture provides it for GStream
     rtspsrc (protocols from the GUI, latency, drop-on-latency, no retransmission,
              no NTP sync, timeouts)
       -> rtph264depay ! h264parse  |  rtph265depay ! h265parse   (by the RTP caps)
-      -> decoder (auto | hardware | software; avdec_* with output-corrupt=false)
+      -> decoder (auto = software | hardware | software; avdec_* with output-corrupt=false; build_decoder_chain)
       -> queue leaky=downstream max-size-buffers=1  (a slow conversion drops, never queues)
       -> [d3d11 decoders: d3d11convert -> BGRA -> d3d11download]
       -> videoconvert (passthrough for the formats below) -> video/x-raw,format={I420,NV12,BGRA,BGRx,BGR}
@@ -35,6 +35,7 @@ URLs with a query (``...?token=X``): rtspsrc resolves the SDP's relative
 made absolute the way FFmpeg builds them (``<url>/trackID=0``) before SETUP.
 """
 
+import collections
 import logging
 import threading
 import time
@@ -262,7 +263,9 @@ class KeyframeGate:
 
 
 def choose_decoder(codec, preference, decoders):
-    """Decoder element for ``codec`` ('h264'|'h265'): ``decoders`` lists installed names, hardware first."""
+    """Decoder element for ``codec`` ('h264'|'h265'): ``decoders`` lists installed names. 'auto' is the software one
+    (S13 A7: no hardware decoder of the bench PC was faster on every stream, 320 / 640 px cost little CPU); the
+    hardware one only when there is no other."""
     software = [name for name in decoders.get(codec, ()) if name in gst_support.SOFTWARE_DECODERS[codec]]
     hardware = [name for name in decoders.get(codec, ()) if name in gst_support.HARDWARE_DECODERS[codec]]
     if preference == 'software':
@@ -270,11 +273,102 @@ def choose_decoder(codec, preference, decoders):
     elif preference == 'hardware':
         candidates = hardware
     else:
-        candidates = hardware + software
+        candidates = software + hardware
     if not candidates:
         raise GstreamerOpenError('немає {} декодера {} у GStreamer'.format(
             {'hardware': 'апаратного', 'software': 'програмного'}.get(preference, ''), codec.upper()).replace('  ', ' '))
     return candidates[0]
+
+
+def _element(Gst, factory):
+    element = Gst.ElementFactory.make(factory, None)
+    if element is None:
+        raise GstreamerOpenError('GStreamer element {!r} is missing (see {})'.format(factory, gst_support.SETUP_DOC))
+    return element
+
+
+class DecoderDelay:
+    """How long the decoding chain keeps a frame: from the access unit going in to its picture coming out, matched by
+    PTS. Median of the last frames, so a network pause does not show (S13 A7)."""
+
+    WINDOW = 48
+    MIN_FRAMES = 12
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._inside = collections.OrderedDict()          # PTS -> when it went in
+        self._delays = collections.deque(maxlen=self.WINDOW)
+        self._held = collections.deque(maxlen=self.WINDOW)
+
+    def watch(self, Gst, chain):
+        """Probes on the chain's first sink pad and last source pad."""
+        def probe(note):
+            def on_buffer(_pad, info):
+                pts = info.get_buffer().pts
+                if pts != Gst.CLOCK_TIME_NONE:
+                    note(pts, time.perf_counter())
+                return Gst.PadProbeReturn.OK
+            return on_buffer
+        chain[0].get_static_pad('sink').add_probe(Gst.PadProbeType.BUFFER, probe(self.entered))
+        chain[-1].get_static_pad('src').add_probe(Gst.PadProbeType.BUFFER, probe(self.left))
+
+    def entered(self, pts, now):
+        with self._lock:
+            self._inside[pts] = now
+            while len(self._inside) > 64:                 # frames the decoder never gave back
+                self._inside.popitem(last=False)
+
+    def left(self, pts, now):
+        with self._lock:
+            start = self._inside.get(pts)
+            if start is None:
+                return
+            while next(iter(self._inside)) != pts:        # went in earlier and never came out: dropped
+                self._inside.popitem(last=False)
+            del self._inside[pts]
+            self._delays.append(now - start)
+            self._held.append(len(self._inside))          # went in later, so the decoder waited for them
+
+    def ms(self):
+        """Median delay in ms; None before enough frames."""
+        with self._lock:
+            if len(self._delays) < self.MIN_FRAMES:
+                return None
+            return float(np.median(self._delays)) * 1000.0
+
+    def held_frames(self):
+        """How many later frames the decoder wants before it gives one out; not derived from the arrival times, which
+        come in bursts on a weak link."""
+        with self._lock:
+            return float(np.median(self._held)) if len(self._held) >= self.MIN_FRAMES else None
+
+
+def build_decoder_chain(Gst, codec, decoder_name):
+    """[decoder, leaky queue, GPU conversion...]: from parsed access units to raw frames in memory."""
+    decoder = _element(Gst, decoder_name)
+    if codec == 'h264' and decoder.find_property('compliance') is not None:
+        # give a frame out as soon as its order is certain, not when the picture buffer is full: 73 -> 5 ms at
+        # 16 fps for a camera that does not say how many frames it reorders; order kept with B-frames (S13 A7)
+        decoder.set_property('compliance', 'flexible')
+    if decoder.find_property('max-display-delay') is not None:
+        decoder.set_property('max-display-delay', 0)      # NVIDIA: no picture kept for smooth display
+    if decoder.find_property('output-corrupt') is not None:
+        decoder.set_property('output-corrupt', False)     # libav: drop frames with missing data
+    if decoder.find_property('discard-corrupted-frames') is not None:
+        decoder.set_property('discard-corrupted-frames', True)   # hardware decoders: same
+    # A slow conversion drops decoded frames here instead of backing up into the
+    # network buffers (a backlog would grow the latency without bound).
+    queue = _element(Gst, 'queue')
+    for name, value in (('leaky', 2), ('max-size-buffers', 1), ('max-size-bytes', 0), ('max-size-time', 0)):
+        queue.set_property(name, value)
+    chain = [decoder, queue]
+    if decoder_name.startswith('d3d11'):
+        # colour conversion on the GPU; reading NV12 textures in videoconvert is too slow
+        convert = _element(Gst, 'd3d11convert')
+        gpu_caps = _element(Gst, 'capsfilter')
+        gpu_caps.set_property('caps', Gst.Caps.from_string('video/x-raw(memory:D3D11Memory),format=BGRA'))
+        chain += [convert, gpu_caps, _element(Gst, 'd3d11download')]
+    return chain
 
 
 class GstRtspCapture:
@@ -311,6 +405,7 @@ class GstRtspCapture:
         self._pts_ms = 0.0
         self.corrupted_dropped = 0
         self._gates = []
+        self._decoder_delay = DecoderDelay()
         self._url = url
 
         self._pipeline = Gst.Pipeline.new('rtsp')
@@ -396,11 +491,7 @@ class GstRtspCapture:
             self._set_error('cannot build the decoding chain: {}'.format(error))
 
     def _make(self, factory):
-        element = self._Gst.ElementFactory.make(factory, None)
-        if element is None:
-            raise GstreamerOpenError('GStreamer element {!r} is missing (see {})'.format(
-                factory, gst_support.SETUP_DOC))
-        return element
+        return _element(self._Gst, factory)
 
     def _link_video_pad(self, pad):
         Gst = self._Gst
@@ -421,24 +512,9 @@ class GstRtspCapture:
         depay = self._make(depay_name)
         parse = self._make(parse_name)
         self._gate_keyframes(parse)
-        decoder = self._make(decoder_name)
-        if decoder.find_property('output-corrupt') is not None:
-            decoder.set_property('output-corrupt', False)     # libav: drop frames with missing data
-        if decoder.find_property('discard-corrupted-frames') is not None:
-            decoder.set_property('discard-corrupted-frames', True)   # hardware decoders: same
-        # A slow conversion drops decoded frames here instead of backing up into the
-        # network buffers (a backlog would grow the latency without bound).
-        queue = self._make('queue')
-        for name, value in (('leaky', 2), ('max-size-buffers', 1), ('max-size-bytes', 0), ('max-size-time', 0)):
-            queue.set_property(name, value)
-        chain = [depay, parse, decoder, queue]
-        if decoder_name.startswith('d3d11'):
-            # colour conversion on the GPU; reading NV12 textures in videoconvert is too slow
-            convert = self._make('d3d11convert')
-            gpu_caps = self._make('capsfilter')
-            gpu_caps.set_property('caps', Gst.Caps.from_string('video/x-raw(memory:D3D11Memory),format=BGRA'))
-            download = self._make('d3d11download')
-            chain += [convert, gpu_caps, download]
+        decoding = build_decoder_chain(Gst, codec, decoder_name)
+        self._decoder_delay.watch(Gst, decoding)
+        chain = [depay, parse] + decoding
         for element in chain:
             self._pipeline.add(element)
         linked = all(a.link(b) for a, b in zip(chain, chain[1:])) and chain[-1].link(self._convert)
@@ -499,6 +575,11 @@ class GstRtspCapture:
             self._matrix, self._full_range = self._colorimetry(info)
             self._fps = info.fps_n / info.fps_d if info.fps_d and info.fps_n else 0.0
         return True
+
+    def decoder_delay(self):
+        """(decoder, ms, frames held) as measured on this stream; None before enough frames."""
+        ms, frames = self._decoder_delay.ms(), self._decoder_delay.held_frames()
+        return None if ms is None or frames is None else (self.decoder_name, ms, frames)
 
     # -- cv2.VideoCapture contract ----------------------------------------------------------------
 

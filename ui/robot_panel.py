@@ -310,6 +310,7 @@ class ReadinessPanel(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('readinessPanel')
+        self.setStyleSheet('QFrame#readinessPanel { background: #0f192a; border: 1px solid #24334a; }')
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setFixedWidth(300)
         layout = QVBoxLayout(self)
@@ -428,6 +429,18 @@ class QuestionDialog(QDialog):
         self._answer('')
 
 
+class _LevelsBox(QComboBox):
+    """The wheel scrolls the row and never switches a robot function."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class _LevelSlider(QSlider):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class FunctionsBar(QWidget):
     """S8 user functions (AuxSender.rows()): a button per on/off function, a level list, a slider for analog; a click
     is `aux` (AuxSender.set(name, share, 'Екран')) in the robot process."""
@@ -468,12 +481,12 @@ class FunctionsBar(QWidget):
                                                       '' if row['verified'] else ' (не перевірено)',
                                                       row['link_loss'] or '—')
             if row['kind'] == 'analog':
-                control = QSlider(Qt.Orientation.Horizontal)
+                control = _LevelSlider(Qt.Orientation.Horizontal)
                 control.setRange(0, 100)
                 control.setFixedWidth(90)
                 control.sliderReleased.connect(lambda c=control, n=row['name']: self.changed.emit(n, c.value() / 100))
             elif row['kind'] == 'levels':
-                control = QComboBox()
+                control = _LevelsBox()
                 for share, text in ((0.0, 'вимк'), (0.5, 'середній'), (1.0, 'повний')):
                     control.addItem('{}: {}'.format(row['name'], text), share)
                 control.activated.connect(lambda _i, c=control, n=row['name']: self.changed.emit(n, c.currentData()))

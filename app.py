@@ -12,6 +12,7 @@ import sys
 import itertools
 import threading
 import time
+import traceback
 from collections import deque, namedtuple
 from datetime import datetime
 from pathlib import Path
@@ -323,6 +324,8 @@ def load_optimal_preset(name):
 # this long without another such change, so one burst of edits costs one
 # model reset (and one warm-up) instead of one per keystroke or arrow click.
 MODEL_APPLY_DELAY_MS = 500
+DECODER_MAX_HELD_FRAMES = 2.0         # S13 A7: a GStreamer decoder that keeps more frames is named as slow
+HARDWARE_DECODER_SLOW_MS = 45.0       # ... and a hardware one above the software decoder's ~15 ms + 30 ms
 MODEL_PENDING_STATUS = 'Зміни параметрів моделі буде застосовано…'
 
 # Output of CaptureWorker._stabilized_detection_frame.  ``frame`` is None when
@@ -1344,6 +1347,11 @@ class CaptureWorker(QThread):
             return 'reconnect', self._reconnect_attempt
         state = _capture_state(getattr(self, '_capture', None))
         return state if state is not None else ('ok', '')
+
+    def decoder_delay(self):
+        """S13 A7: (decoder, ms, frames held) of the GStreamer capture; None for the others or not known yet."""
+        measure = getattr(getattr(self, '_capture', None), 'decoder_delay', None)
+        return measure() if callable(measure) else None
 
     def video_kbps(self):
         """Received video kbit/s (PyAV counts its packets); None when the capture does not count them."""
@@ -3445,6 +3453,9 @@ class MainWindow(QMainWindow):
                                      srt_latency_ms=lambda: self._capture_settings()['srt_latency_ms'])
         # Shown stream of a CLI session, kept in the old weak_link_mode key.
         self._form_stream = 'sd' if self.settings_values.get('weak_link_mode') else 'hd'
+        self._retired_workers = set()          # captures the detector left (S13 A3), until they have ended
+        self._detector_goes_to = None          # the detector's next camera, while its tile's session ends
+        self._camera_zones = {}                # (profile, camera) -> its ignore zones, while the detector is elsewhere
         self._build_ui()
         self._start_gstreamer_probe()
         self._refresh_roi_controls()
@@ -3471,6 +3482,7 @@ class MainWindow(QMainWindow):
         self._model_apply_timer.setSingleShot(True)
         self._model_apply_timer.setInterval(MODEL_APPLY_DELAY_MS)
         self._model_apply_timer.timeout.connect(self._apply_pending_model_settings)
+        QTimer.singleShot(0, self._alarm.prepare)       # S13 A1: the sound is loaded before the first alert
         note = self._restore_algorithm_choice()
         if note:
             self._set_status(note)
@@ -3793,11 +3805,18 @@ class MainWindow(QMainWindow):
 
         self.choose_setup_button = QPushButton(S.CHOOSE)
         self.choose_setup_button.setObjectName('primaryButton')
-        self.choose_setup_button.clicked.connect(self._confirm_selection)
+        self.choose_setup_button.clicked.connect(self._start_clicked)
         layout.addWidget(
             self.choose_setup_button,
             alignment=Qt.AlignmentFlag.AlignHCenter,
         )
+        self.start_error_label = QLabel('')
+        self.start_error_label.setObjectName('startError')
+        self.start_error_label.setStyleSheet('color: #ff8a8a;')
+        self.start_error_label.setWordWrap(True)
+        self.start_error_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.start_error_label.hide()
+        layout.addWidget(self.start_error_label)
         layout.addStretch(1)
         return page
 
@@ -3820,6 +3839,30 @@ class MainWindow(QMainWindow):
             self.settings_store.setValue('algorithm', algorithm)
         self._select_algorithm(algorithm)
         return note
+
+    def _start_clicked(self):
+        """«Почати»: an error on the way is shown here and in the journal, never a button that does nothing."""
+        self.start_error_label.hide()
+        try:
+            self._confirm_selection()
+        except Exception as error:
+            self._start_path_failed('Не вдалося відкрити вікно', error)
+
+    def _back_clicked(self):
+        """«⟵ Старт», with the same rule for an error."""
+        try:
+            self._show_selection_page()
+        except Exception as error:
+            self._start_path_failed('Помилка при поверненні на стартовий екран', error)
+
+    def _start_path_failed(self, what, error):
+        from robot.privacy import mask
+        LOG.error('start page: %s', mask(traceback.format_exc()))          # the log never shows an address
+        text = mask('{}: {}. Спробуйте ще раз; подробиці — у журналі.'.format(what, error))
+        self.start_error_label.setText(text)
+        self.start_error_label.show()
+        self.journal.add(JOURNAL_WARNING, 'програма', text)
+        self.page_stack.setCurrentWidget(self.selection_page)
 
     def _confirm_selection(self):
         self.selected_source_type = self.source_type_combo.currentData()
@@ -3891,7 +3934,7 @@ class MainWindow(QMainWindow):
         panels.move('parameters', page.detector_right)
         page.detector_left.addWidget(self.stage_table)         # S10 U8: after the moved panels
         page.detector_left.addWidget(self.events_gallery)
-        panels.move('video', page.camera_area, 1)
+        panels.release('video')                # S13 A2: its only place here is the detector camera's tile
         self.connect_rtsp_button.hide()        # Керування's «Підключити відео» does it
         self.rtsp_controls.show()
         self.ip_profile = profile
@@ -3999,20 +4042,82 @@ class MainWindow(QMainWindow):
     def _detector_camera_chosen(self, name):
         if not name or self.cameras.setup.get(name) is None:
             return
-        if self.worker is not None and self.worker.isRunning():
-            self._pending_detector = (self.cameras.profile, name)      # the running video stays as it is
-            self._set_status('Детектор перейде на камеру {} після «Підключити відео».'.format(name))
+        previous = self._detector_camera().name
+        waiting, self._detector_goes_to = self._detector_goes_to, None
+        if waiting not in (None, name, previous) and self.cameras.connected:
+            self._show_camera_again(waiting)           # another choice came first: that camera is shown again
+        if name == previous:
             return
-        self._pending_detector = None
-        self.cameras.set_detector(name)
+        # «Відключити відео» only asks the thread to end: a choice right after it must not connect again
+        running = self.cameras.connected and self.worker is not None and self.worker.isRunning()
+        camera = self.cameras.setup.get(name)
+        if running:
+            url, transport = self.cameras.source(camera) if camera.url else (None, None)
+            if not url or not self._capture_backend_ready(self._applied_video['capture_backend']):
+                self.journal.add(JOURNAL_WARNING, 'камери', 'детектор лишився на камері {}: у камери {} немає відео '
+                                 '(перевірте її URL {})'.format(previous, name, camera.url_role.upper()))
+                self._fill_detector_cameras()
+                return
+            ending = self.cameras.extras[name].retire() if name in self.cameras.extras else None
+            if ending is not None:
+                # the window never waits for a capture thread, and a camera may allow only one session: the
+                # detector goes there when the tile's own session has ended
+                self._detector_goes_to = name
+                self._keep_until_ended(ending)
+                self._when_ended(ending, lambda: self._detector_camera_free(name))
+                return
+        self.cameras.set_detector(name, connect=not running)
+        profile = self.cameras.profile                 # ignore zones belong to one camera's picture
+        self._camera_zones[(profile, previous)] = self.canvas.roi_state.committed
+        self.canvas.roi_state.replace(self._camera_zones.get((profile, name), ()))
+        self._refresh_roi_controls()
+        if running:
+            self._move_detector(camera, url, transport, previous)
         self._show_camera_tiles()
 
-    def _apply_pending_detector(self):
-        pending, self._pending_detector = getattr(self, '_pending_detector', None), None
-        if pending and pending[0] == self.cameras.profile and self.cameras.setup.get(pending[1]) is not None:
-            self.cameras.set_detector(pending[1])
+    def _detector_camera_free(self, name):
+        if self._detector_goes_to == name:
+            self._detector_camera_chosen(name)
+
+    def _keep_until_ended(self, worker):
+        self._retired_workers.add(worker)              # a QThread is kept until it has ended
+        worker.finished.connect(lambda: self._retired_workers.discard(worker))
+
+    def _when_ended(self, worker, call):
+        worker.finished.connect(call, Qt.ConnectionType.QueuedConnection)
+        if not worker.isRunning():                     # it ended just before the connection
+            QTimer.singleShot(0, call)
+
+    def _show_camera_again(self, name):
+        """A tile's own session, once the last one of that camera has ended."""
+        extra = self.cameras.extras.get(name) if self.cameras.connected else None
+        if extra is None or extra.worker is not None or self._detector_goes_to == name:
+            return
+        ending = extra.retire()
+        if ending is not None:
+            self._keep_until_ended(ending)
+            self._when_ended(ending, lambda: self._show_camera_again(name))
+            return
+        self.cameras.connect_extras({name})
+
+    def _move_detector(self, camera, url, transport, previous):
+        """S13 A3: a running detector goes on at another camera at once (its own capture, a new warm-up)."""
+        detecting = self.start_detection_button.text() != S.ENABLE_DETECTION
+        old = self.worker
+        self._keep_until_ended(old)
+        self._when_ended(old, lambda: self._show_camera_again(previous))
+        self._discard_pending_model_settings()
+        self.canvas.clear_frame()                      # the other camera's picture must not stay under this name
+        self._start_worker('rtsp', url, '', None, transport, weak_link=camera.url_role == 'sd',
+                           both_streams=camera.has_both(), keep_alarm=True)
+        old.request('stop')
+        self.start_detection_button.setText(S.ENABLE_DETECTION)
+        if detecting:
+            self._start_detection()
 
     def _fill_detector_cameras(self):
+        if not hasattr(self, 'detector_camera_choice'):          # the first cameras load before the Детектор tab
+            return
         setup = self.cameras.setup
         detector = setup.detector()
         self.detector_camera_choice.set_cameras([c.name for c in setup.cameras],
@@ -4095,8 +4200,6 @@ class MainWindow(QMainWindow):
         page.pause_extras_box.setChecked(setup.extra_paused)
         page.pause_extras_box.blockSignals(blocked)
         self._show_camera_tiles()
-        if hasattr(self, 'detector_camera_choice'):          # S10 U8: Детектор → «Камера для детекції»
-            self._fill_detector_cameras()
 
     def _capture_settings(self):
         settings = self._settings_snapshot()
@@ -4176,18 +4279,30 @@ class MainWindow(QMainWindow):
         tiles = [(detector.name, video)] + [(name, extra.canvas) for name, extra in self.cameras.extras.items()]
         main = setup.main().name if setup.main() is not None else detector.name
         view = self.ip_page.cameras_view
+        # S13 A5: the HUD is a child of the main camera's canvas; an extra camera's canvas goes with its tile and
+        # took the HUD along: from then on every entry into this window failed («Почати» did nothing)
+        self.robot_ui.hud.attach(None)
         view.set_cameras(tiles, main)
         view.set_layout(setup.layout)
         for name, tile in view.tiles.items():
             camera = setup.get(name) or detector
             tile.set_info(stream=camera.url_role, main=name == main, detector=name == detector.name)
         self.robot_ui.attach_hud()
+        self._fill_detector_cameras()             # S10 U8: Детектор → «Камера для детекції»
 
     def _connect_cameras(self):
         """«Підключити відео»: the detector camera (and the extra cameras unless paused)."""
-        if self.cameras.profile != self.ip_profile and not self.ip_video_connected():
-            self._load_cameras(self.ip_profile)                  # a profile chosen while the video ran
-        self._apply_pending_detector()                          # «Камера для детекції» chosen while it ran
+        if not self.ip_video_connected():
+            editor = self.ip_page.camera_editor
+            if self.cameras.profile != self.ip_profile or self.cameras.stale():
+                if self.cameras.profile == self.ip_profile and editor.dirty():
+                    self.journal.add(JOURNAL_WARNING, 'камери', 'незбережені зміни у списку камер відкинуто: камери '
+                                                                'профілю тим часом змінилися')
+                self._load_cameras(self.ip_profile)              # chosen or edited while the video ran
+            elif editor.isEnabled() and editor.dirty() and not editor.save():
+                # S13 A4: edits of the list that were not saved yet are saved now
+                self.journal.add(JOURNAL_WARNING, 'камери', 'список камер {} Підключаю збережений список.'.format(
+                    editor.error_label.text()[:1].lower() + editor.error_label.text()[1:] + '.'))
         setup = self.cameras.setup
         if not setup.cameras:
             self._start_rtsp(stream=self._form_stream)
@@ -4333,9 +4448,21 @@ class MainWindow(QMainWindow):
 
     def _camera_list_saved(self, cameras):
         try:
-            self.cameras.set_cameras(cameras)
+            saved = self.cameras.set_cameras(cameras)
         except ValueError as error:
             self.ip_page.camera_editor.error_label.setText('Не збережено: {}'.format(error))
+            return
+        if self.cameras.stale() and not self.ip_video_connected():
+            # the stored list is newer: it is never overwritten, but shown, so that the edit can be repeated
+            self._load_cameras(self.cameras.profile)
+            self.ip_page.camera_editor.error_label.setText(
+                'Не збережено: камери профілю тим часом змінилися. Показано збережений список, повторіть зміну.')
+            return
+        if not saved:                            # the video runs: the typed list stays on screen and stays unsaved
+            self.ip_page.camera_editor.error_label.setText(
+                'Не збережено: камери профілю тим часом змінилися. Відключіть відео: з’явиться збережений список, '
+                'тоді повторіть зміну.')
+            self._show_camera_tiles()
             return
         self.ip_page.camera_editor.set_cameras(self.cameras.setup.cameras,
                                                'Камери · {}'.format(self.cameras.where()))
@@ -4372,7 +4499,10 @@ class MainWindow(QMainWindow):
         if self.robot_ui.controller.client is not None:
             # never another robot under a running control session: «Відключити робота» first
             self._show_session_profile(self.ip_profile)
-            self.journal.add(JOURNAL_WARNING, 'робот', 'інший профіль — після «Відключити робота»')
+            if profile != self.ip_profile:
+                self.journal.add(JOURNAL_WARNING, 'робот', 'інший профіль — після «Відключити робота»')
+            elif not self.ip_video_connected() and self.cameras.stale():
+                self._load_cameras(profile)              # the same robot, its cameras were edited
             return
         self.ip_profile = profile
         self._remember_start_choice('rtsp', profile)
@@ -4416,6 +4546,7 @@ class MainWindow(QMainWindow):
             lag = float(metrics.get('stream_lag_ms', 0.0) or 0.0)
             set_chip(bar.video_chip, '● Відео: {}/1 · {:.0f} мс'.format(0 if stale else 1, lag),
                      CHIP_BAD if stale else CHIP_OK)
+        self._show_decoder_delay(worker if running else None)
         # the detection button follows the detector's own state; the status chip also shows link states
         chip_text = {S.DETECTION_ACTIVE: S.CHIP_DETECTING, S.WARMING_UP: S.CHIP_WARMING_UP}.get(
             self.start_detection_button.text(), '') if running else ''
@@ -4432,6 +4563,31 @@ class MainWindow(QMainWindow):
             set_chip(bar.alarm_chip, 'Тривога: не підтверджено', CHIP_WARN)
         else:
             set_chip(bar.alarm_chip, 'Тривога: немає', CHIP_OFF)
+
+    def _show_decoder_delay(self, worker):
+        """The measured delay of the GStreamer decoder next to its choice; a slow one is a warning there and one
+        journal line, never a silent switch (S13 A7)."""
+        delay = worker.decoder_delay() if worker is not None and worker.isRunning() else None
+        if not isinstance(delay, tuple):
+            self.gst_decoder_note.clear()
+            self.gst_decoder_note.hide()
+            return
+        name, ms, frames = delay
+        hardware = not name.startswith('avdec')
+        slow = frames > DECODER_MAX_HELD_FRAMES or (hardware and ms > HARDWARE_DECODER_SLOW_MS)
+        if slow:
+            text = '⚠ {}: цей декодер додає ≈ {:.0f} мс (тримає ≈ {:.0f} кадр.)'.format(name, ms, frames)
+            if hardware:
+                text += '. Програмний декодер зазвичай швидший.'
+            if name not in self._slow_decoders:
+                self._slow_decoders.add(name)
+                self.journal.add(JOURNAL_WARNING, 'відео', 'GStreamer, декодер ' + text[2:])
+        else:
+            text = 'Зараз працює {}: затримка декодера {:.0f} мс.'.format(name, ms)
+        if self.gst_decoder_note.text() != text:
+            self.gst_decoder_note.setText(text)
+            self.gst_decoder_note.setStyleSheet('color: #ffb347;' if slow else '')
+        self.gst_decoder_note.show()
 
     def _update_source_controls(self):
         source_labels = S.CARD_SOURCE
@@ -4961,6 +5117,12 @@ class MainWindow(QMainWindow):
         self.gst_decoder.currentIndexChanged.connect(
             lambda _index, field=self.gst_decoder: self._setting_changed('gst_decoder', field.currentData()))
         self._add_source_row(rtsp_controls_layout, 'gst_decoder', self.gst_decoder)
+        self.gst_decoder_note = QLabel('')          # S13 A7: what the decoder in use really costs
+        self.gst_decoder_note.setObjectName('hintLabel')
+        self.gst_decoder_note.setWordWrap(True)
+        self.gst_decoder_note.hide()
+        self._slow_decoders = set()                 # decoders already named in the journal
+        rtsp_controls_layout.addWidget(self.gst_decoder_note)
         self.gst_drop_on_latency = QCheckBox()
         self.gst_drop_on_latency.setObjectName('sourceGstDropOnLatency')
         self.gst_drop_on_latency.setChecked(bool(self.settings_values['gst_drop_on_latency']))
@@ -5256,7 +5418,7 @@ class MainWindow(QMainWindow):
         self.ip_page.reset_layout_button.clicked.connect(self._camera_layout_reset)
         self.ip_page.pause_extras_box.toggled.connect(self._camera_pause_extras)
         self.ip_page.camera_editor.saved.connect(self._camera_list_saved)
-        self.ip_page.top_bar.startScreen.connect(self._show_selection_page)
+        self.ip_page.top_bar.startScreen.connect(self._back_clicked)
         self.ip_page.top_bar.manageProfiles.connect(self._manage_profiles)
         self.page_stack.addWidget(self.ip_page)
         self.setCentralWidget(self.page_stack)
@@ -6370,7 +6532,7 @@ class MainWindow(QMainWindow):
         self._start_worker('video', str(source_path), str(output_path), fps)
 
     def _start_worker(self, source_type, source, output_path, output_fps, rtsp_transport='tcp',
-                      weak_link=False, both_streams=False):
+                      weak_link=False, both_streams=False, keep_alarm=False):
         self._last_error = None
         if hasattr(self, 'stage_table'):         # S10 U8: a new source: the stage table starts empty
             self.stage_table.reset()
@@ -6444,6 +6606,8 @@ class MainWindow(QMainWindow):
         worker.start()
         self._set_running_controls(True)
         self.status_chip.setText(S.CHIP_CONNECTING)
+        if keep_alarm and self._alarm_active:
+            return                               # it sounds until the user confirms it
         self._stop_alarm()
         self.alert_banner.setText(S.MONITORING_STARTED)
         self.alert_banner.setProperty('alert', False)
@@ -7156,6 +7320,11 @@ class MainWindow(QMainWindow):
                     S.STOPPING_SOURCE_TITLE,
                     S.STOPPING_SOURCE,
                 )
+                event.ignore()
+                return
+        for worker in list(self._retired_workers):   # captures the detector left: a running QThread must not be destroyed
+            if not worker.wait(2500):
+                QMessageBox.warning(self, S.STOPPING_SOURCE_TITLE, S.STOPPING_SOURCE)
                 event.ignore()
                 return
         if self.screenshot_writer is not None and self.screenshot_writer.isRunning():

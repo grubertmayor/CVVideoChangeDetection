@@ -71,7 +71,8 @@ class CameraListEditor(QWidget):
         self.add_button.setToolTip('Новий рядок: назва, HD і (за бажанням) SD URL, роль, транспорт.')
         self.add_button.clicked.connect(lambda: self.add_row(None))
         self.remove_button = QPushButton('Видалити вибрану')
-        self.remove_button.setToolTip('Прибрати вибрану камеру зі списку (до «Зберегти» нічого не змінено).')
+        self.remove_button.setToolTip('Прибрати вибрану камеру зі списку (збережеться з «Зберегти камери» або '
+                                      'з наступним «Підключити відео»).')
         self.remove_button.clicked.connect(self._remove_selected)
         self.save_button = QPushButton('Зберегти камери')
         self.save_button.setObjectName('primaryButton')
@@ -87,6 +88,7 @@ class CameraListEditor(QWidget):
         self.error_label.setWordWrap(True)
         layout.addWidget(self.error_label)
         self._shown = {}                     # (row, column) -> the stream an existing camera shows
+        self._loaded = ()                    # the list as last set: dirty() compares with it
         self._rendering = False
         self.table.itemChanged.connect(self._typed)
 
@@ -98,6 +100,16 @@ class CameraListEditor(QWidget):
         for camera in cameras:
             self.add_row(camera)
         self.error_label.setText('')
+        self._loaded = self._rows()
+
+    def _rows(self):
+        return tuple((self._cell(row, 0), self._cell(row, 1), self._cell(row, 2),
+                      self.table.cellWidget(row, 3).currentData(), self.table.cellWidget(row, 4).currentData())
+                     for row in range(self.table.rowCount()))
+
+    def dirty(self):
+        """Edited since it was loaded and not saved (S13 A4: «Підключити відео» saves it first)."""
+        return self._rows() != self._loaded
 
     def add_row(self, camera):
         if camera is None:
@@ -136,6 +148,7 @@ class CameraListEditor(QWidget):
             if self._cell(row, 0) == name:
                 combo = self.table.cellWidget(row, 4)
                 combo.setCurrentIndex(combo.findData(transport))
+                self._loaded = tuple(r[:4] + (transport,) if r[0] == name else r for r in self._loaded)
                 return
 
     def _render_row(self, row):
@@ -170,8 +183,12 @@ class CameraListEditor(QWidget):
     def _remove_selected(self):
         row = self.table.currentRow()
         if row >= 0:
+            was_main = self.table.cellWidget(row, 3).currentData() == 'main'
             self.table.removeRow(row)
             self._shown = {r if r < row else r - 1: v for r, v in self._shown.items() if r != row}
+            roles = [self.table.cellWidget(r, 3) for r in range(self.table.rowCount())]
+            if was_main and roles and not any(role.currentData() == 'main' for role in roles):
+                roles[0].setCurrentIndex(roles[0].findData('main'))     # S13 A4: the list stays valid
 
     def cameras(self):
         """The cameras as typed (the URLs may still hold a password). ValueError (Ukrainian) for a bad row."""
@@ -200,10 +217,15 @@ class CameraListEditor(QWidget):
         return ((item.data(REAL) or '') if column in URL_COLUMNS else item.text()).strip()
 
     def _save(self):
+        self.save()
+
+    def save(self):
+        """«Зберегти камери»; False when a row is wrong (the reason is in error_label)."""
         try:
             cameras = self.cameras()
         except ValueError as error:
             self.error_label.setText('Не збережено: {}'.format(error))
-            return
+            return False
         self.error_label.setText('')
         self.saved.emit(cameras)
+        return True

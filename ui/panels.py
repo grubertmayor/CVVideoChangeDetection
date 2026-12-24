@@ -34,6 +34,10 @@ class PanelMover:
         widget.show()
         holder.hide()
 
+    def release(self, name):
+        """The caller gives the widget its place (a camera tile): only the empty classic slot hides."""
+        self._slots[name][0].hide()
+
     def restore(self, name):
         holder, widget = self._slots[name]
         if widget.parentWidget() is not holder:

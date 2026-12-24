@@ -249,3 +249,8 @@ Details and numbers: `docs/s12_progress.md`.
   takes PyAV's values), TCP guard kept; T2 8332659 (40 Hz); F cb28ed4 (a new ride joins the fit), 896e67f
   (recovery regressions); code review fixes 7859f0d (video), 07279b0 (robot). Bench tools: 05a0e62, c2a416f,
   fe7ad9f.
+
+## S13 A: alarm, camera windows, decoder (branch feature/s13-a-fixes)
+
+Details and numbers: `docs/s13_progress.md`.
+- A1 6806172, A2-A6 0288c58, A7 6c86537, code review fixes edbe392.

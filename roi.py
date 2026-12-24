@@ -65,6 +65,11 @@ class RoiState:
         self.committed = list(self.working)
         return True
 
+    def replace(self, rects):
+        """Other applied zones (the detector moved to another camera), nothing pending."""
+        self.committed = normalize_rects(rects)
+        self.working = list(self.committed)
+
     def clear(self):
         self.working = []
         self.committed = []

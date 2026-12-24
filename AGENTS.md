@@ -17,7 +17,8 @@ Ukrainian.
   zones -> stabilization/exposure -> blur -> subtractor (MOG2 / GSOC / SuBSENSE / legacy) -> morphology -> blob merge +
   filters -> tracker (simple / OC-SORT) -> motion confirmation -> alert (banner, sound, screenshots).
 - `params.py`: `PARAM_SPECS`, every tunable setting with its UI range, tooltip and save/load.
-- `pyav_capture.py`, `gst_capture.py`, `gst_support.py`: video capture backends (PyAV is the main one, plus GStreamer).
+- `pyav_capture.py`, `gst_capture.py`, `gst_support.py`: video capture backends (PyAV is the main one, plus GStreamer;
+  `tools/gst_decoder_bench.py` measures how long each GStreamer decoder holds a frame).
 - `corruption.py`, `exposure_guard.py`, `stabilizer.py`, `roi.py`: corrupt-frame filter, brightness-jump guard, ECC
   stabilization, ignore zones.
 - `video_reconnect.py`: make-before-break RTSP reconnect (link probe, staggered opens, the first clean frame wins).
@@ -145,9 +146,12 @@ Detector:
 - Motion confirmation is the statistical test in `motion_confirmer.py`.
 - `blob_merge_distance` default 16; `min_area_px` is in PROCESSING pixels (no source scaling; default 80). Old saved
   `min_area` (source pixels) is converted once on load.
-- The detector works on the stream that is shown; it never opens its own stream.
+- The detector works on the stream that is shown; it never opens its own stream. «Камера для детекції» moves it at once,
+  also while the video runs; ignore zones belong to the camera they were drawn on (S13 A3).
 - Cameras belong to profiles, including the connectionless «без робота» profile. Applying shared HD/SD stream
   options preserves each camera's identity, URLs, role, credentials and transport.
+- GStreamer «авто» is the software decoder; a slow decoder is named next to its choice and once in the journal, never
+  switched silently (S13 A7).
 - Disconnect video before editing or deleting its profile or importing profiles. A stale camera session must never
   overwrite newer camera settings.
 
