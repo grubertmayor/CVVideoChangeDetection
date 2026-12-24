@@ -118,7 +118,9 @@ class FormAndOpenTest(WatchdogTestCase):
         self.assertTrue(window.findChild(QCheckBox, 'sourceGstDropOnLatency').isChecked())
         capture = Mock()
         capture.isOpened.return_value = True
-        values = dict(capture_backend='gstreamer', gst_retransmission=True, gst_drop_on_latency=False)
+        import video_pairs                      # S12 P1: drop-on-latency is a value of the GStreamer · UDP pair
+        values = video_pairs.set_own(dict(capture_backend='gstreamer', gst_retransmission=True), 'gstreamer', 'udp',
+                                     'gst_drop_on_latency', False)
         with patch.object(app, 'GstRtspCapture', return_value=capture) as make:
             app.CaptureWorker('rtsp', 'rtsp://cam/1', '', values, rtsp_transport='udp')._open_rtsp_capture()
         self.assertEqual((make.call_args.kwargs['retransmission'], make.call_args.kwargs['drop_on_latency']),

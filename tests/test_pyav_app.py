@@ -11,6 +11,7 @@ import numpy as np
 from PySide6.QtWidgets import QApplication
 
 import app
+import video_pairs
 from app import DEFAULT_SETTINGS, CaptureWorker
 from params import PARAM_SPECS
 from tests import WatchdogTestCase
@@ -34,8 +35,8 @@ class SettingsTest(WatchdogTestCase):
 
 class OpenTest(WatchdogTestCase):
     def _worker(self, transport='udp', **settings):
-        values = {'capture_backend': 'pyav', 'rtsp_open_timeout_s': 4.0, 'rtsp_stall_timeout_ms': 1500,
-                  'rtsp_udp_buffer_kb': 2048}
+        values = {'capture_backend': 'pyav', 'rtsp_open_timeout_s': 4.0, 'rtsp_stall_timeout_ms': 1500}
+        values = video_pairs.set_own(values, 'pyav', 'udp', 'rtsp_udp_buffer_kb', 2048)    # S12 P1: per pair
         values.update(settings)
         return CaptureWorker('rtsp', URL, '', values, rtsp_transport=transport)
 
@@ -47,9 +48,11 @@ class OpenTest(WatchdogTestCase):
             opened = self._worker()._open_rtsp_capture()
         self.assertIs(opened, capture)
         ffmpeg.assert_not_called()
-        make.assert_called_once_with(URL, transport='udp', open_timeout_ms=4000, silence_timeout_ms=1500,
+        make.assert_called_once_with(URL, transport='udp', open_timeout_ms=4000,
+                                     silence_timeout_ms=20000,     # S12 R1: rtsp_old_session_keep_s
                                      udp_buffer_kb=2048, latency_guard_ms=600,
-                                     catchup_timeout_ms=5000, gap_hold=True)
+                                     catchup_timeout_ms=5000, gap_hold=True,
+                                     reorder_queue=64, max_delay_ms=100)        # S12 P1: the PyAV · UDP pair
 
     def test_failure_never_falls_back(self):
         from pyav_capture import PyAvOpenError

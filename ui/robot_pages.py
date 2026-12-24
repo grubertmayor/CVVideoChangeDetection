@@ -651,8 +651,8 @@ class FailsafePage(Page):
         if s is None or s.get('audit_level') is None:
             self.live.setText('Аудит ще не зроблено: «Перевірити» або «Підключити робота».')
             return
-        level = {'safe': '✓ безпечно', 'critical': '✗ КРИТИЧНО', 'unknown': '⚠ невідомо'}.get(s['audit_level'],
-                                                                                              s['audit_level'])
+        level = {'safe': '✓ безпечно', 'rearm': '⚠ зупиниться, потім новий ARM', 'critical': '✗ КРИТИЧНО',
+                 'unknown': '⚠ невідомо'}.get(s['audit_level'], s['audit_level'])
         lines = [level, _value(s, 'audit_text', missing='')]
         if s.get('audit_receiver'):
             lines.append('з приймачем: ' + s['audit_receiver'])

@@ -215,3 +215,21 @@ class TeleopToolTest(WatchdogTestCase):
         with open(os.path.join(root, 'pixi.toml'), encoding='utf-8') as f:
             self.assertIn('teleop = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.teleop"',
                           f.read())
+
+
+class RateByTransportTests(WatchdogTestCase):
+    """S12 F: 40 Hz helped UDP control (T2) and hurt TCP control (the commands queue behind the lost ones: command age
+    p50 on the replay 3.6-5.1 s at 40 Hz against 0.9-2.9 s at 25 Hz). Without --rate: UDP 40 Hz, TCP 25 Hz."""
+
+    def parse(self, *argv):
+        import tempfile
+        from tools import teleop
+        return teleop.parse_args(list(argv) + ['--mapping-dir', tempfile.mkdtemp()])
+
+    def test_the_default_rate_follows_the_transport(self):
+        self.assertEqual(self.parse('udpout:127.0.0.1:14550').rate, 40.0)
+        self.assertEqual(self.parse('tcp:127.0.0.1:5762').rate, 25.0)
+
+    def test_a_typed_rate_wins(self):
+        self.assertEqual(self.parse('tcp:127.0.0.1:5762', '--rate', '40').rate, 40.0)
+        self.assertEqual(self.parse('udpout:127.0.0.1:14550', '--rate', '25').rate, 25.0)

@@ -51,11 +51,12 @@ class FakeContainer:
 
 
 class CaptureTest(WatchdogTestCase):
-    def open(self, packets, end=None, sar=None, **kw):
+    def open(self, packets, end=None, sar=None, transport='tcp', **kw):
+        # S12 U1: holding damaged frames is TCP behaviour now (UDP shows them: tests/test_s12_pyav_udp.py)
         from pyav_capture import PyAvRtspCapture
         container = FakeContainer(packets, end)
         container.streams.video[0].sample_aspect_ratio = sar
-        cap = PyAvRtspCapture('rtsp://cam/1', 'udp', opener=lambda *a: container, read_timeout_ms=200, **kw)
+        cap = PyAvRtspCapture('rtsp://cam/1', transport, opener=lambda *a: container, read_timeout_ms=200, **kw)
 
         def stop():
             cap._stop.set()
@@ -182,6 +183,14 @@ class OptionsTest(WatchdogTestCase):
         tcp = ffmpeg_options('tcp')
         self.assertEqual(tcp['rtsp_transport'], 'tcp')
         self.assertNotIn('buffer_size', tcp)
+
+    def test_the_open_probes_little(self):
+        # S12 R1, measured at a 130 ms RTT (weak camera, 5 opens each): probesize 500 kB / 1 s took 1.92 s to open
+        # and 2.35 s to the first frame; 4 kB / 0.5 s 0.85 s and 1.35 s; the size came from the SDP in all
+        from pyav_capture import ffmpeg_options
+        for transport in ('tcp', 'udp'):
+            options = ffmpeg_options(transport)
+            self.assertEqual((options['probesize'], options['analyzeduration']), ('4096', '500000'))
 
 
 class ReviewFixesTest(WatchdogTestCase):

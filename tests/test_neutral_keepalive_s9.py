@@ -9,7 +9,8 @@ from tests import WatchdogTestCase
 from tests.test_robot_link import wait_for
 from tests.test_teleop import Base, StubControl, StubJournal, StubTelemetry, intervals
 
-PERIOD = 1.0 / 25            # TeleopSettings.control_rate_hz default
+RATE_HZ = 25.0               # pinned: these tests check the keep-alive, not the default rate (S12 T2 made it 40)
+PERIOD = 1.0 / RATE_HZ
 # «no gap > 1 send period» = no send slot missing: a missing slot is a gap of 2 periods (80 ms); a late wake-up on
 # Windows under the full suite's load gives single gaps of 60-63 ms (measured), which are not a missing message
 MAX_GAP = 2 * PERIOD
@@ -36,17 +37,41 @@ def _chans(msg):
 
 
 class KeepNeutralTest(Base):
+    def rig(self, *args, **settings):
+        settings.setdefault('control_rate_hz', RATE_HZ)
+        return super().rig(*args, **settings)
+
     def _drive(self, plan=None, key='uid-A'):
         self.rig()
         self.link.armed = True
         self.teleop.set_plan(plan or _rc_plan(), robot=key)
         with self.teleop._lock:
             self.teleop._neutral = False                 # ARM granted earlier
+            self.teleop._operator_armed = True           # S12 B8: by the operator, in this session
         self.control.set(throttle=0.5)
         self.assertTrue(wait_for(lambda: self.last() is not None and getattr(self.last(), 'chan3_raw', 0) > 1600, 2))
 
+    def _stop_driving(self):
+        """S12 B3: the operator's DISARM ends driving (the stub robot stays armed: it may be armed)."""
+        from robot.control_input import STOP
+        self.control.request(STOP)
+        self.assertTrue(wait_for(lambda: not self.teleop.driving(), 1))
+
+    def test_while_driving_a_blocked_reread_keeps_the_plan_in_use(self):
+        """S12 B3 (user, 2026-12-23): a re-read that failed never stops a robot that is being driven."""
+        self._drive()
+        self.teleop.reconfirm()                          # LOST -> CONNECTED
+        t0 = time.perf_counter()
+        self.teleop.set_plan(_blocked(), robot='uid-A')  # the re-read timed out: «мотори: не знайдено»
+        time.sleep(1.0)
+        after = [(t, m) for t, m in self.link.sent if t > t0 + 0.03]
+        self.assertTrue(all(_chans(m) == (1700, 1500) for _t, m in after), [_chans(m) for _t, m in after][:5])
+        self.assertLess(max(intervals([t for t, _m in self.link.sent if t > t0 - 0.2])), MAX_GAP)
+        self.assertIn('DISARM', self.teleop.status().deferred)
+
     def test_armed_reconnect_then_blocked_config_keeps_sending_trim(self):
         self._drive()
+        self._stop_driving()                             # S12 B3: not driving, the robot may still be armed
         self.teleop.reconfirm()                          # LOST -> CONNECTED
         t0 = time.perf_counter()
         self.teleop.set_plan(_blocked(), robot='uid-A')  # the re-read timed out: «мотори: не знайдено»
@@ -66,6 +91,7 @@ class KeepNeutralTest(Base):
     def test_sticks_stay_blocked_and_arm_is_refused(self):
         self._drive()
         self.teleop.set_plan(_blocked(), robot='uid-A')
+        self._stop_driving()                             # S12 B3: the blocked plan applies at DISARM
         self.control.set(throttle=0.9)
         time.sleep(0.3)
         self.assertEqual(_chans(self.last()), (1500, 1500))
@@ -80,6 +106,7 @@ class KeepNeutralTest(Base):
         self.teleop.set_plan(ControlPlan('manual_control'), robot='uid-A')
         self.control.set(throttle=0.5)
         self.assertTrue(wait_for(lambda: self.last() is not None and getattr(self.last(), 'z', 0) == 500, 2))
+        self._stop_driving()                             # S12 B3: while driving the wait plan would wait for DISARM
         t0 = time.perf_counter()
         self.teleop.set_plan(WAIT_CONFIG, robot='uid-A')
         time.sleep(0.8)
@@ -128,6 +155,10 @@ class KeepNeutralTest(Base):
 
 
 class JoystickLostWhileArmedTest(Base):
+    def rig(self, *args, **settings):
+        settings.setdefault('control_rate_hz', RATE_HZ)
+        return super().rig(*args, **settings)
+
     def test_unplugged_joystick_keeps_neutral_while_armed(self):
         self.rig(neutral_on_loss_s=0.3)
         self.link.armed = True
@@ -170,7 +201,7 @@ class Bucefal2ReplicaTest(WatchdogTestCase):
         journal = Journal(link)
         self.addCleanup(journal.close)
         control = StubControl()
-        teleop = Teleop(link, telemetry, journal, control, TeleopSettings())
+        teleop = Teleop(link, telemetry, journal, control, TeleopSettings(control_rate_hz=RATE_HZ))
         teleop.set_plan(_rc_plan(), robot='sysid1-fa4e')
         teleop.start()
         self.addCleanup(teleop.close)
@@ -187,7 +218,7 @@ class Bucefal2ReplicaTest(WatchdogTestCase):
                 disarmed_at = time.perf_counter() - t0
             time.sleep(0.05)
         self.assertIsNone(disarmed_at, 'disarmed {:.2f} s after the block'.format(disarmed_at or 0))
-        self.assertEqual(robot.rc_in[3], 1500)                               # stopped by trim, not by a failsafe
+        self.assertGreater(robot.rc_in[3], 1600)        # S12 B3: the operator drives on; the block waits for DISARM
         self.assertEqual(robot.mode, 0)                                      # still MANUAL
 
 

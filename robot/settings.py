@@ -40,10 +40,13 @@ class LinkSettings:
     no_heartbeat_hint_s: float = 5.0    # no vehicle HEARTBEAT this long after connecting -> a hint
     tcp_connect_timeout_s: float = 3.0
     reconnect_min_s: float = 0.5        # TCP reconnect backoff, doubled up to reconnect_max_s
-    reconnect_max_s: float = 5.0
+    reconnect_max_s: float = 1.0        # S12 B6 [ПРИПУЩЕННЯ]: was 5 s (a long outage then cost up to 5 s more)
     # S6.9.2, TCP only (robot1 2026-12-12: an outage left a socket open and silent for 38 s; commands sent meanwhile
     # wait in the TCP buffers and arrive as a burst when it ends). NEW
     tcp_stale_reconnect_s: float = 5.0  # nothing from the vehicle on the open socket this long: close it, reconnect
+    # S12 R2: nothing from the vehicle this long on a socket that was heard: try a new connection next to it (the
+    # first one with data carries control; after tcp_stale_reconnect_s only new ones). 0 = off. NEW [ПРИПУЩЕННЯ]
+    tcp_side_connect_s: float = 2.0
     dscp_ef: bool = False               # S7 C5: mark MAVLink packets DSCP EF (46): a router with QoS sends them first
     tcp_hold_silence_s: float = 1.0     # nothing from the vehicle this long: one neutral, then no stick commands
     timesync_interval_s: float = 2.0    # RTT probe (TIMESYNC request)
@@ -105,6 +108,8 @@ class LinkSettings:
             raise ValueError('command_attempts must be >= 1')
         if not 0 <= self.tcp_stale_reconnect_s <= 600:
             raise ValueError('tcp_stale_reconnect_s must be 0..600 s (0 = off), got {}'.format(self.tcp_stale_reconnect_s))
+        if not 0 <= self.tcp_side_connect_s <= 60:
+            raise ValueError('tcp_side_connect_s must be 0..60 s (0 = off), got {}'.format(self.tcp_side_connect_s))
         if not 0 <= self.tcp_hold_silence_s <= 10:
             raise ValueError('tcp_hold_silence_s must be 0..10 s (0 = off), got {}'.format(self.tcp_hold_silence_s))
         return self
@@ -293,7 +298,7 @@ class TeleopSettings:
     """robot.teleop: the MANUAL_CONTROL send loop, arm / disarm (MANUAL set on ARM; DISARM is the stop). NEW.
     S4.6.2 removed mode_mismatch_warn (no mode switch any more); S4.6.3 removed estop_force_disarm (every
     DISARM is sent with the force magic 21196)."""
-    control_rate_hz: float = 25.0       # MANUAL_CONTROL per second, own thread, monotonic schedule
+    control_rate_hz: float = 40.0       # MANUAL_CONTROL per second, own thread, monotonic schedule (S12 T2: was 25)
     neutral_on_loss_s: float = 0.5      # joystick lost: neutral this long, then silence (robot timeout takes over)
     our_command_window_s: float = 2.0   # a mode / arm change this soon after our command is "нашою командою"
     reverse_steering: str = 'camera'    # S4.6.4: steering with REVERSE on: camera | mirror (profiles.reverse_output)
@@ -421,6 +426,14 @@ LINK_TOOLTIPS = {
                              'Менше — швидше вихід із «завислого» з’єднання, але частіші перепідключення на поганому '
                              'зв’язку; більше — довше чекаємо, що старе з’єднання оживе; 0 — вимкнено. Діапазон '
                              '0..600 с, 5 с (за замовчуванням). [ПРИПУЩЕННЯ]',
+    'tcp_side_connect_s': 'NEW. Лише TCP: якщо від робота, який уже відповідав на цьому з’єднанні, нічого не '
+                          'надходить стільки секунд, програма пробує нове з’єднання поруч зі старим (раз на 1 с, '
+                          'кожне живе 2 с без даних). Перше, яким прийдуть дані від робота, далі несе керування; '
+                          'інше закривається разом зі старими командами в ньому. Команди завжди йдуть лише одним '
+                          'з’єднанням. Старе все одно закривається через «перепідключення без даних», далі лише нові '
+                          'спроби, без паузи. Менше — швидше після '
+                          'обриву, але більше зайвих спроб на звичних паузах (до 1.7 с); 0 — вимкнено (як раніше). '
+                          'Діапазон 0..60 с, 2 с (за замовчуванням). [ПРИПУЩЕННЯ]',
     'tcp_hold_silence_s': 'NEW. Лише TCP: якщо від робота нічого не надходить стільки секунд, програма надсилає '
                           'одну нейтраль (trim) і припиняє надсилати команди стіків, доки робот знову не озветься; '
                           'так команди не накопичуються в TCP і не приходять пачкою після обриву. Менше — менше '
@@ -449,7 +462,10 @@ TELEMETRY_TOOLTIPS = {
 TELEOP_TOOLTIPS = {
     'control_rate_hz': 'NEW. Частота надсилання MANUAL_CONTROL роботу, Гц. Більше — плавніше керування і менша '
                        'затримка реакції, але більше трафіку; менше — керування ривками, при втратах пакетів '
-                       'робот швидше спрацює за власним таймаутом. Діапазон 10..50, 25 Гц (за замовчуванням).',
+                       'робот швидше спрацює за власним таймаутом. Діапазон 10..50; за замовчуванням UDP 40 Гц, TCP 25 Гц (до S12 '
+                       'скрізь 25). Стенд S12: по UDP 40 Гц дало вік команди на роботі p50 на 10 мс менший при поганому '
+                       'Starlink і не гірший на інших каналах, ціною 7.8 кбіт/с вгору замість 5; по TCP частіші команди '
+                       'стають у чергу за втраченими (вік p50 3.6-5.1 с проти 0.9-2.9 с), тому там 25 Гц.',
     'neutral_on_loss_s': 'NEW. Скільки секунд після відключення пульта надсилати нейтраль (газ 0, кермо 0), потім '
                          'замовкнути, щоб спрацював таймаут робота (RC_OVERRIDE_TIME). Поки робот озброєний (або '
                          'це невідомо), тиші немає: нейтраль іде далі, щоб failsafe робота не роззброїв його (S9.0). '
@@ -514,7 +530,7 @@ def parse_expo_levels(text):
 
 
 def default_robot_settings_dir():
-    """Per-user robot settings (joystick mappings): %APPDATA%\CVVideoChangeDetection\robot on Windows,
+    r"""Per-user robot settings (joystick mappings): %APPDATA%\CVVideoChangeDetection\robot on Windows,
     ~/.config/CVVideoChangeDetection/robot elsewhere. FRAMEGUARD_ROBOT_SETTINGS_DIR overrides it (tests)."""
     override = os.environ.get('FRAMEGUARD_ROBOT_SETTINGS_DIR', '').strip()
     if override:

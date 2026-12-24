@@ -25,6 +25,10 @@ os.environ['FRAMEGUARD_ROBOT_SETTINGS_DIR'] = os.path.join(_SETTINGS_DIR, 'robot
 os.environ['FRAMEGUARD_GLOBAL_HOTKEY'] = '0'
 atexit.register(shutil.rmtree, _SETTINGS_DIR, True)
 
+# ... and a video reconnect's link probe (S12 R1) never leaves the machine: test URLs name example hosts
+import video_reconnect  # noqa: E402
+video_reconnect.ALLOW_REMOTE_PROBE = False
+
 
 log = logging.getLogger('tests')
 

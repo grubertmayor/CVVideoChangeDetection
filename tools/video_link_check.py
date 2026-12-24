@@ -63,6 +63,9 @@ def build_parser():
     parser.add_argument('--name', default='камера', help='як показувати камеру замість адреси')
     parser.add_argument('--show-addresses', action='store_true', help='показати адресу в цій консолі')
     parser.add_argument('--json', default=None, help='записати підсумок у JSON-файл')
+    parser.add_argument('--timeline', default=None,
+                        help='S12 стенд: записати в JSON час (годинник ПК), затримку й «битість» кожного показаного '
+                             'кадру та час кожного перепідключення')
     parser.add_argument('--label', default='', help='позначка рядка підсумку (для таблиць стенду)')
     parser.add_argument('--settings', choices=('saved', 'defaults'), default='saved',
                         help='налаштування застосунку: збережені (за замовчуванням) або типові (стенд)')
@@ -74,8 +77,10 @@ def build_parser():
     return parser
 
 
-def apply_overrides(settings, pairs):
-    """--set key=value on top of the settings; the value takes the type of the parameter's default."""
+def apply_overrides(settings, pairs, backend=None, transport=None):
+    """--set key=value on top of the settings; the value takes the type of the parameter's default. S12 P1: a value
+    of the backend + transport pair in use (video_pairs) becomes that pair's own value."""
+    import video_pairs
     out = dict(settings)
     for pair in pairs:
         key, sep, raw = pair.partition('=')
@@ -88,6 +93,8 @@ def apply_overrides(settings, pairs):
             out[key] = type(default)(float(raw)) if isinstance(default, int) else float(raw)
         else:
             out[key] = raw
+        if key in video_pairs.recommended(backend, transport):
+            out = video_pairs.set_own(out, backend, transport, key, out[key])
     return out
 
 
@@ -142,13 +149,23 @@ def describe(result):
     if result.get('reopens') is not None:
         lines.append('перепідключень {} · перевищень затримки (behind) {}'.format(result['reopens'],
                                                                                  result.get('behind', 0)))
+    if result.get('attempts'):
+        lines.append('спроб підключення {} · зайвих (стара сесія повернулась) {} · проб зв’язку {}'.format(
+            result['attempts'], result.get('needless_attempts', 0), result.get('probes', 0)))
     return lines
+
+
+TIMELINE = None          # S12 N3 (--timeline): [wall time, delay ms or None, smeared] of every shown frame
 
 
 def _frame_sample(frames, image, now_s):
     code = video_clock.read_code(image)
-    delay = video_clock.delay_ms(code[0], time.time() * 1000.0) if code else None
-    frames.add(now_s, delay, video_clock.is_smeared(image, code) if code or frames.coded else False)
+    wall = time.time()
+    delay = video_clock.delay_ms(code[0], wall * 1000.0) if code else None
+    smeared = video_clock.is_smeared(image, code) if code or frames.coded else False
+    frames.add(now_s, delay, smeared)
+    if TIMELINE is not None:
+        TIMELINE['frames'].append((round(wall, 4), None if delay is None else round(delay, 1), int(bool(smeared))))
 
 
 # -- PyAV ---------------------------------------------------------------------------------------------------
@@ -314,11 +331,17 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
     counters = install_ffmpeg_log_counters() if backend == 'pyav' else None
     first = None
     last_report = start
+    reopens_seen = 0
     try:
         worker.start()
         while time.perf_counter() - start < seconds and worker.isRunning():
             display = worker.take_display_frame()
             now = time.perf_counter()
+            if TIMELINE is not None:                 # S12 N3: when each reopen happened (wall clock)
+                count = worker.take_metrics().get('reconnects', 0)
+                if count > reopens_seen:
+                    TIMELINE['reopens'] += [round(time.time(), 4)] * (count - reopens_seen)
+                    reopens_seen = count
             if display is not None and display.get('frame') is not None:
                 if first is None:
                     first = now - start
@@ -349,7 +372,11 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
         if counters is not None:
             logging.getLogger('libav').removeHandler(counters)
             result['logs'] = counters.snapshot()
-    result.update(frames=frames.snapshot(), reopens=worker.take_metrics().get('reconnects', 0),
+    metrics = worker.take_metrics()
+    result.update(frames=frames.snapshot(), reopens=metrics.get('reconnects', 0),
+                  # S12 R1: full opens tried, those closed because the old session came back, link probes
+                  attempts=metrics.get('reconnect_attempts', 0), needless_attempts=metrics.get('needless_attempts', 0),
+                  probes=metrics.get('reconnect_probes', 0),
                   behind=log_count.behind, reopen_failed=log_count.reopen_failed, first_frame_s=first,
                   errors=errors, statuses=statuses[-20:])
     return result
@@ -411,7 +438,10 @@ def main(argv=None):
     result = {'label': args.label}
     settings = default_settings() if args.settings == 'defaults' else saved_settings()
     if args.set:
-        settings = apply_overrides(settings, args.set)
+        settings = apply_overrides(settings, args.set, args.backend, args.transport)
+    global TIMELINE
+    if args.timeline:
+        TIMELINE = {'frames': [], 'reopens': []}
     if args.backend == 'pyav-raw':
         result.update(run_pyav(args.url, args.transport, args.seconds, say=say, settings=settings))
     else:
@@ -444,6 +474,9 @@ def main(argv=None):
         with open(args.json, 'w', encoding='utf-8') as handle:
             json.dump(json.loads(mask(json.dumps(result, ensure_ascii=False, default=str))), handle,
                       ensure_ascii=False, indent=1)
+    if args.timeline:
+        with open(args.timeline, 'w', encoding='utf-8') as handle:
+            json.dump(TIMELINE, handle)
     if result.get('error'):
         return 2
     return 0 if (result.get('frames') or {}).get('frames') or (result.get('packets') or {}).get('packets') else 1

@@ -33,9 +33,9 @@ from video_stats import FfmpegLogCounters, PacketStats
 
 LOG = logging.getLogger('app.pyav')
 RELEASE_JOIN_S = 2.0                  # release() waits this long for the reader (it never closes under it)
-NO_SIGNAL_S = 1.0
+NO_SIGNAL_S = 1.0                     # no packet for this long: state 'no_signal'
 PTS_JUMP_BACK_S = 1.0                 # a PTS step back this large: the camera clock restarted
-LAG_FLOOR_DRIFT_PER_S = 0.010         # the lag floor may creep up this fast (camera / PC clock drift)                     # no packet for this long: state 'no_signal'
+LAG_FLOOR_DRIFT_PER_S = 0.010         # the lag floor may creep up this fast (camera / PC clock drift)
 DEBUG_ENV = 'FRAMEGUARD_FFMPEG_LOG'   # =1: FFmpeg's messages also go to the 'ffmpeg' logger (DEBUG)
 
 STATE_OK = 'ok'
@@ -50,6 +50,7 @@ STATE_TEXT = {
     STATE_CATCHUP: 'наздоганяю',
     STATE_DEAD: 'з’єднання втрачено',
 }
+LOSS_SHOWN_TEXT = 'втрата пакетів'
 
 
 class PyAvOpenError(RuntimeError):
@@ -132,12 +133,14 @@ def ffmpeg_options(transport, udp_buffer_kb=4096, reorder_queue=64, max_delay_ms
     longest wait for a missing packet (a late packet beyond it counts as lost); no input buffering."""
     if transport == 'srt':                # S7 V7: SRT does its own loss recovery and latency
         return {'fflags': 'nobuffer', 'flags': 'low_delay', 'probesize': '500000', 'analyzeduration': '1000000'}
+    # S12 R1: little probing. The camera's SDP carries the codec parameters; probing reads stream bytes for them
+    # (at 130 ms RTT, weak camera: 500 kB / 1 s -> open 1.92 s, first frame 2.35 s; 4 kB / 0.5 s -> 0.85 s, 1.35 s)
     options = {
         'rtsp_transport': transport,
         'fflags': 'nobuffer',
         'flags': 'low_delay',
-        'probesize': '500000',
-        'analyzeduration': '1000000',
+        'probesize': '4096',
+        'analyzeduration': '500000',
         'max_delay': str(int(max(0, max_delay_ms)) * 1000),
         'reorder_queue_size': str(int(max(0, reorder_queue))),
     }
@@ -171,6 +174,10 @@ class PyAvRtspCapture:
         self._state = STATE_OK
         self._waiting_since = None        # damage seen: no clean key frame yet since then
         self._need_key = True             # a new session: nothing before its first clean key frame (no reference)
+        # S12 U1: on UDP the picture keeps moving: damaged frames are shown as they are, marked (never analysed)
+        self.show_damage = transport == 'udp'
+        self._retrieved_damaged = False
+        self._frame_damaged = False
         self._last_packet_at = clock()
         self.error = None
         self.counters = FfmpegLogCounters()
@@ -192,7 +199,7 @@ class PyAvRtspCapture:
         self._frame_steps = collections.deque(maxlen=GAP_WINDOW)
         self._stats = {'pts_gaps': 0, 'corrupt_frames': 0,
                        'demuxed': 0, 'skipped': 0, 'catchups': 0, 'decoded': 0, 'delivered': 0, 'held_back': 0, 'episodes': 0, 'wait_s': [],
-                       'decode_exceptions': 0}
+                       'decode_exceptions': 0, 'shown_damaged': 0}
         self.router = LogRouter.install()
         opener = opener or self._open_av
         options = ffmpeg_options(transport, udp_buffer_kb, reorder_queue, max_delay_ms)
@@ -273,10 +280,15 @@ class PyAvRtspCapture:
                             self._need_key = False
                             if self._waiting_since is not None:
                                 self._recovered(now)
+                        elif self.show_damage:
+                            # S12 U1: shown as it is, marked damaged (the detector skips it)
+                            self._stats['shown_damaged'] += 1
+                            self._deliver(frame, damaged=True)
+                            continue
                         else:
                             self._stats['held_back'] += 1
                             continue
-                    self._deliver(frame)
+                    self._deliver(frame, damaged=damaged)
             if not self._stop.is_set():
                 self._end('потік закінчився (сервер закрив сесію)')
         except Exception as exc:          # PyAV: TimeoutError (silence), ConnectionError, FFmpegError ...
@@ -387,11 +399,16 @@ class PyAvRtspCapture:
         with self._cond:
             self._state = STATE_OK
 
-    def _deliver(self, frame):
+    def frame_damaged(self):
+        """S12 U1: the frame last retrieved is known to be damaged (shown, not for the detector)."""
+        return self._retrieved_damaged
+
+    def _deliver(self, frame, damaged=False):
         pts = getattr(frame, 'pts', None)
         pts_ms = pts * self._time_base * 1000.0 if pts is not None and self._time_base else 0.0
         with self._cond:
             self._frame = frame
+            self._frame_damaged = bool(damaged)
             self._frame_pts_ms = pts_ms
             self._sequence += 1
             self._stats['delivered'] += 1
@@ -421,6 +438,7 @@ class PyAvRtspCapture:
                 return False
             self._taken = self._sequence
             self._retrieved, self._retrieved_pts_ms = self._frame, self._frame_pts_ms
+            self._retrieved_damaged = self._frame_damaged
             self._frame = None
             return True
 
@@ -465,6 +483,8 @@ class PyAvRtspCapture:
             state = self._state
         if state != STATE_DEAD and age >= NO_SIGNAL_S:
             return STATE_NO_SIGNAL, STATE_TEXT[STATE_NO_SIGNAL].format(age)
+        if state == STATE_LOSS and self.show_damage:
+            return state, LOSS_SHOWN_TEXT        # S12 U1: the picture moves on, damage and all
         return state, STATE_TEXT[state]
 
     def stall_reason(self):

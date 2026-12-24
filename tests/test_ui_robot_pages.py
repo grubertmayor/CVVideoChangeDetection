@@ -80,8 +80,9 @@ class ArgFormTests(WatchdogTestCase):
         from ui.tool_runner import parser_of
         form = ArgForm(parser_of('teleop'))
         rate = form.controls['rate'][1]
-        self.assertEqual(rate.placeholderText(), '25 Гц (за замовчуванням)')
-        self.assertIn('25 Гц (за замовчуванням)', rate.toolTip())
+        # S12: the default follows the transport (UDP 40 Hz, TCP 25 Hz)
+        self.assertEqual(rate.placeholderText(), 'UDP 40 Гц, TCP 25 Гц (за замовчуванням)')
+        self.assertIn('UDP 40 Гц, TCP 25 Гц (за замовчуванням)', rate.toolTip())
         self.assertEqual(form.controls['reverse_steering'][1].itemText(0), 'camera (за замовчуванням)')
         for action, widget in form.controls.values():
             self.assertNotIn('типово', widget.toolTip().lower(), action.dest)

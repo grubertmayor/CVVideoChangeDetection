@@ -54,7 +54,7 @@ class QualityChange:
     text: str
 
 
-def metric_values(status, now=None, control_rate_hz=25.0):
+def metric_values(status, now=None, control_rate_hz=40.0):
     """{metric: value or None} from a LinkStatus (None: not known, not graded)."""
     if status.state not in (LinkState.CONNECTED, LinkState.DEGRADED, LinkState.LOST):
         return {}
@@ -72,7 +72,7 @@ def metric_values(status, now=None, control_rate_hz=25.0):
 
 
 class LinkQuality:
-    def __init__(self, settings=None, control_rate_hz=25.0):
+    def __init__(self, settings=None, control_rate_hz=40.0):
         self.settings = (settings or LinkQualitySettings()).validate()
         self.control_rate_hz = control_rate_hz
         self._levels = {}                     # metric -> its level with hysteresis

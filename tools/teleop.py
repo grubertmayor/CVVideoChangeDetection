@@ -74,6 +74,27 @@ EXIT_OK, EXIT_NEVER_CONNECTED, EXIT_LOST, EXIT_SETUP = 0, 2, 3, 6
 KEY_SPACE = 'Клавіатура: Пробіл'      # the journal's source of the Space key (S4.6.1)
 STAND_KEYS = ('s', 'S', 'і', 'І', 'ы', 'Ы')
 REREAD_WAIT_S = 15.0              # S6.10.3: after P, the risk question waits this long for the configuration re-read
+def connection_identity(status):
+    """S12 B2: what makes a reconnect «the same robot» before its board uid is read: the connection's transport and
+    address, the vehicle's sysid, compid, autopilot and type. None for an unverified UDP replacement source."""
+    target = getattr(status, 'target', None)
+    if target is None or getattr(target, 'replacement_source', ''):
+        return None
+    return (status.transport, status.address, target.sysid, target.compid, target.autopilot, target.mav_type)
+
+
+DEFERRED_NOTE = 'питань чекає DISARM: {}'                                                  # S12 B3
+DEFERRED_JOURNAL = 'Оператор керує роботом: питання відкладено до DISARM, робот не зупиняю: {}'
+DEFERRED_ASK_AFTER_S = 2.0           # S12 B3: after a DISARM the kept questions wait this long (a quick re-ARM wins)
+def replan_question(prompt):
+    """S12 B3: a question _replan asks by itself whenever it is still needed."""
+    return (prompt in (MAPPING_ACK_PROMPT, loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
+            or prompt.startswith((GUESS_ACK_PROMPT[:30], loss_audit.REARM_PROMPT[:40])))
+
+
+WORKING_METHODS = ('manual_control', 'rc_override')
+
+
 QUESTION_HOLD = 'спершу дайте відповідь на питання в консолі (Enter / Esc)'      # S6.10.3: ARM refused meanwhile
 STATUS_HZ = 5
 OTHER_PROGRAM_PROMPT = ('Цим роботом уже керує {} на цьому ПК. Якщо керувати звідси, команди надсилатимуть дві '
@@ -330,7 +351,11 @@ class TeleopTool:
         self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
         self.vehicle.subscribe(self._on_vehicle_config)
         self.vehicle.on_same_robot(self._on_same_robot)
+        self.vehicle.on_other_robot(self._on_other_robot)
+        self._last_connection = None         # S12 B2: (transport, address, sysid, compid, autopilot, type) last live
         self.link.subscribe('state', self._on_link_state)
+        self._deferred = {}                  # S12 B3: prompt -> _ask arguments kept while the operator drives
+        self.teleop.on_drive_end = self._on_drive_end
         # S6.6 / S7 V1: the tunnel to the robot (Tailscale direct / DERP relay by address or name, WireGuard
         # handshake age, else not checked), every 30 s on its own thread. The attribute keeps its S6.6 name.
         self.tailscale = None
@@ -436,9 +461,27 @@ class TeleopTool:
             self.was_lost = self.was_lost or new == LinkState.LOST
 
     def _on_link_state(self, old, new, status):
-        """S6.7.2: a new connection (not a DEGRADED -> CONNECTED recovery): confirm the robot before RC override."""
+        """S6.7.2: a new connection (not a DEGRADED -> CONNECTED recovery): confirm the robot before RC override.
+        S12 B2: one address and port = one robot: the same address, sysid, autopilot and vehicle type as before the
+        loss go on with the first packet (no trim, no ARM block); the board uid is checked in the background and a
+        different one drops control (_on_other_robot)."""
+        ident = connection_identity(status)
         if new == LinkState.CONNECTED and old != LinkState.DEGRADED:
-            self.teleop.reconfirm()
+            if ident is not None and ident == self._last_connection:
+                self.journal.add(INFO, 'link', 'Зв’язок повернувся: та сама адреса і той самий робот (sysid {}): '
+                                               'керування одразу, плату перевіряю у фоні'.format(ident[2]))
+            else:
+                self.teleop.reconfirm()
+        if new in (LinkState.CONNECTED, LinkState.DEGRADED) and ident is not None:
+            self._last_connection = ident
+
+    def _on_other_robot(self, key, old_key):
+        """S12 B2: after a reconnect to the same address another board answered: neutral at once; it is driven only
+        after its own configuration is read and a new ARM."""
+        self.teleop.other_robot()
+        self.journal.add(WARNING, 'vehicle', 'Після перепідключення за тією самою адресою інша плата ({}, була {}): '
+                                             'нейтраль; керування — після читання її налаштувань і нового ARM'.format(
+                                                 key, old_key))
 
     def _on_same_robot(self, key):
         """S6.8.4: the reconnect reached the same board (uid): RC override goes on at once, no trim while the
@@ -539,7 +582,7 @@ class TeleopTool:
                     and not self.ack_store.acked(config.key))
         with self._lock:
             rereading = self._rereading is not None and time.perf_counter() < self._rereading
-        wanted = None
+        wanted, wanted_hold = None, True
         if need_ack:
             plan = dataclasses.replace(plan, ack_needed=loss_audit.ACK_NEEDED)
             wanted = (loss_audit.ACK_PROMPT, self._on_ack)
@@ -550,13 +593,21 @@ class TeleopTool:
             # S8.0: the program's guess drives only after the stand check (S) or the operator's «так»
             wanted = (guess_prompt(plan.mapping, plan.params_choice),           # S9.3: confidence and reasons
                       lambda answer, guess=plan.mapping, key=config.key: self._on_guess_ack(answer, key, guess))
+        elif (audit is not None and audit.level == 'rearm' and audit.link_fix and plan.method in WORKING_METHODS
+              and not self.ack_store.acked(config.key + loss_audit.REARM_SUFFIX)):
+            # S12 B4: the robot would disarm / leave MANUAL on a link loss: the fix is offered once, never a block
+            link_only = dataclasses.replace(audit, fix=audit.link_fix)     # S12 B5: never the battery's here
+            wanted = (loss_audit.rearm_prompt(audit), lambda answer, a=link_only, key=config.key: self._on_rearm(
+                answer, key, a), loss_audit.fix_text(link_only)[:-1])
+            wanted_hold = False          # AGENTS.md: offered as a fix, never a block (neutral and ARM stay free)
         with self._lock:                 # S6.10.3: a risk question no longer needed (the audit became safe) closes
             if (self._line is not None and (self._line[0] in (loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
-                                            or self._line[0].startswith(GUESS_ACK_PROMPT[:30]))
+                                            or self._line[0].startswith(GUESS_ACK_PROMPT[:30])
+                                            or self._line[0].startswith(loss_audit.REARM_PROMPT[:40]))
                     and (wanted is None or wanted[0] != self._line[0])):
                 self._close_locked('{} питання закрито: підтвердження більше не потрібне'.format(stamp()))
         if wanted is not None and not rereading:     # not while the parameters P wrote are read again
-            self._ask(*wanted)
+            self._ask(*wanted, hold=wanted_hold)
         self.teleop.set_plan(plan, robot=config.key)     # S9.0: the uid, for the neutral while blocked
 
     def _on_mapping_ack(self, answer):
@@ -623,6 +674,16 @@ class TeleopTool:
             self.console.line('{} примусовий ARM не підтверджено: ARM заблоковано'.format(stamp()))
         self._replan()
 
+    def _on_rearm(self, answer, key, audit):
+        """S12 B4: «так» writes the fix (FS_ACTION 0 ...); anything else drives as is, with a note. Asked once."""
+        self.ack_store.ack(key + loss_audit.REARM_SUFFIX)
+        if loss_audit.confirmed(answer):
+            self._apply_fix(audit, answer)
+            return
+        self.journal.add(WARNING, 'vehicle', loss_audit.REARM_REFUSED.format(
+            audit.mode_change.split(' (', 1)[0], self.teleop._arm_hint().split(':', 1)[0]))
+        self._replan()
+
     def _on_ack(self, answer):
         with self._lock:
             config = self._config
@@ -635,17 +696,64 @@ class TeleopTool:
         self._replan()
 
     # -- typed lines (S6.7.4; S6.10.3: a visible input line, the status redraw paused, control held) ----------
-    def _ask(self, prompt, on_answer, lines=(), replace=False, label=loss_audit.PROMPT_LABEL, hold=True):
+    def _ask(self, prompt, on_answer, lines=(), replace=False, label=loss_audit.PROMPT_LABEL, hold=True,
+             defer=True):
         """Open a question: `lines` and the prompt printed once, then the input line `label + typed`. Another open
         question is kept unless replace (the P key, the stand test): the one not asked now is asked again by the
-        next _replan, which every answer runs. While it is open teleop sends neutral and refuses ARM (hold)."""
+        next _replan, which every answer runs. While it is open teleop sends neutral and refuses ARM (hold).
+        S12 B3: a question never stops a robot that is being driven: while the operator drives it waits for DISARM
+        (one journal line, a note in the status) unless defer=False (the operator's own key: asked without hold)."""
+        if hold and self.teleop.driving():
+            if defer:
+                self._defer(prompt, (prompt, on_answer, lines, replace, label, hold))
+                return
+            hold = False
         text = [stamp() + ' ' + prompt] + ([loss_audit.HOLD_TEXT] if hold else [])
         with self._lock:                 # the line, the console prompt and the hold change together (no race)
             if self._line is not None and (self._line[0] == prompt or not replace):
                 return
             self._line, self._typed = (prompt, on_answer), ''
+            self._deferred.pop(prompt, None)
+            note = self._deferred_note_locked()
             self.teleop.hold(QUESTION_HOLD if hold else None)
+            self._asking = (prompt, list(lines), hold)       # the window's dialog reads it in ask_open
             self.console.ask_open(list(lines) + text, label)
+        self.teleop.set_deferred_question(note)
+
+    def _defer(self, prompt, args):
+        with self._lock:
+            fresh = prompt not in self._deferred
+            self._deferred[prompt] = args
+            note = self._deferred_note_locked()
+        self.teleop.set_deferred_question(note)
+        if fresh:
+            self.journal.add(WARNING, 'teleop', DEFERRED_JOURNAL.format(prompt.split('\n')[0]))
+
+    def _deferred_note_locked(self):
+        return DEFERRED_NOTE.format(len(self._deferred)) if self._deferred else None
+
+    def _on_drive_end(self):
+        """S12 B3 (tick thread): driving ended; the questions kept for DISARM are asked a little later, unless the
+        operator arms again at once (SF DISARM -> ARM after the robot disarmed itself needs no question)."""
+        timer = threading.Timer(DEFERRED_ASK_AFTER_S, self._ask_deferred)
+        timer.daemon = True
+        timer.start()
+
+    def _ask_deferred(self):
+        if self._quit.is_set() or self.teleop.driving():
+            return
+        with self._lock:
+            waiting = bool(self._deferred)
+        if not waiting:
+            return
+        with self._lock:                 # _replan asks its own questions again, only if still needed
+            for prompt in [p for p in self._deferred if replan_question(p)]:
+                del self._deferred[prompt]
+        self._replan()
+        with self._lock:
+            pending = list(self._deferred.values())
+        for args in pending:
+            self._ask(*args)
 
     def _close_locked(self, result=None):
         """Close the open question: the line, the input line on the console, the hold. Caller holds self._lock."""
@@ -685,6 +793,7 @@ class TeleopTool:
             on_answer(answer)
         except Exception as exc:          # an answer must never stop the keys
             self.console.line('{} помилка: {}'.format(stamp(), exc))
+        self._ask_deferred()              # S12 B3: the next question kept for DISARM
 
     def _stand_key(self):
         """S: the stand test (S6.7.5) inside teleop; teleop sends nothing meanwhile; Space aborts it."""
@@ -758,7 +867,8 @@ class TeleopTool:
                                                 'програма не знає безпечних змін для цього робота'))
             return
         text = loss_audit.fix_text(audit)                    # the same text as robot_audit (S6.10.3)
-        self._ask(text[-1], lambda answer: self._apply_fix(audit, answer), lines=text[:-1], replace=True)
+        self._ask(text[-1], lambda answer: self._apply_fix(audit, answer), lines=text[:-1], replace=True,
+                  defer=False)                               # the operator's own key: asked, never held
 
     def _apply_fix(self, audit, answer):
         results = loss_audit.apply_fix(self.link, audit.fix, lambda: answer, self.journal)
@@ -819,6 +929,8 @@ class TeleopTool:
             line1 += ' | УВАГА: ' + tp.robot_blocked
         if tp.arm_refused:
             line1 += ' | ARM заборонено: ' + tp.arm_refused          # S6.9.1: why, until it is resolved
+        if tp.deferred:
+            line1 += ' | ' + tp.deferred                             # S12 B3: kept for DISARM, the robot drives on
         audit = getattr(self, '_audit', None)
         if audit is not None and audit.status_text:
             line1 += ' | ' + audit.status_text                   # S6.7.4: persistent until the audit is safe
@@ -1338,6 +1450,10 @@ def parse_args(argv=None):
     parser.add_advanced('--tcp-stale-reconnect', type=float, default=LinkSettings.tcp_stale_reconnect_s, metavar='S',
                         help='TCP: стільки секунд нічого від робота на відкритому сокеті → закрити його (старі '
                              'команди відкинуто) і перепідключитися; 0 — вимкнено, %(default)s с (за замовчуванням)')
+    parser.add_advanced('--tcp-side-connect', type=float, default=LinkSettings.tcp_side_connect_s, metavar='S',
+                        help='[NEW] TCP: стільки секунд нічого від робота → нове з’єднання поруч зі старим (раз на '
+                             '1 с); перше з даними від робота несе керування, інше закривається; 0 — вимкнено, '
+                             '%(default)s с (за замовчуванням)')
     parser.add_advanced('--tcp-hold-silence', type=float, default=LinkSettings.tcp_hold_silence_s, metavar='S',
                         help='TCP: стільки секунд нічого від робота → одна нейтраль, далі без команд стіків, доки '
                              'робот не відповість (без черги в сокеті); 0 — вимкнено, %(default)s с (за замовчуванням)')
@@ -1358,8 +1474,11 @@ def parse_args(argv=None):
                              'кожен 1 Гц. Менше: трафіку менше, але на поганому зв’язку GCS failsafe ближче')
     parser.add_advanced('--observe-after-quit', type=float, default=0.0, metavar='S',
                         help='тримати зв’язок і запис ще S секунд після зупинки teleop, 0 (за замовчуванням)')
-    parser.add_advanced('--rate', type=float, default=TeleopSettings.control_rate_hz,
-                        help='команд керування за секунду, 10..50, %(default)g Гц (за замовчуванням)')
+    rate = parser.add_advanced('--rate', type=float, default=None,
+                        help='команд керування за секунду, 10..50, UDP {:g} Гц, TCP {:g} Гц (за замовчуванням). На TCP '
+                             'частіші команди стають у чергу за втраченими'.format(
+                                 TeleopSettings.control_rate_hz, TCP_RATE_HZ))
+    rate.default_label = 'UDP {:g} Гц, TCP {:g} Гц'.format(TeleopSettings.control_rate_hz, TCP_RATE_HZ)
     parser.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
     parser.add_advanced('--no-tailscale', '--no-tunnel-check', dest='tailscale', action='store_false',
                         help='не перевіряти тунель до робота (Tailscale: напряму / DERP; WireGuard: handshake; '
@@ -1372,7 +1491,9 @@ def parse_args(argv=None):
     try:
         args.control_from_profile = apply_profile_control(parser, args, sys.argv[1:] if argv is None else argv,
                                                           ProfileStore(args.mapping_dir or None))
-        TeleopSettings(control_rate_hz=args.rate, throttle_slew_per_s=args.throttle_slew,
+        if args.rate is not None and 'rate' in args.control_from_profile and args.rate == OLD_RATE_HZ:
+            args.rate = None             # S12 F: a profile's 25 Hz was the old default: the transport's default now
+        TeleopSettings(control_rate_hz=args.rate or TeleopSettings.control_rate_hz, throttle_slew_per_s=args.throttle_slew,
                        steering_slew_per_s=args.steering_slew).validate()
         JoystickSettings(expo_max=args.expo_max, expo_levels=args.expo_levels).validate()
         if args.journal is not None:
@@ -1380,14 +1501,26 @@ def parse_args(argv=None):
         if args.seconds < 0 or args.observe_after_quit < 0:
             raise ValueError('--seconds and --observe-after-quit must be >= 0')
         overrides = {'target_sysid': args.sysid, 'tcp_stale_reconnect_s': args.tcp_stale_reconnect,
-                     'tcp_hold_silence_s': args.tcp_hold_silence, 'gcs_heartbeat_hz': args.gcs_heartbeat_hz,
+                     'tcp_hold_silence_s': args.tcp_hold_silence, 'tcp_side_connect_s': args.tcp_side_connect,
+                     'gcs_heartbeat_hz': args.gcs_heartbeat_hz,
                      'dscp_ef': args.dscp_ef}
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), **overrides)   # S6.10.1
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
         args.detected = resolved.detected                              # S9.2
+        if args.rate is None:
+            args.rate = rate_for(args.settings.transport)
     except ValueError as exc:
         parser.error(privacy.mask(exc))
     return args
+
+
+OLD_RATE_HZ = 25.0          # the default before S12 T2
+TCP_RATE_HZ = 25.0          # S12 F: TCP keeps 25 Hz (40 Hz: command age p50 on the replay 3.6-5.1 s against 0.9-2.9 s)
+
+
+def rate_for(transport):
+    """S12 T2/F: the default MANUAL_CONTROL rate of a link: UDP 40 Hz (TeleopSettings), TCP 25 Hz."""
+    return TCP_RATE_HZ if str(transport).startswith('tcp') else TeleopSettings.control_rate_hz
 
 
 def given_dests(parser, argv):

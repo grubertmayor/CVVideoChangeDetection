@@ -15,6 +15,7 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QComboBox
 
 import app
+import video_pairs
 import gst_support
 from app import CaptureWorker, MainWindow
 from params import PARAM_SPECS
@@ -41,8 +42,9 @@ class BackendSettingsTests(WatchdogTestCase):
 
 class BackendSelectionTests(WatchdogTestCase):
     def _worker(self, transport='udp', **settings):
-        values = {'capture_backend': 'gstreamer', 'gst_latency_ms': 120, 'gst_decoder': 'software',
+        values = {'capture_backend': 'gstreamer', 'gst_decoder': 'software',
                   'rtsp_open_timeout_s': 4.0, 'rtsp_stall_timeout_ms': 1500}
+        values = video_pairs.set_own(values, 'gstreamer', 'udp', 'gst_latency_ms', 120)    # S12 P1: per pair
         values.update(settings)
         return CaptureWorker('rtsp', URL, '', values, rtsp_transport=transport)
 
@@ -56,7 +58,9 @@ class BackendSelectionTests(WatchdogTestCase):
         ffmpeg.assert_not_called()
         make.assert_called_once_with(URL, transport='udp', latency_ms=120, decoder='software',
                                      open_timeout_ms=4000, stall_timeout_ms=1500,
-                                     drop_on_latency=True, retransmission=False)
+                                     drop_on_latency=True, retransmission=False,
+                                     udp_timeout_ms=20000,          # S12 R1: rtsp_old_session_keep_s
+                                     rtp_timestamps=False)          # S12 T1: RTP frame times on TCP only
 
     def test_gstreamer_failure_never_falls_back_to_ffmpeg_or_the_other_transport(self):
         from gst_capture import GstreamerOpenError

@@ -126,18 +126,23 @@ class RateTest(WatchdogTestCase):
                                                  st.interval_max_s * 1e3, st.skipped_slots))
         return n / dt, st
 
+    # the default rate (S12 T2: 40 Hz, was 25), +-10 %; p95 within one period + 5 ms (was 45 ms at 25 Hz)
     def test_25_hz_for_10_s(self):
+        from robot.settings import TeleopSettings
+        rate = TeleopSettings.control_rate_hz
         rig = Rig(self)
         received, st = self.measure(rig)
-        self.assertAlmostEqual(received, 25.0, delta=2.5)
-        self.assertAlmostEqual(st.rate_hz, 25.0, delta=2.5)
-        self.assertLess(st.interval_p95_s, 0.045)
+        self.assertAlmostEqual(received, rate, delta=0.1 * rate)
+        self.assertAlmostEqual(st.rate_hz, rate, delta=0.1 * rate)
+        self.assertLess(st.interval_p95_s, 1.0 / rate + 0.005)
 
     def test_25_hz_with_cpu_load_processes(self):
+        from robot.settings import TeleopSettings
+        rate = TeleopSettings.control_rate_hz
         rig = Rig(self, cpu_load=True)
         received, st = self.measure(rig)
-        self.assertAlmostEqual(received, 25.0, delta=2.5)
-        self.assertAlmostEqual(st.rate_hz, 25.0, delta=2.5)
+        self.assertAlmostEqual(received, rate, delta=0.1 * rate)
+        self.assertAlmostEqual(st.rate_hz, rate, delta=0.1 * rate)
         self.assertLess(st.interval_p95_s, 0.080)
 
 

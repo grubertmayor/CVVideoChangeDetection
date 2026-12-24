@@ -68,7 +68,8 @@ class AuditTest(WatchdogTestCase):
                                              {'RC_FS_TIMEOUT': (2.0, 1.0)}),
             'classic, S5 contract': (sets.classic_skid(), 'safe', 0.7, {}),
             'classic steer, S5 contract': (sets.classic_steer(), 'safe', 0.7, {}),
-            'classic, stock failsafe': (sets.classic_skid(FS_ACTION=2, RC_FS_TIMEOUT=1.0), 'critical', 1.0,
+            # S12 B4: a mode change alone stops the robot, then needs a new ARM: 'rearm', not a block
+            'classic, stock failsafe': (sets.classic_skid(FS_ACTION=2, RC_FS_TIMEOUT=1.0), 'rearm', 1.0,
                                         {'FS_ACTION': (2, 0)}),
             'classic, no failsafe': (sets.classic_skid(FS_THR_ENABLE=0), 'critical', None, {'FS_THR_ENABLE': (0, 1)}),
             'mixed': (sets.mixed(), 'safe', 0.7, {}),
@@ -98,7 +99,7 @@ class AuditTest(WatchdogTestCase):
         from robot import vehicle_config as vc
         params = sets.classic_skid(FS_ACTION=5, RC_FS_TIMEOUT=1.0, FS_TIMEOUT=1.5)
         old = self.la.audit_config(vc.VehicleConfig('k', 'ArduRover 4.6.2', params, (), vc.classify(params)))
-        self.assertEqual(old.level, 'critical')
+        self.assertEqual(old.level, 'rearm')                       # S12 B4: stops, then needs a new ARM
         self.assertIn('≈ 0.5 с, потім газ і кермо в нуль', old.text)
         self.assertIn('DISARM через ≈ 2.0 с', old.text)
         self.assertIn('«Radio Failsafe» → «Throttle disarmed»', old.text)

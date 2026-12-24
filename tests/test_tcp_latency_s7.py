@@ -26,7 +26,8 @@ class SettingsTest(WatchdogTestCase):
     def test_pyav_gets_the_guard(self):
         capture = Mock()
         capture.isOpened.return_value = True
-        values = dict(capture_backend='pyav', rtsp_latency_guard_ms=700)
+        import video_pairs                      # S12 P1: the guard is a value of the PyAV · TCP pair
+        values = video_pairs.set_own(dict(capture_backend='pyav'), 'pyav', 'tcp', 'rtsp_latency_guard_ms', 700)
         with patch.object(app, 'PyAvRtspCapture', return_value=capture) as make:
             app.CaptureWorker('rtsp', URL, '', values, rtsp_transport='tcp')._open_rtsp_capture()
         self.assertEqual(make.call_args.kwargs['latency_guard_ms'], 700)
@@ -43,8 +44,12 @@ class AppTest(WatchdogTestCase):
         cls.application = QApplication.instance() or QApplication([])
 
     def test_a_catching_capture_gets_time_before_a_reopen(self):
-        run = LiveRun([CatchingCapture(slow_after=20), ScriptedCapture()], rtsp_latency_guard_ms=200,
-                      rtsp_catchup_timeout_s=2.0)
+        import video_pairs                      # S12 P1: guard and catch-up are values of the backend's TCP pair
+        backend = app.DEFAULT_SETTINGS['capture_backend']
+        own = video_pairs.set_own({}, backend, 'tcp', 'rtsp_latency_guard_ms', 200)
+        if 'rtsp_catchup_timeout_s' in video_pairs.recommended(backend, 'tcp'):
+            own = video_pairs.set_own(own, backend, 'tcp', 'rtsp_catchup_timeout_s', 2.0)
+        run = LiveRun([CatchingCapture(slow_after=20), ScriptedCapture()], rtsp_catchup_timeout_s=2.0, **own)
         with run:
             self.assertTrue(run.wait_for(lambda: run.worker.take_metrics().get('stream_lag_ms', 0) > 300, 5))
             over_at = time.perf_counter()

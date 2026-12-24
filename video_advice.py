@@ -5,7 +5,8 @@ section of docs/weak_link_setup.md. Works for any camera: only what video_stats 
     link_estimate_kbps(received_kbps, rtp_loss)      -> what the link carried, or None
 
 Rules (docs/weak_link_setup.md, section 1; thresholds are the guide's numbers):
-- gop:        key frame interval > GOP_MAX_S (1.5 s): after a loss the picture recovers only at the next one;
+- gop:        key frame interval > GOP_MAX_S (1.5 s, the limit): after a loss the picture recovers only at the next
+              one; the advice is 1 s (16 frames at 16 fps, S12 B7);
 - iframe:     key frame > IFRAME_MAX_PACKETS (~20 RTP packets): at 10 % loss it arrives whole only 0.9**n of the time;
 - bitrate:    above the guide's range (500) and above half of what the link carried (when known), else above
               BITRATE_MAX_KBPS; never advised below the guide's 250 kbit/s;
@@ -57,9 +58,11 @@ def stream_warnings(stream, packets, link_kbps=None):
     out = []
     gop = packets.get('gop_s')
     if gop is not None and gop > GOP_MAX_S:
+        fps = packets.get('fps_in')
+        frames = ('{0:.0f} кадрів при {0:.0f} кадр/с'.format(fps) if fps else 'кількість кадрів = частота кадрів')
         out.append(Warning('gop', 'ключовий кадр раз на {:.1f} с (GOP): після втрати картинка відновиться лише з '
-                                  'наступним; виставте інтервал ключових кадрів = частоті кадрів (раз на 1 с) — {}.'
-                           .format(gop, _section(1))))
+                                  'наступним; виставте інтервал ключових кадрів раз на 1 с ({}), не рідше ніж раз '
+                                  'на {:g} с — {}.'.format(gop, frames, GOP_MAX_S, _section(1))))
     n = packets.get('iframe_packets')
     if n is not None and n > IFRAME_MAX_PACKETS:
         out.append(Warning('iframe', 'ключовий кадр {:.0f} КБ ≈ {} пакетів: при 10 % втрат цілим доходить {:.0%} '

@@ -462,7 +462,7 @@ class SettingsTest(WatchdogTestCase):
         for bad in (0.1, 20.0):
             with self.assertRaises(ValueError):
                 LinkSettings(gcs_heartbeat_hz=bad).validate()
-        self.assertEqual((s.reconnect_min_s, s.reconnect_max_s), (0.5, 5.0))
+        self.assertEqual((s.reconnect_min_s, s.reconnect_max_s), (0.5, 1.0))        # S12 B6: the cap was 5 s
         self.assertEqual((s.gcs_sysid, s.gcs_compid), (255, 25))
         with self.assertRaises(ValueError):
             LinkSettings(transport='auto').validate()

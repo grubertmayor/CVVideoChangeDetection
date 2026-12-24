@@ -13,7 +13,8 @@ class StaleTcpTest(LinkCase):
     def test_server_that_stops_sending_is_left_and_reconnected(self):
         from robot.link import LinkState
         robot = self.robot('--quiet', listen='tcp:127.0.0.1:0')
-        link, rec = self.open_link('tcp_client', '127.0.0.1', robot.port, tcp_stale_reconnect_s=2.0)
+        link, rec = self.open_link('tcp_client', '127.0.0.1', robot.port, tcp_stale_reconnect_s=2.0,
+                                   tcp_side_connect_s=0.0)          # S12 R2: the side connections tested alone
         self.wait_state(link, LinkState.CONNECTED)
         self.assertEqual(self._accepted(robot), 1)
         robot.mute = True                                  # the robot's TCP server is stuck: open, silent

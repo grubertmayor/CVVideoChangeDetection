@@ -196,10 +196,6 @@ def _tool_class():
                        'text': privacy.mask(entry.text + (' | ' + ' | '.join(entry.related) if entry.related else '')),
                        'time': entry.time.strftime('%H:%M:%S.%f')[:-3]})
 
-        def _ask(self, prompt, on_answer, lines=(), replace=False, label=link_loss_audit.PROMPT_LABEL, hold=True):
-            self._asking = (prompt, list(lines), hold)
-            super()._ask(prompt, on_answer, lines=lines, replace=replace, label=label, hold=hold)
-
         def answer(self, prompt, text):
             """The window's dialog: «Так» -> 'так', «Скасувати» -> ''; False when that question is no longer open."""
             with self._lock:
@@ -311,7 +307,8 @@ def _tool_class():
                 'journal_path': self.journal.file_path,
             }
             out.update(self._details(s, t))
-            out['why'] = why_not_moving(out, state, js.connected)
+            out['deferred'] = tp.deferred
+            out['why'] = why_not_moving(out, state, js.connected) or (tp.deferred or '')   # S12 B3: visible
             return {k: _masked(v) if k not in ('ev', 'link', 'aux_rows') else v for k, v in out.items()}
 
         def _details(self, s, t):

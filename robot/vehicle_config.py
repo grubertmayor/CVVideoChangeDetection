@@ -61,6 +61,8 @@ METHOD_TEXT = {MANUAL_CONTROL: 'MANUAL_CONTROL (функції ровера)', R
                UNKNOWN: 'невідомо (потрібна перевірка на підставці)'}
 
 # what to read, most important first (a slow link reads these first)
+VERSION_TIMEOUT_S = 0.5     # S12 B2: the board uid request repeats quickly on a weak link (was 1 s x 2)
+VERSION_ATTEMPTS = 4
 PROBE_PARAMS = ('SERVO1_FUNCTION', 'RC_OVERRIDE_TIME')
 SAFETY_PARAMS = ('RC_OVERRIDE_TIME', 'RC_FS_TIMEOUT', 'FS_THR_ENABLE', 'FS_THR_VALUE', 'FS_ACTION', 'FS_TIMEOUT',
                  'FS_GCS_ENABLE', 'SERVO_RC_FS_MSK', 'RC_OPTIONS', 'RC_PROTOCOLS', 'RCMAP_ROLL', 'RCMAP_THROTTLE',
@@ -74,7 +76,15 @@ DETAIL_PARAMS = (tuple('SERVO{}_{}'.format(i, s) for i in range(1, N_SERVO + 1)
                          for s in ('MIN', 'TRIM', 'MAX', 'REVERSED', 'OPTION', 'DZ')))
 # S9.3 robot.mapping_from_params: the other stick channels and the frame (no wheel movement needed)
 MAPPING_PARAMS = ('RCMAP_YAW', 'FRAME_CLASS', 'MOT_STR_THR_MIX')
-PARAM_NAMES = tuple(dict.fromkeys(PROBE_PARAMS + KEY_PARAMS + DETAIL_PARAMS + MAPPING_PARAMS))
+# S12 B5: the autopilot's own battery protection (the audit tells it). Optional: a missing one is no partial read and
+# is never asked again on a reconnect; a battery's parameters are asked only when its monitor is on (ArduPilot hides
+# them otherwise).
+BATTERY_MONITORS = ('BATT_MONITOR', 'BATT2_MONITOR')
+BATTERY_DETAIL = {m: tuple(m.split('_')[0] + s for s in ('_FS_LOW_ACT', '_FS_CRT_ACT', '_ARM_VOLT', '_ARM_MAH',
+                                                          '_LOW_VOLT', '_LOW_MAH', '_CRT_VOLT', '_CRT_MAH'))
+                  for m in BATTERY_MONITORS}
+BATTERY_PARAMS = BATTERY_MONITORS + sum(BATTERY_DETAIL.values(), ())
+PARAM_NAMES = tuple(dict.fromkeys(PROBE_PARAMS + KEY_PARAMS + DETAIL_PARAMS + MAPPING_PARAMS + BATTERY_MONITORS))
 
 WINDOW = 6                         # requests in flight (ArduPilot queues 20, drops the rest)
 REPLY_TIMEOUT_S = 1.5
@@ -82,6 +92,7 @@ ATTEMPTS = 3
 PROBE_TIMEOUT_S = 0.4             # not ArduPilot: a short probe (most have no such parameters)
 PROBE_ATTEMPTS = 2
 RETRY_S = 5.0                     # ArduPilot that did not answer the probe: ask again after this long
+REREAD_AFTER_S = 5.0              # S12 R2 [ПРИПУЩЕННЯ]: the same board after an outage: key parameters this much later
 CACHE_FILE = 'vehicle_config_cache.json'
 IDENTITY_FILE = 'robot_identity.json'
 
@@ -432,6 +443,7 @@ class VehicleConfigWatch:
         self._board = None
         self._version = None
         self._same_listeners = []        # S6.8.4: fn(key) when a reconnect finds the same board
+        self._other_listeners = []       # S12 B2: fn(key, old_key) when a reconnect finds another board
         self._retry_at = None
         self._kept_once = False           # S7 C3: «лишаю попередні» journaled once per outage
         self._outage = False              # S7 C1: LOST seen since the last CONNECTED
@@ -546,7 +558,7 @@ class VehicleConfigWatch:
     def _ask_version(self):
         try:
             self.link.command(mavlink.MAV_CMD_REQUEST_MESSAGE, mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION,
-                              timeout=1.0, attempts=2)
+                              timeout=VERSION_TIMEOUT_S, attempts=VERSION_ATTEMPTS)
         except Exception as exc:              # CommandTimeout / a robot without it: the key uses the address
             self._errors('version', 'AUTOPILOT_VERSION not available: %s', exc)
         deadline = time.perf_counter() + 1.0
@@ -570,6 +582,8 @@ class VehicleConfigWatch:
         key, identity = self._key(target)
         if reason == 'connected':        # _board was cleared above: a uid here is this connection's own answer
             self._same_robot(key)
+            if self._same_complete_board(key) and self._stop.wait(REREAD_AFTER_S):
+                return                   # S12 R2: the same board is back: its key parameters are read later
         with self._lock:
             version = self._version
         firmware = firmware_text(target.profile.name, target.mav_type, version)
@@ -599,6 +613,18 @@ class VehicleConfigWatch:
                 params = dict(probe)
                 if cached is not None:
                     fresh, _ = reader.read(KEY_PARAMS, self._stop)
+                    with self._lock:
+                        first_here = self._config is None or self._config.key != key
+                    if first_here and not self._stop.is_set():
+                        # S12 B5 (review 2026-12-24): the battery is read once per program start too (never on a
+                        # reconnect): a cache from before B5 has none, and its failsafe may have been changed
+                        # elsewhere (a change means a full read)
+                        batteries, _ = reader.read(list(BATTERY_MONITORS), self._stop)
+                        fresh.update(batteries)
+                        details = [n for m in BATTERY_MONITORS if int(batteries.get(m) or 0)
+                                   for n in BATTERY_DETAIL[m]]
+                        if details and not self._stop.is_set():
+                            fresh.update(reader.read(details, self._stop)[0])
                     params.update(fresh)
                     changed = [n for n, v in fresh.items() if cached['params'].get(n) != v]
                     if not changed:
@@ -608,15 +634,21 @@ class VehicleConfigWatch:
                 if names:
                     values, failed = reader.read([n for n in names if n not in params], self._stop)
                     params.update(values)
+                if names:                                # S12 B5: a battery's details only when it is monitored
+                    wanted = [n for m in BATTERY_MONITORS if int(params.get(m) or 0)
+                              for n in BATTERY_DETAIL[m] if n not in params]
+                    if wanted and not self._stop.is_set():
+                        values, _failed = reader.read(wanted, self._stop)
+                        params.update(values)
                 # S11 A4: re-read missing required params once more before giving up.
-                missing = tuple(n for n in PARAM_NAMES if n not in params)
+                missing = tuple(n for n in PARAM_NAMES if n not in params and n not in BATTERY_PARAMS)
                 if missing and not self._stop.is_set():
                     values2, failed2 = reader.read(list(missing), self._stop)
                     params.update(values2)
                     failed = {**failed, **failed2}
                 if self._stop.is_set():
                     return
-                missing = tuple(n for n in PARAM_NAMES if n not in params)
+                missing = tuple(n for n in PARAM_NAMES if n not in params and n not in BATTERY_PARAMS)
                 # Missing because the param does not exist is normal (firmware differs); no answer = partial read.
                 partial = any(failed.get(n) != 'не існує' for n in missing)
                 doubt = self._identity_doubt(key, identity, known, params)
@@ -633,6 +665,16 @@ class VehicleConfigWatch:
             return
         self._kept_once = False
         self._publish(config)
+
+    def _same_complete_board(self, key):
+        """S12 R2: the board uid read on this connection is the one of the configuration in use, which was read in
+        full: the same robot is back after an outage. Its key parameters are still read again (another GCS may have
+        changed them), but only after REREAD_AFTER_S: the first seconds after a return carry the control packets,
+        not 60 parameter requests (on TCP they share one socket buffer with the commands)."""
+        with self._lock:
+            last, board = self._config, self._board
+        return (last is not None and board is not None and last.key == key and last.outputs.method != UNKNOWN
+                and not last.partial and last.identity_doubt is None)
 
     def _keep_same_board(self, key, reason):
         """S7 C3: after a reconnect (or its retry) the board uid read on this connection matches the published
@@ -676,16 +718,29 @@ class VehicleConfigWatch:
         with self._lock:
             self._same_listeners.append(fn)
 
+    def on_other_robot(self, fn):
+        """S12 B2: fn(key, old_key) right after a reconnect whose board uid (read now) differs from the one of the
+        configuration published last (read or remembered): another robot on the same address."""
+        with self._lock:
+            self._other_listeners.append(fn)
+
     def _same_robot(self, key):
         with self._lock:
-            last, board, listeners = self._config, self._board, list(self._same_listeners)
-        if last is None or board is None or last.key != key:
+            last, board = self._config, self._board
+            same, other = list(self._same_listeners), list(self._other_listeners)
+        if last is None or board is None:
+            return
+        if last.key == key:
+            listeners, args = same, (key,)
+        elif last.identity in ('read', 'remembered') and last.key.split('-', 1)[0] == key.split('-', 1)[0]:
+            listeners, args = other, (key, last.key)
+        else:
             return
         for fn in listeners:
             try:
-                fn(key)
+                fn(*args)
             except Exception as exc:          # a consumer's bug must not stop the watch
-                self._errors('listener', 'same-robot listener failed: %s', exc)
+                self._errors('listener', 'robot identity listener failed: %s', exc)
 
     def _publish(self, config):
         with self._lock:

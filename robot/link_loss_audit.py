@@ -1,7 +1,7 @@
 """Link-loss safety audit (S6.7.4): what the robot does when our commands stop, from its own parameters.
 
     audit = audit_config(config)        # robot.vehicle_config.VehicleConfig -> Audit (pure)
-    audit.level                         # 'safe' / 'critical' / 'unknown'
+    audit.level                         # 'safe' / 'rearm' / 'critical' / 'unknown'
     audit.text                          # «При обриві зв'язку робот триматиме останню команду ≈ 1.0 с, потім ...»
     audit.fix                           # (ParamChange, ...) the smallest change that makes it safe; () if none
     apply_fix(link, audit.fix, confirm, journal)   # PARAM_SET + read-back after the operator typed «так»
@@ -26,7 +26,8 @@ ArduPilot Rover 4.7.3 (source of the SITL build; measured on SITL, docs/robot_si
   from our last MANUAL_CONTROL to the disarm (0.5 + FS_TIMEOUT 1.5 + the link). The GCS failsafe (FS_GCS_ENABLE,
   FS_GCS_TIMEOUT) runs the same FS_ACTION when nothing «from our GCS» came: HEARTBEAT, MANUAL_CONTROL or
   RC_CHANNELS_OVERRIDE with sysid SYSID_MYGCS (GCS_Common.cpp sysid_myggcs_seen).
-Critical: unbounded, longer than CRITICAL_RUN_ON_S, or (manual_control) a mode change or a disarm.
+Critical: unbounded or longer than CRITICAL_RUN_ON_S. S12 B4: (manual_control) a mode change or a disarm alone is
+'rearm': the robot stops, but needs a new ARM to drive on; offered as a fix once per robot, never a block.
 """
 import dataclasses
 import threading
@@ -51,6 +52,11 @@ def confirmed(answer):
 FS_ACTIONS = {0: 'нічого', 1: 'RTL', 2: 'HOLD', 3: 'SmartRTL або RTL', 4: 'SmartRTL або HOLD', 5: 'Terminate',
               6: 'Loiter або HOLD'}
 TERMINATE = 5                     # FS_ACTION 5: Terminate, a disarm in Rover
+# S12 B5: Rover BATT_FS_LOW_ACT / BATT_FS_CRT_ACT
+BATTERY_ACTIONS = {0: 'нічого', 1: 'RTL', 2: 'HOLD', 3: 'SmartRTL або RTL', 4: 'SmartRTL або HOLD', 5: 'DISARM'}
+BATTERY_SUFFIXES = ('_FS_LOW_ACT', '_FS_CRT_ACT', '_ARM_VOLT', '_ARM_MAH', '_LOW_VOLT', '_LOW_MAH', '_CRT_VOLT',
+                    '_CRT_MAH')
+BATTERY_PREFIXES = ('BATT_', 'BATT2_')
 ROVER_FIXED_RC_LOSS_S = 0.5       # S7 C2: Rover before 4.7 starts its RC failsafe 0.5 s after the last RC input
 SET_TIMEOUT_S = 2.0
 SET_ATTEMPTS = 3
@@ -66,15 +72,20 @@ class ParamChange:
 
 @dataclasses.dataclass(frozen=True)
 class Audit:
-    level: str                    # safe / critical / unknown
+    level: str                    # safe / rearm / critical / unknown
     method: str
     run_on_s: float = None        # no receiver (or lost): how long the last command is kept; None = unbounded/unknown
     unbounded: bool = False
     mode_change: str = None       # «HOLD через 2.5 с» or None
     text: str = ''                # the journal line
     receiver_text: str = ''       # with a receiver that keeps sending
-    fix: tuple = ()               # ParamChange
+    fix: tuple = ()               # ParamChange (link loss first, then S12 B5: the battery's «only warn»)
     fix_note: str = ''
+
+    @property
+    def link_fix(self):
+        """S12 B5: the link-loss changes only (without the battery's)."""
+        return tuple(c for c in self.fix if not c.name.startswith(BATTERY_PREFIXES))
 
     @property
     def status_text(self):
@@ -83,6 +94,9 @@ class Audit:
             return None
         if self.level == 'unknown':
             return 'ОБРИВ: поведінка невідома'
+        if self.level == 'rearm':
+            return 'ОБРИВ: робот зупиниться, але {}: потім потрібен новий ARM; P — виправити'.format(
+                self.mode_change.split(' (', 1)[0])
         if self.unbounded:
             return 'КРИТИЧНО: при обриві робот їде далі (без обмеження); P — виправити'
         if self.run_on_s is not None and self.run_on_s > CRITICAL_RUN_ON_S:
@@ -157,7 +171,49 @@ def audit_config(config, aux_rc=()):
         audit = _audit_passthrough(outputs, params, fs_timeout, thr_enable, mode_change, receiver_text, override_time)
     if gcs_text:
         audit = dataclasses.replace(audit, text=audit.text + '. ' + gcs_text)
+    battery_text, battery_fix = battery_audit(params)
+    if battery_text:
+        fix = audit.fix + battery_fix
+        audit = dataclasses.replace(audit, text=audit.text + '. ' + battery_text, fix=fix,
+                                    fix_note=audit.fix_note or _fix_note(fix))
     return audit
+
+
+def battery_audit(params):
+    """S12 B5: what the autopilot itself does on a low battery (its own failsafe, ARM refused below a level), as
+    (text, fix to «only warn»). Our program only warns, whatever this says. Missing parameters: ('', ())."""
+    parts, fix, seen = [], [], False
+    for prefix, label in (('BATT', 'батарея'), ('BATT2', 'батарея 2')):
+        if prefix == 'BATT2' and not int(_num(params, 'BATT2_MONITOR', 0)):
+            continue
+        names = [prefix + s for s in BATTERY_SUFFIXES]
+        if not any(n in params for n in names):
+            continue
+        seen = True
+        own = []
+        for level, word in (('LOW', 'низький'), ('CRT', 'критичний')):
+            action = int(_num(params, '{}_FS_{}_ACT'.format(prefix, level), 0))
+            armed = (_num(params, '{}_{}_VOLT'.format(prefix, level), 0) > 0
+                     or _num(params, '{}_{}_MAH'.format(prefix, level), 0) > 0)
+            if action and armed:
+                own.append('{} заряд → {}'.format(word, BATTERY_ACTIONS.get(action, str(action))))
+                fix.append(ParamChange('{}_FS_{}_ACT'.format(prefix, level), action, 0,
+                                       '{} заряд: лише попередження'.format(word)))
+        volt, mah = _num(params, prefix + '_ARM_VOLT', 0), _num(params, prefix + '_ARM_MAH', 0)
+        if volt > 0:
+            own.append('ARM заборонено нижче {} В'.format(_fmt(volt)))
+            fix.append(ParamChange(prefix + '_ARM_VOLT', volt, 0, 'ARM за будь-якої напруги (попередження лишається)'))
+        if mah > 0:
+            own.append('ARM заборонено, якщо лишилось менше {} мА·год'.format(_fmt(mah)))
+            fix.append(ParamChange(prefix + '_ARM_MAH', mah, 0, 'ARM за будь-якого заряду (попередження лишається)'))
+        if own:
+            parts.append('{}: {}'.format(label, ', '.join(own)))
+    if not seen:
+        return '', ()
+    if not parts:
+        return 'Батарея (автопілот): лише попереджає', ()
+    return 'Батарея (автопілот): {}; програма лише попереджає, P — «лише попередження»'.format(
+        '; '.join(parts)), tuple(fix)
 
 
 def _rover_version(firmware):
@@ -184,7 +240,7 @@ def _audit_rover(outputs, params, fs_timeout, thr_enable, mode_change, receiver_
         fix = (ParamChange('FS_THR_ENABLE', 0, 1, 'RC failsafe: газ і кермо в нуль після RC_FS_TIMEOUT'),)
         return Audit('critical', outputs.method, None, True, mode_change, text, receiver_text, fix,
                      _fix_note(fix))
-    level = 'critical' if fs_timeout > CRITICAL_RUN_ON_S or mode_change else 'safe'
+    level = 'critical' if fs_timeout > CRITICAL_RUN_ON_S else 'rearm' if mode_change else 'safe'
     text = 'При обриві зв’язку робот триматиме останню команду ≈ {:.1f} с, потім газ і кермо в нуль{}'.format(
         fs_timeout, '; ' + mode_change + ' (щоб їхати далі: DISARM → ARM)' if mode_change else ', режим не змінюється')
     fix = []
@@ -195,6 +251,8 @@ def _audit_rover(outputs, params, fs_timeout, thr_enable, mode_change, receiver_
                                'обрив = тільки зупинка, робот лишається в MANUAL (рішення S5)'))
     if level == 'critical':
         text += '. КРИТИЧНО'
+    elif level == 'rearm':
+        text += '. Після обриву потрібен новий ARM'
     return Audit(level, outputs.method, fs_timeout, False, mode_change, text, receiver_text, tuple(fix),
                  _fix_note(fix))
 
@@ -267,7 +325,8 @@ def fix_text(audit):
 
 def report_lines(audit, receiver=None):
     """S6.10.3, robot_audit and the P key: what happens on link loss now, the risk, the receiver."""
-    risk = {'safe': 'безпечно', 'critical': 'КРИТИЧНО', 'unknown': 'невідомо'}[audit.level]
+    risk = {'safe': 'безпечно', 'rearm': 'зупиниться, але потрібен новий ARM', 'critical': 'КРИТИЧНО',
+            'unknown': 'невідомо'}[audit.level]
     lines = ['Аудит обриву зв’язку: {}'.format(risk), '  ' + audit.text]
     if receiver:
         lines.append('  Радіоприймач: ' + receiver)
@@ -351,7 +410,7 @@ def apply_fix(link, fix, confirm, journal=None, writer=None):
 
 
 def journal_level(audit):
-    return {'safe': INFO, 'critical': CRITICAL, 'unknown': WARNING}[audit.level]
+    return {'safe': INFO, 'rearm': WARNING, 'critical': CRITICAL, 'unknown': WARNING}[audit.level]
 
 
 ACK_FILE = 'link_loss_ack.json'
@@ -359,6 +418,18 @@ ACK_NEEDED = 'підтвердіть ризик обриву: введіть «�
 ACK_PROMPT = ('КРИТИЧНО: при обриві зв’язку цей робот може їхати далі. Керування можливе, але спершу підтвердіть, що '
               'розумієте: «при обриві робот може їхати далі». Введіть «так» і Enter (запам’ятовується для цього '
               'робота; P — показати зміни параметрів, що це виправляють).')
+
+
+REARM_SUFFIX = '#rearm'          # S12 B4: AckStore key suffix: the re-ARM offer was answered for this robot
+REARM_PROMPT = ('Після обриву зв’язку цей робот зупиниться, але {}: щоб їхати далі, потрібен новий ARM. Записати '
+                'зміни вище, щоб обрив був тільки зупинкою (робот лишається озброєним у MANUAL і їде з першими '
+                'командами)? Введіть «так» і Enter; будь-що інше — їхати як є (питаю один раз для цього робота).')
+REARM_REFUSED = ('Параметри обриву не змінено: після обриву зв’язку робот {}; щоб їхати далі — {}: DISARM → ARM '
+                 '(програма сама не озброює)')
+
+
+def rearm_prompt(audit):
+    return REARM_PROMPT.format(audit.mode_change.split(' (', 1)[0])
 
 
 class AckStore:

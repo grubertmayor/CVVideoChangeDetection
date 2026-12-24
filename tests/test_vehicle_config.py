@@ -311,6 +311,8 @@ class WatchTest(WatchdogTestCase):
         self.addCleanup(link.close)
         old, vc.RETRY_S = vc.RETRY_S, 0.3
         self.addCleanup(setattr, vc, 'RETRY_S', old)
+        reread, vc.REREAD_AFTER_S = vc.REREAD_AFTER_S, 0.0     # S12 R2: the delayed re-read is tested elsewhere
+        self.addCleanup(setattr, vc, 'REREAD_AFTER_S', reread)
         watch, journal, got = self._watch(link, tempfile.mkdtemp())
         self._wait(got, 1)
         first = got[0]

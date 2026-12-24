@@ -20,6 +20,9 @@ Ukrainian.
 - `pyav_capture.py`, `gst_capture.py`, `gst_support.py`: video capture backends (PyAV is the main one, plus GStreamer).
 - `corruption.py`, `exposure_guard.py`, `stabilizer.py`, `roi.py`: corrupt-frame filter, brightness-jump guard, ECC
   stabilization, ignore zones.
+- `video_reconnect.py`: make-before-break RTSP reconnect (link probe, staggered opens, the first clean frame wins).
+- `video_pairs.py`: the video values of each backend × transport pair (6 sets in one table), the user's own values
+  per pair, the migration of the old common values.
 - `motion_confirmer.py`, `ocsort.py`, `analysis_stride.py`: statistical motion confirmation, OC-SORT tracker, adaptive
   analysis stride.
 - `alarm.py`, `event_snapshots.py`: alarm sound backends, per-track event screenshots.
@@ -31,7 +34,9 @@ Ukrainian.
 - `ui/`: window tabs Керування / Робот / Детектор / Налаштування / Журнал, the tool runner, `coverage.py` (every console
   tool is reachable from the window; a test keeps it at 100 %).
 - `tools/`: console programs (detector evaluation, robot setup, video checks). `tools/sim/` holds simulators and benches
-  (fake robot, lossy relay, bench cameras, SITL scripts). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
+  (fake robot, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
+  the Starlink link model, `tcp_model.py` TCP with congestion control over it, `link_bench.py` video + control);
+  `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
   holds parameter optimisation.
 - `tests/`: unittest suite; tests subclass `tests.WatchdogTestCase` (90 s watchdog).
 - `docs/`: user guides (`ui_guide.md`, `robot_*.md`, `weak_link_setup.md`), plans, task prompts, progress
@@ -127,6 +132,12 @@ A task that adds a setting is done only when all of this holds. Keep old setting
 Detector:
 - RTSP transport TCP/UDP is chosen strictly by the user in the GUI; no automatic fallback; on failure, only a hint to try
   the other one.
+- Video over TCP shows only clean frames; over UDP the picture keeps moving and may show damage (2026-12-23). PyAV
+  marks the damaged frames it knows of: they are shown but never analysed. Hiding frames «ruined as a whole» was
+  tried (S12 U1) and removed: it hid good frames on the bench.
+- A video reconnect keeps the old session and opens a new one next to it; the first clean frame wins (S12 R1).
+- Video values that depend on the backend and transport live per pair in `video_pairs.py`; each camera uses its own
+  transport's set; a user's value belongs to its pair only (S12 P1).
 - RTSP opens use the same timeout in the app and video_link_check (10 s by default). Migrate the old 5 s default once.
 - Alerts come from the tracker: the banner shows confirmed track ids while the tracker keeps them (`max_age` in frames);
   `alert_cooldown_s` default 0.1.
@@ -145,6 +156,13 @@ Robot safety:
   at once.
 - While the robot may be armed, teleop never goes silent: it sends neutral instead.
 - DISARM is a state the program keeps sending until the robot confirms it; ARM is a one-shot action that needs a live link.
+- The program never arms the robot or changes its mode by itself after a link loss. A robot that disarmed or left
+  MANUAL gets one line with the autopilot's own reason and the switch to move (DISARM -> ARM); that one movement drives
+  again. Settings that would disarm it on a loss are offered as a fix once per robot with «так», never a block.
+- A question or a warning never stops a robot that is being driven: it waits for DISARM; a re-read configuration of
+  the same robot keeps the plan in use until DISARM (another board uid applies at once).
+- One address and port = one robot: after a reconnect to the same address, sysid, autopilot and vehicle type drive at
+  once and check the board uid in the background; a different uid means neutral and a new ARM.
 - Robot parameters are written only after the user types «так», never automatically.
 - One program per robot on one PC: a warning the user confirms with «так», never a hard block.
 - Robot control works only in IP-camera mode; robot setup is the «Робот» tab.

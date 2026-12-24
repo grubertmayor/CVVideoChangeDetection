@@ -14,6 +14,12 @@ connects to the simulator (`--target tcp:HOST:PORT`, e.g. ArduPilot SITL SERIAL2
 loss, bursts, outages, reordering, a bandwidth cap with a competing "video" stream downlink) applies
 to each MAVLink packet in both directions: the TCP stream from SITL is cut into packets first, so
 a "lost" packet is a whole MAVLink message and the stream never carries half a packet.
+
+S12 N4, the Starlink profiles (`tcp_cc`, TCP client): every accepted connection gets a fresh TCP with congestion control
+and a 64 kB send buffer each way (tools/sim/tcp_model.py); a packet that does not fit in a full buffer is dropped, as
+ArduPilot drops what its port cannot take. The connect: the relay accepts at once but holds the connection (reads
+nothing, sends nothing) for as long as the modelled handshake takes (a SYN in a cut is repeated after 1, 3, 7 and
+15 s); when every try fails, it closes the connection at 31 s.
 """
 import argparse
 import select
@@ -81,6 +87,9 @@ class LossyRelay:
         self.client_addr = initial_client
         self.target_switches = 0
         self.server_sock = None
+        # S12 R2 [ПРИПУЩЕННЯ]: a robot TCP server that takes a new connection in place of the old one (as fake_robot);
+        # without it a new connection waits in the backlog until the old one is gone
+        self.newest_wins = bool(getattr(args, 'newest_wins', False))
         if proto == 'udp':
             self.client_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.client_sock.bind(_host_port(rest, '0.0.0.0'))
@@ -104,7 +113,11 @@ class LossyRelay:
         self.target_sock = None
         self.framer = MavlinkFramer()
         self.up, self.down = impairment_pair(args)   # up: client -> sim, down: sim -> client
-        self.stats = {'up_in': 0, 'down_in': 0, 'up_out': 0, 'down_out': 0, 'up_bytes': 0, 'down_bytes': 0}
+        self.tcp_cc = hasattr(self.down, 'room')     # S12 N4: a fresh connection state per client
+        self.client_ready_at = None                  # S12 N4: the modelled handshake ends then (None: ready)
+        self.client_fail_at = None                   # ... or every SYN try failed: closed then
+        self.stats = {'up_in': 0, 'down_in': 0, 'up_out': 0, 'down_out': 0, 'up_bytes': 0, 'down_bytes': 0,
+                      'sndbuf_dropped': 0, 'slow_connects': 0, 'failed_connects': 0}
         self._running = True
         self.send_errors = 0
 
@@ -138,11 +151,14 @@ class LossyRelay:
                 due = q.next_due()
                 if due is not None:
                     wake = min(wake, due)
-            socks = [s for s in (self.client_sock, self.target_sock) if s is not None]
-            if self.server_sock is not None and self.client_sock is None:
+            held = self._held(now)
+            socks = [s for s in (None if held else self.client_sock, self.target_sock) if s is not None]
+            if self.server_sock is not None and (self.client_sock is None or self.newest_wins):
                 socks.append(self.server_sock)
             ready, _w, _x = select.select(socks, [], [], max(0.0, min(wake - now, 0.05)))
             now = time.perf_counter()
+            if held and self.client_sock is not None and self._held(now):
+                ready = [s for s in ready if s is not self.client_sock]
             if self.server_sock is not None and self.server_sock in ready:
                 self._accept()
             if self.client_sock is not None and self.client_sock in ready:
@@ -159,6 +175,8 @@ class LossyRelay:
             for packet in self.down.pop_due(now):
                 if self.client_addr is not None or (self.client_proto == 'tcp' and self.client_sock is not None):
                     self._send_client(packet)
+            if self.client_fail_at is not None and now >= self.client_fail_at and self.client_sock is not None:
+                self._drop_tcp_client('the modelled connect failed')
             if now >= next_status:
                 next_status += 1.0
                 if not self.args.quiet:
@@ -186,15 +204,46 @@ class LossyRelay:
             conn, addr = self.server_sock.accept()
         except (BlockingIOError, InterruptedError):
             return
+        if self.client_sock is not None:            # S12 R2 --newest-wins: a new connection replaces the old one
+            self._drop_tcp_client('replaced by a new connection')
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         conn.settimeout(2.0)                     # read only when select says so; a send may wait (localhost)
         self.client_sock, self.client_addr, self.client_framer = conn, addr, MavlinkFramer()
+        if self.tcp_cc:
+            from tools.sim.tcp_model import CONNECT_GIVE_UP_S, connect_delay
+            self.up, self.down = impairment_pair(self.args)      # a new connection starts with a fresh state
+            now = time.perf_counter()
+            delay = connect_delay(self.up.fwd, self.down.fwd, now)
+            self.client_ready_at = now + (CONNECT_GIVE_UP_S if delay is None else delay)
+            self.client_fail_at = self.client_ready_at if delay is None else None
+            if delay is None:
+                self.stats['failed_connects'] += 1
+            elif delay > 0.5:
+                self.stats['slow_connects'] += 1
+
+    def _held(self, now):
+        """S12 N4: the accepted connection waits for its modelled handshake."""
+        if self.client_ready_at is None:
+            return False
+        if now >= self.client_ready_at and self.client_fail_at is None:
+            self.client_ready_at = None
+            return False
+        return True
 
     def _drop_tcp_client(self, why):
         if not self.args.quiet:
             print(privacy.mask('relay: TCP client {} ({})'.format(self.client_addr, why)), file=sys.stderr)
         self.client_sock.close()
         self.client_sock = self.client_addr = None
+        self.client_ready_at = self.client_fail_at = None
+
+    def _submit(self, imp, packet, now):
+        if self.tcp_cc and self._held(now):
+            return                                   # S12 N4: no connection yet
+        if self.tcp_cc and imp.room(now) < len(packet):
+            self.stats['sndbuf_dropped'] += 1        # S12 N4: the sender's buffer is full
+            return
+        imp.submit(packet, now)
 
     def _from_tcp_client(self, now):
         try:
@@ -208,7 +257,7 @@ class LossyRelay:
         for packet in self.client_framer.feed(data):
             self.stats['up_in'] += 1
             self.stats['up_bytes'] += len(packet)
-            self.up.submit(packet, now)
+            self._submit(self.up, packet, now)
 
     def _from_target(self, now):
         while True:
@@ -225,7 +274,7 @@ class LossyRelay:
             for packet in self.framer.feed(data):
                 self.stats['down_in'] += 1
                 self.stats['down_bytes'] += len(packet)
-                self.down.submit(packet, now)
+                self._submit(self.down, packet, now)
             if self.target_proto == 'udp':
                 self.framer = MavlinkFramer()      # a datagram never continues in the next one
 
@@ -274,6 +323,9 @@ def parse_args(argv=None):
     parser.add_argument('--target', default='tcp:127.0.0.1:5763',
                         help='simulator: tcp:HOST:PORT or udp:HOST:PORT (default tcp:127.0.0.1:5763, SITL SERIAL2)')
     parser.add_argument('--quiet', action='store_true', help='no status line')
+    parser.add_argument('--newest-wins', action='store_true',
+                        help='TCP: a new client connection replaces the current one (default: it waits until the '
+                             'current one is gone)')
     add_impairment_arguments(parser)               # with --profile (tools/link_impairment.py PROFILES)
     return parse_impairment_args(parser, argv)
 

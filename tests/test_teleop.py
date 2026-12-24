@@ -6,6 +6,9 @@ import types
 
 from tests import WatchdogTestCase
 from tests.test_robot_link import wait_for
+from robot.settings import TeleopSettings as _Defaults
+
+RATE_HZ = _Defaults.control_rate_hz          # the default send rate (S12 T2: 40 Hz, was 25)
 
 
 # --- stubs -----------------------------------------------------------------------------------------
@@ -181,15 +184,15 @@ class SendLoopTest(Base):
         t0 = time.perf_counter()
         time.sleep(2.0)
         sent = [t for t, _m in self.link.sent if t >= t0]
-        self.assertTrue(45 <= len(sent) <= 55, len(sent))              # 25 Hz +-10 %
+        self.assertTrue(0.9 * 2 * RATE_HZ <= len(sent) <= 1.1 * 2 * RATE_HZ, len(sent))   # the rate +-10 %
         msg = self.last()
         self.assertEqual((msg.get_type(), msg.target), ('MANUAL_CONTROL', 1))
         self.assertEqual(self.fields(msg), dict(x=0, y=-250, z=500, r=0))
         st = self.teleop.status()
         self.assertTrue(st.sending)
         self.assertEqual(st.last_fields, dict(x=0, y=-250, z=500, r=0))
-        self.assertAlmostEqual(st.rate_hz, 25.0, delta=2.5)
-        self.assertLess(st.interval_p95_s, 0.040 * 1.5)
+        self.assertAlmostEqual(st.rate_hz, RATE_HZ, delta=0.1 * RATE_HZ)
+        self.assertLess(st.interval_p95_s, 1.5 / RATE_HZ)
 
     def test_generic_fields(self):
         self.rig()
@@ -397,7 +400,7 @@ class ArmTest(Base):
         n = len(self.link.sent)
         time.sleep(0.2)
         self.assertEqual(len(self.link.sent), n)
-        self.assertAlmostEqual(self.teleop.status().rate_hz, 25.0, delta=2.5)     # the burst is not in the rate
+        self.assertAlmostEqual(self.teleop.status().rate_hz, RATE_HZ, delta=0.1 * RATE_HZ)   # the burst is not in it
         self.assertEqual(self.arm_cmds(), [])
         self.assertEqual(self.link.cmds(), [])
 
@@ -892,14 +895,15 @@ class BatteryWarningTest(Base):
             raise ValueError('bad battery data')
         self.teleop.battery.update = broken
         time.sleep(1.0)
-        self.assertAlmostEqual(self.teleop.status().rate_hz, 25.0, delta=1.5)
+        self.assertAlmostEqual(self.teleop.status().rate_hz, RATE_HZ, delta=0.06 * RATE_HZ)
 
 
 class SettingsTest(WatchdogTestCase):
     def test_defaults_ranges_and_tooltips(self):
         from robot.settings import TELEOP_TOOLTIPS, TeleopSettings
         s = TeleopSettings().validate()
-        self.assertEqual((s.control_rate_hz, s.neutral_on_loss_s, s.our_command_window_s), (25.0, 0.5, 2.0))
+        # S12 T2: 40 Hz (was 25): command age p50 -10 ms on starlink-heavy, not worse on any other link
+        self.assertEqual((s.control_rate_hz, s.neutral_on_loss_s, s.our_command_window_s), (40.0, 0.5, 2.0))
         self.assertFalse(hasattr(s, 'mode_mismatch_warn'))               # S4.6.2: no mode switch
         self.assertFalse(hasattr(s, 'estop_force_disarm'))               # S4.6.3: every DISARM is forced
         for bad in (dict(control_rate_hz=9), dict(control_rate_hz=51), dict(neutral_on_loss_s=-0.1),
@@ -948,7 +952,7 @@ class FakeRobotTest(WatchdogTestCase):
         telemetry.close()
 
     def test_rate_and_jitter_under_cpu_load(self):
-        """An OpenCV load thread (the detector's image work releases the GIL): 25 Hz +-10 %, p95 < 1.5 periods."""
+        """An OpenCV load thread (the detector's image work releases the GIL): the rate +-10 %, p95 < 1.5 periods."""
         import numpy as np
         import cv2
         from robot.settings import TeleopSettings
@@ -969,8 +973,8 @@ class FakeRobotTest(WatchdogTestCase):
         time.sleep(3.0)
         st = teleop.status()
         stop.set()
-        self.assertAlmostEqual(st.rate_hz, 25.0, delta=2.5)
-        self.assertLess(st.interval_p95_s, 0.060)
+        self.assertAlmostEqual(st.rate_hz, RATE_HZ, delta=0.1 * RATE_HZ)
+        self.assertLess(st.interval_p95_s, 1.5 / RATE_HZ)
 
 class DisarmIntentSurvivesLossTest(Base):
     """S11 A1: DISARM intent survives link loss; only current switch position matters."""

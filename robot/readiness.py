@@ -102,6 +102,8 @@ def _audit(f):
         return Line(WARN, 'обрив зв’язку', 'аудит ще не готовий (параметри читаються)')
     if a.level == 'safe':
         return Line(OK, 'обрив зв’язку', 'безпечно: ' + a.text)
+    if a.level == 'rearm':                         # S12 B4: stops, then needs a new ARM: a warning, not a block
+        return Line(WARN, 'обрив зв’язку', '{} — P у teleop або pixi run robot_audit'.format(a.text))
     if a.level == 'critical':
         tail = ' (ризик підтверджено)' if f.acked else ''
         return Line(BAD, 'обрив зв’язку', 'КРИТИЧНО{}: {} — P у teleop або pixi run robot_audit'.format(tail, a.text))

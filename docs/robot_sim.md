@@ -956,6 +956,26 @@ reopens) without the robot. Everything runs on this PC; nothing touches a real c
 | field-starlink | 65 ± 75 ms, in order | phases of 20–40 s: 5 % then 18 % | every 60–120 s for 0.7–1.7 s | every 15 s +100–300 ms for 0.5 s |
 | lte-bad | 110 ± 90 ms | 1 % + bursts | every 45 s for 0.5–3 s | every 20 s +200–600 ms for 1 s |
 | relay-tcp-like | 60 ± 20 ms | 0 | none | every 8 s +300–1500 ms for 1 s (a relay / TCP-in-TCP queue) |
+| starlink-replay (S12) | RTT/2 of the ride 2026-12-20 (~60 ms) ± 10 ms | the ride's, per second (~10 %) | the ride's: 16 silences in 439 s, 5 of 3.9–14.1 s | the ride's |
+| starlink-fit (S12) | blocks of 10–30 s of 2026-12-15 (RTT p50 ~130, p95 ~400 ms) ± 10 ms | the blocks' (~14 %) | the blocks' short silences (~17/min, 0.4 s) + long ones of 2026-12-20: 20 an hour, 3.6–15.4 s | the blocks' |
+| starlink-stress (S12) | real pieces, 120 s | normal, high-loss piece | 1, 3, 6, 14 s | a real 400-ms piece |
+| starlink-heavy (S12 N4) | the calm RTT of 2026-12-20, 120 s | 5 %, bursts of 30 / 45 / 60 / 80 % for 1–5 s every 5–20 s, one 20-s phase at 60 % [ПРИПУЩЕННЯ: the user's words] | none | none |
+| starlink-recovery (S12 N4) | the calm RTT of 2026-12-20, 520 s | ~0 | 5 × each of 1, 3, 6, 14 s, 20 s apart, seeded order | none |
+
+S12 profiles play a trace (`--trace NAME|FILE`, `tools/sim/traces`, `tools/sim/link_model.py`): a cut drops what is
+sent during it, both ways for `outage_both/unknown`, the downlink only for `outage_no_failsafe`. Give every proxy of
+one bench the same `--trace-start` (a `time.time()` value) and seed: video and MAVLink then lose the link together.
+
+S12 N4: TCP on the S12 profiles (`tcp_cc`) is tools/sim/tcp_model.py: a congestion window (Reno growth per ACKed
+segment, as Linux counts; loss found when a later segment arrived, as RACK; tail loss probe; delayed ACKs of Windows),
+a 64 kB send buffer with back pressure (the proxy stops reading the camera, MediaMTX then drops for a slow reader;
+lossy_relay drops what does not fit, as ArduPilot does) and the connect (a SYN in a cut or lost is tried again after
+1, 3, 7 and 15 s; Windows loopback cannot hold a real SYN, so the proxy holds the accepted connection that long).
+Bulk transfer at 130 ms against the formula 1.22 × MSS / (RTT × √loss): 2 % 1.19–1.35×, 5 % 1.18–1.34×, 10 %
+1.02–1.13×, 18 % 0.62–0.73× (timeouts), 6 seeds. The older profiles keep the older TCP model (no window).
+`--loss-scale X` multiplies a trace's loss (not its cuts); `link_bench --video-loss-scale 0.33` gives it to the
+video proxy only: whether video packets are lost as often as MAVLink messages is not measured yet
+(`fit_link --video-json` turns one `video_link_check --json` from the robot into the scale).
 
 Any profile takes a small path MTU after a colon: `field-starlink:--mtu-bytes=1280:--mtu-mode=fragment` (UDP:
 a lost fragment loses the whole packet) or `...:--mtu-mode=drop` (a PMTU black hole: a too-big packet is
@@ -969,6 +989,22 @@ pixi run rtsp_impair_proxy --upstream 127.0.0.1:8554 --listen 8654 --profile fie
 pixi run video_link_check rtsp://127.0.0.1:8654/weak --backend pyav --transport udp --seconds 60
 pixi run video_bench --seconds 45 --out .bench/results/before.json     :: the whole matrix (~3 min a cell)
 ```
+
+### A new ride: add it and refit the model (one command)
+
+```
+python -m tools.sim.fit_link logs\robot\<record>.csv --journal logs\robot\<journal>.jsonl --trace tools\sim\traces\ride_<YYYY-MM-DD><x>.csv
+```
+
+It prints the ride's numbers and writes the reduced trace (time, duration, RTT, loss, episode: no address).
+`starlink-fit` takes its blocks from every `ride_*.csv` in `tools/sim/traces` except the replay ride
+(`link_model.fit_sources`), and its long outages from the measured ones of 2026-12-20 plus every cut of 3 s or longer
+of a ride added later, at the rate those rides give together (`link_model.long_outages`). The next `link_bench` run
+uses the new model; nothing else to edit. A new replay ride: set `REPLAY` in `tools/sim/link_model.py`. Commit the
+reduced trace only, never the record or the journal.
+
+If the same ride has a `video_link_check --json` (`video_udp.json` / `video_tcp.json`), add `--video-json FILE`:
+it prints the video's loss against MAVLink's as `link_bench --video-loss-scale`.
 
 A real camera on a real bad link: run `video_link_check` against it from the operator PC. Without the burnt-in
 clock the delay is measured with a phone stopwatch: film the stopwatch with the camera and, in one phone photo,

@@ -283,7 +283,8 @@ class GstRtspCapture:
     _color_logged = False
 
     def __init__(self, url, transport='tcp', latency_ms=0, decoder='auto',
-                 open_timeout_ms=5000, stall_timeout_ms=2000, drop_on_latency=True, retransmission=False):
+                 open_timeout_ms=5000, stall_timeout_ms=2000, drop_on_latency=True, retransmission=False,
+                 udp_timeout_ms=None, rtp_timestamps=False):
         status = gst_support.gstreamer_status()
         if not status.available:
             raise GstreamerOpenError(status.message)
@@ -321,7 +322,12 @@ class GstRtspCapture:
         # RTX (RFC 4588) asks the server to resend lost UDP packets; only when it offers RTX, and only on UDP
         source.set_property('do-retransmission', bool(retransmission) and transport == 'udp')
         source.set_property('ntp-sync', False)
-        source.set_property('timeout', int(stall_timeout_ms) * 1000)          # UDP: µs without data
+        if rtp_timestamps:
+            # S12 T1: frame times from the RTP timestamps (buffer-mode none) instead of the arrival: a TCP backlog
+            # then shows as arrival running ahead of the stream's clock (CaptureWorker's stream lag, latency guard)
+            source.set_property('buffer-mode', 0)
+        # UDP: µs without data before rtspsrc gives the session up (S12 R1: the old session is kept that long)
+        source.set_property('timeout', int(udp_timeout_ms if udp_timeout_ms is not None else stall_timeout_ms) * 1000)
         source.set_property('tcp-timeout', int(open_timeout_ms) * 1000)       # µs per TCP operation
         source.set_property('teardown-timeout', 200 * 1_000_000)             # ns, keeps stop fast
         self._convert = Gst.ElementFactory.make('videoconvert', 'convert')
