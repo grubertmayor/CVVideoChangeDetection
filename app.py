@@ -2406,6 +2406,7 @@ class CaptureWorker(QThread):
                 failures, float(settings.get('rtsp_reconnect_backoff_max_s', 4.0))),
             first_open_wait_s=first_open_wait_s(settings.get('capture_backend', 'ffmpeg'), transport) if keep_old
             else 0.0,
+            empty_after_s=float(settings.get('rtsp_stall_timeout_ms', 2000)) / 1000.0,   # S7 V4 MTU hint
         )
         main = video_reconnect.MainReconnect() if not self.display_only else contextlib.nullcontext()
         waiting_since = time.perf_counter()
@@ -2426,11 +2427,23 @@ class CaptureWorker(QThread):
                     # extra cameras start after the main one (at most EXTRA_WAIT_MAX_S later)
                     allowed = not (self.display_only and video_reconnect.main_reconnecting()
                                    and time.perf_counter() - waiting_since < video_reconnect.EXTRA_WAIT_MAX_S)
+                    empty_before = race.empty_sessions
                     started = race.step(allowed=allowed)
+                    if transport == 'tcp' and race.empty_sessions > empty_before:
+                        # S7 V4: TCP sessions that opened but brought no video, in a row: the MTU hint
+                        self._empty_tcp_sessions += race.empty_sessions - empty_before
+                        if self._empty_tcp_sessions >= MTU_HINT_EMPTY_SESSIONS:
+                            _log_rate_limited('mtu-hint', 'RTSP over TCP: %d sessions opened but brought no '
+                                              'video; a path MTU black hole is likely', self._empty_tcp_sessions)
+                            if started is None:          # the status says it now, not only at the next try
+                                self.statusChanged.emit(rtsp_status(transport, 'перепідключення · спроба {} · {}'.format(
+                                    race.attempts_started, MTU_HINT.format(self._empty_tcp_sessions))))
                     if started is not None:
                         self._reconnect_attempt = started.number
-                        self.statusChanged.emit(rtsp_status(transport, 'перепідключення · спроба {}'.format(
-                            started.number)))
+                        status = rtsp_status(transport, 'перепідключення · спроба {}'.format(started.number))
+                        if self._empty_tcp_sessions >= MTU_HINT_EMPTY_SESSIONS:
+                            status += ' · ' + MTU_HINT.format(self._empty_tcp_sessions)
+                        self.statusChanged.emit(status)
                     if race.refusal is not None:
                         # S12 R1: no room for a second session on this camera: one at a time until restart
                         video_reconnect.remember_single_session(self.source)

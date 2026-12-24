@@ -156,6 +156,7 @@ class Attempt:
         self.error = None
         self.done = threading.Event()
         self.closed = False
+        self.counted_empty = False
 
 
 class ReconnectRace:
@@ -165,7 +166,8 @@ class ReconnectRace:
 
     def __init__(self, url, open_capture, make_reader, release, open_timeout_s, probe=options_probe,
                  clock=time.perf_counter, stagger_s=ATTEMPT_STAGGER_S, probe_every_s=PROBE_EVERY_S,
-                 probe_timeout_s=PROBE_TIMEOUT_S, max_attempts=MAX_ATTEMPTS, backoff=None, first_open_wait_s=0.0):
+                 probe_timeout_s=PROBE_TIMEOUT_S, max_attempts=MAX_ATTEMPTS, backoff=None, first_open_wait_s=0.0,
+                 empty_after_s=None):
         self.url = url
         self._open_capture = open_capture
         self._make_reader = make_reader
@@ -190,6 +192,8 @@ class ReconnectRace:
         self._link_answered = False
         self.refusal = None
         self.attempts_started = 0
+        self.empty_sessions = 0         # attempts that opened but brought no clean frame in time (S7 V4 MTU hint)
+        self.empty_after_s = open_timeout_s if empty_after_s is None else empty_after_s
         self.probes_sent = 0
         self.threads = []
 
@@ -297,7 +301,12 @@ class ReconnectRace:
         for attempt in list(self._attempts):
             if attempt.closed or attempt.reader is None:
                 continue
-            if attempt.reader.broken() or now - attempt.opened_at >= self.open_timeout_s:
+            expired = attempt.reader.broken() or now - attempt.opened_at >= self.open_timeout_s
+            if (not attempt.counted_empty and not attempt.reader.has_frame()
+                    and (expired or now - attempt.opened_at >= self.empty_after_s)):
+                attempt.counted_empty = True      # open this long without a frame: an empty session (kept open)
+                self.empty_sessions += 1
+            if expired:
                 self._close(attempt)
 
     # -- the result ---------------------------------------------------------------------------------------------

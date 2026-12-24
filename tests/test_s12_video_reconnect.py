@@ -471,3 +471,28 @@ class SingleSessionRefusalTests(WatchdogTestCase):
         for text in ('Connection reset by peer', '[WinError 10054] An existing connection was forcibly closed',
                      'WSAECONNRESET', 'not opened', ''):
             self.assertFalse(refuses(text), text)
+
+
+class EmptySessionsTests(WatchdogTestCase):
+    """Full-suite failure of 2026-12-24 (test_tcp_latency_s7 MTU hint, broken since R1): an attempt that opened but
+    brought no frame before its open timeout counts as an empty session."""
+
+    def test_an_opened_attempt_without_a_frame_is_an_empty_session(self):
+        clock = [0.0]
+
+        class Silent:
+            def has_frame(self):
+                return False
+
+            def broken(self):
+                return False
+        race = video_reconnect.ReconnectRace(
+            'rtsp://cam/1', open_capture=lambda: PausingCapture(), make_reader=lambda c: Silent(),
+            release=lambda r, c: None, open_timeout_s=1.0, probe=None, clock=lambda: clock[0])
+        self.addCleanup(race.close_all)
+        attempt = race.step(now=0.0)
+        self.assertTrue(attempt.done.wait(5))
+        self.assertEqual(race.empty_sessions, 0)
+        clock[0] = 1.5
+        race.step(now=1.5)
+        self.assertEqual(race.empty_sessions, 1)

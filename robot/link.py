@@ -1260,12 +1260,16 @@ class MavLink:
                 if not sides or now - sides[-1].started_at >= SIDE_EVERY_S:
                     with self._lock:
                         self._reconnect_attempts += 1
+                        attempt = self._reconnect_attempts
                     try:
-                        sides.append(_TcpSide(self.settings, now))
+                        side = _TcpSide(self.settings, now)
                     except _OpenError as exc:
-                        self._side_failed(exc)
+                        self._side_failed(exc, attempt)
                     except OSError as exc:
                         self._errors('tcp_side', 'side connect failed: %s', exc)
+                    else:
+                        side.attempt = attempt        # a refusal comes ~2 s later: the event names this try
+                        sides.append(side)
                 self._tick()
                 connecting = [x.sock for x in sides if not x.connected]
                 reading = [x.sock for x in sides if x.connected]
@@ -1292,13 +1296,15 @@ class MavLink:
         life = SIDE_LIFE_S if side.connected else max(SIDE_LIFE_S, self.settings.tcp_connect_timeout_s)
         return now - side.started_at > life
 
-    def _side_failed(self, exc):
-        """A failed try of the side reconnect: the same hint and 'reconnect' event as a failed reopen."""
+    def _side_failed(self, exc, attempt=None):
+        """A failed try of the side reconnect: the same hint and 'reconnect' event (with that try's number) as a failed
+        reopen."""
         self._set_hint_from(exc.code, exc.fmt, SIDE_EVERY_S)
         self._errors(exc.code, 'cannot open %s %s: %s', self.settings.transport, self.settings.address,
                      exc.fmt.get('error') or exc.code)
         with self._lock:
-            self._events.append(('reconnect', (self._reconnect_attempts, str(exc.fmt.get('error', exc.code)))))
+            number = self._reconnect_attempts if attempt is None else attempt
+            self._events.append(('reconnect', (number, str(exc.fmt.get('error', exc.code)))))
         self._deliver()
 
     def _side_connect_on(self):
@@ -1339,7 +1345,7 @@ class MavLink:
                 sides.remove(side)
                 side.close()
                 if on_error is not None and isinstance(exc, _OpenError):
-                    on_error(exc)
+                    on_error(exc, getattr(side, 'attempt', None))
                 else:
                     self._errors('tcp_side', 'side connection failed: %s', getattr(exc, 'fmt', None) or exc)
         return None
