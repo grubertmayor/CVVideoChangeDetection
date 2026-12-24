@@ -22,7 +22,9 @@ RECOMMENDED = {
     'pyav-tcp': {'rtsp_latency_guard_ms': 600, 'rtsp_catchup_timeout_s': 5.0},
     'pyav-udp': {'rtsp_udp_max_delay_ms': 100, 'rtsp_udp_reorder_queue': 64, 'rtsp_udp_buffer_kb': 4096},
     'ffmpeg-tcp': {'rtsp_latency_guard_ms': 600},
-    'ffmpeg-udp': {'rtsp_udp_max_delay_ms': 200, 'rtsp_udp_reorder_queue': 0, 'rtsp_udp_buffer_kb': 2048},
+    # S12 T1 [ПРИПУЩЕННЯ]: OpenCV's FFmpeg is the same RTSP demuxer as PyAV: PyAV's UDP values (were 200 ms, 0 = no
+    # reordering, a fixed 2048 KB buffer); the model keeps packet order, so the bench shows only the cost (none)
+    'ffmpeg-udp': {'rtsp_udp_max_delay_ms': 100, 'rtsp_udp_reorder_queue': 64, 'rtsp_udp_buffer_kb': 4096},
     'gstreamer-tcp': {'gst_latency_ms': 0, 'gst_drop_on_latency': True, 'rtsp_latency_guard_ms': 600},
     'gstreamer-udp': {'gst_latency_ms': 0, 'gst_drop_on_latency': True},
 }

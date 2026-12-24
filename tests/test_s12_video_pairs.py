@@ -46,7 +46,8 @@ class PairsTests(WatchdogTestCase):
             ('pyav', 'tcp'): dict(latency_guard_ms=600, catchup_timeout_ms=5000),
             ('pyav', 'udp'): dict(max_delay_ms=100, reorder_queue=64, udp_buffer_kb=4096),
             ('ffmpeg', 'tcp'): {'max_delay': '200000', 'reorder_queue_size': '0', 'buffer_size': str(2048 * 1024)},
-            ('ffmpeg', 'udp'): {'max_delay': '200000', 'reorder_queue_size': '0', 'buffer_size': str(2048 * 1024)},
+            # S12 T1 [ПРИПУЩЕННЯ]: the same RTSP demuxer as PyAV, so PyAV's UDP values (was 200 ms, 0, 2048 KB)
+            ('ffmpeg', 'udp'): {'max_delay': '100000', 'reorder_queue_size': '64', 'buffer_size': str(4096 * 1024)},
             ('gstreamer', 'tcp'): dict(latency_ms=0, drop_on_latency=True, rtp_timestamps=True),
             ('gstreamer', 'udp'): dict(latency_ms=0, drop_on_latency=True, rtp_timestamps=False),
         }
@@ -59,7 +60,7 @@ class PairsTests(WatchdogTestCase):
         settings = video_pairs.set_own({}, 'pyav', 'udp', 'rtsp_udp_max_delay_ms', 50)
         settings = video_pairs.set_own(settings, 'ffmpeg', 'udp', 'rtsp_udp_buffer_kb', 8192)
         self.assertEqual(opened_with('pyav', 'udp', **settings)['max_delay_ms'], 50)
-        self.assertEqual(opened_with('ffmpeg', 'udp', **settings)['max_delay'], '200000')
+        self.assertEqual(opened_with('ffmpeg', 'udp', **settings)['max_delay'], '100000')
         self.assertEqual(opened_with('ffmpeg', 'udp', **settings)['buffer_size'], str(8192 * 1024))
         self.assertEqual(opened_with('pyav', 'udp', **settings)['udp_buffer_kb'], 4096)
 
@@ -90,6 +91,25 @@ class PairsTests(WatchdogTestCase):
         self.assertNotIn('rtsp_udp_max_delay_ms', video_pairs.values(settings, 'pyav', 'tcp'))
         self.assertEqual(udp_cam._settings_snapshot()['rtsp_udp_max_delay_ms'], 50)
         self.assertEqual(tcp_cam._settings_snapshot()['rtsp_latency_guard_ms'], 600)
+
+    def test_hd_and_sd_of_one_camera_use_the_same_set(self):
+        settings = video_pairs.set_own({}, 'pyav', 'udp', 'rtsp_udp_max_delay_ms', 70)
+        hd = opened_with('pyav', 'udp', **settings)
+        capture = Mock()
+        capture.isOpened.return_value = True
+        w = worker('pyav', 'udp', **settings)
+        w.switch_stream('rtsp://127.0.0.1:8554/cam_sd', 'sd')
+        w._drain_commands(None)
+        url, stream = w._pending_switch
+        w.source, w.stream = url, stream
+        with patch.object(app, 'PyAvRtspCapture', return_value=capture) as make, \
+                patch.object(app, 'pyav_available', return_value=True):
+            w._open_rtsp_capture()
+        self.assertIn('cam_sd', make.call_args.args[0])
+        sd = make.call_args.kwargs
+        for key in ('max_delay_ms', 'reorder_queue', 'udp_buffer_kb'):
+            self.assertEqual(sd[key], hd[key], key)
+        self.assertEqual(sd['max_delay_ms'], 70)
 
     def test_the_open_log_names_the_pair_and_its_values(self):
         with self.assertLogs('app', level='INFO') as logs:
