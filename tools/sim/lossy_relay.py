@@ -87,6 +87,9 @@ class LossyRelay:
         self.client_addr = initial_client
         self.target_switches = 0
         self.server_sock = None
+        # S12 R2 [ПРИПУЩЕННЯ]: a robot TCP server that takes a new connection in place of the old one (as fake_robot);
+        # without it a new connection waits in the backlog until the old one is gone
+        self.newest_wins = bool(getattr(args, 'newest_wins', False))
         if proto == 'udp':
             self.client_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.client_sock.bind(_host_port(rest, '0.0.0.0'))
@@ -150,7 +153,7 @@ class LossyRelay:
                     wake = min(wake, due)
             held = self._held(now)
             socks = [s for s in (None if held else self.client_sock, self.target_sock) if s is not None]
-            if self.server_sock is not None and self.client_sock is None:
+            if self.server_sock is not None and (self.client_sock is None or self.newest_wins):
                 socks.append(self.server_sock)
             ready, _w, _x = select.select(socks, [], [], max(0.0, min(wake - now, 0.05)))
             now = time.perf_counter()
@@ -201,6 +204,8 @@ class LossyRelay:
             conn, addr = self.server_sock.accept()
         except (BlockingIOError, InterruptedError):
             return
+        if self.client_sock is not None:            # S12 R2 --newest-wins: a new connection replaces the old one
+            self._drop_tcp_client('replaced by a new connection')
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         conn.settimeout(2.0)                     # read only when select says so; a send may wait (localhost)
         self.client_sock, self.client_addr, self.client_framer = conn, addr, MavlinkFramer()
@@ -318,6 +323,9 @@ def parse_args(argv=None):
     parser.add_argument('--target', default='tcp:127.0.0.1:5763',
                         help='simulator: tcp:HOST:PORT or udp:HOST:PORT (default tcp:127.0.0.1:5763, SITL SERIAL2)')
     parser.add_argument('--quiet', action='store_true', help='no status line')
+    parser.add_argument('--newest-wins', action='store_true',
+                        help='TCP: a new client connection replaces the current one (default: it waits until the '
+                             'current one is gone)')
     add_impairment_arguments(parser)               # with --profile (tools/link_impairment.py PROFILES)
     return parse_impairment_args(parser, argv)
 

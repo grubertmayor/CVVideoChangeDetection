@@ -332,7 +332,8 @@ def run_cell(args, camera, link, mode, run_dir, repeat=0):
     if not args.no_control:
         control = _start(['tools.sim.command_age', '--robot', 'fake', '--transport', transport, '--seconds',
                           str(args.seconds), '--warmup-s', str(START_AHEAD_S - 1.0), '--events', '--out',
-                          str(paths['control'])] + (impair if name != 'none' else []), run_dir / 'control.log')
+                          str(paths['control'])] + (impair if name != 'none' else [])
+                         + (['--newest-wins'] if args.relay_newest_wins else []), run_dir / 'control.log')
     time.sleep(1.0)
     command = ['tools.video_link_check', 'rtsp://127.0.0.1:{}/{}'.format(port, camera), '--backend', backend,
                '--transport', transport, '--seconds', str(args.seconds + START_AHEAD_S - 1.0), '--analyze-s', '0',
@@ -399,6 +400,8 @@ def parse_args(argv=None):
     p.add_argument('--no-control', action='store_true', help='video only')
     p.add_argument('--run-dir', default=str(ROOT / '.bench' / 'link_run'),
                    help='logs and cell files (a second bench at the same time needs its own, and other ports)')
+    p.add_argument('--relay-newest-wins', action='store_true',
+                   help='S12 R2: the control relay takes a new TCP connection in place of the old one')
     p.add_argument('--scene', choices=('pan', 'drive'), default='pan',
                    help='S12 U1: the bench scene (drive: a fast turn, a plain wall and a light change in turn)')
     p.add_argument('--set', action='append', default=[], metavar='KEY=VALUE',

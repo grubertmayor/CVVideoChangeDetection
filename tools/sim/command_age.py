@@ -317,6 +317,8 @@ def parse_args(argv=None):
     p.add_argument('--attitude-hz', type=float, default=10.0, help='S6.5: ATTITUDE rate with --telemetry (default 10)')
     p.add_argument('--warmup-s', type=float, default=2.0)
     p.add_argument('--drain-s', type=float, default=3.0)
+    p.add_argument('--newest-wins', action='store_true',
+                   help='S12 R2: the relay takes a new TCP connection in place of the old one')
     p.add_argument('--fresh-only', action='store_true',
                    help='fake: the robot rejects MANUAL_CONTROL older than the last applied (S6.2 (c))')
     p.add_argument('--out', default=None, help='also write the row as JSON here')

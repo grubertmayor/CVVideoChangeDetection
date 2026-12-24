@@ -144,3 +144,37 @@ class TcpSideConnectTests(LinkCase):
         self.assertIn('(за замовчуванням)', LINK_TOOLTIPS['tcp_side_connect_s'])
         from tools import teleop
         self.assertEqual(teleop.parse_args(['tcp:127.0.0.1:5760', '--tcp-side-connect', '0']).tcp_side_connect, 0.0)
+
+
+class RelayNewestWinsTests(LinkCase):
+    """The bench relay can model a robot TCP server that takes a new connection in place of the old one."""
+
+    def test_a_new_connection_replaces_the_old_one(self):
+        from tools.sim.lossy_relay import LossyRelay, parse_args
+        robot = self.robot('--quiet', listen='tcp:127.0.0.1:0')
+        relay = LossyRelay(parse_args(['--listen', 'tcp:127.0.0.1:0', '--target', 'tcp:127.0.0.1:{}'.format(robot.port),
+                                       '--quiet', '--newest-wins']))
+        thread = threading.Thread(target=relay.run, kwargs={'status': lambda line: None}, daemon=True)
+        thread.start()
+        self.addCleanup(relay.close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(relay.stop)
+        old = socket.create_connection(('127.0.0.1', relay.port))
+        self.addCleanup(old.close)
+        old.settimeout(3)
+        self.assertTrue(old.recv(1))                          # telemetry flows on the old one
+        new = socket.create_connection(('127.0.0.1', relay.port))
+        self.addCleanup(new.close)
+        new.settimeout(3)
+        self.assertTrue(new.recv(1))                          # and then on the new one
+        old.settimeout(0.5)
+        deadline = time.perf_counter() + 3
+        closed = False
+        while time.perf_counter() < deadline and not closed:
+            try:
+                closed = old.recv(65536) == b''
+            except socket.timeout:
+                pass
+            except OSError:
+                closed = True
+        self.assertTrue(closed, 'the old connection was not replaced')
