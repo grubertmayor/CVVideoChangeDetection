@@ -160,23 +160,6 @@ class DetectorTabWindowTests(WatchdogTestCase):
         self.assertEqual(list(table.samples), ['фон'])                      # no rows of the previous algorithm
         self.assertIn('у межах', table.budget.format())
 
-    def test_a_choice_while_the_video_runs_waits_for_the_next_connect(self):
-        self.open()
-        window = self.window
-        class Running:
-            def isRunning(self):
-                return True
-        window.worker = Running()
-        self.addCleanup(setattr, window, 'worker', None)
-        window.detector_camera_choice.combo.setCurrentIndex(1)
-        window.detector_camera_choice.combo.activated.emit(1)
-        self.assertEqual(window._detector_camera().name, 'front')             # the running video stays
-        self.assertEqual(ProfileStore().get('det8').detector_camera, '')
-        window.worker = None
-        window._apply_pending_detector()
-        self.assertEqual(window._detector_camera().name, 'rear')
-        self.assertEqual(sorted(window.cameras.extras), ['front'])             # the extras follow the detector
-
 
 if __name__ == '__main__':
     unittest.main()

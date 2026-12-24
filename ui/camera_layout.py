@@ -86,13 +86,22 @@ class CameraTile(QFrame):
         self.stream = 'sd'
         self.state = ''
 
-    def set_canvas(self, canvas):
-        layout = self.layout()
+    def holds(self, canvas):
+        """The canvas is really inside this tile: another window may have taken it since (S13 A2)."""
+        return self.canvas is canvas and canvas.parentWidget() is self
+
+    def release_canvas(self):
+        """Give the canvas back, unless it already lives elsewhere."""
         if self.canvas is not None and self.canvas.parentWidget() is self:
-            layout.removeWidget(self.canvas)
+            self.layout().removeWidget(self.canvas)
             self.canvas.setParent(None)
+        self.canvas = None
+
+    def set_canvas(self, canvas):
+        self.release_canvas()
         self.canvas = canvas
-        layout.addWidget(canvas, 1)
+        self.layout().addWidget(canvas, 1)
+        canvas.show()
 
     def set_info(self, stream=None, state=None, main=False, detector=False):
         if stream is not None:
@@ -210,7 +219,7 @@ class CameraArea(QWidget):
             if name not in names:
                 self._drop_window(name)
                 tile = self.tiles.pop(name)
-                tile.canvas.setParent(None)
+                tile.release_canvas()
                 tile.setParent(None)
                 tile.deleteLater()
         for name, canvas in tiles:
@@ -220,7 +229,7 @@ class CameraArea(QWidget):
                 tile.menuRequested.connect(self._show_menu)
                 tile.edited.connect(self._tile_edited)
                 self.tiles[name] = tile
-            elif tile.canvas is not canvas:
+            elif not tile.holds(canvas):
                 tile.set_canvas(canvas)
             tile.show()
         self.tiles = {name: self.tiles[name] for name in names}

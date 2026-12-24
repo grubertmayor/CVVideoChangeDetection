@@ -310,6 +310,7 @@ class ReadinessPanel(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('readinessPanel')
+        self.setStyleSheet('QFrame#readinessPanel { background: #0f192a; border: 1px solid #24334a; }')
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setFixedWidth(300)
         layout = QVBoxLayout(self)

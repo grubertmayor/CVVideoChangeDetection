@@ -83,6 +83,18 @@ class CameraSession:
             return False
         return True
 
+    def stale(self):
+        """The stored cameras of this profile are not the ones loaded here any more: the profile was edited or
+        imported meanwhile. Connecting then would bring a deleted camera back (S13 A4)."""
+        if self.cli_only:
+            return False
+        try:
+            stored = self.profiles.get(self.profile).camera_setup
+        except (OSError, KeyError, ValueError) as error:
+            log.warning('stored cameras not read: %s', error)
+            return False
+        return stored.to_json() != self._saved_setup.to_json()
+
     def where(self):
         return 'профіль «{}»'.format(self.profile) if self.profile else 'без робота'
 
@@ -116,11 +128,15 @@ class CameraSession:
             self.where(), ', '.join(c.name for c in setup.cameras) or 'немає'))
         return self.save()
 
-    def _build_extras(self):
+    def _build_extras(self, keep=()):
+        """keep: extra cameras that go on as they are (their connection too)."""
         detector = self.setup.detector()
-        self.extras = {}
+        kept, self.extras = {name: self.extras[name] for name in keep if name in self.extras}, {}
         for camera in self.setup.shown_cameras():
             if detector is not None and camera.name == detector.name:
+                continue
+            if camera.name in kept:
+                self.extras[camera.name] = kept[camera.name]
                 continue
             url, transport = self.source(camera, start_relay=False)
             self.extras[camera.name] = self.make_extra(camera, url, transport)
@@ -207,12 +223,19 @@ class CameraSession:
 
     def set_detector(self, name):
         """S10 U8: Детектор → «Камера для детекції» (saved in the profile). The extra cameras are every camera but
-        the detector's, so they are rebuilt (disconnected first); call it while the video is stopped — the window
-        keeps a choice made during a running video until the next «Підключити відео»."""
-        self.disconnect_extras()
+        the detector's: the one that becomes the detector's stops, the previous detector camera becomes an extra
+        one, the others keep their connection (S13 A3: it works during a running video too)."""
+        previous = self._detector_names()
+        extra = self.extras.pop(name, None)
+        if extra is not None:
+            extra.stop()
         self.setup = dataclasses.replace(self.setup, detector_camera=name)
         self.save()
-        self._build_extras()
+        self._build_extras(keep=tuple(self.extras))
+        for unused in [n for n in self.relays if n not in self.extras and n != name]:
+            self.relays.pop(unused).stop()
+        if self.connected:
+            self.connect_extras(previous)
         self.journal.operator(SOURCE_SCREEN, 'детектор на камері {}'.format(name))
 
     def set_layout(self, layout, save=True):
@@ -232,9 +255,11 @@ class CameraSession:
         self.journal.operator(SOURCE_SCREEN, 'додаткові камери: {}'.format('пауза' if paused else 'працюють'))
 
     # -- extra cameras and gateways ------------------------------------------------------------------------
-    def connect_extras(self):
+    def connect_extras(self, names=None):
         self.connected = True
         for name, extra in self.extras.items():
+            if names is not None and name not in names:
+                continue
             camera = self.setup.get(name)
             if not camera.url:
                 self.journal.add(WARNING, SOURCE, 'камера {}: немає URL {} — задайте його в Робот → '

@@ -12,8 +12,8 @@ import os
 import re
 import shutil
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QTextCursor
+from PySide6.QtCore import QObject, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -428,13 +429,16 @@ class JournalTab(QWidget):
 
 
 class LastLines(QLabel):
-    """The last N journal lines (Керування's bottom panel)."""
+    """The last N journal lines (Керування's bottom panel). S13 A6: always N lines high and never wider than its
+    place: a long line is cut with «…», the tooltip has it whole."""
 
     def __init__(self, journal, count=3, parent=None):
         super().__init__(parent)
         self.setObjectName('journalLastLines')
-        self.setWordWrap(True)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(40)
         self._count = count
         self._lines = [entry.line() for entry in journal.entries()[-count:]]
         self._bridge = _Bridge(self)
@@ -449,6 +453,22 @@ class LastLines(QLabel):
 
     def _show(self):
         self.setText('\n'.join(self._lines) or 'Журнал порожній.')
+        self.setToolTip(self.text())
+
+    def sizeHint(self):
+        return QSize(40, self.fontMetrics().lineSpacing() * self._count + 2)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setPen(self.palette().windowText().color())
+        metrics, rect = self.fontMetrics(), self.contentsRect()
+        for number, line in enumerate(self.text().split('\n')):
+            painter.drawText(rect.left(), rect.top() + number * metrics.lineSpacing() + metrics.ascent(),
+                             metrics.elidedText(line, Qt.TextElideMode.ElideRight, rect.width()))
+        painter.end()
 
 
 __all__ = ['JournalTab', 'LastLines', 'EventsView', 'RunsView', 'RideReportDialog', 'group_runs', 'visible_lines',
