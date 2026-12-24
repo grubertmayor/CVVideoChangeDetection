@@ -13,6 +13,7 @@ fps; a frame the PC could not draw in time is skipped (counted).
 
 The profiles, as cameras ship them:
 - weak:        640x360, 12 fps, H.264 Baseline, 300 kbit/s CBR, GOP 1 s, no B-frames (docs/weak_link_setup.md)
+- weak150 / weakkey05: the weak camera at 150 kbit/s, or at 300 kbit/s with a key frame every 0.5 s (S12 T1)
 - typical480:  640x480, 25 fps, H.264 High, 1.5 Mbit/s VBR, GOP 2 s (the 2026-12-15 camera's sub stream)
 - typical720:  1280x720, 25 fps, H.264 High, 2 Mbit/s VBR, GOP 4 s
 - h265:        640x480, 25 fps, H.265, 1 Mbit/s VBR, GOP 2 s
@@ -37,6 +38,11 @@ MEDIAMTX = ROOT / '.bench' / 'mediamtx' / 'mediamtx.exe'
 PROFILES = {
     'weak': dict(size=(640, 360), fps=12, codec='libx264', profile='baseline', kbps=300, cbr=True, gop_s=1.0,
                  bframes=0),
+    # S12 T1: the camera advice (the weak camera with less bitrate, or key frames twice as often)
+    'weak150': dict(size=(640, 360), fps=12, codec='libx264', profile='baseline', kbps=150, cbr=True, gop_s=1.0,
+                    bframes=0),
+    'weakkey05': dict(size=(640, 360), fps=12, codec='libx264', profile='baseline', kbps=300, cbr=True, gop_s=0.5,
+                      bframes=0),
     'typical480': dict(size=(640, 480), fps=25, codec='libx264', profile='high', kbps=1500, cbr=False, gop_s=2.0,
                        bframes=0),
     'typical720': dict(size=(1280, 720), fps=25, codec='libx264', profile='high', kbps=2000, cbr=False, gop_s=4.0,
