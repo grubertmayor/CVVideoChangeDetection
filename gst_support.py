@@ -19,10 +19,11 @@ REQUIRED_ELEMENTS = (
     'rtspsrc', 'rtph264depay', 'h264parse', 'rtph265depay', 'h265parse',
     'videoconvert', 'appsink', 'avdec_h264', 'avdec_h265',
 )
-# Decoders by preference: hardware first, the software libav decoder last.
+# Decoders by preference. Quick Sync last: it held 18 frames (1.1 s at 16 fps) of a stream that does not say how many
+# frames it reorders, and has no property against it (S13 A7, tools/gst_decoder_bench).
 HARDWARE_DECODERS = {
-    'h264': ('d3d11h264dec', 'nvh264dec', 'qsvh264dec', 'd3d12h264dec'),
-    'h265': ('d3d11h265dec', 'nvh265dec', 'qsvh265dec', 'd3d12h265dec'),
+    'h264': ('d3d11h264dec', 'nvh264dec', 'd3d12h264dec', 'qsvh264dec'),
+    'h265': ('d3d11h265dec', 'nvh265dec', 'd3d12h265dec', 'qsvh265dec'),
 }
 SOFTWARE_DECODERS = {'h264': ('avdec_h264',), 'h265': ('avdec_h265',)}
 

@@ -324,6 +324,8 @@ def load_optimal_preset(name):
 # this long without another such change, so one burst of edits costs one
 # model reset (and one warm-up) instead of one per keystroke or arrow click.
 MODEL_APPLY_DELAY_MS = 500
+DECODER_MAX_HELD_FRAMES = 2.0         # S13 A7: a GStreamer decoder that keeps more frames is named as slow
+HARDWARE_DECODER_SLOW_MS = 45.0       # ... and a hardware one above the software decoder's ~15 ms + 30 ms
 MODEL_PENDING_STATUS = 'Зміни параметрів моделі буде застосовано…'
 
 # Output of CaptureWorker._stabilized_detection_frame.  ``frame`` is None when
@@ -1345,6 +1347,11 @@ class CaptureWorker(QThread):
             return 'reconnect', self._reconnect_attempt
         state = _capture_state(getattr(self, '_capture', None))
         return state if state is not None else ('ok', '')
+
+    def decoder_delay(self):
+        """S13 A7: (decoder, ms, frames held) of the GStreamer capture; None for the others or not known yet."""
+        measure = getattr(getattr(self, '_capture', None), 'decoder_delay', None)
+        return measure() if callable(measure) else None
 
     def video_kbps(self):
         """Received video kbit/s (PyAV counts its packets); None when the capture does not count them."""
@@ -4495,6 +4502,7 @@ class MainWindow(QMainWindow):
             lag = float(metrics.get('stream_lag_ms', 0.0) or 0.0)
             set_chip(bar.video_chip, '● Відео: {}/1 · {:.0f} мс'.format(0 if stale else 1, lag),
                      CHIP_BAD if stale else CHIP_OK)
+        self._show_decoder_delay(worker if running else None)
         # the detection button follows the detector's own state; the status chip also shows link states
         chip_text = {S.DETECTION_ACTIVE: S.CHIP_DETECTING, S.WARMING_UP: S.CHIP_WARMING_UP}.get(
             self.start_detection_button.text(), '') if running else ''
@@ -4511,6 +4519,31 @@ class MainWindow(QMainWindow):
             set_chip(bar.alarm_chip, 'Тривога: не підтверджено', CHIP_WARN)
         else:
             set_chip(bar.alarm_chip, 'Тривога: немає', CHIP_OFF)
+
+    def _show_decoder_delay(self, worker):
+        """The measured delay of the GStreamer decoder next to its choice; a slow one is a warning there and one
+        journal line, never a silent switch (S13 A7)."""
+        delay = worker.decoder_delay() if worker is not None and worker.isRunning() else None
+        if not isinstance(delay, tuple):
+            self.gst_decoder_note.clear()
+            self.gst_decoder_note.hide()
+            return
+        name, ms, frames = delay
+        hardware = not name.startswith('avdec')
+        slow = frames > DECODER_MAX_HELD_FRAMES or (hardware and ms > HARDWARE_DECODER_SLOW_MS)
+        if slow:
+            text = '⚠ {}: цей декодер додає ≈ {:.0f} мс (тримає ≈ {:.0f} кадр.)'.format(name, ms, frames)
+            if hardware:
+                text += '. Програмний декодер зазвичай швидший.'
+            if name not in self._slow_decoders:
+                self._slow_decoders.add(name)
+                self.journal.add(JOURNAL_WARNING, 'відео', 'GStreamer, декодер ' + text[2:])
+        else:
+            text = 'Зараз працює {}: затримка декодера {:.0f} мс.'.format(name, ms)
+        if self.gst_decoder_note.text() != text:
+            self.gst_decoder_note.setText(text)
+            self.gst_decoder_note.setStyleSheet('color: #ffb347;' if slow else '')
+        self.gst_decoder_note.show()
 
     def _update_source_controls(self):
         source_labels = S.CARD_SOURCE
@@ -5040,6 +5073,12 @@ class MainWindow(QMainWindow):
         self.gst_decoder.currentIndexChanged.connect(
             lambda _index, field=self.gst_decoder: self._setting_changed('gst_decoder', field.currentData()))
         self._add_source_row(rtsp_controls_layout, 'gst_decoder', self.gst_decoder)
+        self.gst_decoder_note = QLabel('')          # S13 A7: what the decoder in use really costs
+        self.gst_decoder_note.setObjectName('hintLabel')
+        self.gst_decoder_note.setWordWrap(True)
+        self.gst_decoder_note.hide()
+        self._slow_decoders = set()                 # decoders already named in the journal
+        rtsp_controls_layout.addWidget(self.gst_decoder_note)
         self.gst_drop_on_latency = QCheckBox()
         self.gst_drop_on_latency.setObjectName('sourceGstDropOnLatency')
         self.gst_drop_on_latency.setChecked(bool(self.settings_values['gst_drop_on_latency']))
