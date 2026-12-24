@@ -539,3 +539,245 @@ Commits 87a6691 (show damage, the experiment), cac3753 (the experiment removed, 
   kept port 8664, and every cell run on that port afterwards went through its link instead of its own: the N4 UDP
   ×0.33 and heavy rows, the first R1 «after» run and the first U1 ×0.33 run. All were repeated; `link_bench` now
   refuses a taken port and marks a cell whose proxy saw no session.
+
+## Second half: bench plan (4 h of cell time, counted as the sum of all cells)
+
+| part | cells | cell time |
+|---|---|---|
+| open points | starlink-recovery 520 s: pyav-udp, ffmpeg-udp, gstreamer-udp (fe90910); gstreamer-tcp with a longer first wait (one try) | 35 min |
+| R2 | control only (`--no-control` off, video off): recovery 520 s, TCP before / after; UDP after | 26 min |
+| T1 | see the T1 section (written before it starts) | 100 min |
+| T2 | control_rate_hz 25 / 40 on heavy and replay, UDP, one light stream | 8 min |
+| F | b9acb29 vs result, 6 modes x replay 120 s + recovery 520 s | 64 min (split over 2 queues) |
+
+Every cell runs from a worktree of a fixed commit; before a queue: no bench process left, ports free (link_bench
+checks the proxy port).
+
+## Open points of R1 (second half)
+
+`starlink-recovery` 520 s, weak camera (GOP 1 s), 5 outages per length (6 s: 6, one comes from the trace's loop),
+video recovery p50 (worst) s; UDP cells from fe90910, the GStreamer-TCP try from 25f3226. 2026-12-24 05:49-06:07,
+4 cells, 35 min of cell time (and 5 min of two cells started by mistake with 120 s, thrown away).
+
+| mode | 1 s | 3 s | 6 s | 14 s | frozen s / 520 | reopens | opens tried / wasted | damaged shown | delay p50/p95 ms |
+|---|---|---|---|---|---|---|---|---|---|
+| pyav-udp | 1.0 (2.0) | 1.0 (2.0) | 1.1 (8.1) | 1.0 (1.1) | 124 | 0 | 5 / 5 | 204 | 179 / 199 |
+| ffmpeg-udp | 1.1 (2.1) | 1.1 (2.1) | 3.1 (5.1) | 3.1 (3.1) | 153 | 10 | 20 / 0 | 134 | 177 / 198 |
+| gstreamer-udp | 1.0 (1.0) | 1.0 (1.0) | 1.0 (8.1) | 1.0 (1.0) | 126 | 1 | 7 / 5 | 199 | 179 / 195 |
+| gstreamer-tcp, R1 (de27e93) | 1.9 (2.1) | 2.2 (4.2) | 2.3 (3.0) | 2.3 (5.2) | 169 | 14 | 36 / 12 | 0 | - / 207 |
+| gstreamer-tcp, wait 2 s (25f3226) | 1.7 (1.8) | 1.9 (2.1) | 2.0 (6.1) | 2.0 (2.1) | 159 | 12 | 25 / 5 | 0 | 180 / 583 |
+
+- UDP: PyAV and GStreamer keep the old session; the picture comes back by itself with the next key frame (1.0 s
+  = the GOP); 120 s of the 124-126 s frozen are the outages themselves. The opens tried were all wasted (the old
+  session came back first), as they should be.
+- FFmpeg (OpenCV) on UDP: its 2 s read timeout ends the session in every outage longer than 2 s; the reopen costs
+  +2 s per outage (3.1 s instead of 1.0 s after 6 and 14 s) and 28 s more frozen in 520 s. Its timeout stays: a
+  longer read would block its reader past the reader's stop (R1).
+- GStreamer over TCP: the 2-s wait before the first new open helps: p50 shorter for every length, the worst after
+  3 and 14 s 2.1 s (was 4.2 / 5.2 s), 10 s less frozen, wasted opens 5 of 25 (was 12 of 36). One worse number:
+  the worst after 6 s 6.1 s (one outage), and delay p95 583 ms (was 207): the old session coming back more often
+  brings its TCP backlog, which GStreamer shows late (T1). Kept.
+- Control in these cells: UDP recovery 0.11-0.14 s p50 after every length.
+
+### T1 plan (written before the cells; 100 min of cell time)
+
+Weak camera, 120 s cells, `starlink-stress` with the video loss at a third (records: video lost less than MAVLink).
+| group | cells | min |
+|---|---|---|
+| UDP wait: PyAV / FFmpeg `rtsp_udp_max_delay_ms` 50 / 100 / 200, GStreamer `gst_latency_ms` 0 / 50 / 100 | 9 | 18 |
+| TCP latency guard: PyAV (400, 5 s) (500, 5 s) (800, 5 s) (500, 2 s); FFmpeg 400 / 500 / 800 | 7 | 14 |
+| confirmation: the best two of each TCP group on seeds 2 and 3 (seed 1 is the screen) | 8 | 16 |
+| camera advice, PyAV, `starlink-replay`: UDP and TCP x 150 kbit/s + key 1 s, 300 + 1 s, 300 + 0.5 s | 6 | 12 |
+| final table: 3 backends x TCP / UDP with the chosen values on the replay and the fit (x0.33) | 12 | 24 |
+The UDP wait shows only its cost (the model keeps the packet order): no confirmation round for it; its value is
+chosen by reasoning. GStreamer has no latency guard that sees a backlog (see below): no TCP group for it.
+T1 plan change (06:46, before the cells): the screen had no 600-ms reference at this loss; the confirmation runs 600
+(today) on seeds 1 and 2 and the best two of each TCP group on seed 2 (12 cells, 24 min); the T1 final table is
+the F table on the replay (the fit is left out for time).
+
+### T2 plan (before the cells): `control_rate_hz` 25 vs 40, UDP control, one light video stream (weak camera,
+pyav-udp), on `starlink-heavy` and `starlink-replay`: 4 cells, 8 min.
+
+## R2 (second half): TCP control
+
+Code: 50450c2 (a new connection next to a silent one; control through exactly one socket; the stale reset still
+closes the old socket after 5 s, so no old command is sent late), robot settings `tcp_side_connect_s` 2 s (NEW,
+[ПРИПУЩЕННЯ], 0 = off).
+
+Packets in the first 5 s after a return (same board): before 59 PARAM_REQUEST_READ + 1 AUTOPILOT_VERSION request at
+once; after 1 (the board uid request; the key parameters are read again 5 s later, `REREAD_AFTER_S`). Test:
+`test_s12_same_robot.SameRobotReadsParametersLaterTests`.
+
+`starlink-recovery` 520 s, pyav-tcp video + TCP control, seed 1; control recovery p50 (worst) s, link back -> the
+first stick command applied:
+
+| run | 1 s | 3 s | 6 s | 14 s | longest gap s | false LOST | connects |
+|---|---|---|---|---|---|---|---|
+| before (de27e93, R1) | 1.38 (1.42) | 1.76 (1.82) | 0.92 (0.98) | 7.48 (7.49) | 21.4 | 0 | 21 |
+| after (50450c2), bench relay takes one client | 1.38 (1.42) | 1.78 (1.81) | 0.67 (2.15) | 7.07 (7.35) | 21.3 | 0 | 11 |
+| after, relay where the newest connection wins (c2a416f) | 1.38 (1.39) | 0.39 (2.17) | 2.38 (2.41) | 0.40 (0.74) | 14.7 | 15 | 20 |
+
+- With the one-client relay a new connection waits in the relay's backlog, so the gain is small (14 s: -0.4 s,
+  half the connects). The newest-wins relay row is NOT validated: its LOST and CONNECTED times are shifted against
+  the model's outage windows by about 1.5 s (LOST 13 s before CONNECTED after a 14-s outage), so its 15 «false
+  LOST» and its recovery numbers measure the bench, not the code. Not rerun (R2's half hour is used).
+- `starlink-heavy` 120 s (pyav-tcp): longest gap 26.2 s, 5 false LOST (N4: 14.1 s, 5); replay: gap 9.0 s,
+  control recovery 0.46 / 0.87 / 2.5 s. One seed each: no gain shown on these.
+- UDP control in the same cells: recovery 0.11-0.14 s p50 after every outage length, no stale commands (the
+  robot rejects older ones), no reconnects. **UDP is the better choice for control over this link**: TCP waits for
+  its retransmissions and a new connection; UDP's next packet after the outage is the newest stick position.
+
+## T1 (second half) results
+
+### UDP wait (`starlink-stress` x0.33 video loss, weak camera, seed 1, 120 s; 06:22-06:38, 9 cells)
+
+| mode | value | delay p50/p95 ms | frozen s / longest | damaged of shown | reopens |
+|---|---|---|---|---|---|
+| pyav-udp | max_delay 50 | 177 / 306 | 27.9 / 14.2 | 313 of 1032 | 0 |
+| pyav-udp | max_delay 100 (today) | 176 / 316 | 29.6 / 14.2 | 276 of 970 | 0 |
+| pyav-udp | max_delay 200 | 169 / 326 | 30.2 / 14.2 | 288 of 886 | 0 |
+| ffmpeg-udp | max_delay 50 | 176 / 321 | 32.8 / 15.9 | 289 of 961 | 2 |
+| ffmpeg-udp | max_delay 100 | 176 / 313 | 33.3 / 15.1 | 342 of 1000 | 2 |
+| ffmpeg-udp | max_delay 200 (today) | 168 / 301 | 36.9 / 14.4 | 291 of 958 | 2 |
+| gstreamer-udp | latency 0 (today) | 175 / 307 | 28.3 / 14.1 | 436 of 1006 | 0 |
+| gstreamer-udp | latency 50 | 177 / 320 | 28.7 / 14.1 | 401 of 1002 | 0 |
+| gstreamer-udp | latency 100 | 174 / 304 | 30.0 / 14.2 | 356 of 971 | 0 |
+
+The model keeps the packet order, so a longer wait shows only its cost: about +1-4 s frozen per 120 s from 50 to
+200 ms; the differences are one seed each. Chosen by reasoning [ПРИПУЩЕННЯ]: PyAV keeps 100 ms (a reordered packet
+on a real path still gets a 100-ms window; 50 ms is the floor the prompt allows, not a measured gain); FFmpeg
+(OpenCV) uses the same RTSP demuxer as PyAV, so it gets PyAV's values: max_delay 100 ms (was 200), reorder queue
+64 (was 0 = a late packet is dropped at once), its own UDP buffer follows `rtsp_udp_buffer_kb` 4096 KB (was a fixed
+2048 KB). GStreamer keeps latency 0 (the jitterbuffer waits only when a packet is missing; more latency = more delay
+on every lost packet, and it has retransmission requests).
+
+### Camera advice (`starlink-replay`, video loss x0.33, PyAV, seed 1, 120 s; 06:45-06:59, 6 cells)
+
+| camera | transport | frozen s / longest | damaged of shown | delay p50/p95 ms | reopens | kbit/s |
+|---|---|---|---|---|---|---|
+| 150 kbit/s, key 1 s | UDP | 13.6 / 6.7 | 185 of 1131 | 174 / 227 | 0 | 147 |
+| 300 kbit/s, key 1 s | UDP | 12.8 / 6.7 | 369 of 1148 | 177 / 243 | 0 | 295 |
+| 300 kbit/s, key 0.5 s | UDP | 12.3 / 6.8 | 201 of 1159 | 177 / 231 | 0 | 293 |
+| 150 kbit/s, key 1 s | TCP | 26.7 / 8.8 | 0 of 1034 | 175 / 307 | 2 | 146 |
+| 300 kbit/s, key 1 s | TCP | 46.7 / 9.1 | 0 of 703 | 193 / 511 | 4 | 273 |
+| 300 kbit/s, key 0.5 s | TCP | 56.4 / 8.7 | 0 of 634 | 181 / 425 | 6 | 263 |
+
+For driving: **150 kbit/s, a key frame every 1 s** (640x360, 12 fps). Over TCP it freezes 20 s less in 2 min
+than 300 kbit/s; over UDP the frozen time is the same (it is the outages) and half the damaged frames reach the
+screen. A key frame every 0.5 s helps UDP (201 damaged instead of 369) and hurts TCP (+10 s frozen): only for UDP.
+One seed each. docs/weak_link_setup.md section 1 says so now (it advised 250-500 kbit/s, start at 300).
+
+### F plan (07:05, before the cells): b9acb29 against the result, same seed 1, weak camera, 6 modes, on
+`starlink-replay` (video loss x0.33, 120 s) and `starlink-recovery` (310 s: its first 12 outages, 1 and 6 s twice,
+3 s three times, 14 s four times; 520 s does not fit the budget): 24 cells, about 86 min of cell time. b9acb29 runs with today's bench
+tools laid over it (tools/, video_pairs.py for video_link_check); the app, the captures and robot/ are b9acb29's.
+
+T2 addition (07:17, before the cells): 40 Hz beat the noise on `starlink-heavy`; the other links at 40 Hz, pyav-udp,
+weak camera, seed 1: lte-bad, relay-tcp-like, none (3 cells, 7 min; 25 Hz: the N3 rows of the same cells).
+
+### TCP latency guard (`starlink-stress` x0.33, weak camera, 120 s; seed 1 06:22-06:54, seed 2 06:54-07:14; 19 cells)
+
+frozen s / longest s, delay p95 ms:
+
+| mode | guard / catch-up | seed 1 | seed 2 | mean frozen |
+|---|---|---|---|---|
+| pyav-tcp | 400 / 5 s | 73.3 / 28.4, 5342 | - | - |
+| pyav-tcp | 500 / 5 s | 70.6 / 26.9, 339 | 65.3 / 31.0, 409 | 67.9 |
+| pyav-tcp | 500 / 2 s | 69.5 / 27.1, 432 | - | - |
+| pyav-tcp | **600 / 5 s (today)** | 64.5 / 26.1, 472 | 69.9 / 30.0, 487 | 67.2 |
+| pyav-tcp | 800 / 5 s | 66.7 / 27.0, 571 | 56.8 / 21.1, 500 | 61.7 |
+| ffmpeg-tcp | 400 | 67.8 / 29.2, 541 | - | - |
+| ffmpeg-tcp | 500 | 59.2 / 15.5, 1475 | 59.4 / 15.1, 889 | 59.3 |
+| ffmpeg-tcp | **600 (today)** | 65.8 / 27.3, 1243 | 55.0 / 25.8, 683 | 60.4 |
+| ffmpeg-tcp | 800 | 52.9 / 14.9, 816 | 58.4 / 16.5, 1052 | 55.6 |
+| gstreamer-tcp | 400 | 59.3 / 15.8, 677 | 55.3 / 16.2, 559 | 57.3 |
+| gstreamer-tcp | 500 | 55.9 / 19.4, 557 | - | - |
+| gstreamer-tcp | **600 (f6860b9)** | 52.6 / 23.5, 663 | 55.4 / 15.7, 794 | 54.0 |
+| gstreamer-tcp | 800 | 50.3 / 15.6, 810 | 51.8 / 16.1, 1177 | 51.0 |
+
+No value wins beyond the spread of one value between seeds (5-10 s): the best mean (800 ms) is 3-6 s less frozen
+and costs delay p95 (pyav +30-100 ms, GStreamer +150-380 ms). Catch-up 2 s against 5 s: no gain (69.5 / 70.6 s,
+one more reopen). **All TCP pairs keep 600 ms and 5 s.** GStreamer over TCP: its guard sees the backlog through the
+RTP times since f6860b9 (loopback: after a 20-s outage the estimate was 18.9-19.5 s against a true 19.1-19.6 s;
+in steady state it reads 23-48 ms against a true 178-203 ms, so it never fires falsely).
+
+## T2 (second half): control rate
+
+`control_rate_hz` 25 vs 40, UDP control, one light video stream (weak camera, pyav-udp), seed 1, 120 s; 06:59-07:22,
+7 cells (25 Hz on lte-bad / relay-tcp-like / none: the N3 rows). Command age at the robot p50 / p95 ms, longest gap
+between commands s, control up kbit/s:
+
+| link | 25 Hz | 40 Hz |
+|---|---|---|
+| starlink-heavy | 94 / 205, 0.68, 5.0 | 84 / 155, 0.40, 7.8 |
+| starlink-replay | 95 / 2345, 6.61, 5.0 | 86 / 2325, 6.61, 7.8 |
+| relay-tcp-like | 96 / 1326, 1.54, 5.0 | 86 / 1321, 1.52, 7.8 |
+| lte-bad | 145 / 665, 3.08, 5.0 | 142 / 638, 2.97, 7.8 |
+| none | 21 / 41, 0.04, 5.0 | 15 / 25, 0.03, 7.8 |
+
+Noise of one cell (N3, 3 runs of the same cell): p50 98.9-101 ms. 40 Hz is ~10 ms better at p50 on the Starlink
+links, no link is worse; video unchanged (frozen 7.8-13.0 s against 8.0-12.3 s). **Default 40 Hz** (8332659).
+F plan change (07:52): the bench time of the second half (sum of cells from their logs) was 176 min before F;
+F's 4 replay/recovery groups would have taken 94 min, 30 min over the 4 h. The «after» recovery group (34 min) was
+cancelled before it started: F has b9acb29 against the result on the replay for all 6 modes, and b9acb29 alone on
+the recovery trace (the result's recovery: the R1 open-point rows, 520 s, and the regression test).
+
+## F: b9acb29 against the result (07:07-07:54, 18 cells: 13 + 32 + 13 min)
+
+Weak camera, seed 1. b9acb29 runs with today's bench tools over it; the result is 896e67f with control at 40 Hz (the
+UDP default; TCP was changed to 25 Hz after this table, see below).
+
+== starlink-replay x0.33
+| mode | run | delay p50/p95 ms | frozen / longest s | damaged of shown | reopens | video rec 1/3/6/14 s | cmd age p50/p95 ms | ctl rec 1/3/6/14 s | false LOST |
+|---|---|---|---|---|---|---|---|---|---|
+| pyav-tcp | b9acb29 | 184/510 | 73.7/20.1 | 0 of 457 | 5 | 5.3/5.4/13.3/- | 1631/11880 | 0.3/0.7/2.1/- | 0 |
+| pyav-tcp | result | 187/512 | 61.7/10.1 | 0 of 580 | 5 | 2.7/2.5/2.5/- | 3561/9271 | 0.6/2.0/2.2/- | 2 |
+| pyav-udp | b9acb29 | 175/216 | 80.2/19.6 | 0 of 475 | 2 | 0.8/3.2/10.2/- | 94/2344 | 0.1/0.1/0.1/- | 0 |
+| pyav-udp | result | 178/252 | 12.7/6.7 | 399 of 1163 | 0 | 0.9/0.6/0.5/- | 86/2312 | 0.1/0.1/0.1/- | 0 |
+| ffmpeg-tcp | b9acb29 | 202/699 | 43.9/10.2 | 0 of 655 | 6 | 1.1/3.8/5.7/- | 1393/5953 | 0.8/0.9/2.5/- | 0 |
+| ffmpeg-tcp | result | 205/672 | 40.4/6.9 | 1 of 752 | 6 | 0.5/2.6/2.5/- | 5138/13538 | 1.7/5.6/2.2/- | 0 |
+| ffmpeg-udp | b9acb29 | 177/227 | 21.5/15.9 | 396 of 1176 | 1 | 0.9/0.4/9.3/- | 98/2328 | 0.1/0.1/0.1/- | 0 |
+| ffmpeg-udp | result | 177/277 | 18.0/7.0 | 307 of 1095 | 2 | 1.1/3.6/2.5/- | 87/2299 | 0.1/0.1/0.1/- | 0 |
+| gstreamer-tcp | b9acb29 | 246/1319 | 30.4/11.8 | 0 of 765 | 4 | 1.1/2.8/5.3/- | 2347/5637 | 0.8/0.9/2.5/- | 0 |
+| gstreamer-tcp | result | 204/890 | 37.0/8.0 | 0 of 755 | 8 | 0.9/2.8/1.5/- | 4674/12469 | 0.6/4.7/2.6/- | 0 |
+| gstreamer-udp | b9acb29 | 179/245 | 18.8/11.9 | 529 of 1141 | 2 | 1.8/3.5/5.4/- | 94/2344 | 0.1/0.1/0.1/- | 0 |
+| gstreamer-udp | result | 189/256 | 11.5/6.7 | 559 of 1228 | 0 | 0.9/0.3/0.2/- | 87/2312 | 0.1/0.1/0.1/- | 0 |
+== starlink-recovery 310 s
+| mode | run | delay p50/p95 ms | frozen / longest s | damaged of shown | reopens | video rec 1/3/6/14 s | cmd age p50/p95 ms | ctl rec 1/3/6/14 s | false LOST |
+|---|---|---|---|---|---|---|---|---|---|
+| pyav-tcp | b9acb29 | 182/204 | 125.3/17.9 | 0 of 2224 | 11 | 4.9/4.9/4.0/3.9 | 108/21058 | 1.4/1.8/0.8/10.9 | 0 |
+| pyav-udp | b9acb29 | 186/205 | 109.5/17.1 | 0 of 2420 | 8 | 1.1/3.1/4.1/3.1 | 103/10234 | 0.1/0.2/0.1/0.1 | 0 |
+| ffmpeg-tcp | b9acb29 | 183/205 | 123.5/17.3 | 0 of 2254 | 11 | 4.2/4.2/4.2/3.7 | 110/21040 | 1.4/1.8/0.9/10.9 | 0 |
+| ffmpeg-udp | b9acb29 | 178/201 | 105.7/16.8 | 39 of 2463 | 7 | 0.8/0.8/4.8/2.8 | 104/10235 | 0.1/0.1/0.1/0.1 | 0 |
+| gstreamer-tcp | b9acb29 | 182/203 | 112.9/17.7 | 0 of 2384 | 11 | 2.6/1.7/4.6/3.6 | 110/21090 | 1.4/1.8/0.9/11.0 | 0 |
+| gstreamer-udp | b9acb29 | 182/203 | 106.3/17.4 | 28 of 2463 | 9 | 0.5/1.5/4.5/3.5 | 101/10241 | 0.1/0.1/0.1/0.1 | 0 |
+
+- Video, the result against b9acb29 on the replay: UDP frozen 80.2 -> 12.7 s (PyAV: damage shown instead of a freeze,
+  U1), 21.5 -> 18.0 (FFmpeg), 18.8 -> 11.5 (GStreamer); longest freeze 11.9-19.6 -> 6.7-7.0 s; recovery after a 6-s
+  outage 5.4-10.2 -> 0.5-2.5 s. TCP: PyAV frozen 73.7 -> 61.7 s, longest 20.1 -> 10.1 s, recovery after 6 s 13.3 ->
+  2.5 s; FFmpeg 43.9 -> 40.4 s; GStreamer 30.4 -> 37.0 s (worse, 8 reopens instead of 4) with delay p95 1319 -> 890 ms.
+- Control over TCP got worse at 40 Hz: command age p50 1.4-2.3 -> 3.6-5.1 s, recovery after 3 s 0.9 -> 2.0-5.6 s,
+  2 false LOST on pyav-tcp. At 25 Hz the same cells gave 0.9-2.9 s (R2 at 50450c2, N4, b9acb29 here), so TCP keeps
+  25 Hz: the default rate follows the transport (UDP 40, TCP 25; tools/teleop.rate_for). Not measured again (no bench
+  time left). UDP control: command age p50 94-98 -> 86-87 ms, recovery 0.1 s both.
+- The recovery trace at the result was not run (budget). Closest result-side numbers: the R1 open points (520 s,
+  UDP: 1.0 s after every length for PyAV and GStreamer, FFmpeg 3.1 s after 6 and 14 s; GStreamer TCP 1.7-2.0 s) and
+  the PyAV-TCP regression test (fresh picture < 4 s after a 3-s cut; 1.9-2.1 s on the bench). b9acb29 on the same
+  trace: TCP 3.7-4.9 s, UDP 0.5-4.8 s.
+
+## Code review and full suites (second half)
+
+`code-review` on master...HEAD (07:00, high): 8 findings, all fixed with a failing test first:
+reader leak in the race, a damaged frame winning the race (UDP), «one session» after a TCP reset, an unbounded
+FFmpeg options wait, P1 values lost on a parameter-file load, a pair key leaking through the common key (7859f0d);
+the re-ARM offer holding ARM, the battery never read from a cache (07279b0).
+
+Full suite 1 (07:54-08:41, 2325 tests, 46 min): 13 failures. Two were my FRAMEGUARD_RUNS_DIR in that run (pass
+without it); three robot tests pass alone (load); the rest were real: the MTU hint gone since R1, R2's try numbers,
+old video tests on common keys, tests of the 25-Hz default, the --rate form (fixed in 38e6d65, 14027e6). Teleop
+files were edited while it ran, so a second full suite runs on 14027e6.
+
+Full suite 2 on 14027e6 (09:05-09:52, 2328 tests, 46 min): 2 failures, both pass alone (rerun once):
+`test_link_sources ... test_loss_of_the_vehicle_is_still_measured` (a wait timed out) and
+`test_win_timer ... test_25_hz_with_a_python_thread_busy` (15.7/s under the suite's load, 24.5/s alone; pinned at
+25 Hz, not the rate change).
