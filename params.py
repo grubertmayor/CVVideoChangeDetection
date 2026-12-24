@@ -329,6 +329,24 @@ _SPECS = (
         PIPELINE_ORDER[0], impact='both', apply_mode='restarts_source', new=True, guessed=True, ui=False,
     ),
     _spec(
+        'rtsp_udp_max_delay_ms', 'RTSP UDP: чекати пакет не на місці (мс)', 'int', 100, 0, 1000, 10, 'мс',
+        'PyAV і FFmpeg, транспорт UDP (max_delay): скільки чекати пакет, що прийшов не в тому порядку або '
+        'загубився, перш ніж віддати кадр без нього. Своє значення для кожної пари бекенд · транспорт '
+        '(PyAV · UDP 100 мс, FFmpeg · UDP 200 мс за замовчуванням)',
+        'більше: менше битих кадрів, коли пакети переставляються в мережі, але на стільки ж більша затримка '
+        'після кожної втрати',
+        'менше: менша затримка; пакет, що спізнився, — битий кадр',
+        PIPELINE_ORDER[0], impact='both', apply_mode='restarts_source', new=True, guessed=True, ui=False,
+    ),
+    _spec(
+        'rtsp_udp_reorder_queue', 'RTSP UDP: черга перестановки (пакетів)', 'int', 64, 0, 1000, 8, 'пакетів',
+        'PyAV і FFmpeg, транспорт UDP (reorder_queue_size): скільки RTP-пакетів тримати, щоб поставити на місце '
+        'переставлені мережею. Своє значення для кожної пари (PyAV · UDP 64, FFmpeg · UDP 0 за замовчуванням)',
+        'більше: переставлені пакети частіше стають на місце (у межах «чекати пакет»)',
+        'менше: 0 — без перестановки; переставлений пакет одразу вважається загубленим',
+        PIPELINE_ORDER[0], impact='both', apply_mode='restarts_source', new=True, guessed=True, ui=False,
+    ),
+    _spec(
         'gst_latency_ms', 'GStreamer: джитер-буфер (мс)', 'int', 0, 0, 2000, 10, 'мс',
         'Скільки GStreamer (rtspsrc) тримає RTP-пакети, щоб вирівняти нерівну мережу; '
         'запізнілі пакети відкидаються (drop-on-latency).',

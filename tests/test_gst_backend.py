@@ -15,6 +15,7 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QComboBox
 
 import app
+import video_pairs
 import gst_support
 from app import CaptureWorker, MainWindow
 from params import PARAM_SPECS
@@ -41,8 +42,9 @@ class BackendSettingsTests(WatchdogTestCase):
 
 class BackendSelectionTests(WatchdogTestCase):
     def _worker(self, transport='udp', **settings):
-        values = {'capture_backend': 'gstreamer', 'gst_latency_ms': 120, 'gst_decoder': 'software',
+        values = {'capture_backend': 'gstreamer', 'gst_decoder': 'software',
                   'rtsp_open_timeout_s': 4.0, 'rtsp_stall_timeout_ms': 1500}
+        values = video_pairs.set_own(values, 'gstreamer', 'udp', 'gst_latency_ms', 120)    # S12 P1: per pair
         values.update(settings)
         return CaptureWorker('rtsp', URL, '', values, rtsp_transport=transport)
 

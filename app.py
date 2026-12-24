@@ -105,6 +105,7 @@ from params import (
 from roi import RoiState, normalize_rects, _clamp
 from exposure_guard import WARMUP_REASON_EXPOSURE
 import gst_support
+import video_pairs
 import video_reconnect
 from rtsp_secrets import mask_rtsp_text, mask_rtsp_url  # noqa: F401  (re-exported)
 from corruption import CORRUPTED, DEGRADED, RECOVERED, CorruptionFilter
@@ -1375,8 +1376,11 @@ class CaptureWorker(QThread):
                 self._metrics['alert_latency_ms'] = max(0.0, float(alert_latency_ms))
 
     def _settings_snapshot(self):
+        """The settings with the video values of this camera's backend + transport pair (S12 P1, video_pairs)."""
         with self._settings_lock:
-            return dict(self._settings)
+            settings = dict(self._settings)
+        transport = normalize_rtsp_transport(self._active_rtsp_transport or self.rtsp_transport)
+        return video_pairs.apply(settings, settings.get('capture_backend', 'ffmpeg'), transport)
 
     @staticmethod
     def _valid_source_fps(value):
@@ -1502,7 +1506,8 @@ class CaptureWorker(QThread):
                     self.statusChanged.emit('Зупинено')
 
     @staticmethod
-    def _rtsp_capture_options(transport, stall_timeout_ms=2000, open_timeout_ms=5000):
+    def _rtsp_capture_options(transport, stall_timeout_ms=2000, open_timeout_ms=5000, max_delay_ms=200,
+                              reorder_queue=0, udp_buffer_kb=2048):
         """FFmpeg options for an RTSP open, in OpenCV's ``key;value|key;value`` format.
 
         Chosen for the lowest latency on an unstable link (no measured search):
@@ -1511,9 +1516,11 @@ class CaptureWorker(QThread):
           the demuxer flags corrupt (RTP rarely flags them);
         - flags low_delay: the decoder outputs each frame as soon as it can;
         - reorder_queue_size 0 / max_delay 0.2 s: no RTP reordering wait (a late
-          packet costs a broken frame, never added delay);
+          packet costs a broken frame, never added delay); S12 P1: the pair's
+          values (video_pairs) on UDP;
         - buffer_size 2 MB: UDP receive buffer big enough for a 4K keyframe
           burst; it never adds delay because the reader drains it continuously;
+          S12 P1: rtsp_udp_buffer_kb of the pair;
         - probesize 1 MB / analyzeduration 1 s: start-up probing ends after at
           most 1 s instead of FFmpeg's 5 s (the camera SDP carries the codec
           parameters; the app measures FPS itself);
@@ -1534,9 +1541,9 @@ class CaptureWorker(QThread):
             'rtsp_transport': transport,
             'fflags': 'nobuffer+discardcorrupt',
             'flags': 'low_delay',
-            'max_delay': '200000',
-            'reorder_queue_size': '0',
-            'buffer_size': '2097152',
+            'max_delay': str(int(max(0, max_delay_ms)) * 1000),
+            'reorder_queue_size': str(int(max(0, reorder_queue))),
+            'buffer_size': str(int(max(64, udp_buffer_kb)) * 1024),
             'probesize': '1000000',
             'analyzeduration': '1000000',
             'timeout': timeout_us,
@@ -1550,7 +1557,13 @@ class CaptureWorker(QThread):
         return 'protocols={}'.format(normalize_rtsp_transport(transport))
 
     def _open_rtsp_once(self, transport, timeout_ms):
-        stall_ms = int(self._settings_snapshot().get('rtsp_stall_timeout_ms', 2000))
+        settings = self._settings_snapshot()
+        stall_ms = int(settings.get('rtsp_stall_timeout_ms', 2000))
+        udp = {}
+        if normalize_rtsp_transport(transport) == 'udp':       # S12 P1: the FFmpeg · UDP pair's values
+            udp = dict(max_delay_ms=int(settings.get('rtsp_udp_max_delay_ms', 200)),
+                       reorder_queue=int(settings.get('rtsp_udp_reorder_queue', 0)),
+                       udp_buffer_kb=int(settings.get('rtsp_udp_buffer_kb', 2048)))
         parameters = []
         if hasattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC'):
             parameters.extend((cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, timeout_ms))
@@ -1564,7 +1577,7 @@ class CaptureWorker(QThread):
         # The options apply to this open only; other FFmpeg captures (video
         # files) must not inherit them. S12 R1: opens run in parallel; OpenCV reads the variable somewhere inside
         # the open, so opens with other options wait until no open with these is running
-        with _ffmpeg_capture_options(self._rtsp_capture_options(transport, stall_ms, timeout_ms)):
+        with _ffmpeg_capture_options(self._rtsp_capture_options(transport, stall_ms, timeout_ms, **udp)):
             capture = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
         if capture is not None and capture.isOpened():
             if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
@@ -1587,6 +1600,7 @@ class CaptureWorker(QThread):
         backend = settings.get('capture_backend', 'ffmpeg')
         if is_srt_url(self.source):
             return self._open_srt_capture(backend, settings, timeout_ms, report)
+        LOG.info('RTSP open, %s', video_pairs.describe(settings, backend, transport))   # S12 P1: the pair in use
         # A user-started open gets one more attempt on a new connection, same backend and
         # transport (no fallback): a relay ignored ~1 in 10 TCP connects for >10 s while the
         # next connect worked in ~2 s. A definite refusal (401, 461 ...) is not retried.
@@ -1612,6 +1626,8 @@ class CaptureWorker(QThread):
                         # only after this much silence
                         silence_timeout_ms=_old_session_keep_ms(settings),
                         udp_buffer_kb=int(settings.get('rtsp_udp_buffer_kb', 4096)),
+                        reorder_queue=int(settings.get('rtsp_udp_reorder_queue', 64)),
+                        max_delay_ms=int(settings.get('rtsp_udp_max_delay_ms', 100)),
                         latency_guard_ms=int(settings.get('rtsp_latency_guard_ms', 600)),
                         catchup_timeout_ms=int(1000 * float(settings.get('rtsp_catchup_timeout_s', 5.0))),
                         gap_hold=bool(settings.get('rtsp_gap_hold', True)),

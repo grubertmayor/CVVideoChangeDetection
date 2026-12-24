@@ -77,8 +77,10 @@ def build_parser():
     return parser
 
 
-def apply_overrides(settings, pairs):
-    """--set key=value on top of the settings; the value takes the type of the parameter's default."""
+def apply_overrides(settings, pairs, backend=None, transport=None):
+    """--set key=value on top of the settings; the value takes the type of the parameter's default. S12 P1: a value
+    of the backend + transport pair in use (video_pairs) becomes that pair's own value."""
+    import video_pairs
     out = dict(settings)
     for pair in pairs:
         key, sep, raw = pair.partition('=')
@@ -91,6 +93,8 @@ def apply_overrides(settings, pairs):
             out[key] = type(default)(float(raw)) if isinstance(default, int) else float(raw)
         else:
             out[key] = raw
+        if key in video_pairs.recommended(backend, transport):
+            out = video_pairs.set_own(out, backend, transport, key, out[key])
     return out
 
 
@@ -434,7 +438,7 @@ def main(argv=None):
     result = {'label': args.label}
     settings = default_settings() if args.settings == 'defaults' else saved_settings()
     if args.set:
-        settings = apply_overrides(settings, args.set)
+        settings = apply_overrides(settings, args.set, args.backend, args.transport)
     global TIMELINE
     if args.timeline:
         TIMELINE = {'frames': [], 'reopens': []}
