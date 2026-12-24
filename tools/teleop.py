@@ -582,7 +582,7 @@ class TeleopTool:
                     and not self.ack_store.acked(config.key))
         with self._lock:
             rereading = self._rereading is not None and time.perf_counter() < self._rereading
-        wanted = None
+        wanted, wanted_hold = None, True
         if need_ack:
             plan = dataclasses.replace(plan, ack_needed=loss_audit.ACK_NEEDED)
             wanted = (loss_audit.ACK_PROMPT, self._on_ack)
@@ -599,6 +599,7 @@ class TeleopTool:
             link_only = dataclasses.replace(audit, fix=audit.link_fix)     # S12 B5: never the battery's here
             wanted = (loss_audit.rearm_prompt(audit), lambda answer, a=link_only, key=config.key: self._on_rearm(
                 answer, key, a), loss_audit.fix_text(link_only)[:-1])
+            wanted_hold = False          # AGENTS.md: offered as a fix, never a block (neutral and ARM stay free)
         with self._lock:                 # S6.10.3: a risk question no longer needed (the audit became safe) closes
             if (self._line is not None and (self._line[0] in (loss_audit.ACK_PROMPT, FORCE_ACK_PROMPT)
                                             or self._line[0].startswith(GUESS_ACK_PROMPT[:30])
@@ -606,7 +607,7 @@ class TeleopTool:
                     and (wanted is None or wanted[0] != self._line[0])):
                 self._close_locked('{} питання закрито: підтвердження більше не потрібне'.format(stamp()))
         if wanted is not None and not rereading:     # not while the parameters P wrote are read again
-            self._ask(*wanted)
+            self._ask(*wanted, hold=wanted_hold)
         self.teleop.set_plan(plan, robot=config.key)     # S9.0: the uid, for the neutral while blocked
 
     def _on_mapping_ack(self, answer):

@@ -107,6 +107,40 @@ class AuditTests(WatchdogTestCase):
         self.assertTrue(wait_for(lambda: len(got) >= 2, 10))
         self.assertFalse([n for n in link.requests[first:] if n.startswith('BATT')])
 
+    def test_a_cache_without_the_battery_or_with_an_old_one_is_read_again(self):
+        """Review 2026-12-24: a robot cached before S12 B5 (no BATT_*) or whose battery failsafe was changed
+        elsewhere: the battery is read at the next program start, so the audit tells it."""
+        import tempfile
+        from robot import vehicle_config as vc
+        from tests.test_teleop import StubJournal
+        from tests.test_vehicle_config import ParamLink
+        params = dict(sets.classic_skid(), BATT_MONITOR=4, BATT_FS_LOW_ACT=2, BATT_FS_CRT_ACT=5, BATT_LOW_VOLT=10.5,
+                      BATT_CRT_VOLT=9.9, BATT2_MONITOR=0)
+        folder = tempfile.mkdtemp()
+
+        def start(robot_params):
+            link = ParamLink(robot_params)
+            self.addCleanup(link.close)
+            watch = vc.VehicleConfigWatch(link, StubJournal(), cache=vc.ConfigCache(folder),
+                                          reader_factory=lambda lk: vc.ParamReader(lk, timeout_s=0.15, attempts=2))
+            got = []
+            watch.subscribe(got.append)
+            watch.start()
+            self.addCleanup(watch.close)
+            self.assertTrue(wait_for(lambda: got, 10))
+            watch.close()
+            return got[0]
+        first = start(params)
+        cache = vc.ConfigCache(folder)
+        entry = cache.load(first.key)
+        old = {n: v for n, v in entry['params'].items() if not n.startswith('BATT')}
+        cache.save(first.key, old, entry.get('firmware'))
+        again = start(params)
+        self.assertEqual(again.params.get('BATT_FS_CRT_ACT'), 5)
+        changed = dict(params, BATT_FS_CRT_ACT=0)                      # changed in Mission Planner meanwhile
+        third = start(changed)
+        self.assertEqual(third.params.get('BATT_FS_CRT_ACT'), 0)
+
     def test_the_rearm_offer_writes_only_the_link_loss_change(self):
         from robot import link_loss_audit as la
         audit = la.audit_config(self.config(FS_ACTION=2, BATT_FS_LOW_ACT=2, BATT_LOW_VOLT=10.5))

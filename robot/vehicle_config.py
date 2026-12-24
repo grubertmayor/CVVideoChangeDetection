@@ -613,6 +613,18 @@ class VehicleConfigWatch:
                 params = dict(probe)
                 if cached is not None:
                     fresh, _ = reader.read(KEY_PARAMS, self._stop)
+                    with self._lock:
+                        first_here = self._config is None or self._config.key != key
+                    if first_here and not self._stop.is_set():
+                        # S12 B5 (review 2026-12-24): the battery is read once per program start too (never on a
+                        # reconnect): a cache from before B5 has none, and its failsafe may have been changed
+                        # elsewhere (a change means a full read)
+                        batteries, _ = reader.read(list(BATTERY_MONITORS), self._stop)
+                        fresh.update(batteries)
+                        details = [n for m in BATTERY_MONITORS if int(batteries.get(m) or 0)
+                                   for n in BATTERY_DETAIL[m]]
+                        if details and not self._stop.is_set():
+                            fresh.update(reader.read(details, self._stop)[0])
                     params.update(fresh)
                     changed = [n for n, v in fresh.items() if cached['params'].get(n) != v]
                     if not changed:

@@ -57,6 +57,8 @@ class RearmOfferTests(WatchdogTestCase):
         self.assertTrue(tool._line[0].startswith(la.REARM_PROMPT[:40]))
         plan = tool.teleop._plan_now()
         self.assertIsNone(plan.ack_needed)                          # not a block
+        self.assertIsNone(tool.teleop._question)                    # review 2026-12-24: ARM is not held either
+        self.assertFalse(tool._asking[2])
         with tool._lock:
             on_answer = tool._line[1]
             tool._close_locked()
