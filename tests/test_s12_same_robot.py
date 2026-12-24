@@ -140,3 +140,47 @@ class UdpProbeRepeatTests(WatchdogTestCase):
                 time.sleep(0.1)
         self.assertGreaterEqual(requests, 2)                  # was 1 per second
         self.assertLessEqual(requests, 4)                     # but not one per packet
+
+
+class SameRobotReadsParametersLaterTests(WatchdogTestCase):
+    """S12 R2: after a reconnect that finds the same board, only the board request goes out in the first seconds
+    (they belong to the control packets); its key parameters follow REREAD_AFTER_S later. A reboot reads at once."""
+
+    def watch(self):
+        from robot import vehicle_config as vc
+        from tests.test_teleop import StubJournal
+        link = ParamLink(sets.passthrough2())
+        self.addCleanup(link.close)
+        factory = lambda lk: vc.ParamReader(lk, timeout_s=0.15, attempts=2)     # noqa: E731
+        watch = vc.VehicleConfigWatch(link, StubJournal(), cache=vc.ConfigCache(tempfile.mkdtemp()),
+                                      reader_factory=factory)
+        got, same = [], []
+        watch.subscribe(got.append)
+        watch.on_same_robot(same.append)
+        watch.start()
+        self.addCleanup(watch.close)
+        self.assertTrue(wait_for(lambda: got, 10))
+        return link, watch, got, same
+
+    def test_the_same_board_after_an_outage_reads_its_parameters_later(self):
+        from robot import vehicle_config as vc
+        old, vc.REREAD_AFTER_S = vc.REREAD_AFTER_S, 1.5
+        self.addCleanup(setattr, vc, 'REREAD_AFTER_S', old)
+        link, watch, got, same = self.watch()
+        del link.requests[:]
+        t0 = time.perf_counter()
+        link.emit('state', LinkState.LOST, LinkState.CONNECTED, None)
+        self.assertTrue(wait_for(lambda: same, 2))
+        time.sleep(max(0.0, t0 + 1.2 - time.perf_counter()))
+        self.assertEqual(link.requests, [], 'parameter requests in the first seconds after the return')
+        self.assertIs(watch.config(), got[0])
+        self.assertTrue(wait_for(lambda: len(got) >= 2, 10))
+        self.assertGreater(len(link.requests), 0)
+
+    def test_a_reboot_reads_them_at_once(self):
+        link, watch, got, same = self.watch()
+        del link.requests[:]
+        t0 = time.perf_counter()
+        watch.refresh()
+        self.assertTrue(wait_for(lambda: link.requests, 2))
+        self.assertLess(time.perf_counter() - t0, 1.0)

@@ -1449,6 +1449,10 @@ def parse_args(argv=None):
     parser.add_advanced('--tcp-stale-reconnect', type=float, default=LinkSettings.tcp_stale_reconnect_s, metavar='S',
                         help='TCP: стільки секунд нічого від робота на відкритому сокеті → закрити його (старі '
                              'команди відкинуто) і перепідключитися; 0 — вимкнено, %(default)s с (за замовчуванням)')
+    parser.add_advanced('--tcp-side-connect', type=float, default=LinkSettings.tcp_side_connect_s, metavar='S',
+                        help='[NEW] TCP: стільки секунд нічого від робота → нове з’єднання поруч зі старим (раз на '
+                             '1 с); перше з даними від робота несе керування, інше закривається; 0 — вимкнено, '
+                             '%(default)s с (за замовчуванням)')
     parser.add_advanced('--tcp-hold-silence', type=float, default=LinkSettings.tcp_hold_silence_s, metavar='S',
                         help='TCP: стільки секунд нічого від робота → одна нейтраль, далі без команд стіків, доки '
                              'робот не відповість (без черги в сокеті); 0 — вимкнено, %(default)s с (за замовчуванням)')
@@ -1491,7 +1495,8 @@ def parse_args(argv=None):
         if args.seconds < 0 or args.observe_after_quit < 0:
             raise ValueError('--seconds and --observe-after-quit must be >= 0')
         overrides = {'target_sysid': args.sysid, 'tcp_stale_reconnect_s': args.tcp_stale_reconnect,
-                     'tcp_hold_silence_s': args.tcp_hold_silence, 'gcs_heartbeat_hz': args.gcs_heartbeat_hz,
+                     'tcp_hold_silence_s': args.tcp_hold_silence, 'tcp_side_connect_s': args.tcp_side_connect,
+                     'gcs_heartbeat_hz': args.gcs_heartbeat_hz,
                      'dscp_ef': args.dscp_ef}
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), **overrides)   # S6.10.1
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint

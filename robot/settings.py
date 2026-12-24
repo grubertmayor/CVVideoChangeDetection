@@ -44,6 +44,9 @@ class LinkSettings:
     # S6.9.2, TCP only (robot1 2026-12-12: an outage left a socket open and silent for 38 s; commands sent meanwhile
     # wait in the TCP buffers and arrive as a burst when it ends). NEW
     tcp_stale_reconnect_s: float = 5.0  # nothing from the vehicle on the open socket this long: close it, reconnect
+    # S12 R2: nothing from the vehicle this long on a socket that was heard: try a new connection next to it (the
+    # first one with data carries control; after tcp_stale_reconnect_s only new ones). 0 = off. NEW [ПРИПУЩЕННЯ]
+    tcp_side_connect_s: float = 2.0
     dscp_ef: bool = False               # S7 C5: mark MAVLink packets DSCP EF (46): a router with QoS sends them first
     tcp_hold_silence_s: float = 1.0     # nothing from the vehicle this long: one neutral, then no stick commands
     timesync_interval_s: float = 2.0    # RTT probe (TIMESYNC request)
@@ -105,6 +108,8 @@ class LinkSettings:
             raise ValueError('command_attempts must be >= 1')
         if not 0 <= self.tcp_stale_reconnect_s <= 600:
             raise ValueError('tcp_stale_reconnect_s must be 0..600 s (0 = off), got {}'.format(self.tcp_stale_reconnect_s))
+        if not 0 <= self.tcp_side_connect_s <= 60:
+            raise ValueError('tcp_side_connect_s must be 0..60 s (0 = off), got {}'.format(self.tcp_side_connect_s))
         if not 0 <= self.tcp_hold_silence_s <= 10:
             raise ValueError('tcp_hold_silence_s must be 0..10 s (0 = off), got {}'.format(self.tcp_hold_silence_s))
         return self
@@ -421,6 +426,14 @@ LINK_TOOLTIPS = {
                              'Менше — швидше вихід із «завислого» з’єднання, але частіші перепідключення на поганому '
                              'зв’язку; більше — довше чекаємо, що старе з’єднання оживе; 0 — вимкнено. Діапазон '
                              '0..600 с, 5 с (за замовчуванням). [ПРИПУЩЕННЯ]',
+    'tcp_side_connect_s': 'NEW. Лише TCP: якщо від робота, який уже відповідав на цьому з’єднанні, нічого не '
+                          'надходить стільки секунд, програма пробує нове з’єднання поруч зі старим (раз на 1 с, '
+                          'кожне живе 2 с без даних). Перше, яким прийдуть дані від робота, далі несе керування; '
+                          'інше закривається разом зі старими командами в ньому. Команди завжди йдуть лише одним '
+                          'з’єднанням. Старе все одно закривається через «перепідключення без даних», далі лише нові '
+                          'спроби, без паузи. Менше — швидше після '
+                          'обриву, але більше зайвих спроб на звичних паузах (до 1.7 с); 0 — вимкнено (як раніше). '
+                          'Діапазон 0..60 с, 2 с (за замовчуванням). [ПРИПУЩЕННЯ]',
     'tcp_hold_silence_s': 'NEW. Лише TCP: якщо від робота нічого не надходить стільки секунд, програма надсилає '
                           'одну нейтраль (trim) і припиняє надсилати команди стіків, доки робот знову не озветься; '
                           'так команди не накопичуються в TCP і не приходять пачкою після обриву. Менше — менше '

@@ -74,6 +74,10 @@ UDP_CANDIDATE_LIMIT = 32       # bound outstanding probes and session exclusions
 UDP_PROBE_INTERVAL_S = 1.0     # a board that may match gets this long to answer before it is called unknown
 UDP_PROBE_REPEAT_S = 0.4       # S12 B2: the board request to a new UDP source repeats this often (was 1 s)
 HOLD_GAP_FACTOR = 2.0        # S6.9.2: control_hold waits at least this many usual gaps between vehicle messages
+SIDE_EVERY_S = 1.0           # S12 R2 [ПРИПУЩЕННЯ]: a new side TCP connection this often while the current one is silent
+SIDE_LIFE_S = 2.0            # S12 R2 [ПРИПУЩЕННЯ]: a side connection without data is given up after this long (one
+                             # still connecting: tcp_connect_timeout_s); a fresh SYN goes out at most SIDE_EVERY_S after
+                             # the link is back
 TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
 # struct linger {l_onoff, l_linger}: u_short pair on Windows, int pair elsewhere; (1, 0) = close with RST
 LINGER_RESET = struct.pack('HH', 1, 0) if sys.platform == 'win32' else struct.pack('ii', 1, 0)
@@ -529,6 +533,19 @@ class _TcpClient:
         self._out = bytearray()                   # the rest of a packet the socket did not take whole
         self.blocked = 0                          # droppable packets not sent: the socket was full
 
+    @classmethod
+    def adopt(cls, side):
+        """S12 R2: the side connection that brought data becomes the link's socket; what it brought is parsed
+        first (pending)."""
+        self = cls.__new__(cls)
+        self.sock = side.sock
+        self.listen = False
+        self.rx_packets = len(side.chunks)
+        self._out = bytearray()
+        self.blocked = 0
+        self.pending = list(side.chunks)
+        return self
+
     @staticmethod
     def _code(err):
         refused = {errno.ECONNREFUSED, getattr(errno, 'WSAECONNREFUSED', -1)}
@@ -592,6 +609,58 @@ class _TcpClient:
             else:
                 self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:                           # already reset / not connected: close() below still frees it
+            pass
+        self.sock.close()
+
+
+class _TcpSide:
+    """S12 R2: a TCP connection tried next to a silent one. It never sends: the first one that brings data from the
+    robot becomes the link's socket (_TcpClient.adopt), the others are reset."""
+
+    def __init__(self, settings, now):
+        addr = _resolve(settings.host, settings.port, socket.SOCK_STREAM)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        mark_dscp(sock, settings)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, TCP_SNDBUF)
+        except OSError as exc:                    # not fatal, as for the main socket
+            log.debug('MAVLink link: side SO_SNDBUF not set: %s', exc)
+        sock.setblocking(False)
+        err = sock.connect_ex(addr)
+        if err not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, 'WSAEWOULDBLOCK', -1)):
+            sock.close()
+            raise _OpenError(_TcpClient._code(err), error=errno.errorcode.get(err, err))
+        self.sock = sock
+        self.started_at = now
+        self.connected = err == 0
+        self.chunks = []
+
+    def on_connect_ready(self):
+        """The socket became writable or failed: True when connected; raises _OpenError on failure."""
+        err = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if err:
+            raise _OpenError(_TcpClient._code(err), error=errno.errorcode.get(err, err))
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.connected = True
+        return True
+
+    def receive(self):
+        """Read what came; raises _Closed when the robot closed it."""
+        try:
+            data = self.sock.recv(65535)
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError as exc:
+            raise _Closed(exc) from None
+        if not data:
+            raise _Closed('closed by peer')
+        self.chunks.append(data)
+        return True
+
+    def close(self):
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RESET)
+        except OSError:                           # never connected: close() below still frees it
             pass
         self.sock.close()
 
@@ -976,6 +1045,7 @@ class MavLink:
     # -- the link thread --------------------------------------------------------------------------
     def _run(self):
         backoff = self.settings.reconnect_min_s
+        adopted = None                                 # S12 R2: a side TCP connection that won
         while not self._stop.is_set():
             self._tick()                               # CONNECTING, or the HEARTBEAT age once heard
             with self._lock:
@@ -983,7 +1053,7 @@ class MavLink:
                     self._reconnect_attempts += 1
                     self._next_retry_at = None
             try:
-                transport = self._open()
+                transport, adopted = (adopted, None) if adopted is not None else (self._open(), None)
             except _OpenError as exc:
                 if exc.code == 'stopped':
                     break
@@ -1021,20 +1091,33 @@ class MavLink:
                 self._update_state(self._connected_at)
             self._deliver()
             failure = self._serve(transport)
-            stale = failure is not None and failure[0] == 'tcp_stale'
+            stale = failure is not None and failure[0] in ('tcp_stale', 'tcp_side')
             with self._lock:
                 self._close_transport(abort=stale)       # S6.9.2: stale -> RST, the old commands are dropped
             if self._stop.is_set() or failure is None:
                 break
+            if failure[0] == 'tcp_side':                 # S12 R2: a new connection took over: no backoff, no hint
+                adopted = _TcpClient.adopt(failure[1])
+                self._errors('tcp_side', '%s %s: a new connection took over a silent one', self.settings.transport,
+                             self.settings.address)
+                continue
             # the socket closed or failed: reopen the same transport after the backoff
             code, reason = failure
             self._errors(code, '%s %s closed: %s', self.settings.transport, self.settings.address, reason)
             with self._lock:
                 self._reconnecting, self._reconnect_attempts = True, 0
-                if self._received_since_connect:     # a server that accepts but never speaks: backoff doubles
+                heard = self._received_since_connect
+                if heard:                            # a server that accepts but never speaks: backoff doubles
                     backoff = self.settings.reconnect_min_s
             self._tick()                               # DEGRADED at once once heard, else CONNECTING
             self._set_hint_from(code, {'error': reason}, backoff)
+            if heard and self._side_connect_on():
+                # S12 R2: no blocking connect with its own SYN backoff: a fresh try every SIDE_EVERY_S
+                adopted = self._side_reconnect()
+                if adopted is None:
+                    break
+                adopted = _TcpClient.adopt(adopted)
+                continue
             if self._wait(backoff):
                 break
             backoff = min(backoff * 2, self.settings.reconnect_max_s)
@@ -1092,18 +1175,36 @@ class MavLink:
             parser.robust_parsing = True
         with self._lock:
             self._received_since_connect = False
+        pending = getattr(transport, 'pending', None)
+        if pending:                                   # S12 R2: what the side connection brought before it won
+            transport.pending = []
+            self._parse(parser, pending, time.perf_counter())
+        sides = []                                    # S12 R2: side TCP connections (never send)
+        try:
+            return self._serve_loop(transport, parser, sides)
+        finally:
+            for side in sides:
+                side.close()
+
+    def _serve_loop(self, transport, parser, sides):
         next_hb = time.perf_counter()                 # the first HEARTBEAT at once
         next_sync = next_hb + 0.2
         while not self._stop.is_set():
             now = time.perf_counter()
             wait = max(0.0, min(_TICK_S, next_hb - now, next_sync - now))
+            connecting = [x.sock for x in sides if not x.connected]
             try:
-                ready, _w, _x = select.select([transport.sock], [], [], wait)
+                ready, writable, failed = select.select(
+                    [transport.sock] + [x.sock for x in sides if x.connected], connecting, connecting, wait)
             except (OSError, ValueError) as exc:
                 if self._stop.is_set():
                     return None
                 self._errors('select', 'select failed: %s', exc)
                 return 'socket_error', str(exc)
+            if sides:
+                won = self._serve_sides(sides, ready, writable, failed)
+                if won is not None:
+                    return 'tcp_side', won
             closed = None
             if ready:
                 try:
@@ -1134,10 +1235,113 @@ class MavLink:
                 self._update_hint(now, transport)
             self._deliver()
             if closed is not None:
+                connected = [x for x in sides if x.connected]
+                if connected:                          # S12 R2: a one-client server took the new one: use it
+                    sides.remove(connected[-1])
+                    return 'tcp_side', connected[-1]
                 return getattr(transport, 'closed_code', 'tcp_reset'), closed
+            if self._side_connect_on() and self._target_rx_on_socket is not None:
+                self._keep_sides(sides, now)
             stale = self._stale_s(now)
             if stale is not None:
                 return 'tcp_stale', 'немає даних від робота {:.1f} с'.format(stale)
+        return None
+
+    def _side_reconnect(self):
+        """S12 R2: after the old socket was given up, side connections only (a new one every SIDE_EVERY_S, each
+        lives SIDE_LIFE_S without data) until one brings data from the robot; None when stopped."""
+        sides = []
+        try:
+            while not self._stop.is_set():
+                now = time.perf_counter()
+                for side in [x for x in sides if self._side_expired(x, now)]:
+                    sides.remove(side)
+                    side.close()
+                if not sides or now - sides[-1].started_at >= SIDE_EVERY_S:
+                    with self._lock:
+                        self._reconnect_attempts += 1
+                    try:
+                        sides.append(_TcpSide(self.settings, now))
+                    except _OpenError as exc:
+                        self._side_failed(exc)
+                    except OSError as exc:
+                        self._errors('tcp_side', 'side connect failed: %s', exc)
+                self._tick()
+                connecting = [x.sock for x in sides if not x.connected]
+                reading = [x.sock for x in sides if x.connected]
+                if not sides:
+                    self._stop.wait(_TICK_S)
+                    continue
+                try:
+                    ready, writable, failed = select.select(reading, connecting, connecting, _TICK_S)
+                except (OSError, ValueError) as exc:
+                    self._errors('select', 'select failed: %s', exc)
+                    self._stop.wait(_TICK_S)
+                    continue
+                won = self._serve_sides(sides, ready, writable, failed, on_error=self._side_failed)
+                if won is not None:
+                    return won
+            return None
+        finally:
+            for side in sides:
+                side.close()
+
+    def _side_expired(self, side, now):
+        """A side connected without data for SIDE_LIFE_S is given up; one still connecting gets the whole connect
+        timeout (Windows reports a refusal only after ~2 s)."""
+        life = SIDE_LIFE_S if side.connected else max(SIDE_LIFE_S, self.settings.tcp_connect_timeout_s)
+        return now - side.started_at > life
+
+    def _side_failed(self, exc):
+        """A failed try of the side reconnect: the same hint and 'reconnect' event as a failed reopen."""
+        self._set_hint_from(exc.code, exc.fmt, SIDE_EVERY_S)
+        self._errors(exc.code, 'cannot open %s %s: %s', self.settings.transport, self.settings.address,
+                     exc.fmt.get('error') or exc.code)
+        with self._lock:
+            self._events.append(('reconnect', (self._reconnect_attempts, str(exc.fmt.get('error', exc.code)))))
+        self._deliver()
+
+    def _side_connect_on(self):
+        return self.settings.transport == 'tcp_client' and self.settings.tcp_side_connect_s > 0
+
+    def _keep_sides(self, sides, now):
+        """S12 R2: while the vehicle, once heard on this socket, is silent for tcp_side_connect_s, try a new
+        connection every SIDE_EVERY_S (each lives SIDE_LIFE_S without data); when it speaks again, close them.
+        The old socket itself is still reset after tcp_stale_reconnect_s: commands sent before the hold would
+        otherwise arrive late when it comes back."""
+        with self._lock:
+            heard = self._target_rx_on_socket
+        quiet = None if heard is None else now - heard
+        if quiet is None or quiet <= self.settings.tcp_side_connect_s:
+            while sides:
+                sides.pop().close()
+            return
+        for side in [x for x in sides if self._side_expired(x, now)]:
+            sides.remove(side)
+            side.close()
+        if sides and now - sides[-1].started_at < SIDE_EVERY_S:
+            return
+        try:
+            sides.append(_TcpSide(self.settings, now))
+        except (_OpenError, OSError) as exc:
+            self._errors('tcp_side', 'side connect failed: %s', getattr(exc, 'fmt', None) or exc)
+
+    def _serve_sides(self, sides, ready, writable, failed, on_error=None):
+        """Connect, read and drop side connections; returns the one that brought data, removed from ``sides``."""
+        for side in list(sides):
+            try:
+                if side.sock in writable or side.sock in failed:
+                    side.on_connect_ready()
+                if side.sock in ready and side.receive():
+                    sides.remove(side)
+                    return side
+            except (_OpenError, _Closed, OSError) as exc:
+                sides.remove(side)
+                side.close()
+                if on_error is not None and isinstance(exc, _OpenError):
+                    on_error(exc)
+                else:
+                    self._errors('tcp_side', 'side connection failed: %s', getattr(exc, 'fmt', None) or exc)
         return None
 
     def _stale_s(self, now):

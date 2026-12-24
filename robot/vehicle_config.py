@@ -92,6 +92,7 @@ ATTEMPTS = 3
 PROBE_TIMEOUT_S = 0.4             # not ArduPilot: a short probe (most have no such parameters)
 PROBE_ATTEMPTS = 2
 RETRY_S = 5.0                     # ArduPilot that did not answer the probe: ask again after this long
+REREAD_AFTER_S = 5.0              # S12 R2 [ПРИПУЩЕННЯ]: the same board after an outage: key parameters this much later
 CACHE_FILE = 'vehicle_config_cache.json'
 IDENTITY_FILE = 'robot_identity.json'
 
@@ -581,6 +582,8 @@ class VehicleConfigWatch:
         key, identity = self._key(target)
         if reason == 'connected':        # _board was cleared above: a uid here is this connection's own answer
             self._same_robot(key)
+            if self._same_complete_board(key) and self._stop.wait(REREAD_AFTER_S):
+                return                   # S12 R2: the same board is back: its key parameters are read later
         with self._lock:
             version = self._version
         firmware = firmware_text(target.profile.name, target.mav_type, version)
@@ -650,6 +653,16 @@ class VehicleConfigWatch:
             return
         self._kept_once = False
         self._publish(config)
+
+    def _same_complete_board(self, key):
+        """S12 R2: the board uid read on this connection is the one of the configuration in use, which was read in
+        full: the same robot is back after an outage. Its key parameters are still read again (another GCS may have
+        changed them), but only after REREAD_AFTER_S: the first seconds after a return carry the control packets,
+        not 60 parameter requests (on TCP they share one socket buffer with the commands)."""
+        with self._lock:
+            last, board = self._config, self._board
+        return (last is not None and board is not None and last.key == key and last.outputs.method != UNKNOWN
+                and not last.partial and last.identity_doubt is None)
 
     def _keep_same_board(self, key, reason):
         """S7 C3: after a reconnect (or its retry) the board uid read on this connection matches the published
