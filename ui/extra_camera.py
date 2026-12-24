@@ -39,6 +39,7 @@ class ExtraCamera:
         self._on_error = on_error or (lambda _text: None)         # the capture's error, for the journal
         self.worker = None
         self.scaler = None
+        self._ending = None                 # a capture asked to end by retire() that still runs
         self._last_sequence = 0
         self._last_frame_at = None
         self.timer = QTimer()
@@ -120,6 +121,20 @@ class ExtraCamera:
         if not state and self._last_frame_at is not None and now - self._last_frame_at >= STALL_S:
             state = 'немає сигналу {} с'.format(int(now - self._last_frame_at))
         self.canvas.set_stale_text(state)
+
+    def retire(self):
+        """Ask the capture to end without waiting for it; the worker while it still runs, else None (S13 A3)."""
+        self.timer.stop()
+        worker, scaler = self.worker, self.scaler
+        self.worker = self.scaler = None
+        if scaler is not None:
+            scaler.stop()
+        if worker is not None:
+            worker.request('stop')
+            self._ending = worker
+        if self._ending is not None and not self._ending.isRunning():
+            self._ending = None
+        return self._ending
 
     def stop(self, timeout=5.0):
         self.timer.stop()

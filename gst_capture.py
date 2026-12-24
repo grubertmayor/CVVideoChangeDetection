@@ -298,8 +298,7 @@ class DecoderDelay:
         self._lock = threading.Lock()
         self._inside = collections.OrderedDict()          # PTS -> when it went in
         self._delays = collections.deque(maxlen=self.WINDOW)
-        self._periods = collections.deque(maxlen=self.WINDOW)
-        self._last_in = None
+        self._held = collections.deque(maxlen=self.WINDOW)
 
     def watch(self, Gst, chain):
         """Probes on the chain's first sink pad and last source pad."""
@@ -318,15 +317,17 @@ class DecoderDelay:
             self._inside[pts] = now
             while len(self._inside) > 64:                 # frames the decoder never gave back
                 self._inside.popitem(last=False)
-            if self._last_in is not None:
-                self._periods.append(now - self._last_in)
-            self._last_in = now
 
     def left(self, pts, now):
         with self._lock:
-            start = self._inside.pop(pts, None)
-            if start is not None:
-                self._delays.append(now - start)
+            start = self._inside.get(pts)
+            if start is None:
+                return
+            while next(iter(self._inside)) != pts:        # went in earlier and never came out: dropped
+                self._inside.popitem(last=False)
+            del self._inside[pts]
+            self._delays.append(now - start)
+            self._held.append(len(self._inside))          # went in later, so the decoder waited for them
 
     def ms(self):
         """Median delay in ms; None before enough frames."""
@@ -336,10 +337,10 @@ class DecoderDelay:
             return float(np.median(self._delays)) * 1000.0
 
     def held_frames(self):
-        ms = self.ms()
+        """How many later frames the decoder wants before it gives one out; not derived from the arrival times, which
+        come in bursts on a weak link."""
         with self._lock:
-            period = float(np.median(self._periods)) if self._periods else 0.0
-        return ms / 1000.0 / period if ms is not None and period > 0 else None
+            return float(np.median(self._held)) if len(self._held) >= self.MIN_FRAMES else None
 
 
 def build_decoder_chain(Gst, codec, decoder_name):

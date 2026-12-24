@@ -243,6 +243,137 @@ class DetectorCameraTests(WindowCase):
         self.assertNotIn('start_detection', window.worker.commands)
 
 
+class SlowEndTests(WindowCase):
+    """A capture on a bad link needs seconds to end: the window never waits, a camera never gets two sessions."""
+
+    class Worker(FakeWorker):
+        def request(self, command):
+            if command != 'stop':
+                super().request(command)
+            else:
+                self.commands.append(command)
+
+        def end(self):
+            super().request('stop')
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(app, 'CaptureWorker', self.Worker))
+
+    def choose(self, name):
+        self.window._detector_camera_chosen(name)
+        self.settle()
+
+    def test_the_detector_goes_there_when_the_tile_s_session_has_ended(self):
+        window = self.open()
+        window._connect_cameras()
+        rear, front = window.cameras.extras['rear'].worker, window.worker
+        FakeWorker.started = []
+        rear.wait = Mock(side_effect=AssertionError('the window waited for a capture'))
+        self.choose('rear')
+        self.assertEqual((rear.commands[-1], FakeWorker.started, window.worker), ('stop', [], front))
+        rear.end()
+        self.settle()
+        self.assertEqual(FakeWorker.started, [(REAR.sd_url, 'tcp', False)])       # front's old session is still open
+        front.end()
+        self.settle()
+        self.assertEqual(FakeWorker.started[1:], [(FRONT.sd_url, 'tcp', True)])
+        self.assertEqual(window._detector_camera().name, 'rear')
+        self.end_all()
+
+    def test_another_choice_meanwhile_brings_the_first_camera_back(self):
+        window = self.open()
+        window._connect_cameras()
+        rear, side = window.cameras.extras['rear'].worker, window.cameras.extras['side'].worker
+        self.choose('rear')
+        self.choose('side')
+        side.end()
+        rear.end()
+        self.settle()
+        self.assertEqual(window._detector_camera().name, 'side')
+        self.assertTrue(window.cameras.extras['rear'].worker.isRunning())
+        self.end_all()
+
+    def test_a_choice_right_after_disconnect_does_not_connect_again(self):
+        window = self.open()
+        window._connect_cameras()
+        old = window.worker
+        window._disconnect_cameras()
+        self.assertTrue(old.isRunning())
+        FakeWorker.started = []
+        self.choose('rear')
+        self.assertEqual(FakeWorker.started, [])
+        self.assertEqual(self.store.get('s13').detector_camera, 'rear')
+        self.end_all()
+
+    def test_the_window_does_not_close_over_a_running_capture(self):
+        window = self.open()
+        window._connect_cameras()
+        front = window.worker
+        window.cameras.extras['rear'].worker.end()
+        self.choose('rear')
+        window.worker.end()
+        self.assertTrue(front.isRunning())
+        self.assertFalse(window.close())
+        self.end_all()
+
+    def end_all(self):
+        for worker in self.window.findChildren(QObject) + list(self.window._retired_workers) + [self.window.worker]:
+            if isinstance(worker, self.Worker) and worker.isRunning():
+                worker.end()
+        for extra in self.window.cameras.extras.values():
+            if extra.worker is not None:
+                extra.worker.end()
+        self.settle()
+
+
+class AlarmAndListTests(WindowCase):
+    def test_an_unconfirmed_alarm_goes_on_when_the_detector_moves(self):
+        window = self.open()
+        window._connect_cameras()
+        window._show_alert('новий об’єкт')
+        self.assertTrue(window._alarm_active)
+        text = window.alert_banner.text()
+        window._detector_camera_chosen('rear')
+        self.settle()
+        self.assertTrue(window._alarm_active)
+        self.assertEqual(window.alert_banner.text(), text)
+
+    def test_a_refused_save_during_the_video_is_shown_and_stays_unsaved(self):
+        window = self.open()
+        window._connect_cameras()
+        self.save(CameraSetup((FRONT,)))                       # the profile changed behind the window
+        editor = window.ip_page.camera_editor
+        editor.table.item(1, 0).setText('задня')
+        editor.save_button.click()
+        self.assertIn('Не збережено', editor.error_label.text())
+        self.assertTrue(editor.dirty())
+
+    def test_the_wheel_over_the_function_row_never_switches_a_function(self):
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        from ui.main_window import FixedRow
+        from ui.robot_panel import FunctionsBar
+        bar, sent = FunctionsBar(), []
+        bar.changed.connect(lambda name, share: sent.append((name, share)))
+        bar.set_rows([dict(name='світло {}'.format(i), kind='levels', output='B{}'.format(i), state='off',
+                           verified=True, link_loss='') for i in range(8)])
+        row = FixedRow(bar, 34)
+        self.addCleanup(row.deleteLater)
+        row.resize(300, 34)
+        row.show()
+        self.settle()
+        self.assertEqual([a.isVisible() for a in row.arrows], [False, True])
+        combo = bar.controls['світло 0']
+        event = QWheelEvent(QPointF(5, 5), QPointF(combo.mapToGlobal(QPoint(5, 5))), QPoint(0, 0), QPoint(0, -120),
+                            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(combo, event)
+        self.settle()
+        self.assertEqual((sent, combo.currentIndex()), ([], 0))
+        row.arrows[1].click()
+        self.assertTrue(row.arrows[0].isVisible())
+
+
 class DeletedCameraTests(WindowCase):
     def connect(self):
         FakeWorker.started = []

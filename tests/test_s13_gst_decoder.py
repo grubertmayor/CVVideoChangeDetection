@@ -66,6 +66,14 @@ class DelayMeterTests(WatchdogTestCase):
         self.assertAlmostEqual(meter.ms(), 1125.0, delta=1.0)
         self.assertAlmostEqual(meter.held_frames(), 18.0, delta=0.1)
 
+    def test_frames_that_arrive_in_bursts_are_not_held_frames(self):
+        meter = gst_capture.DecoderDelay()
+        for i in range(40):                                  # TCP after a stall: 3 ms apart, 15 ms of work each
+            meter.entered(i, i * 0.003)
+            meter.left(i, i * 0.003 + 0.015)
+        self.assertEqual(meter.held_frames(), 0.0)
+        self.assertAlmostEqual(meter.ms(), 15.0, delta=0.1)
+
     def test_nothing_is_said_before_enough_frames(self):
         meter = gst_capture.DecoderDelay()
         meter.entered(1, 0.0)

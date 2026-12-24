@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QFrame,
     QTabWidget,
+    QToolButton,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -141,6 +142,38 @@ class FixedRow(QScrollArea):
         self.setFixedHeight(height)
         self.setMinimumWidth(40)
         self.setWidget(widget)
+        self.arrows = []
+        for text, step in (('‹', -120), ('›', 120)):         # shown only when there is more on that side
+            arrow = QToolButton(self)
+            arrow.setObjectName('rowArrow')
+            arrow.setText(text)
+            arrow.setToolTip('Показати решту функцій робота')
+            arrow.setAutoRepeat(True)
+            arrow.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            arrow.setFixedSize(18, max(16, height - 4))
+            arrow.clicked.connect(lambda _on=False, step=step: self._scroll(step))
+            arrow.hide()
+            self.arrows.append(arrow)
+        bar = self.horizontalScrollBar()
+        bar.rangeChanged.connect(lambda *_range: self._show_arrows())
+        bar.valueChanged.connect(lambda _value: self._show_arrows())
+
+    def _scroll(self, step):
+        bar = self.horizontalScrollBar()
+        bar.setValue(bar.value() + step)
+
+    def _show_arrows(self):
+        bar = self.horizontalScrollBar()
+        left, right = self.arrows
+        right.move(self.width() - right.width(), 2)
+        left.move(0, 2)
+        for arrow, more in ((left, bar.value() > bar.minimum()), (right, bar.value() < bar.maximum())):
+            arrow.setVisible(more)
+            arrow.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._show_arrows()
 
     def wheelEvent(self, event):
         bar = self.horizontalScrollBar()

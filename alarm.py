@@ -250,6 +250,15 @@ class QtSoundBackend:
             raise BackendLoading('QSoundEffect has not loaded {} (status {})'.format(path, status))
         self._play(self._effect)
 
+    @property
+    def interrupted(self):
+        """Was sounding when the output device changed and has not loaded again: another backend sounds meanwhile."""
+        return self._resume
+
+    @property
+    def sounding(self):
+        return self._playing
+
     def stop(self):
         self._playing = self._resume = False
         if self._effect is not None:
@@ -454,6 +463,7 @@ class AlarmPlayer:
         self.last_backend = ''
         self._selected = 0              # survives stop() and volume changes
         self._volume = 1.0
+        self._returning = None          # a backend that reloads after a device change; another one sounds meanwhile
 
     @classmethod
     def default(cls, beep=None, silent=None):
@@ -477,6 +487,7 @@ class AlarmPlayer:
     def start(self, volume=1.0):
         """(Re)start the alarm; returns the backend name, or '' if none could play."""
         self._volume = volume
+        self._drop_returning()
         playing, self.active = self.active, None
         if playing is not None and not (playing is self.backends[self._selected]
                                         and getattr(playing, 'restarts_in_place', False)):
@@ -505,21 +516,43 @@ class AlarmPlayer:
         _log_rate_limited('backend-none', logging.ERROR, 'No alarm backend could play %s', self.wav_path)
         return ''
 
+    def _drop_returning(self):
+        if self._returning is not None:
+            self._returning.stop()
+            self._returning = None
+
     def stop(self):
+        self._drop_returning()
         if self.active is not None:
             self.active.stop()
             self.active = None
+
+    def _start_after(self, backend):
+        """The next backend sounds in place of ``backend``; an earlier choice that only waits is not forgotten."""
+        index, selected = self.backends.index(backend), self._selected
+        self._start_from(index + 1, self._volume)
+        if selected < index:
+            self._selected = selected
 
     def tick(self):
         for backend in self.backends:
             poll = getattr(backend, 'poll', None)
             if poll is not None:
                 poll()
+        if getattr(self.active, 'interrupted', False):
+            self._returning, self.active = self.active, None
+            selected = self._selected
+            self._start_after(self._returning)
+            self._selected = selected
+        elif self._returning is not None and self._returning.sounding:      # loaded on the new device: it goes on
+            if self.active is not None:
+                self.active.stop()
+            self.active, self._returning = self._returning, None
         failed = getattr(self.active, 'error', None)
         if failed:                      # it failed on its own thread: the next backend sounds instead
             backend, self.active = self.active, None
             _log_rate_limited('backend-' + backend.name, logging.WARNING, 'Alarm backend %s failed: %s',
                               backend.name, failed)
-            self._start_from(self.backends.index(backend) + 1, self._volume)
+            self._start_after(backend)
         if self.active is not None and hasattr(self.active, 'tick'):
             self.active.tick()

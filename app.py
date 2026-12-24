@@ -3454,6 +3454,7 @@ class MainWindow(QMainWindow):
         # Shown stream of a CLI session, kept in the old weak_link_mode key.
         self._form_stream = 'sd' if self.settings_values.get('weak_link_mode') else 'hd'
         self._retired_workers = set()          # captures the detector left (S13 A3), until they have ended
+        self._detector_goes_to = None          # the detector's next camera, while its tile's session ends
         self._camera_zones = {}                # (profile, camera) -> its ignore zones, while the detector is elsewhere
         self._build_ui()
         self._start_gstreamer_probe()
@@ -4042,9 +4043,13 @@ class MainWindow(QMainWindow):
         if not name or self.cameras.setup.get(name) is None:
             return
         previous = self._detector_camera().name
+        waiting, self._detector_goes_to = self._detector_goes_to, None
+        if waiting not in (None, name, previous) and self.cameras.connected:
+            self._show_camera_again(waiting)           # another choice came first: that camera is shown again
         if name == previous:
             return
-        running = self.worker is not None and self.worker.isRunning()
+        # «Відключити відео» only asks the thread to end: a choice right after it must not connect again
+        running = self.cameras.connected and self.worker is not None and self.worker.isRunning()
         camera = self.cameras.setup.get(name)
         if running:
             url, transport = self.cameras.source(camera) if camera.url else (None, None)
@@ -4053,25 +4058,58 @@ class MainWindow(QMainWindow):
                                  '(перевірте її URL {})'.format(previous, name, camera.url_role.upper()))
                 self._fill_detector_cameras()
                 return
-        self.cameras.set_detector(name)
+            ending = self.cameras.extras[name].retire() if name in self.cameras.extras else None
+            if ending is not None:
+                # the window never waits for a capture thread, and a camera may allow only one session: the
+                # detector goes there when the tile's own session has ended
+                self._detector_goes_to = name
+                self._keep_until_ended(ending)
+                self._when_ended(ending, lambda: self._detector_camera_free(name))
+                return
+        self.cameras.set_detector(name, connect=not running)
         profile = self.cameras.profile                 # ignore zones belong to one camera's picture
         self._camera_zones[(profile, previous)] = self.canvas.roi_state.committed
         self.canvas.roi_state.replace(self._camera_zones.get((profile, name), ()))
         self._refresh_roi_controls()
         if running:
-            self._move_detector(camera, url, transport)
+            self._move_detector(camera, url, transport, previous)
         self._show_camera_tiles()
 
-    def _move_detector(self, camera, url, transport):
+    def _detector_camera_free(self, name):
+        if self._detector_goes_to == name:
+            self._detector_camera_chosen(name)
+
+    def _keep_until_ended(self, worker):
+        self._retired_workers.add(worker)              # a QThread is kept until it has ended
+        worker.finished.connect(lambda: self._retired_workers.discard(worker))
+
+    def _when_ended(self, worker, call):
+        worker.finished.connect(call, Qt.ConnectionType.QueuedConnection)
+        if not worker.isRunning():                     # it ended just before the connection
+            QTimer.singleShot(0, call)
+
+    def _show_camera_again(self, name):
+        """A tile's own session, once the last one of that camera has ended."""
+        extra = self.cameras.extras.get(name) if self.cameras.connected else None
+        if extra is None or extra.worker is not None or self._detector_goes_to == name:
+            return
+        ending = extra.retire()
+        if ending is not None:
+            self._keep_until_ended(ending)
+            self._when_ended(ending, lambda: self._show_camera_again(name))
+            return
+        self.cameras.connect_extras({name})
+
+    def _move_detector(self, camera, url, transport, previous):
         """S13 A3: a running detector goes on at another camera at once (its own capture, a new warm-up)."""
         detecting = self.start_detection_button.text() != S.ENABLE_DETECTION
         old = self.worker
-        self._retired_workers.add(old)                 # a QThread is kept until it has ended
-        old.finished.connect(lambda: self._retired_workers.discard(old))
+        self._keep_until_ended(old)
+        self._when_ended(old, lambda: self._show_camera_again(previous))
         self._discard_pending_model_settings()
         self.canvas.clear_frame()                      # the other camera's picture must not stay under this name
         self._start_worker('rtsp', url, '', None, transport, weak_link=camera.url_role == 'sd',
-                           both_streams=camera.has_both())
+                           both_streams=camera.has_both(), keep_alarm=True)
         old.request('stop')
         self.start_detection_button.setText(S.ENABLE_DETECTION)
         if detecting:
@@ -4410,7 +4448,7 @@ class MainWindow(QMainWindow):
 
     def _camera_list_saved(self, cameras):
         try:
-            self.cameras.set_cameras(cameras)
+            saved = self.cameras.set_cameras(cameras)
         except ValueError as error:
             self.ip_page.camera_editor.error_label.setText('Не збережено: {}'.format(error))
             return
@@ -4419,6 +4457,12 @@ class MainWindow(QMainWindow):
             self._load_cameras(self.cameras.profile)
             self.ip_page.camera_editor.error_label.setText(
                 'Не збережено: камери профілю тим часом змінилися. Показано збережений список, повторіть зміну.')
+            return
+        if not saved:                            # the video runs: the typed list stays on screen and stays unsaved
+            self.ip_page.camera_editor.error_label.setText(
+                'Не збережено: камери профілю тим часом змінилися. Відключіть відео: з’явиться збережений список, '
+                'тоді повторіть зміну.')
+            self._show_camera_tiles()
             return
         self.ip_page.camera_editor.set_cameras(self.cameras.setup.cameras,
                                                'Камери · {}'.format(self.cameras.where()))
@@ -6488,7 +6532,7 @@ class MainWindow(QMainWindow):
         self._start_worker('video', str(source_path), str(output_path), fps)
 
     def _start_worker(self, source_type, source, output_path, output_fps, rtsp_transport='tcp',
-                      weak_link=False, both_streams=False):
+                      weak_link=False, both_streams=False, keep_alarm=False):
         self._last_error = None
         if hasattr(self, 'stage_table'):         # S10 U8: a new source: the stage table starts empty
             self.stage_table.reset()
@@ -6562,6 +6606,8 @@ class MainWindow(QMainWindow):
         worker.start()
         self._set_running_controls(True)
         self.status_chip.setText(S.CHIP_CONNECTING)
+        if keep_alarm and self._alarm_active:
+            return                               # it sounds until the user confirms it
         self._stop_alarm()
         self.alert_banner.setText(S.MONITORING_STARTED)
         self.alert_banner.setProperty('alert', False)
@@ -7276,6 +7322,11 @@ class MainWindow(QMainWindow):
                 )
                 event.ignore()
                 return
+        for worker in list(self._retired_workers):   # captures the detector left: a running QThread must not be destroyed
+            if not worker.wait(2500):
+                QMessageBox.warning(self, S.STOPPING_SOURCE_TITLE, S.STOPPING_SOURCE)
+                event.ignore()
+                return
         if self.screenshot_writer is not None and self.screenshot_writer.isRunning():
             if not self.screenshot_writer.stop_saving():
                 QMessageBox.warning(
@@ -7303,8 +7354,6 @@ class MainWindow(QMainWindow):
         # a closed window does no more work: its timers stop (they kept running in every closed test window)
         for timer in (self.refresh_timer, self.top_bar_timer, self._model_apply_timer, self._alarm_test_timer):
             timer.stop()
-        for worker in list(self._retired_workers):
-            worker.wait(2500)
         event.accept()
 
 

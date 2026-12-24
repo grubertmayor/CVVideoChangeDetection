@@ -221,10 +221,11 @@ class CameraSession:
                                          detector_camera=detector.name if detector is not None else '')
         self.save()
 
-    def set_detector(self, name):
+    def set_detector(self, name, connect=True):
         """S10 U8: Детектор → «Камера для детекції» (saved in the profile). The extra cameras are every camera but
         the detector's: the one that becomes the detector's stops, the previous detector camera becomes an extra
-        one, the others keep their connection (S13 A3: it works during a running video too)."""
+        one, the others keep their connection (S13 A3: it works during a running video too).
+        connect=False: the caller connects the new extra camera when its old session has ended."""
         previous = self._detector_names()
         extra = self.extras.pop(name, None)
         if extra is not None:
@@ -234,7 +235,7 @@ class CameraSession:
         self._build_extras(keep=tuple(self.extras))
         for unused in [n for n in self.relays if n not in self.extras and n != name]:
             self.relays.pop(unused).stop()
-        if self.connected:
+        if self.connected and connect:
             self.connect_extras(previous)
         self.journal.operator(SOURCE_SCREEN, 'детектор на камері {}'.format(name))
 

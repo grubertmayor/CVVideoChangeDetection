@@ -1,7 +1,7 @@
 """S13 A1: the alarm sound is loaded once at program start; an alert never waits for a load or the sound device."""
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
 
@@ -124,6 +124,41 @@ class LoadOnceTests(WatchdogTestCase):
         self.assertEqual(new[-2:], [('volume', 0.6), 'play'])
         player.stop()
         self.assertEqual(new[-1], 'stop')
+
+    def test_another_backend_sounds_until_the_new_device_is_loaded(self):
+        old, new = [], []
+        player = self.player(SlowEffect(old), SlowEffect(new, load_s=0.05))
+        player.prepare()
+        player.start(0.6)
+        self.qt.device_changed()
+        player.tick()
+        self.assertEqual(player.active.name, 'spare')
+        time.sleep(0.06)
+        player.tick()
+        self.assertEqual((player.active.name, new[-1]), ('QSoundEffect', 'play'))
+
+    def test_a_device_that_does_not_load_leaves_the_other_backend_sounding(self):
+        player = self.player(SlowEffect([]), SlowEffect([], final='Error'))
+        player.prepare()
+        player.start(1.0)
+        self.qt.device_changed()
+        for _ in range(3):
+            player.tick()
+        self.assertEqual(player.active.name, 'spare')
+
+    def test_a_failure_on_a_thread_does_not_forget_the_backend_that_was_loading(self):
+        qt = []
+        player = self.player(SlowEffect(qt, load_s=0.05))
+        failing, last = Mock(error='', restarts_in_place=False), Mock(error='')
+        failing.name, last.name = 'winsound', 'beep'
+        player.backends[1:] = [failing, last]
+        player.prepare()
+        self.assertEqual(player.start(1.0), 'winsound')
+        failing.error = 'no device'
+        player.tick()
+        self.assertEqual(player.active.name, 'beep')
+        time.sleep(0.06)
+        self.assertEqual(player.start(1.0), 'QSoundEffect')
 
     def test_stop_while_the_new_device_loads_stays_silent(self):
         old, new = [], []
