@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import itertools
 import threading
 import time
 from collections import deque, namedtuple
@@ -623,22 +624,46 @@ def _capture_state(capture):
         return None
 
 
+class FfmpegOptionsBusy(OSError):
+    """The FFmpeg options were held by another open until this one was stopped."""
+
+
 class _FfmpegOptionsEnv:
     """S12 R1: OPENCV_FFMPEG_CAPTURE_OPTIONS is process-wide and read during the open. Opens with the same options
-    share it; an open with other options waits until those are done; the previous value comes back after the last."""
+    share it; an open with other options waits until those are done; the previous value comes back after the last.
+    Review 2026-12-24: first come, first served (an open with the holder's options does not get in ahead of one
+    already waiting with other options), and a wait gives up when `cancel` (the worker's Stop) is set."""
 
     NAME = 'OPENCV_FFMPEG_CAPTURE_OPTIONS'
+    WAIT_SLICE_S = 0.1
 
     def __init__(self):
         self._condition = threading.Condition()
         self._value = None
         self._holders = 0
         self._previous = None
+        self._queue = []                 # [(ticket, value)] of the opens waiting, in order
+        self._tickets = itertools.count()
+
+    def _may_enter(self, ticket, value):
+        ahead = [v for t, v in self._queue if t < ticket]
+        if self._holders == 0:
+            return not ahead
+        return value == self._value and all(v == value for v in ahead)
 
     @contextlib.contextmanager
-    def __call__(self, value):
+    def __call__(self, value, cancel=None):
         with self._condition:
-            self._condition.wait_for(lambda: self._holders == 0 or self._value == value)
+            ticket = next(self._tickets)
+            self._queue.append((ticket, value))
+            try:
+                while not self._may_enter(ticket, value):
+                    if cancel is not None and cancel.is_set():
+                        raise FfmpegOptionsBusy('FFmpeg options held by another open; stopped while waiting')
+                    self._condition.wait(self.WAIT_SLICE_S)
+            finally:
+                self._queue.remove((ticket, value))
+                self._condition.notify_all()
             if self._holders == 0:
                 self._previous = os.environ.get(self.NAME)
                 self._value = value
@@ -655,7 +680,7 @@ class _FfmpegOptionsEnv:
                     else:
                         os.environ[self.NAME] = self._previous
                     self._value = None
-                    self._condition.notify_all()
+                self._condition.notify_all()
 
 
 _ffmpeg_capture_options = _FfmpegOptionsEnv()
@@ -925,6 +950,7 @@ class LatestFrameReader:
         self._latest_frame = None
         self._latest_damaged = False
         self._frame_sequence = 0
+        self._clean_sequence = 0          # frames not known damaged: only these decide a reconnect race (S12 R1)
         self._generation = 0
         self._failure_count = 0
         self._exception_streak = 0     # S12 B1: capture exceptions in a row
@@ -987,6 +1013,8 @@ class LatestFrameReader:
                         ):
                             self._dropped_display_frames += 1
                         self._frame_sequence += 1
+                        if not damaged:
+                            self._clean_sequence += 1
                         self._latest_frame = frame
                         self._latest_damaged = damaged
                         self._latest_captured_at = captured_at
@@ -1071,9 +1099,14 @@ class LatestFrameReader:
             }
 
     def has_frame(self):
-        """S12 R1: a frame came on this reader (for a reconnect attempt: its session won)."""
+        """S12 R1: a clean frame came on this reader (for a reconnect attempt: its session won). A frame PyAV knows
+        is damaged (UDP, before the next key frame) does not count."""
         with self._condition:
-            return self._frame_sequence > 0
+            return self._clean_sequence > 0
+
+    def clean_frame_sequence(self):
+        with self._condition:
+            return self._clean_sequence
 
     def frame_sequence(self):
         with self._condition:
@@ -1597,7 +1630,8 @@ class CaptureWorker(QThread):
         # The options apply to this open only; other FFmpeg captures (video
         # files) must not inherit them. S12 R1: opens run in parallel; OpenCV reads the variable somewhere inside
         # the open, so opens with other options wait until no open with these is running
-        with _ffmpeg_capture_options(self._rtsp_capture_options(transport, stall_ms, timeout_ms, **udp)):
+        with _ffmpeg_capture_options(self._rtsp_capture_options(transport, stall_ms, timeout_ms, **udp),
+                                     cancel=self._stop_event):
             capture = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG, parameters)
         if capture is not None and capture.isOpened():
             if hasattr(cv2, 'CAP_PROP_BUFFERSIZE'):
@@ -2359,7 +2393,7 @@ class CaptureWorker(QThread):
             self._close_session(reader, self._capture)
             self._reader = None
             self._capture = None
-        old_sequence = old_reader.frame_sequence() if old_reader is not None else 0
+        old_sequence = old_reader.clean_frame_sequence() if old_reader is not None else 0
         settings = self._settings_snapshot()
         race = video_reconnect.ReconnectRace(
             self.source,
@@ -2381,7 +2415,7 @@ class CaptureWorker(QThread):
                     if self._pending_switch is not None or self._requested_transport not in (None, self.rtsp_transport):
                         break                    # the switch path closes the old session and opens the asked one
                     if old_reader is not None:
-                        if old_reader.frame_sequence() > old_sequence:
+                        if old_reader.clean_frame_sequence() > old_sequence:
                             self._race_done(race, old_reader, reason, needless=True)
                             return old_reader
                         if old_reader.broken() or _stall_reason(old_capture) == 'dead':
@@ -6009,6 +6043,10 @@ class MainWindow(QMainWindow):
         settings = dict(DEFAULT_SETTINGS)
         settings.update(stored)
         settings = self._sanitize_settings(settings)
+        if isinstance(loaded.get('video_pairs'), str):
+            settings['video_pairs'] = loaded['video_pairs']          # S12 P1: each pair's own video values
+        else:                                                         # a file saved before the pairs
+            settings, _moved = migrate_video_pairs(dict(settings, video_pairs=''))
         self.settings_values = settings
         for key, value in settings.items():
             self.settings_store.setValue(key, value)

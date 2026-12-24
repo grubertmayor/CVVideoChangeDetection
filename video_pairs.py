@@ -33,6 +33,9 @@ PAIR_KEYS = tuple(sorted({key for row in RECOMMENDED.values() for key in row}))
 OLD_DEFAULTS = {'rtsp_latency_guard_ms': 600, 'rtsp_catchup_timeout_s': 5.0, 'rtsp_udp_buffer_kb': 4096,
                 'gst_latency_ms': 0, 'gst_drop_on_latency': True}
 PAIRS = tuple((b, t) for b in BACKENDS for t in TRANSPORTS)
+# what a pair's capture gets for a pair key it does not own (the parameters' defaults): the window mirrors an edited
+# value into its common key, and another pair must never read it
+NOT_OWNED = dict(OLD_DEFAULTS, rtsp_udp_max_delay_ms=100, rtsp_udp_reorder_queue=64)
 
 
 def _all_own(settings):
@@ -83,6 +86,8 @@ def values(settings, backend, transport):
 def apply(settings, backend, transport):
     """A copy of ``settings`` with the pair's values under their usual keys (the capture code reads those)."""
     out = dict(settings)
+    if pair_name(backend, transport) is not None:
+        out.update(NOT_OWNED)
     out.update(values(settings, backend, transport))
     return out
 

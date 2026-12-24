@@ -35,9 +35,10 @@ RTSP_DEFAULT_PORT = 554
 EXTRA_WAIT_MAX_S = 10.0      # an extra camera waits for the main one's reconnect at most this long
 
 # A camera that cannot take one more session says so with one of these (RTSP 453 Not Enough Bandwidth, 503
-# Service Unavailable, or it resets the connection).
-_SINGLE_SESSION = re.compile(r'\b(453|503)\b|not enough bandwidth|service unavailable|connection reset|'
-                             r'reset by peer|\b10054\b|wsaeconnreset', re.IGNORECASE)
+# Service Unavailable; FFmpeg reports any 5xx as «5XX Server Error»). A TCP reset is not one: on a weak link a NAT or
+# relay resets connections while the link comes back (review 2026-12-24).
+_SINGLE_SESSION = re.compile(r'\b(453|503)\b|not enough bandwidth|service unavailable|5xx server error',
+                             re.IGNORECASE)
 
 # Tests set this False: a probe then never leaves the machine (a non-loopback host counts as answered).
 ALLOW_REMOTE_PROBE = True
@@ -273,10 +274,17 @@ class ReconnectRace:
                 self._release(None, capture)
             else:
                 try:
-                    attempt.reader = self._make_reader(capture)
+                    reader = self._make_reader(capture)
                 except Exception as error:      # the reader could not start: this attempt failed
                     attempt.error = str(error) or type(error).__name__
                     self._close(attempt)
+                else:
+                    with self._lock:
+                        orphan = attempt.closed     # closed while the reader was made: _close released the capture
+                        if not orphan:
+                            attempt.reader = reader
+                    if orphan:
+                        release_in_background(self._release, reader, None, self.threads)
             attempt.done.set()
 
         thread = threading.Thread(target=run, name='rtsp-attempt', daemon=True)

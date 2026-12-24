@@ -357,3 +357,117 @@ class FirstOpenWaitTests(WatchdogTestCase):
         waits = {(b, t): app.first_open_wait_s(b, t) for b in ('pyav', 'ffmpeg', 'gstreamer') for t in ('tcp', 'udp')}
         self.assertGreater(waits.pop(('gstreamer', 'tcp')), 0)
         self.assertEqual(set(waits.values()), {0.0})
+
+
+class NoOrphanReaderTests(WatchdogTestCase):
+    """Review 2026-12-24: an attempt closed while its reader was being made must not leave that reader running."""
+
+    def test_a_reader_made_after_the_race_closed_is_stopped(self):
+        made, released = threading.Event(), []
+        gate = threading.Event()
+        reader = object()
+
+        def make_reader(capture):
+            made.set()
+            gate.wait(5)                              # close_all() runs while the reader is being made
+            return reader
+        race = video_reconnect.ReconnectRace(
+            'rtsp://cam/1', open_capture=lambda: PausingCapture(), make_reader=make_reader,
+            release=lambda r, c: released.append((r, c)), open_timeout_s=10, probe=None, clock=lambda: 0.0)
+        attempt = race.step(now=0.0)
+        self.assertIsNotNone(attempt)
+        self.assertTrue(made.wait(5))
+        race.close_all()
+        gate.set()
+        self.assertTrue(attempt.done.wait(5))
+        deadline = time.perf_counter() + 5
+        while not any(r is reader for r, _c in released) and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(any(r is reader for r, _c in released), released)
+        self.assertIsNone(attempt.reader)
+
+
+class CleanFrameWinsTests(WatchdogTestCase):
+    """Review 2026-12-24: over UDP PyAV delivers damaged frames before the first key frame; only a clean frame may
+    decide the reconnect race (an attempt's or the old session's)."""
+
+    def test_damaged_frames_do_not_count_as_a_frame_for_the_race(self):
+        capture = PausingCapture(fps=50.0)
+        damaged = {'now': True}
+        capture.frame_damaged = lambda: damaged['now']
+        reader = app.LatestFrameReader(capture)
+        self.addCleanup(reader.stop)
+        deadline = time.perf_counter() + 5
+        while reader.frame_sequence() < 5 and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        self.assertGreaterEqual(reader.frame_sequence(), 5)
+        self.assertFalse(reader.has_frame())
+        self.assertEqual(reader.clean_frame_sequence(), 0)
+        damaged['now'] = False
+        deadline = time.perf_counter() + 5
+        while not reader.has_frame() and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(reader.has_frame())
+        self.assertGreater(reader.clean_frame_sequence(), 0)
+
+
+class FfmpegOptionsWaitTests(WatchdogTestCase):
+    """Review 2026-12-24: an FFmpeg open waiting for the process-wide options gives up on Stop, and opens with the
+    holder's options do not get in ahead of one already waiting."""
+
+    def test_a_waiting_open_gives_up_when_stopped(self):
+        env = app._FfmpegOptionsEnv()
+        stop = threading.Event()
+        errors = []
+
+        def other():
+            try:
+                with env('y', cancel=stop):
+                    pass
+            except app.FfmpegOptionsBusy as error:
+                errors.append(error)
+        with env('x'):
+            thread = threading.Thread(target=other)
+            thread.start()
+            time.sleep(0.2)
+            stop.set()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
+
+    def test_the_holders_options_wait_behind_another_value(self):
+        env = app._FfmpegOptionsEnv()
+        order = []
+        release = threading.Event()
+
+        def hold(value, name, pause=0.0):
+            with env(value):
+                order.append(name)
+                release.wait(pause)
+        first = threading.Thread(target=hold, args=('x', 'x1', 5.0))
+        first.start()
+        time.sleep(0.1)
+        waiting = threading.Thread(target=hold, args=('y', 'y'))
+        waiting.start()
+        time.sleep(0.1)
+        late = threading.Thread(target=hold, args=('x', 'x2'))
+        late.start()
+        time.sleep(0.2)
+        release.set()
+        for thread in (first, waiting, late):
+            thread.join(5)
+        self.assertEqual(order, ['x1', 'y', 'x2'])
+
+
+class SingleSessionRefusalTests(WatchdogTestCase):
+    """Review 2026-12-24: only the server's own refusal means «one session at a time»; a TCP reset on a weak link
+    must not turn make-before-break off for the rest of the run."""
+
+    def test_only_an_rtsp_refusal_counts(self):
+        refuses = video_reconnect.is_single_session_refusal
+        for text in ('453 Not Enough Bandwidth', 'RTSP/1.0 503 Service Unavailable',
+                     'Server returned 5XX Server Error reply'):
+            self.assertTrue(refuses(text), text)
+        for text in ('Connection reset by peer', '[WinError 10054] An existing connection was forcibly closed',
+                     'WSAECONNRESET', 'not opened', ''):
+            self.assertFalse(refuses(text), text)

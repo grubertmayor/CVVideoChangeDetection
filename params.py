@@ -1646,9 +1646,7 @@ def sanitize_settings(settings):
     for key, value in INTERNAL_DEFAULTS.items():
         stored = result.get(key, value)
         try:
-            if isinstance(value, str):
-                result[key] = '' if stored is None else str(stored)
-            elif isinstance(value, bool):
+            if isinstance(value, bool):
                 result[key] = str(stored).strip().lower() in ('1', 'true', 'yes') if isinstance(stored, str) else bool(stored)
             elif isinstance(value, float):
                 result[key] = float(stored)

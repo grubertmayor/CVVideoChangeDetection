@@ -27,9 +27,9 @@ def opened_with(backend, transport, **settings):
         seen = []
         real = app._ffmpeg_capture_options
 
-        def spy(options):
+        def spy(options, **kwargs):
             seen.append(dict(item.split(';', 1) for item in options.split('|')))
-            return real(options)
+            return real(options, **kwargs)
         with patch.object(app, '_ffmpeg_capture_options', side_effect=spy), \
                 patch('app.cv2.VideoCapture', return_value=capture):
             w._open_rtsp_capture()
@@ -91,6 +91,22 @@ class PairsTests(WatchdogTestCase):
         self.assertNotIn('rtsp_udp_max_delay_ms', video_pairs.values(settings, 'pyav', 'tcp'))
         self.assertEqual(udp_cam._settings_snapshot()['rtsp_udp_max_delay_ms'], 50)
         self.assertEqual(tcp_cam._settings_snapshot()['rtsp_latency_guard_ms'], 600)
+
+    def test_a_common_value_of_another_pair_never_reaches_a_capture(self):
+        """Review 2026-12-24: the window mirrors an edited value into its common key; a pair that does not own that
+        key must not read it."""
+        leaked = dict(rtsp_latency_guard_ms=3000, rtsp_catchup_timeout_s=30.0, rtsp_udp_max_delay_ms=900,
+                      rtsp_udp_reorder_queue=500)
+        udp = opened_with('pyav', 'udp', **leaked)
+        tcp = opened_with('pyav', 'tcp', **leaked)
+        self.assertEqual((udp['latency_guard_ms'], udp['catchup_timeout_ms']), (600, 5000))
+        self.assertEqual((tcp['max_delay_ms'], tcp['reorder_queue']), (100, 64))
+
+    def test_a_key_a_pair_does_not_own_gets_the_parameter_default(self):
+        from params import PARAM_SPECS
+        self.assertEqual(set(video_pairs.NOT_OWNED), set(video_pairs.PAIR_KEYS))
+        for key, value in video_pairs.NOT_OWNED.items():
+            self.assertEqual(value, PARAM_SPECS[key].default, key)
 
     def test_hd_and_sd_of_one_camera_use_the_same_set(self):
         settings = video_pairs.set_own({}, 'pyav', 'udp', 'rtsp_udp_max_delay_ms', 70)
@@ -199,3 +215,28 @@ class WindowPairsTests(WatchdogTestCase):
         self.assertEqual(video_pairs.values(window.settings_values, 'gstreamer', 'tcp')['gst_latency_ms'], 0)
         texts = [e.text for e in window.journal.entries()]
         self.assertTrue(any('GStreamer · UDP' in t for t in texts), texts)
+
+    def test_a_parameter_file_keeps_the_pairs_own_values(self):
+        """Review 2026-12-24: save + load of a parameter file keeps each pair's own values; an old file without
+        them gives its changed common values to its own pair."""
+        import json
+        import tempfile
+        folder = tempfile.mkdtemp()
+        window = self.window(folder, capture_backend='pyav', rtsp_transport='tcp')
+        window._setting_changed('video_pairs', video_pairs.set_own(
+            window.settings_values, 'ffmpeg', 'udp', 'rtsp_udp_max_delay_ms', 300)['video_pairs'])
+        path = os.path.join(folder, 'params.json')
+        with patch('app.QFileDialog.getSaveFileName', return_value=(path, '')):
+            window._save_parameters()
+        window._setting_changed('video_pairs', '')
+        with patch('app.QFileDialog.getOpenFileName', return_value=(path, '')):
+            window._load_parameters()
+        self.assertEqual(video_pairs.own_values(window.settings_values, 'ffmpeg', 'udp'),
+                         {'rtsp_udp_max_delay_ms': 300})
+        old = os.path.join(folder, 'old.json')
+        with open(old, 'w', encoding='utf-8') as handle:
+            json.dump({'capture_backend': 'gstreamer', 'rtsp_transport': 'udp', 'gst_latency_ms': 150}, handle)
+        with patch('app.QFileDialog.getOpenFileName', return_value=(old, '')):
+            window._load_parameters()
+        self.assertEqual(video_pairs.own_values(window.settings_values, 'gstreamer', 'udp'), {'gst_latency_ms': 150})
+        self.assertEqual(video_pairs.own_values(window.settings_values, 'ffmpeg', 'udp'), {})
