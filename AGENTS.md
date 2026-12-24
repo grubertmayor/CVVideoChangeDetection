@@ -21,6 +21,8 @@ Ukrainian.
 - `corruption.py`, `exposure_guard.py`, `stabilizer.py`, `roi.py`: corrupt-frame filter, brightness-jump guard, ECC
   stabilization, ignore zones.
 - `video_reconnect.py`: make-before-break RTSP reconnect (link probe, staggered opens, the first clean frame wins).
+- `video_pairs.py`: the video values of each backend × transport pair (6 sets in one table), the user's own values
+  per pair, the migration of the old common values.
 - `motion_confirmer.py`, `ocsort.py`, `analysis_stride.py`: statistical motion confirmation, OC-SORT tracker, adaptive
   analysis stride.
 - `alarm.py`, `event_snapshots.py`: alarm sound backends, per-track event screenshots.
@@ -134,6 +136,8 @@ Detector:
   marks the damaged frames it knows of: they are shown but never analysed. Hiding frames «ruined as a whole» was
   tried (S12 U1) and removed: it hid good frames on the bench.
 - A video reconnect keeps the old session and opens a new one next to it; the first clean frame wins (S12 R1).
+- Video values that depend on the backend and transport live per pair in `video_pairs.py`; each camera uses its own
+  transport's set; a user's value belongs to its pair only (S12 P1).
 - RTSP opens use the same timeout in the app and video_link_check (10 s by default). Migrate the old 5 s default once.
 - Alerts come from the tracker: the banner shows confirmed track ids while the tracker keeps them (`max_age` in frames);
   `alert_cooldown_s` default 0.1.

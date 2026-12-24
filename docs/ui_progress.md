@@ -235,7 +235,7 @@ heartbeat are still required. After e742855's changes all three cases passed sep
   tests in 80.888 s.
 
 
-## S12 Starlink: nothing blocks driving, link model, fast reconnect (in progress, branch feature/s12-starlink)
+## S12 Starlink: nothing blocks driving, link model, fast reconnect (branch feature/s12-starlink)
 
 Details and numbers: `docs/s12_progress.md`.
 - B1 7775747, B2 15f920c, B3 049dfa5, B4 6018a14, B5 2d9a371, B6 b096980, B7 743839c, B8 765a01e.
@@ -243,4 +243,9 @@ Details and numbers: `docs/s12_progress.md`.
 - R1 3db8438 (make-before-break reconnect, link probe), de27e93 (PyAV probing 4 kB / 0.5 s).
 - U1 87a6691 (PyAV UDP shows damage), cac3753 (ruined-frame hiding removed after its acceptance failed; bench
   port guard).
-- Stopped after U1 for the report; R2, T1, T2, P1, F not started. No full suite yet.
+- Second half (2026-12-24): open points 25f3226 (GStreamer TCP waits 2 s for its old session); R2 50450c2 (TCP
+  side connection, the same board's parameters re-read 5 s later); P1 b9c7561 + dfbc259 (6 video pair sets, the
+  «Набір значень відео» page, migration); T1 f6860b9 (GStreamer TCP backlog through RTP times), d5af339 (FFmpeg UDP
+  takes PyAV's values), TCP guard kept; T2 8332659 (40 Hz); F cb28ed4 (a new ride joins the fit), 896e67f
+  (recovery regressions); code review fixes 7859f0d (video), 07279b0 (robot). Bench tools: 05a0e62, c2a416f,
+  fe7ad9f.
