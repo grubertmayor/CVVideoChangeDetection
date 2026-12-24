@@ -23,6 +23,8 @@ os.environ['FRAMEGUARD_SETTINGS_FILE'] = os.path.join(_SETTINGS_DIR, 'settings.i
 os.environ['FRAMEGUARD_ROBOT_SETTINGS_DIR'] = os.path.join(_SETTINGS_DIR, 'robot')
 # ... and the IP-camera window never takes the system-wide Pause key (S10 U2) unless a test asks for it
 os.environ['FRAMEGUARD_GLOBAL_HOTKEY'] = '0'
+# ... and no test sounds the real alarm (S13)
+os.environ['FRAMEGUARD_SILENT_ALARM'] = '1'
 atexit.register(shutil.rmtree, _SETTINGS_DIR, True)
 
 # ... and a video reconnect's link probe (S12 R1) never leaves the machine: test URLs name example hosts

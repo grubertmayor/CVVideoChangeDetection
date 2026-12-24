@@ -81,7 +81,7 @@ class BackendOrderTests(WatchdogTestCase):
         self.assertEqual(beeps, [1])
 
     def test_the_default_order(self):
-        names = [type(backend).__name__ for backend in alarm.AlarmPlayer.default(beep=lambda: None).backends]
+        names = [type(backend).__name__ for backend in alarm.AlarmPlayer.default(beep=lambda: None, silent=False).backends]
         self.assertEqual(names, ['QtSoundBackend', 'WinsoundBackend', 'CommandLoopBackend', 'BeepBackend'])
 
     def test_winsound_plays_the_file_in_a_loop_never_a_system_alias(self):
@@ -95,6 +95,7 @@ class BackendOrderTests(WatchdogTestCase):
                 calls.append((sound, flags))
         backend = alarm.WinsoundBackend(Winsound)
         backend.start(alarm.ALARM_WAV, 1.0)
+        backend.thread.flush()
         sound, flags = calls[0]
         self.assertEqual(Path(sound), alarm.ALARM_WAV)
         self.assertTrue(flags & Winsound.SND_FILENAME and flags & Winsound.SND_LOOP and flags & Winsound.SND_ASYNC)
@@ -125,6 +126,8 @@ class BackendOrderTests(WatchdogTestCase):
         while not started and time.monotonic() < deadline:
             time.sleep(0.01)
         backend.stop()
+        while not terminated and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(started[0][0], '/usr/bin/aplay')
         self.assertEqual(backend.name, 'aplay')
         self.assertEqual(terminated, [1])
@@ -166,11 +169,15 @@ class BackendOrderTests(WatchdogTestCase):
         bad = alarm.QtSoundBackend(factory=lambda: Effect('Error'))
         player = alarm.AlarmPlayer([bad, FakeBackend('winsound', log=log)], wav_path=alarm.ALARM_WAV)
         with self.assertLogs('alarm', 'WARNING') as logged:
-            self.assertEqual(player.start(), 'winsound')
+            for _ in range(3):                             # loading, loading, Error: another backend sounds each time
+                self.assertEqual(player.start(), 'winsound')
+                alarm._last_logged.clear()
         self.assertIn('status Error', ' | '.join(logged.output))
         effect = Effect('Ready')
         good = alarm.QtSoundBackend(factory=lambda: effect)
-        self.assertEqual(alarm.AlarmPlayer([good], wav_path=alarm.ALARM_WAV).start(), 'QSoundEffect')
+        player = alarm.AlarmPlayer([good], wav_path=alarm.ALARM_WAV)
+        player.prepare()                                   # at program start; Ready at the third look
+        self.assertEqual([player.start() for _ in range(3)], ['', '', 'QSoundEffect'])
         self.assertTrue(effect.played)
 
     def test_a_missing_qtmultimedia_is_probed_once(self):

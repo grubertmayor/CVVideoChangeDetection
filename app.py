@@ -3471,6 +3471,7 @@ class MainWindow(QMainWindow):
         self._model_apply_timer.setSingleShot(True)
         self._model_apply_timer.setInterval(MODEL_APPLY_DELAY_MS)
         self._model_apply_timer.timeout.connect(self._apply_pending_model_settings)
+        QTimer.singleShot(0, self._alarm.prepare)       # S13 A1: the sound is loaded before the first alert
         note = self._restore_algorithm_choice()
         if note:
             self._set_status(note)
