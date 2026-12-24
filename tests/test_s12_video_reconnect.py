@@ -332,3 +332,28 @@ class ExtraCameraWaitsTests(WatchdogTestCase):
         with video_reconnect.MainReconnect():
             self.assertTrue(video_reconnect.main_reconnecting())
         self.assertFalse(video_reconnect.main_reconnecting())
+
+
+class FirstOpenWaitTests(WatchdogTestCase):
+    """S12 second half: GStreamer over TCP often gets its old session back, so its first new open waits longer."""
+
+    def race(self, wait):
+        clock = [0.0]
+        race = video_reconnect.ReconnectRace(
+            'rtsp://cam/1', open_capture=lambda: None, make_reader=lambda c: None, release=lambda r, c: None,
+            open_timeout_s=10, probe=None, clock=lambda: clock[0], first_open_wait_s=wait)
+        self.addCleanup(race.close_all)
+        return race
+
+    def test_the_first_open_waits_for_the_old_session(self):
+        race = self.race(2.0)
+        self.assertIsNone(race.step(now=1.9))
+        self.assertIsNotNone(race.step(now=2.0))
+
+    def test_without_a_wait_the_first_open_goes_at_once(self):
+        self.assertIsNotNone(self.race(0.0).step(now=0.0))
+
+    def test_only_gstreamer_over_tcp_waits(self):
+        waits = {(b, t): app.first_open_wait_s(b, t) for b in ('pyav', 'ffmpeg', 'gstreamer') for t in ('tcp', 'udp')}
+        self.assertGreater(waits.pop(('gstreamer', 'tcp')), 0)
+        self.assertEqual(set(waits.values()), {0.0})

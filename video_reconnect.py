@@ -164,7 +164,7 @@ class ReconnectRace:
 
     def __init__(self, url, open_capture, make_reader, release, open_timeout_s, probe=options_probe,
                  clock=time.perf_counter, stagger_s=ATTEMPT_STAGGER_S, probe_every_s=PROBE_EVERY_S,
-                 probe_timeout_s=PROBE_TIMEOUT_S, max_attempts=MAX_ATTEMPTS, backoff=None):
+                 probe_timeout_s=PROBE_TIMEOUT_S, max_attempts=MAX_ATTEMPTS, backoff=None, first_open_wait_s=0.0):
         self.url = url
         self._open_capture = open_capture
         self._make_reader = make_reader
@@ -177,6 +177,7 @@ class ReconnectRace:
         self.probe_timeout_s = probe_timeout_s
         self.max_attempts = max_attempts
         self._backoff = backoff or (lambda failures: 0.0)
+        self.first_open_wait_s = max(0.0, float(first_open_wait_s))   # no new open earlier: the old one may return
         self._failures = 0               # failed opens in a row: their pause grows (rtsp_reconnect_backoff_max_s)
         self._lock = threading.Lock()
         self._cancel = threading.Event()
@@ -197,6 +198,8 @@ class ReconnectRace:
         now = self._clock() if now is None else now
         self._expire(now)
         if not allowed or self.refusal is not None or self._cancel.is_set():
+            return None
+        if now - self._started_at < self.first_open_wait_s:
             return None
         with self._lock:
             in_flight = sum(1 for a in self._attempts if not a.closed)

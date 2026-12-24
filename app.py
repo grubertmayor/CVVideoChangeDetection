@@ -732,6 +732,16 @@ def _rtsp_open_timeout_ms(settings):
     return int(round(rtsp_open_seconds(settings) * 1000.0))
 
 
+GST_TCP_FIRST_OPEN_WAIT_S = 2.0   # [ПРИПУЩЕННЯ] S12: GStreamer over TCP often gets its old session back
+
+
+def first_open_wait_s(backend, transport):
+    """S12: how long a reconnect waits for the old session before its first new open (after the stall timeout).
+    GStreamer's rtspsrc keeps reading over TCP and its old session often came back after a new open had started
+    (R1 bench: 12 of 36 opens wasted)."""
+    return GST_TCP_FIRST_OPEN_WAIT_S if (backend, transport) == ('gstreamer', 'tcp') else 0.0
+
+
 def _old_session_keep_ms(settings):
     """S12 R1: how long a silent session may live (never shorter than the stall timeout)."""
     keep_s = float(settings.get('rtsp_old_session_keep_s', PARAM_SPECS['rtsp_old_session_keep_s'].default))
@@ -2322,6 +2332,8 @@ class CaptureWorker(QThread):
             probe=self._probe_link,
             backoff=lambda failures: reconnect_delay_s(
                 failures, float(settings.get('rtsp_reconnect_backoff_max_s', 4.0))),
+            first_open_wait_s=first_open_wait_s(settings.get('capture_backend', 'ffmpeg'), transport) if keep_old
+            else 0.0,
         )
         main = video_reconnect.MainReconnect() if not self.display_only else contextlib.nullcontext()
         waiting_since = time.perf_counter()
