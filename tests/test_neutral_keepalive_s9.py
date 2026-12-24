@@ -9,7 +9,8 @@ from tests import WatchdogTestCase
 from tests.test_robot_link import wait_for
 from tests.test_teleop import Base, StubControl, StubJournal, StubTelemetry, intervals
 
-PERIOD = 1.0 / 25            # TeleopSettings.control_rate_hz default
+RATE_HZ = 25.0               # pinned: these tests check the keep-alive, not the default rate (S12 T2 made it 40)
+PERIOD = 1.0 / RATE_HZ
 # «no gap > 1 send period» = no send slot missing: a missing slot is a gap of 2 periods (80 ms); a late wake-up on
 # Windows under the full suite's load gives single gaps of 60-63 ms (measured), which are not a missing message
 MAX_GAP = 2 * PERIOD
@@ -36,6 +37,10 @@ def _chans(msg):
 
 
 class KeepNeutralTest(Base):
+    def rig(self, *args, **settings):
+        settings.setdefault('control_rate_hz', RATE_HZ)
+        return super().rig(*args, **settings)
+
     def _drive(self, plan=None, key='uid-A'):
         self.rig()
         self.link.armed = True
@@ -150,6 +155,10 @@ class KeepNeutralTest(Base):
 
 
 class JoystickLostWhileArmedTest(Base):
+    def rig(self, *args, **settings):
+        settings.setdefault('control_rate_hz', RATE_HZ)
+        return super().rig(*args, **settings)
+
     def test_unplugged_joystick_keeps_neutral_while_armed(self):
         self.rig(neutral_on_loss_s=0.3)
         self.link.armed = True
@@ -192,7 +201,7 @@ class Bucefal2ReplicaTest(WatchdogTestCase):
         journal = Journal(link)
         self.addCleanup(journal.close)
         control = StubControl()
-        teleop = Teleop(link, telemetry, journal, control, TeleopSettings())
+        teleop = Teleop(link, telemetry, journal, control, TeleopSettings(control_rate_hz=RATE_HZ))
         teleop.set_plan(_rc_plan(), robot='sysid1-fa4e')
         teleop.start()
         self.addCleanup(teleop.close)

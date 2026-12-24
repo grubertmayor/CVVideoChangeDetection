@@ -298,7 +298,7 @@ class TeleopSettings:
     """robot.teleop: the MANUAL_CONTROL send loop, arm / disarm (MANUAL set on ARM; DISARM is the stop). NEW.
     S4.6.2 removed mode_mismatch_warn (no mode switch any more); S4.6.3 removed estop_force_disarm (every
     DISARM is sent with the force magic 21196)."""
-    control_rate_hz: float = 25.0       # MANUAL_CONTROL per second, own thread, monotonic schedule
+    control_rate_hz: float = 40.0       # MANUAL_CONTROL per second, own thread, monotonic schedule (S12 T2: was 25)
     neutral_on_loss_s: float = 0.5      # joystick lost: neutral this long, then silence (robot timeout takes over)
     our_command_window_s: float = 2.0   # a mode / arm change this soon after our command is "нашою командою"
     reverse_steering: str = 'camera'    # S4.6.4: steering with REVERSE on: camera | mirror (profiles.reverse_output)
@@ -462,7 +462,9 @@ TELEMETRY_TOOLTIPS = {
 TELEOP_TOOLTIPS = {
     'control_rate_hz': 'NEW. Частота надсилання MANUAL_CONTROL роботу, Гц. Більше — плавніше керування і менша '
                        'затримка реакції, але більше трафіку; менше — керування ривками, при втратах пакетів '
-                       'робот швидше спрацює за власним таймаутом. Діапазон 10..50, 25 Гц (за замовчуванням).',
+                       'робот швидше спрацює за власним таймаутом. Діапазон 10..50, 40 Гц (за замовчуванням; до S12 було 25: '
+                       'на стенді S12 40 Гц дало вік команди на роботі p50 на 10 мс менший при поганому Starlink і не '
+                       'гірший на інших каналах, ціною 7.8 кбіт/с вгору замість 5).',
     'neutral_on_loss_s': 'NEW. Скільки секунд після відключення пульта надсилати нейтраль (газ 0, кермо 0), потім '
                          'замовкнути, щоб спрацював таймаут робота (RC_OVERRIDE_TIME). Поки робот озброєний (або '
                          'це невідомо), тиші немає: нейтраль іде далі, щоб failsafe робота не роззброїв його (S9.0). '
