@@ -172,3 +172,32 @@ class HeavyAndRecoveryTraceTests(WatchdogTestCase):
             args = parse_impairment_args(parser, ['--profile', profile, '--loss-scale', '0.33'])
             self.assertTrue(args.trace)
             self.assertEqual(args.loss_scale, 0.33)
+
+
+class NewRideJoinsTheFitTests(WatchdogTestCase):
+    """S12 F: a reduced ride written into the traces folder (fit_link --trace) joins starlink-fit by itself."""
+
+    def test_today_the_fit_takes_the_two_rides_of_2026_12_15_and_the_measured_long_outages(self):
+        from tools.sim import link_model
+        self.assertEqual(link_model.fit_sources(link_model.TRACES), ('ride_2026-12-15b', 'ride_2026-12-15c'))
+        lengths, every_s = link_model.long_outages(link_model.TRACES, link_model.FIT_SOURCES)
+        self.assertEqual(lengths, link_model.LONG_OUTAGES_S)
+        self.assertAlmostEqual(every_s, 2907.0 / 16)
+
+    def test_a_new_ride_adds_its_blocks_and_its_long_outages(self):
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from tools.sim import link_model
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        for name in ('ride_2026-12-15b', 'ride_2026-12-15c', 'ride_2026-12-20b'):
+            shutil.copy(link_model.TRACES / (name + '.csv'), folder)
+        new = folder / 'ride_2027-01-05a.csv'
+        new.write_text('t_s,dur_s,rtt_ms,loss,episode\n0,100,80,0.05,\n100,7.5,80,1,outage_both\n'
+                       '107.5,92.5,80,0.05,\n', encoding='utf-8')
+        sources = link_model.fit_sources(folder)
+        self.assertEqual(sources, ('ride_2026-12-15b', 'ride_2026-12-15c', 'ride_2027-01-05a'))
+        lengths, every_s = link_model.long_outages(folder, sources)
+        self.assertEqual(lengths, link_model.LONG_OUTAGES_S + (7.5,))
+        self.assertAlmostEqual(every_s, (2907.0 + 200.0) / 17)

@@ -40,8 +40,9 @@ if __package__ in (None, ''):                      # python tools/sim/link_model
 
 TRACES = Path(__file__).resolve().parent / 'traces'
 REPLAY = 'ride_2026-12-20b'
-FIT_SOURCES = ('ride_2026-12-15b', 'ride_2026-12-15c')   # loss, RTT, short silences (the check: one against the other)
-FIT_SOURCE = FIT_SOURCES[0]
+# rides whose long outages are already in LONG_OUTAGES_S / LONG_EVERY_S below (2026-12-15 had none, and its time is
+# not in their 2907 s: those numbers come from the journals of 2026-12-20)
+LONG_COUNTED = ('ride_2026-12-15b', 'ride_2026-12-15c')
 STRESS = 'stress_120s'
 CUT_BOTH = ('outage_both', 'outage_unknown')
 CUT_DOWN_ONLY = ('outage_no_failsafe',)
@@ -50,7 +51,8 @@ LONG_S = 3.0                                       # an outage this long is a «
 BLOCK_S = (10.0, 30.0)                             # [ПРИПУЩЕННЯ] longer than the loss phases (p50 5-9 s) and RTT tau
 # long outages of 2026-12-20, from the journals (fit_link, LOST + 3 s): all three sessions, 2907 s in all
 LONG_OUTAGES_S = (3.6, 11.14, 9.71, 15.24, 15.38, 11.1, 6.61, 3.88, 9.83, 14.14, 7.09, 5.77, 8.19, 6.51, 8.82, 14.71)
-LONG_EVERY_S = 2907.0 / len(LONG_OUTAGES_S)       # mean time between long outages (~182 s)
+LONG_SECONDS = 2907.0
+LONG_EVERY_S = LONG_SECONDS / len(LONG_OUTAGES_S)  # mean time between long outages (~182 s)
 FIT_LENGTH_S = 3600.0
 TOLERANCE = 0.20
 CUT_MIN_S = 0.05
@@ -58,9 +60,33 @@ MESSAGE_SPACING_S = 1.0 / 30.0
 
 
 # -- traces ------------------------------------------------------------------------------------------------------
+def fit_sources(folder):
+    """S12 F: the rides starlink-fit takes its blocks from: every ride_*.csv in `folder` but the replay, so a ride
+    written there by `fit_link RECORD --journal JOURNAL --trace tools/sim/traces/ride_<date><x>.csv` joins it."""
+    return tuple(sorted(p.stem for p in Path(folder).glob('ride_*.csv') if p.stem != REPLAY))
+
+
+def long_outages(folder, sources):
+    """(lengths, mean seconds between them): the measured long outages of 2026-12-20, plus the long cuts and the
+    time of every source ride not counted in them yet."""
+    lengths, seconds = list(LONG_OUTAGES_S), LONG_SECONDS
+    for name in sources:
+        if name in LONG_COUNTED:
+            continue
+        trace = read_trace(Path(folder) / (name + '.csv'))
+        lengths += [round(d, 3) for _t, d, _r, _l, episode in trace if episode in CUT_BOTH and d >= LONG_S]
+        seconds += (trace[-1][0] + trace[-1][1]) if trace else 0.0
+    return tuple(lengths), seconds / len(lengths)
+
+
 def read_trace(path):
     from tools.sim.fit_link import read_trace as read
     return read(path)
+
+
+FIT_SOURCES = fit_sources(TRACES)        # loss, RTT, short silences (the check: one 2026-12-15 ride against the other)
+FIT_SOURCE = FIT_SOURCES[0]
+FIT_LONG_OUTAGES_S, FIT_LONG_EVERY_S = long_outages(TRACES, FIT_SOURCES)
 
 
 @functools.lru_cache(maxsize=16)
@@ -96,8 +122,8 @@ def _clip(segments, a, b, shift):
     return out
 
 
-def fit_trace(seed, length_s=FIT_LENGTH_S, sources=FIT_SOURCES, long_every_s=LONG_EVERY_S,
-              long_outages_s=LONG_OUTAGES_S):
+def fit_trace(seed, length_s=FIT_LENGTH_S, sources=FIT_SOURCES, long_every_s=FIT_LONG_EVERY_S,
+              long_outages_s=FIT_LONG_OUTAGES_S):
     """A seeded trace `length_s` long (it loops): blocks of the source rides at random places, and long outages.
     The long outages: as many as the measured rate gives for this length, at uniform random times (a Poisson
     process given its count, so every seed has the measured rate), lengths the measured ones in a seeded order."""
@@ -416,7 +442,7 @@ def check(seconds=900.0, seed=1):
     out['starlink-fit, довгі обриви vs 2026-12-20 (усі 3 сесії)'] = compare(
         dict(_numbers(full, True), long_p50=statistics.median(
             [o['length_s'] for o in full['outages'] if o['length_s'] >= LONG_S] or [0])),
-        {'long_per_hour': 3600.0 / LONG_EVERY_S, 'long_p50': statistics.median(LONG_OUTAGES_S)})
+        {'long_per_hour': 3600.0 / FIT_LONG_EVERY_S, 'long_p50': statistics.median(FIT_LONG_OUTAGES_S)})
     full_numbers = _numbers(full)
     out['starlink-fit повністю (довідково) vs 2026-12-15c'] = compare(
         full_numbers, _numbers(fit_link.analyse(_rows_from_trace(load_trace('ride_2026-12-15c')), [], 'c')))

@@ -990,6 +990,22 @@ pixi run video_link_check rtsp://127.0.0.1:8654/weak --backend pyav --transport 
 pixi run video_bench --seconds 45 --out .bench/results/before.json     :: the whole matrix (~3 min a cell)
 ```
 
+### A new ride: add it and refit the model (one command)
+
+```
+python -m tools.sim.fit_link logs\robot\<record>.csv --journal logs\robot\<journal>.jsonl --trace tools\sim\traces\ride_<YYYY-MM-DD><x>.csv
+```
+
+It prints the ride's numbers and writes the reduced trace (time, duration, RTT, loss, episode: no address).
+`starlink-fit` takes its blocks from every `ride_*.csv` in `tools/sim/traces` except the replay ride
+(`link_model.fit_sources`), and its long outages from the measured ones of 2026-12-20 plus every cut of 3 s or longer
+of a ride added later, at the rate those rides give together (`link_model.long_outages`). The next `link_bench` run
+uses the new model; nothing else to edit. A new replay ride: set `REPLAY` in `tools/sim/link_model.py`. Commit the
+reduced trace only, never the record or the journal.
+
+If the same ride has a `video_link_check --json` (`video_udp.json` / `video_tcp.json`), add `--video-json FILE`:
+it prints the video's loss against MAVLink's as `link_bench --video-loss-scale`.
+
 A real camera on a real bad link: run `video_link_check` against it from the operator PC. Without the burnt-in
 clock the delay is measured with a phone stopwatch: film the stopwatch with the camera and, in one phone photo,
 the stopwatch and the app window side by side; delay = stopwatch − the time shown in the app (5 photos, take
