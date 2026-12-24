@@ -23,6 +23,7 @@ def guard_settings(**overrides):
         DEFAULT_SETTINGS,  # product warm-up length (warmup_frames=30)
         _capture_fps=FPS,
         exposure_guard_enabled=True,
+        brightness_compensation_enabled=False,       # S13 T6 repairs these steps before the guard sees them
     )
     settings.update(overrides)
     return settings

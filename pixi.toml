@@ -46,6 +46,7 @@ fit_link = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tool
 link_model = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.link_model"
 # S12 N3: video and control over one link model at once (bench cameras, proxies, fake robot; loopback only)
 # S13 A7: how long each GStreamer decoder of this PC holds a frame back (no camera, no network)
+track_bench = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.track_bench"
 gst_decoder_bench = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.gst_decoder_bench"
 link_bench = { cmd = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.sim.link_bench", env = { QT_QPA_PLATFORM = "offscreen", PYTHONPATH = "." } }
 onvif_read = "pixi run --as-is --manifest-path bgslibrary/pixi.toml python -m tools.onvif_read"

@@ -1,6 +1,7 @@
 import unittest
 
 from tests import WatchdogTestCase
+from tests.tracking_helpers import ByHits
 from unittest.mock import Mock
 
 import numpy as np
@@ -17,7 +18,7 @@ from ocsort import ASSO_FUNCS, OCSort
 
 
 def detection(x=10.0, step=0):
-    x = float(x) + step * 8.0
+    x = float(x) + step * 4.0
     return np.array([[x, 10.0, x + 20.0, 30.0, 0.9]], dtype=np.float32)
 
 
@@ -36,16 +37,7 @@ class TrackingRegressionTests(WatchdogTestCase):
     def test_moving_box_is_confirmed_within_four_frames(self):
         tracker = SimpleTracker()
         tracker.set_frame_size(640, 480)
-        tracker.configure(
-            0.3, 0.2, 3, 5,
-            max_age=10,
-            min_displacement_bodies=0.05,
-            t_stat_min=0.0,
-            straightness_min=0.0,
-            stat_window_min=2,
-            stat_window_max=2,
-            sigma_floor_px=0.0,
-        )
+        tracker.motion_confirmer = ByHits(min_hits=3)
 
         first_confirmation = None
         confirmed_ids = []
@@ -63,7 +55,6 @@ class TrackingRegressionTests(WatchdogTestCase):
     def test_oscillating_box_is_never_confirmed(self):
         tracker = SimpleTracker()
         tracker.set_frame_size(640, 480)
-        tracker.configure(0.3, 0.2, 3, 5, 10.0)
 
         for frame_idx in range(1, 13):
             x = 100 + (3 if frame_idx % 2 == 0 else 0)
@@ -75,7 +66,6 @@ class TrackingRegressionTests(WatchdogTestCase):
     def test_static_box_is_never_confirmed(self):
         tracker = SimpleTracker()
         tracker.set_frame_size(640, 480)
-        tracker.configure(0.3, 0.2, 3, 5, 10.0)
 
         for frame_idx in range(1, 9):
             self.assertEqual(
@@ -86,7 +76,6 @@ class TrackingRegressionTests(WatchdogTestCase):
     def test_fast_mover_keeps_one_id(self):
         tracker = SimpleTracker()
         tracker.set_frame_size(640, 480)
-        tracker.configure(0.3, 0.2, 3, 5, 10.0)
         width = 20
         step = int(1.5 * width)
 
@@ -98,7 +87,6 @@ class TrackingRegressionTests(WatchdogTestCase):
     def test_empty_middle_frame_keeps_fast_moving_track(self):
         tracker = SimpleTracker()
         tracker.set_frame_size(640, 480)
-        tracker.configure(0.3, 0.2, 3, 5, 10.0)
         width = 20
         step = int(1.5 * width)
 
@@ -110,17 +98,13 @@ class TrackingRegressionTests(WatchdogTestCase):
         self.assertEqual(len(tracker.tracks), 1)
         self.assertEqual(tracker.tracks[0]['id'], 1)
 
-    def test_tracker_history_is_bounded(self):
+    def test_a_track_keeps_what_the_proof_needs_and_no_more(self):
         tracker = SimpleTracker()
-        tracker.configure(0.3, 0.2, 3, 4, 10.0)
+        for frame_idx in range(1, 400):
+            tracker.update([(100, 100, 120, 120)], frame_idx, frame_idx / 25.0)
 
-        for frame_idx in range(1, 21):
-            tracker.update([(100, 100, 120, 120)], frame_idx)
-
-        self.assertTrue(tracker.tracks)
-        max_len = max(4, tracker.motion_confirmer.window)
-        for track in tracker.tracks:
-            self.assertLessEqual(len(track['history']), max_len)
+        times = tracker.get_track_states()[0]['times']
+        self.assertAlmostEqual(times[-1] - times[0], tracker.motion_confirmer.history_s, delta=0.1)
 
     def test_ocsort_creation_counts_as_first_hit(self):
         tracker = OCSort(min_hits=4, max_age=10)
@@ -129,21 +113,16 @@ class TrackingRegressionTests(WatchdogTestCase):
 
         self.assertEqual(len(tracker.trackers), 1)
         self.assertEqual(tracker.trackers[0].hits, 1)
-        self.assertEqual(tracker.trackers[0].hit_streak, 1)
+        self.assertEqual(tracker.trackers[0].missed, 0)
 
-    def test_ocsort_confirms_after_statistical_window_minimum(self):
+    def test_ocsort_confirms_a_fast_object_in_the_shortest_window(self):
         tracker = OCSort(min_hits=3, max_age=10)
-        first_confirmation = None
+        confirmed_after = next((index for index in range(16)
+                                if len(tracker.update(detection(step=index), index / 25.0))), None)
 
-        for frame_idx in range(1, 8):
-            output = tracker.update(detection(step=frame_idx - 1))
-            if output.shape[0]:
-                first_confirmation = frame_idx
-                break
-
-        # The shared gate requires max(min_hits, Lmin=4) observations, so the
-        # old hit-count-only confirmation on frame 3 is intentionally later.
-        self.assertEqual(first_confirmation, 4)
+        # 5 bodies per second: proven inside the shortest window
+        self.assertIsNotNone(confirmed_after)
+        self.assertLessEqual(confirmed_after / 25.0, 0.4)
 
     def test_ocsort_wrapper_calls_tracker_on_empty_detections(self):
         wrapper = OCSortTracker(self.settings(tracker_type='ocsort'))
@@ -157,7 +136,7 @@ class TrackingRegressionTests(WatchdogTestCase):
         self.assertEqual(result, [])
         inner.update.assert_called_once()
         detections = inner.update.call_args.args[0]
-        self.assertEqual(detections.shape, (0, 5))
+        self.assertEqual(len(detections), 0)
 
     def test_ocsort_wrapper_logs_repeated_failures_once(self):
         wrapper = OCSortTracker(self.settings(tracker_type='ocsort'))
@@ -225,12 +204,12 @@ class TrackingRegressionTests(WatchdogTestCase):
             frame_idx=12,
         )
 
-        tracker.update.assert_called_once_with([], 12)
+        tracker.update.assert_called_once()
+        self.assertEqual(tracker.update.call_args.args[:2], ([], 12))
 
     def test_crossing_objects_keep_distinct_ids(self):
         tracker = SimpleTracker()
         tracker.set_frame_size(640, 480)
-        tracker.configure(0.3, 0.2, 3, 5, 10.0)
         ids_by_frame = []
 
         for frame_idx in range(1, 9):
@@ -254,35 +233,14 @@ class TrackingRegressionTests(WatchdogTestCase):
         for frame_ids in ids_by_frame[1:]:
             self.assertEqual(frame_ids, (first_id, second_id))
 
-    def test_approaching_object_is_confirmed_by_size_growth(self):
+    def test_time_without_frames_does_not_age_or_break_a_track(self):
         tracker = SimpleTracker()
         tracker.set_frame_size(640, 480)
-        tracker.configure(0.3, 0.2, 3, 5, 10.0)
-        sizes = (20, 26, 34, 44)
-        first_confirmation = None
+        for index in range(4):
+            tracker.update([(100 + 2 * index, 100, 120 + 2 * index, 120)], index + 1, index / 25.0)
+        tracker.update([(136, 100, 156, 120)], 5, 3 / 25.0 + 0.6)       # 15 frame periods later, 50 px/s all the way
 
-        for frame_idx, size in enumerate(sizes, start=1):
-            half = size / 2.0
-            box = (150 - half, 150 - half, 150 + half, 150 + half)
-            if tracker.update([box], frame_idx):
-                first_confirmation = frame_idx
-                break
-
-        self.assertIsNotNone(first_confirmation, 'approaching box was never confirmed')
-        self.assertLessEqual(first_confirmation, 4)
-        self.assertGreaterEqual(sizes[-1] ** 2 / sizes[0] ** 2, 2.0)
-
-    def test_frame_index_gaps_do_not_age_or_break_track(self):
-        tracker = SimpleTracker()
-        tracker.set_frame_size(640, 480)
-        tracker.configure(0.3, 0.2, 3, 5, 10.0)
-
-        tracker.update([(100, 100, 120, 120)], 1)
-        tracker.update([(280, 100, 300, 120)], 10)
-
-        self.assertEqual(len(tracker.tracks), 1)
-        self.assertEqual(tracker.tracks[0]['id'], 1)
-        self.assertEqual(tracker.tracks[0]['last_frame'], 10)
+        self.assertEqual([track['id'] for track in tracker.tracks], [1])
         self.assertEqual(tracker.tracks[0]['missed'], 0)
 
 

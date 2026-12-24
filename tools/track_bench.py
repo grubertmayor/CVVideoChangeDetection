@@ -1,0 +1,313 @@
+"""Tracker acceptance (S13 T8): time to alert, false alarms, one id per object, a box that stays, on scenes with known truth.
+
+    python -m tools.track_bench                                   # SuBSENSE and GSOC x Simple and OC-SORT, all frames
+    python -m tools.track_bench --lost all,lost3of8,pause1s,half  # also with frames missing, as on a weak link
+    python -m tools.track_bench --out .bench/track_after.json     # table on the screen, numbers in the file
+
+The scenes come from tools.track_scenes and run through the same processors as the app. What the background model found
+(blobs per frame) is kept in ``--cache``: another tracker setting on the same scenes needs seconds, not minutes.
+``--full`` runs the whole processor on every frame instead (brightness changes: the model itself is under test).
+"""
+
+import mkl_compat  # noqa: F401  (must precede numpy import)
+
+import argparse
+import inspect
+import json
+import os
+import pickle
+import statistics
+import sys
+import tempfile
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+
+import frame_processor
+from tools import eval_events, track_scenes
+
+ROOT = Path(__file__).resolve().parents[1]
+ALGORITHMS, TRACKERS = ('subsense', 'gsoc'), ('simple', 'ocsort')
+LOST = ('all', 'lost3of8', 'pause1s', 'half')
+BRIGHTNESS = ('brightness_steps', 'brightness_ramps')
+HALF_VISIBLE = 0.5
+
+
+def analysed(count, fps, lost):
+    """Indices of the frames the detector gets."""
+    if lost == 'half':
+        return list(range(0, count, 2))
+    if lost == 'lost3of8':
+        return [i for i in range(count) if i % 8 not in (3, 4, 6)]
+    if lost == 'pause1s':                        # 1 s without frames every 4 s, after the warm-up
+        return [i for i in range(count) if i < 3 * fps or (i - 3 * fps) % (4 * fps) < 3 * fps]
+    return list(range(count))
+
+
+def settings_for(algorithm, tracker, fps, extra=None):
+    preset = json.loads((ROOT / 'presets' / '{}_day.json'.format(algorithm)).read_text(encoding='utf-8'))
+    settings = dict(eval_events.BASE_SETTINGS)
+    settings.update({k: v for k, v in preset.items() if k != 'meta'})
+    settings.update(extra or {})
+    return dict(settings, tracker_type=tracker, _capture_fps=float(fps), processing_max_dimension=320)
+
+
+def small(frame):
+    return eval_events.prepare_processing_frame(frame, 320)
+
+
+def _process(processor, frame, index, stamp):
+    if 'timestamp' in inspect.signature(processor.process_frame).parameters:
+        return processor.process_frame(frame, frame_idx=index, timestamp=stamp)
+    return processor.process_frame(frame, frame_idx=index)          # before S13 T1
+
+
+def model_blobs(frames, algorithm, fps, extra=None):
+    """[None (warm-up) or [(x1, y1, x2, y2, area, fill), ...]] per frame: everything before the tracker."""
+    eval_events.configure_determinism(True)
+    processor = eval_events.create_processor(algorithm, 'simple', settings_for(algorithm, 'simple', fps, extra))
+    found = []
+
+    def keep(_frame, _index, *_rest, **_named):
+        found.append([(b.minX, b.minY, b.maxX, b.maxY, float(getattr(b, 'area', 0)), float(getattr(b, 'fill', 1)))
+                      for b in processor.blobs])
+        return False, False, 0, [], []
+    processor._update_tracking = keep
+    out = []
+    for index, frame in enumerate(frames):
+        found.clear()
+        _process(processor, small(frame).copy(), index, index / fps)
+        out.append(found[0] if found else None)
+    return out
+
+
+class Replay(frame_processor.BaseProcessor):
+    """The tracking half of a processor, fed with stored blobs."""
+
+    def __init__(self, settings, size):
+        super().__init__(settings)
+        self.detection_enabled = True
+        self.update_settings(settings)
+        self._picture = np.zeros((size[1], size[0], 3), np.uint8)
+        self._timed = 'timestamp' in inspect.signature(self._update_tracking).parameters
+
+    def feed(self, blobs, index, stamp):
+        self.blobs[:] = [SimpleNamespace(minX=b[0], minY=b[1], maxX=b[2], maxY=b[3], area=b[4], fill=b[5], id=i)
+                         for i, b in enumerate(blobs)]
+        timer = frame_processor.StageTimer()
+        more = {'timestamp': stamp} if self._timed else {}
+        _, _, _, boxes, new = self._update_tracking(self._picture, index, timer, **more)
+        return boxes, self._ids_for(boxes), new, timer.timings['track']
+
+
+def replay(blobs, picks, algorithm, tracker, fps, source_fps, extra=None):
+    """(steps, ms per frame): one (frame index, boxes, ids, new ids) per analysed frame."""
+    processor = Replay(settings_for(algorithm, tracker, fps, extra), (320, 240))
+    steps, costs = [], []
+    for number, (index, found) in enumerate(zip(picks, blobs)):
+        if found is None:
+            continue
+        boxes, ids, new, cost = processor.feed(found, number, index / source_fps)
+        steps.append((index, boxes, ids, new))
+        costs.append(cost)
+    return steps, costs
+
+
+def full(frames, picks, algorithm, tracker, fps, source_fps, extra=None):
+    eval_events.configure_determinism(True)
+    processor = eval_events.create_processor(algorithm, tracker, settings_for(algorithm, tracker, fps, extra))
+    steps, costs = [], []
+    for number, index in enumerate(picks):
+        picture = small(frames[index]).copy()
+        begin = time.perf_counter()
+        result = _process(processor, picture, number, index / source_fps)
+        costs.append((time.perf_counter() - begin) * 1000.0)
+        if not result.get('calibrating'):
+            steps.append((index, result['confirmed_boxes'], result['confirmed_ids'], result['new_tracks']))
+    return steps, costs
+
+
+def _on(box, truth, margin=0.35):
+    """The box belongs to the object: centres near each other for the object's size, or a real overlap."""
+    x1, y1, x2, y2 = (v / 2.0 for v in truth[1:5])                  # 640 -> 320 px
+    x1, x2, y1, y2 = max(x1, 0), min(x2, 320), max(y1, 0), min(y2, 240)
+    size = max(x2 - x1, y2 - y1, 6.0)
+    dx = abs((box[0] + box[2]) / 2 - (x1 + x2) / 2)
+    dy = abs((box[1] + box[3]) / 2 - (y1 + y2) / 2)
+    if max(dx, dy) <= margin * size + 4:
+        return True
+    cross = max(0, min(box[2], x2) - max(box[0], x1)) * max(0, min(box[3], y2) - max(box[1], y1))
+    return cross >= 0.3 * min((box[2] - box[0]) * (box[3] - box[1]), (x2 - x1) * (y2 - y1))
+
+
+def score(steps, truth, info):
+    """What the user sees: when the alert came, how many, false ones, how much of the time the object had a box."""
+    fps = info['fps']
+    rows = []
+    false = 0
+    alerted = {}
+    for index, boxes, ids, new in steps:
+        for number, box in zip(ids, boxes):
+            if number not in new:
+                continue
+            hit = [t[0] for t in truth[index] if _on(box, t)]
+            if hit:
+                alerted.setdefault(hit[0], []).append((index, number))
+            else:
+                false += 1
+    for number in range(info['objects']):
+        seen = [i for i, t in enumerate(truth) if any(o[0] == number and o[5] >= HALF_VISIBLE for o in t)]
+        if not seen:
+            continue
+        alerts = alerted.get(number, [])
+        first = alerts[0][0] if alerts else None
+        with_box = steps_after = doubles = 0
+        ids_seen = set()
+        for index, boxes, ids, _new in steps:
+            mine = next((o for o in truth[index] if o[0] == number and o[5] >= HALF_VISIBLE), None)
+            if mine is None or first is None or index < first:
+                continue
+            on = [i for i, b in zip(ids, boxes) if _on(b, mine)]
+            steps_after += 1
+            with_box += bool(on)
+            doubles += len(on) > 1
+            ids_seen.update(on)
+        rows.append({'object': number, 'delay_s': None if first is None else round((first - seen[0]) / fps, 3),
+                     'alerts': len(alerts), 'ids': len(ids_seen), 'doubles': doubles,
+                     'box_share': round(with_box / steps_after, 3) if steps_after else None})
+    return {'scene': info['name'], 'seed': info['seed'], 'objects': rows, 'false': false,
+            'seconds': round(len(truth) / fps, 2)}
+
+
+def run_scene(task):
+    """One scene, one algorithm, one way of losing frames; every tracker."""
+    name, seed, algorithm, lost, trackers, cache, whole, extra = task
+    path = Path(cache) / 'blobs_{}_{}_{}_{}.pkl'.format(name, seed, algorithm, lost)
+    frames = None
+    if path.exists() and not whole:
+        picks, blobs, truth, info = pickle.loads(path.read_bytes())
+    else:
+        scene_path = Path(cache) / 'scene_{}_{}.pkl'.format(name, seed)
+        if scene_path.exists():
+            frames, truth, info = pickle.loads(scene_path.read_bytes())
+        else:
+            frames, truth, info = track_scenes.scene(name, seed)
+            frames = [small(f) for f in frames]
+            scene_path.write_bytes(pickle.dumps((frames, truth, info), protocol=5))
+        picks = analysed(len(frames), info['fps'], lost)
+    source = info['fps']
+    fps = source / 2 if lost == 'half' else source
+    if not whole and frames is not None:
+        blobs = model_blobs([frames[i] for i in picks], algorithm, fps, extra)
+        path.write_bytes(pickle.dumps((picks, blobs, truth, info), protocol=5))
+    rows = []
+    for tracker in trackers:
+        steps, costs = (full(frames, picks, algorithm, tracker, fps, source, extra) if whole
+                        else replay(blobs, picks, algorithm, tracker, fps, source, extra))
+        row = score(steps, truth, info)
+        row.update(algorithm=algorithm, tracker=tracker, lost=lost, limit=info['limit'],
+                   ms_p95=round(float(np.percentile(costs, 95)), 2) if costs else None)
+        rows.append(row)
+    return rows
+
+
+def _own_folder(parent):
+    """pybgs reads the SuBSENSE parameters from a file in the app data folder: every process gets its own, and never the
+    user's."""
+    folder = Path(parent) / str(os.getpid())
+    folder.mkdir(parents=True, exist_ok=True)
+    os.environ['FRAMEGUARD_APP_DATA_DIR'] = str(folder)
+
+
+def run(scenes, seeds=(0, 1), algorithms=ALGORITHMS, trackers=TRACKERS, lost=('all',), cache=None, whole=False,
+        extra=None, workers=1):
+    cache = Path(cache or ROOT / '.bench' / 'track_cache')
+    cache.mkdir(parents=True, exist_ok=True)
+    tasks = [(name, seed, algorithm, way, tuple(trackers), str(cache), whole or name in BRIGHTNESS, extra)
+             for algorithm in algorithms for way in lost for name in scenes for seed in seeds]
+    before = os.environ.get('FRAMEGUARD_APP_DATA_DIR')
+    with tempfile.TemporaryDirectory(prefix='track_bench_', ignore_cleanup_errors=True) as folder:
+        if workers > 1:
+            with ProcessPoolExecutor(workers, initializer=_own_folder, initargs=(folder,)) as pool:
+                return [row for rows in pool.map(run_scene, tasks) for row in rows]
+        try:
+            _own_folder(folder)
+            return [row for task in tasks for row in run_scene(task)]
+        finally:
+            os.environ.pop('FRAMEGUARD_APP_DATA_DIR')
+            if before is not None:
+                os.environ['FRAMEGUARD_APP_DATA_DIR'] = before
+
+
+def _cell(rows):
+    """«0.4 / 0.6» worst delay per seed, MISS, and marks for several alerts or a thin box."""
+    parts = []
+    for row in rows:
+        for o in row['objects']:
+            parts.append('miss' if o['delay_s'] is None else '{:.1f}'.format(o['delay_s']))
+    return ' '.join(parts)
+
+
+def tables(rows):
+    lines = []
+    combos = sorted({(r['algorithm'], r['tracker']) for r in rows}, key=lambda c: (-len(c[0]), c[1] == 'ocsort'))
+    for lost in [w for w in LOST if any(r['lost'] == w for r in rows)]:
+        mine = [r for r in rows if r['lost'] == lost]
+        lines += ['', '## frames: {}'.format(lost), '',
+                  '| scene | ' + ' | '.join('{} · {}'.format(*c) for c in combos) + ' |', '|---|' + '---|' * len(combos)]
+        for name in dict.fromkeys(r['scene'] for r in mine if r['objects']):
+            cells = [_cell([r for r in mine if r['scene'] == name and (r['algorithm'], r['tracker']) == c]) for c in combos]
+            lines.append('| {} | {} |'.format(name, ' | '.join(cells)))
+        for title, value in (('missed objects', lambda rs: sum(o['delay_s'] is None for r in rs for o in r['objects'])),
+                             ('extra alerts for one object', lambda rs: sum(max(0, o['alerts'] - 1) for r in rs for o in r['objects'])),
+                             ('extra ids for one object', lambda rs: sum(max(0, o['ids'] - 1) for r in rs for o in r['objects'])),
+                             ('frames with two boxes on one object', lambda rs: sum(o['doubles'] for r in rs for o in r['objects'])),
+                             ('share of frames with a box, mean', lambda rs: _share(rs, statistics.mean)),
+                             ('share of frames with a box, worst', lambda rs: _share(rs, min)),
+                             ('false alarms on moving scenes', lambda rs: sum(r['false'] for r in rs if r['objects'])),
+                             ('false alarms, nothing moves', lambda rs: sum(r['false'] for r in rs if not r['objects'])),
+                             ('ms per frame, p95 worst', lambda rs: max(r['ms_p95'] or 0 for r in rs))):
+            cells = [str(value([r for r in mine if (r['algorithm'], r['tracker']) == c])) for c in combos]
+            lines.append('| **{}** | {} |'.format(title, ' | '.join(cells)))
+    return '\n'.join(lines)
+
+
+def _share(rows, how):
+    values = [o['box_share'] for r in rows for o in r['objects'] if o['box_share'] is not None]
+    return round(how(values), 3) if values else '-'
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('--scenes', default=','.join(track_scenes.POSITIVE + track_scenes.NEGATIVE + track_scenes.SPECIAL))
+    p.add_argument('--seeds', default='0,1')
+    p.add_argument('--algorithms', default=','.join(ALGORITHMS))
+    p.add_argument('--trackers', default=','.join(TRACKERS))
+    p.add_argument('--lost', default='all')
+    p.add_argument('--cache', default=None, help='scenes and blobs (default .bench/track_cache)')
+    p.add_argument('--full', action='store_true', help='the whole processor on every frame, no stored blobs')
+    p.add_argument('--set', action='append', default=[], metavar='KEY=VALUE')
+    p.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    p.add_argument('--out', default=None)
+    args = p.parse_args(argv)
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+    extra = {k: eval_events._parse_override(v) for k, v in (item.split('=', 1) for item in args.set)}
+    begin = time.perf_counter()
+    rows = run([s for s in args.scenes.split(',') if s], [int(s) for s in args.seeds.split(',')],
+               args.algorithms.split(','), args.trackers.split(','), args.lost.split(','), args.cache, args.full,
+               extra, args.workers)
+    if args.out:
+        Path(args.out).write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding='utf-8')
+    print(tables(rows))
+    print('\n{} runs, {:.0f} s'.format(len(rows), time.perf_counter() - begin))
+    return 0
+
+
+if __name__ == '__main__':
+    cv2.setNumThreads(1)
+    sys.exit(main())

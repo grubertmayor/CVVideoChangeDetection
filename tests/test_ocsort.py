@@ -1,6 +1,7 @@
 import unittest
 
 from tests import WatchdogTestCase
+from tests.tracking_helpers import ByHits, by_hits
 from unittest.mock import Mock
 
 import numpy as np
@@ -22,40 +23,21 @@ def detections(*boxes):
     ).reshape(-1, 5)
 
 
-def permissive(tracker):
-    """Restore hit-count-only timing for direct OCSort regression tests."""
-    tracker.motion_confirmer.configure(
-        min_hits=tracker.min_hits,
-        stat_window_min=2,
-        stat_window_max=2,
-        t_stat_min=0.0,
-        min_displacement_bodies=0.0,
-        straightness_min=0.0,
-        sigma_floor_px=0.0,
-    )
-    return tracker
-
-
 def make_ocsort(**kwargs):
-    """Build OCSort with the statistical gate disabled for association tests."""
-    return permissive(OCSort(**kwargs))
+    """OC-SORT with the proof of motion replaced by a count of hits: these tests are about association."""
+    return OCSort(motion_confirmer=ByHits(min_hits=kwargs.get('min_hits', 3)), **kwargs)
 
 
 class OCSortRegressionTests(WatchdogTestCase):
     def test_none_update_does_not_register_hit_or_reset_age(self):
         tracker = KalmanBoxTracker(np.array([10.0, 10.0, 30.0, 30.0]))
-        tracker.predict()
-        history_length = len(tracker.history)
+        tracker.predict(0.04)
+        tracker.update(None, 0.04)
 
-        self.assertEqual(tracker.hits, 1)
-        self.assertEqual(tracker.hit_streak, 1)
-
-        tracker.update(None)
-
-        self.assertEqual(tracker.hits, 1)
-        self.assertEqual(tracker.hit_streak, 0)
-        self.assertEqual(tracker.time_since_update, 1)
-        self.assertEqual(len(tracker.history), history_length)
+        self.assertEqual((tracker.hits, tracker.missed, len(tracker.boxes)), (1, 1, 1))
+        tracker.predict(0.08)
+        tracker.update(np.array([12.0, 10.0, 32.0, 30.0]), 0.08)
+        self.assertEqual((tracker.hits, tracker.missed, len(tracker.boxes)), (2, 0, 2))
 
     def test_new_track_waits_for_min_hits_before_output(self):
         tracker = make_ocsort(min_hits=3, max_age=10)
@@ -326,19 +308,56 @@ class OCSortAssociationRegressionTests(WatchdogTestCase):
                     previous_ids = set(ids)
 
 
+class FoundAgainTests(WatchdogTestCase):
+    """ORU (S13 T4): after a loss the filter goes back and walks the way the object really went."""
+
+    FPS = 16.0
+
+    def lose_and_find(self, gap_frames, frames_arrive, x_step=3.0):
+        """The predicted centre one frame after the object was found again, and where it really is."""
+        tracker = KalmanBoxTracker(np.array([0.0, 0.0, 12.0, 30.0]), now=0.0, fps=self.FPS)
+        where = lambda i: np.array([x_step * i, 0.0, x_step * i + 12.0, 30.0])
+        for i in range(1, 12):
+            tracker.predict(i / self.FPS)
+            tracker.update(where(i), i / self.FPS)
+        if frames_arrive:
+            for i in range(12, 12 + gap_frames):
+                tracker.predict(i / self.FPS)
+                tracker.update(None, i / self.FPS)
+        found = 12 + gap_frames
+        # it slowed down to a third while nobody saw it
+        real = lambda i: where(11) + np.array([1, 0, 1, 0]) * x_step / 3.0 * (i - 11)
+        tracker.predict(found / self.FPS)
+        tracker.update(real(found), found / self.FPS)
+        box = tracker.predict((found + 1) / self.FPS)[0]
+        return (box[0] + box[2]) / 2.0, real(found + 1)[0] + 6.0
+
+    def test_the_speed_after_a_loss_is_that_of_the_way_really_gone(self):
+        for arrive in (True, False):                     # the object was hidden, or no frames came (a link pause)
+            with self.subTest(frames_arrive=arrive):
+                predicted, real = self.lose_and_find(16, arrive)
+                self.assertAlmostEqual(predicted, real, delta=1.0)
+
+    def test_a_fast_small_object_after_a_pause_keeps_its_track(self):
+        for gap in (0.0, 0.25, 0.5, 1.0):
+            with self.subTest(gap=gap):
+                tracker = make_ocsort(min_hits=3, max_age=10, iou_threshold=0.3, center_gate_bodies=2.5)
+                tracker.motion_confirmer.configure(fps=self.FPS)
+                ids, now = set(), 0.0
+                for i in range(24):
+                    now = i / self.FPS + (gap if i > 12 else 0.0)
+                    x = 10.0 + 60.0 * now                        # 6 bodies of 10 px per second
+                    output = tracker.update(np.array([[x, 50.0, x + 10.0, 58.0]]), now)
+                    ids.update(int(v) for v in output[:, 4])
+                self.assertEqual(len(ids), 1)
+
+
 class OCSortWrapperFailureTests(WatchdogTestCase):
+    def setUp(self):
+        self.enterContext(by_hits())
+
     def settings(self):
-        return dict(
-            DEFAULT_SETTINGS,
-            tracker_type='ocsort',
-            ocsort_min_hits=1,
-            tracker_stat_window_min=2,
-            tracker_stat_window_max=2,
-            tracker_t_stat_min=0.0,
-            tracker_straightness_min=0.0,
-            tracker_sigma_floor_px=0.0,
-            tracker_min_displacement_bodies=0.0,
-        )
+        return dict(DEFAULT_SETTINGS, tracker_type='ocsort', ocsort_min_hits=1)
 
     def test_wrapper_carries_last_confirmed_tracks_after_failure(self):
         wrapper = OCSortTracker(self.settings())

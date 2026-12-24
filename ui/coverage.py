@@ -41,7 +41,7 @@ SERVICE_TOOLS = ('sim_rover', 'sim_rover_wipe', 'fake_robot', 'sim_smoke', 'loss
                  'rtsp_impair_proxy', 'bench_camera', 'robot_deps')
 
 CONSOLE_ONLY = ('tools/opt', 'presets', 'eval_events', 'eval_corruption', 'eval_exposure_guard', 'make_eval_clips',
-                'latency_bench', 'gst_decoder_bench', 'video_bench', 'ui_paint_bench', 'gst_lock_diff', 'video_clock', 'test', 'build_bgs',
+                'latency_bench', 'gst_decoder_bench', 'track_bench', 'video_bench', 'ui_paint_bench', 'gst_lock_diff', 'video_clock', 'test', 'build_bgs',
                 'install_bgs', 'dump_ui_tree', 'make_alarm_wav', 'setup_gstreamer.ps1', 'tools/relay/install_board.sh',
                 'test_frame_processor',
                 # SITL probes and bench drivers of the robot work (tools/sim): developer checks
@@ -235,6 +235,17 @@ PARAM_NO_UI = {          # key -> why it has no control: kept only so old saved 
     'tracker_direction_consistency': 'legacy: ігнорується (MotionConfirmer)',
     'tracker_size_change_weight': 'legacy: ігнорується (MotionConfirmer)',
     'tracker_gating_factor': 'legacy: ігнорується (MotionConfirmer)',
+    'tracker_min_displacement_bodies': 'legacy: ігнорується (S13 T2, вікна «Доказ руху»)',
+    'tracker_t_stat_min': 'legacy: ігнорується (S13 T2, вікна «Доказ руху»)',
+    'tracker_straightness_min': 'legacy: ігнорується (S13 T2, вікна «Доказ руху»)',
+    'tracker_stat_window_min': 'legacy: ігнорується (S13 T2, вікна «Доказ руху»)',
+    'tracker_stat_window_max': 'legacy: ігнорується (S13 T2, вікна «Доказ руху»)',
+    'tracker_min_size_growth': 'legacy: ігнорується (S13 T2, вікна «Доказ руху»)',
+    'tracker_size_growth_cv': 'legacy: ігнорується (S13 T2, вікна «Доказ руху»)',
+    'tracker_stillness_bodies': 'legacy: ігнорується (S13 T2, вікна «Доказ руху»)',
+    'tracker_identity_reuse_frames': 'legacy: ігнорується (S13 T5, tracker_box_memory_s)',
+    'ocsort_det_thresh': 'legacy: ігнорується (S13 T4, бокси руху без впевненості)',
+    'ocsort_use_byte': 'legacy: ігнорується (S13 T4, бокси руху без впевненості)',
 }
 
 

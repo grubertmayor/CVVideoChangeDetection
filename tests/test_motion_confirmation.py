@@ -1,577 +1,215 @@
-"""Statistical motion-confirmation regression tests for both trackers."""
+"""S13 T1, T2: what counts as motion, in seconds, for both trackers."""
 
 import itertools
 import math
 import unittest
 from unittest.mock import Mock
 
-from tests import WatchdogTestCase
-
 import numpy as np
 
+from tests import WatchdogTestCase
+
+import params
 from app import CaptureWorker, DEFAULT_SETTINGS
 from frame_processor import OCSortTracker, SimpleTracker
-from motion_confirmer import (
-    MotionConfirmer,
-    REFERENCE_FPS,
-    minimum_confirmed_speed_bodies_per_second,
-)
-import params
+from motion_confirmer import DEFAULTS, MotionConfirmer, minimum_confirmed_speed_bodies_per_second
 
-
-NEW_STAT_KEYS = {
-    'tracker_t_stat_min': 5.0,
-    'tracker_straightness_min': 0.7,
-    'tracker_stat_window_min': 4,
-    'tracker_stat_window_max': 16,
-    'tracker_sigma_floor_px': 0.4,
-}
-REUSED_KEYS = {
-    'tracker_min_displacement_bodies': 0.25,
-    'tracker_min_size_growth': 1.5,
-    'tracker_size_growth_cv': 0.8,
-    'tracker_stillness_bodies': 0.2,
-}
-NEUTRALIZED_KEYS = (
-    'tracker_motion_window',
-    'tracker_path_efficiency',
-    'tracker_direction_consistency',
-    'tracker_gating_factor',
-)
-DEPRECATED_KEYS = (
-    'tracker_displacement_pct',
-    'tracker_net_displacement_pct',
-    'tracker_size_change_weight',
-)
 TRACKERS = ('simple', 'ocsort')
-FRAME_SIZES = ((320, 180), (640, 360))
-BOX_SIZES = ((15, 40), (40, 15), (25, 25))
-FPS_VALUES = (15, 25, 30)
-WALKING_SPEEDS = (0.027, 0.033, 0.055)
-RUNNING_SPEEDS = (0.098, 0.118, 0.196)
-SWAY_AMPLITUDES = (3, 5, 8, 12)
-TRADEOFF_D_VALUES = (0.2, 0.25, 0.35, 0.5)
-TRADEOFF_T_VALUES = (4, 5, 7)
+SIZE = (320, 180)
+LEGACY = ('tracker_min_displacement_bodies', 'tracker_t_stat_min', 'tracker_straightness_min', 'tracker_stat_window_min',
+          'tracker_stat_window_max', 'tracker_min_size_growth', 'tracker_size_growth_cv', 'tracker_stillness_bodies',
+          'tracker_identity_reuse_frames', 'ocsort_det_thresh', 'ocsort_use_byte', 'tracker_motion_window',
+          'tracker_path_efficiency', 'tracker_direction_consistency', 'tracker_gating_factor', 'tracker_displacement_pct',
+          'tracker_net_displacement_pct', 'tracker_size_change_weight')
 
 
-def make_settings(tracker_type='simple', frame_size=(320, 180), fps=25.0, **overrides):
-    values = dict(DEFAULT_SETTINGS)
-    values.update(overrides)
-    values['tracker_type'] = tracker_type
-    values['_test_frame_size'] = frame_size
-    values['_test_fps'] = float(fps)
-    return values
+def box(cx, cy, w=16, h=40):
+    return cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0
 
 
-def make_tracker(settings):
-    width, height = settings['_test_frame_size']
-    fps = settings['_test_fps']
-    if settings['tracker_type'] == 'simple':
-        tracker = SimpleTracker()
-        tracker.set_frame_size(width, height)
-        tracker.update_settings(settings)
-        tracker.set_capture_fps(fps)
-        return tracker
-    tracker = OCSortTracker(settings)
-    tracker.set_frame_size(width, height)
+def make_tracker(kind, fps):
+    settings = dict(DEFAULT_SETTINGS, tracker_type=kind)
+    tracker = SimpleTracker() if kind == 'simple' else OCSortTracker(settings)
+    tracker.update_settings(settings)
+    tracker.set_frame_size(*SIZE)
     tracker.set_capture_fps(fps)
     return tracker
 
 
-def feed_frames(tracker, frames):
-    """Feed one list of boxes per frame; return all newly confirmed ids."""
-    events = []
-    first = None
-    for frame_idx, boxes in enumerate(frames, start=1):
-        tracker.update(list(boxes), frame_idx)
-        new_ids = list(tracker.get_newly_confirmed_ids())
-        if new_ids:
-            events.append((frame_idx, new_ids))
-            if first is None:
-                first = frame_idx
-    return first, events
+def first_proof(kind, path, seconds, fps=16.0, noise=0.4, seed=1, keep=lambda index: True):
+    """Seconds until a track that follows ``path(t)`` is confirmed; None when it never is."""
+    rng, tracker = np.random.default_rng(seed), make_tracker(kind, fps)
+    for index in range(int(seconds * fps) + 1):
+        if not keep(index):
+            continue
+        now = index / fps
+        boxes = [tuple(v + rng.normal(0, noise) for v in b) for b in path(now)]
+        if tracker.update(boxes, index, now):
+            return now
+    return None
 
 
-def box_around(center, size):
-    width, height = size
-    cx, cy = center
-    return (
-        int(round(cx - width / 2.0)),
-        int(round(cy - height / 2.0)),
-        int(round(cx + width / 2.0)),
-        int(round(cy + height / 2.0)),
-    )
+def across(bodies_per_s):
+    return lambda t: [box(40 + 40 * bodies_per_s * t, 90)]
 
 
-def linear_frames(
-    speed,
-    count=30,
-    frame_size=(320, 180),
-    box_size=(40, 40),
-    noise=0.5,
-    seed=20261129,
-):
-    rng = np.random.default_rng(seed)
-    body = max(box_size)
-    step = speed * body
-    start_x = 40 + box_size[0] / 2.0
-    start_y = frame_size[1] / 2.0
-    frames = []
-    for index in range(count):
-        center = (
-            start_x + index * step + rng.normal(0.0, noise),
-            start_y + rng.normal(0.0, noise),
-        )
-        frames.append([box_around(center, box_size)])
-    return frames
+def scaled(rate):
+    """The size changes by ``rate`` (natural logarithm) per second, the feet stay."""
+    return lambda t: [box(160, 130 - 20 * math.exp(rate * t), 16 * math.exp(rate * t), 40 * math.exp(rate * t))]
 
 
-def static_frames(count=30, frame_size=(320, 180)):
-    return [[box_around((frame_size[0] / 2.0, frame_size[1] / 2.0), (40, 40))]] * count
+class WhatMovesTests(WatchdogTestCase):
+    def assertProven(self, path, within, seconds=6.0, **more):
+        for kind in TRACKERS:
+            for seed in (1, 2, 3):
+                with self.subTest(tracker=kind, seed=seed, **{k: v for k, v in more.items() if k != 'keep'}):
+                    proof = first_proof(kind, path, seconds, seed=seed, **more)
+                    self.assertIsNotNone(proof)
+                    self.assertLessEqual(proof, within)
+
+    def test_the_faster_the_sooner_down_to_a_slow_walk(self):
+        for speed, within in ((5.0, 0.35), (2.4, 0.4), (0.8, 0.8), (0.3, 2.0)):
+            self.assertProven(across(speed), within)
+
+    def test_the_frame_rate_does_not_matter(self):
+        for fps in (8.0, 15.0, 25.0, 30.0):
+            self.assertProven(across(0.8), 1.0, fps=fps)
+
+    def test_towards_the_camera_and_away(self):
+        for rate in (0.25, -0.25):
+            self.assertProven(scaled(rate), 2.3)
+
+    def test_lost_frames_delay_the_proof_at_most_by_their_own_time(self):
+        whole = max(first_proof(kind, across(0.8), 6.0) for kind in TRACKERS)
+        self.assertProven(across(0.8), whole + 0.4, keep=lambda i: i % 8 not in (3, 4, 6))
+        self.assertProven(across(0.8), whole + 1.0, keep=lambda i: not 5 <= i < 21)      # one second without frames
 
 
-def oscillating_frames(count=30, amplitude=3, frame_size=(320, 180)):
-    return [[
-        box_around(
-            (frame_size[0] / 2.0 + (amplitude if index % 2 else 0),
-             frame_size[1] / 2.0),
-            (40, 40),
-        )
-    ] for index in range(count)]
+class WhatOnlySwaysTests(WatchdogTestCase):
+    def assertNeverProven(self, path, **more):
+        for kind in TRACKERS:
+            for seed in (1, 2, 3):
+                with self.subTest(tracker=kind, seed=seed):
+                    self.assertIsNone(first_proof(kind, path, 12.0, seed=seed, **more))
+
+    def test_standing_jumping_and_trembling(self):
+        self.assertNeverProven(lambda t: [box(160, 90)], noise=1.0)
+        self.assertNeverProven(lambda t: [box(160 + 3 * (int(t * 16) % 2), 90, 40)])
+        self.assertNeverProven(lambda t: [box(160, 90, 40)], noise=3.0)
+
+    def test_a_branch_that_goes_back_and_forth(self):
+        for amplitude, period in itertools.product((4.0, 8.0), (0.7, 1.5, 3.0)):
+            with self.subTest(amplitude=amplitude, period=period):
+                self.assertNeverProven(lambda t: [box(160 + amplitude * math.sin(2 * math.pi * t / period), 90, 40)])
+
+    def test_independent_leaves(self):
+        rng = np.random.default_rng(20261203)
+        self.assertNeverProven(lambda t: [box(160 + rng.normal(0, 14), 90 + rng.normal(0, 10), 14, 14) for _ in range(3)])
+
+    def test_one_side_that_grows_is_not_an_approach(self):
+        self.assertNeverProven(lambda t: [(150, 70, 166 + 2.0 * min(t, 4.0), 110)], noise=0.2)
 
 
-def jitter_frames(count=30, frame_size=(320, 180), seed=20261202):
-    rng = np.random.default_rng(seed)
-    frames = []
-    for _ in range(count):
-        center = (
-            frame_size[0] / 2.0 + rng.normal(0.0, 4.0),
-            frame_size[1] / 2.0 + rng.normal(0.0, 4.0),
-        )
-        width = max(8, int(round(40 + rng.normal(0.0, 4.0))))
-        height = max(8, int(round(40 + rng.normal(0.0, 4.0))))
-        frames.append([box_around(center, (width, height))])
-    return frames
+class DecisionTests(WatchdogTestCase):
+    @staticmethod
+    def walk(count=33, speed=20.0, fps=16.0):
+        return [box(40 + speed * i / fps, 90) for i in range(count)], [i / fps for i in range(count)]
+
+    def test_the_numbers_of_a_straight_walk(self):
+        boxes, times = self.walk()                                      # 20 px/s, body 40 px
+        found = MotionConfirmer(frame_size=SIZE).metrics(boxes, times)
+        self.assertTrue(found['confirmed'])
+        self.assertEqual(found['reason'], 'motion')
+        self.assertAlmostEqual(found['speed'], 20.0, places=6)
+        self.assertAlmostEqual(found['body'], 40.0, places=6)
+        self.assertAlmostEqual(found['straightness'], 1.0, places=6)
+        self.assertAlmostEqual(found['max_step'], 20.0 / 40.0 / 25.0, places=6)
+
+    def test_every_window_can_be_switched_off_by_its_shift(self):
+        boxes, times = self.walk()
+        never = {key: 1e6 for key in DEFAULTS if key.startswith('tracker_shift_') or key.startswith('tracker_growth_w')}
+        self.assertFalse(MotionConfirmer(frame_size=SIZE, thresholds=never).is_confirmed(boxes, times))
+        for key in [k for k in never if k.startswith('tracker_shift_')]:
+            with self.subTest(key=key):
+                one = dict(never, **{key: 0.1, key.replace('shift', 't'): 1.0})
+                self.assertTrue(MotionConfirmer(frame_size=SIZE, thresholds=one).is_confirmed(boxes, times))
+
+    def test_a_box_that_hops_to_another_blob_is_no_motion(self):
+        boxes, times = self.walk()
+        moved = [tuple(v + (60 if i >= 30 and side in (0, 2) else 0) for side, v in enumerate(b)) for i, b in enumerate(boxes)]
+        self.assertFalse(MotionConfirmer(frame_size=SIZE).is_confirmed(moved, times))
+
+    def test_the_same_motion_seen_twice_as_often_is_not_twice_as_certain(self):
+        rng = np.random.default_rng(5)
+        def strength(fps):
+            boxes, times = self.walk(int(2 * fps) + 1, fps=fps)
+            noisy = [tuple(v + rng.normal(0, 1.0) for v in b) for b in boxes]
+            return MotionConfirmer(frame_size=SIZE).metrics(noisy, times)['t_stat']
+        self.assertAlmostEqual(np.median([strength(60.0) for _ in range(9)]) / np.median([strength(16.0) for _ in range(9)]),
+                               1.0, delta=0.35)
+
+    def test_the_noise_floor_grows_with_the_picture(self):
+        self.assertAlmostEqual(MotionConfirmer(frame_size=(640, 360)).effective_sigma_floor, 0.8)
+        self.assertAlmostEqual(MotionConfirmer(frame_size=(160, 90)).effective_sigma_floor, 0.2)
+
+    def test_too_few_observations(self):
+        boxes, times = self.walk(3, speed=200.0)
+        self.assertEqual(MotionConfirmer(frame_size=SIZE).metrics(boxes, times)['reason'], 'insufficient_history')
 
 
-def shrinking_frames(count=30, frame_size=(320, 180)):
-    frames = []
-    for index in range(count):
-        size = max(8, 60 - index)
-        frames.append([box_around((frame_size[0] / 2.0, frame_size[1] / 2.0),
-                                  (size, size))])
-    return frames
-
-
-def foliage_frames(count=30, frame_size=(320, 180), seed=20261203):
-    """Independent leaves: several boxes hop around without one moving body."""
-    rng = np.random.default_rng(seed)
-    frames = []
-    for _ in range(count):
-        boxes = []
-        for _leaf in range(3):
-            center = (
-                frame_size[0] / 2.0 + rng.normal(0.0, 14.0),
-                frame_size[1] / 2.0 + rng.normal(0.0, 10.0),
-            )
-            size = (int(rng.integers(10, 22)), int(rng.integers(10, 22)))
-            boxes.append(box_around(center, size))
-        frames.append(boxes)
-    return frames
-
-
-def approaching_frames(count=30, frame_size=(320, 180)):
-    frames = []
-    for index in range(count):
-        size = 40 + 2 * index
-        frames.append([box_around(
-            (frame_size[0] / 2.0, frame_size[1] / 2.0), (size, size)
-        )])
-    return frames
-
-
-def sway_frames(
-    amplitude,
-    period,
-    phase,
-    count=30,
-    frame_size=(320, 180),
-    box_size=(40, 40),
-):
-    frames = []
-    for index in range(count):
-        center = (
-            frame_size[0] / 2.0 + amplitude * math.sin(
-                2.0 * math.pi * index / period + phase
-            ),
-            frame_size[1] / 2.0,
-        )
-        frames.append([box_around(center, box_size)])
-    return frames
-
-
-def assert_no_confirmation(test, tracker):
-    test.assertEqual(list(tracker.get_newly_confirmed_ids()), [])
-    test.assertEqual(tracker.get_confirmed_tracks(), {})
-    test.assertEqual(tracker.get_confirmed_boxes(), [])
-    test.assertEqual(tracker.get_alive_confirmed_tracks(), {})
-
-
-class MotionConfirmerUnitTests(WatchdogTestCase):
-    def _confirmer(self, **overrides):
-        values = dict(
-            min_hits=3,
-            min_displacement_bodies=0.25,
-            t_stat_min=5.0,
-            straightness_min=0.7,
-            stat_window_min=4,
-            stat_window_max=24,
-            sigma_floor_px=0.4,
-            fps=25.0,
-            frame_size=(320, 180),
-        )
-        values.update(overrides)
-        return MotionConfirmer(**values)
-
-    def test_least_squares_metrics_follow_the_documented_formula(self):
-        boxes = [box_around((60.0 + index * 2.0, 90.0), (40, 40))
-                 for index in range(6)]
-        confirmer = self._confirmer()
-        metrics = confirmer.metrics(boxes)
-
-        self.assertEqual(metrics['points'], 6)
-        self.assertAlmostEqual(metrics['speed'], 2.0, places=6)
-        self.assertAlmostEqual(metrics['sigma'], 0.4, places=6)
-        self.assertAlmostEqual(metrics['sxx'], 17.5, places=6)
-        self.assertAlmostEqual(metrics['t_stat'], 2.0 * math.sqrt(17.5) / 0.4, places=3)
-        self.assertAlmostEqual(metrics['net'], 10.0, places=6)
-        self.assertAlmostEqual(metrics['net_body'], 0.25, places=6)
-        self.assertAlmostEqual(metrics['straightness'], 1.0, places=6)
-        self.assertAlmostEqual(metrics['body'], 40.0, places=6)
-        self.assertTrue(metrics['confirmed'])
-        self.assertEqual(metrics['reason'], 'statistical')
-
-    def test_confirmation_requires_all_three_conditions(self):
-        boxes = [box_around((60.0 + index * 2.0, 90.0), (40, 40))
-                 for index in range(6)]
-        self.assertFalse(self._confirmer(t_stat_min=100.0).is_confirmed(boxes))
-        self.assertFalse(self._confirmer(min_displacement_bodies=0.3).is_confirmed(boxes))
-        self.assertFalse(self._confirmer(straightness_min=1.1).is_confirmed(boxes))
-
-    def test_window_and_legacy_heuristic_arguments_are_neutralized(self):
-        boxes = [box_around((60.0 + index * 2.0, 90.0), (40, 40))
-                 for index in range(6)]
-        confirmer = self._confirmer(
-            window=2,
-            path_efficiency=0.0,
-            direction_consistency=-1.0,
-            gating_factor=10.0,
-        )
-        self.assertEqual(confirmer.stat_window_min_base, 4)
-        self.assertEqual(confirmer.stat_window_max_base, 24)
-        self.assertTrue(confirmer.is_confirmed(boxes))
-
-    def test_window_length_is_min_of_history_and_max(self):
-        boxes = [box_around((60.0 + index * 2.0, 90.0), (40, 40))
-                 for index in range(40)]
-        metrics = self._confirmer(stat_window_max=7).metrics(boxes)
-        self.assertEqual(metrics['points'], 7)
-
-    def test_fps_scales_windows_and_sigma_floor(self):
-        at_15 = self._confirmer(fps=15.0)
-        at_25 = self._confirmer(fps=25.0)
-        at_30 = self._confirmer(fps=30.0)
-
-        self.assertEqual(at_15.stat_window_min, 3)
-        self.assertEqual(at_15.stat_window_max, 14)
-        self.assertAlmostEqual(at_15.effective_sigma_floor, 0.24, places=6)
-        self.assertEqual(at_25.stat_window_min, 4)
-        self.assertEqual(at_25.stat_window_max, 24)
-        self.assertAlmostEqual(at_25.effective_sigma_floor, 0.4, places=6)
-        self.assertEqual(at_30.stat_window_min, 5)
-        self.assertEqual(at_30.stat_window_max, 29)
-        self.assertAlmostEqual(at_30.effective_sigma_floor, 0.48, places=6)
-        self.assertEqual(REFERENCE_FPS, 25.0)
-
-    def test_sigma_floor_scales_linearly_with_processing_width(self):
-        confirmer = self._confirmer(frame_size=(640, 360))
-        self.assertAlmostEqual(confirmer.effective_sigma_floor, 0.8, places=6)
-        confirmer.configure(frame_size=(160, 90))
-        self.assertAlmostEqual(confirmer.effective_sigma_floor, 0.2, places=6)
-
-    def test_static_oscillation_jitter_shrinking_and_growth_noise_are_rejected(self):
-        cases = (
-            ('static', static_frames()),
-            ('oscillation', oscillating_frames(amplitude=3)),
-            ('jitter', jitter_frames()),
-            ('shrinking', shrinking_frames()),
-        )
-        for name, frames in cases:
-            for boxes in frames:
-                with self.subTest(case=name):
-                    self.assertFalse(self._confirmer().is_confirmed(boxes))
-        confirmer = self._confirmer(min_size_growth=1.01, size_growth_cv=0.01)
-        for boxes in jitter_frames():
-            self.assertFalse(confirmer.is_confirmed(boxes))
-
-    def test_monotonic_growth_with_fixed_center_is_confirmed(self):
-        metrics = self._confirmer().metrics([frame[0] for frame in approaching_frames()])
-        self.assertTrue(metrics['confirmed'])
-        self.assertEqual(metrics['reason'], 'growth')
-
-    def test_insufficient_history_is_never_confirmed(self):
-        boxes = [box_around((60.0 + index * 2.0, 90.0), (40, 40))
-                 for index in range(6)]
-        self.assertFalse(self._confirmer(stat_window_min=5).is_confirmed(boxes[:4]))
-
-
-class BothTrackerMotionTests(WatchdogTestCase):
-    def test_never_confirms_static_oscillation_jitter_shrinking_or_foliage(self):
-        cases = {
-            'static': static_frames(),
-            'oscillation': oscillating_frames(amplitude=3),
-            'jitter': jitter_frames(),
-            'shrinking': shrinking_frames(),
-            'foliage': foliage_frames(),
-        }
-        for tracker_type, case_name in itertools.product(TRACKERS, sorted(cases)):
-            with self.subTest(tracker=tracker_type, case=case_name):
-                tracker = make_tracker(make_settings(tracker_type))
-                first, _ = feed_frames(tracker, cases[case_name])
-                self.assertIsNone(first)
-                assert_no_confirmation(self, tracker)
-
-    def test_speed_sweep_at_15_25_30_fps_and_three_box_shapes(self):
-        speeds = [round(0.02 + 0.01 * index, 3) for index in range(24)]
-        rows = []
-        for tracker_type, fps, box_size in itertools.product(
-            TRACKERS, FPS_VALUES, BOX_SIZES
-        ):
-            confirmations = {}
-            for speed in speeds:
-                tracker = make_tracker(make_settings(tracker_type, fps=fps))
-                frames = linear_frames(
-                    speed, frame_size=(320, 180), box_size=box_size
-                )
-                first, _ = feed_frames(tracker, frames)
-                confirmations[speed] = first
-            usable = [value for value in confirmations.values() if value is not None]
-            if tracker_type == 'simple':
-                # OC-SORT identity churn at very fast speeds is addressed in C.
-                self.assertEqual(
-                    usable,
-                    sorted(usable, reverse=True),
-                    'slower speeds must not confirm earlier',
-                )
-            rows.append((tracker_type, fps, box_size, confirmations))
-        print('\nSpeed sweep (confirmation frame, 320x180, 0.5 px noise):')
-        for tracker_type, fps, box_size, confirmations in rows:
-            values = ' '.join(
-                '{:.2f}:{}'.format(speed, confirmations[speed] or '-')
-                for speed in speeds
-            )
-            print('  {} {} fps {} -> {}'.format(tracker_type, fps, box_size, values))
-
-    def test_walking_confirms_within_20_frames_and_running_within_6(self):
-        for tracker_type, fps in itertools.product(TRACKERS, FPS_VALUES):
-            for speed in WALKING_SPEEDS:
-                with self.subTest(tracker=tracker_type, fps=fps, speed=speed):
-                    tracker = make_tracker(make_settings(tracker_type, fps=fps))
-                    first, _ = feed_frames(
-                        tracker, linear_frames(speed, count=25)
-                    )
-                    self.assertIsNotNone(first)
-                    self.assertLessEqual(first, 20)
-            for speed in RUNNING_SPEEDS:
-                with self.subTest(tracker=tracker_type, fps=fps, speed=speed):
-                    tracker = make_tracker(make_settings(tracker_type, fps=fps))
-                    first, _ = feed_frames(
-                        tracker, linear_frames(speed, count=12)
-                    )
-                    self.assertIsNotNone(first)
-                    self.assertLessEqual(first, 6)
-
-    def test_candidate_tracks_are_alive_but_silent_until_confirmed(self):
-        for tracker_type in TRACKERS:
-            with self.subTest(tracker=tracker_type):
-                tracker = make_tracker(make_settings(tracker_type))
-                frames = linear_frames(0.02, count=30)
-                first, _ = feed_frames(tracker, frames[:8])
-                self.assertIsNone(first)
-                assert_no_confirmation(self, tracker)
-                self.assertGreater(tracker.get_confirmed_count(), -1)
-                later, _ = feed_frames(tracker, frames[8:])
-                self.assertIsNotNone(later)
-
-    def test_paused_mover_keeps_id_and_does_not_realert(self):
-        for tracker_type in TRACKERS:
-            with self.subTest(tracker=tracker_type):
-                tracker = make_tracker(make_settings(tracker_type))
-                frames = linear_frames(0.2, count=8)
-                first, _ = feed_frames(tracker, frames)
-                self.assertIsNotNone(first)
-                confirmed_id = next(iter(tracker.get_confirmed_tracks()))
-                for frame_idx in range(9, 13):
-                    tracker.update([], frame_idx)
-                    self.assertEqual(list(tracker.get_newly_confirmed_ids()), [])
-                self.assertIn(confirmed_id, tracker.get_alive_confirmed_tracks())
-
-    def test_approaching_object_is_confirmed_by_monotonic_growth(self):
-        for tracker_type, frame_size in itertools.product(TRACKERS, FRAME_SIZES):
-            with self.subTest(tracker=tracker_type, frame_size=frame_size):
-                tracker = make_tracker(make_settings(tracker_type, frame_size))
-                first, _ = feed_frames(
-                    tracker, approaching_frames(frame_size=frame_size)
-                )
-                self.assertIsNotNone(first)
-                self.assertLessEqual(first, 10)
-
-    def test_random_phase_rigid_sway_rates_are_printed(self):
-        rng = np.random.default_rng(20261129)
-        phases = rng.uniform(0.0, 2.0 * math.pi, 40)
-        rows = []
-        for tracker_type in TRACKERS:
-            for amplitude in SWAY_AMPLITUDES:
-                for period in (20, 50):
-                    false_count = 0
-                    for phase in phases:
-                        tracker = make_tracker(make_settings(tracker_type))
-                        first, _ = feed_frames(
-                            tracker,
-                            sway_frames(amplitude, period, phase, count=30),
-                        )
-                        false_count += first is not None
-                    rows.append((tracker_type, amplitude, period, false_count))
-                    print(
-                        '  sway {} ±{}px T={}: {}/40'.format(
-                            tracker_type, amplitude, period, false_count
-                        )
-                    )
-        for tracker_type, amplitude, period, false_count in rows:
-            if amplitude == 3:
-                self.assertEqual(
-                    false_count, 0,
-                    '±3px sway must never confirm ({}, T={})'.format(
-                        tracker_type, period
-                    ),
-                )
-
-    def test_threshold_tradeoff_table_is_printed(self):
-        print('\nTrade-off: walking @25fps (0.033 body/frame) / ±8px T=25 sway:')
-        print('  d_min  t_min  confirm frame  sway false/40')
-        for d_min, t_min in itertools.product(TRADEOFF_D_VALUES, TRADEOFF_T_VALUES):
-            confirmer = MotionConfirmer(
-                min_displacement_bodies=d_min,
-                t_stat_min=t_min,
-                straightness_min=0.7,
-                stat_window_min=4,
-                stat_window_max=24,
-                sigma_floor_px=0.4,
-                fps=25.0,
-                frame_size=(320, 180),
-            )
-            confirm_frame = None
-            history = []
-            for frame_idx, boxes in enumerate(linear_frames(0.033, count=30), start=1):
-                history.extend(boxes)
-                if confirmer.is_confirmed(history):
-                    confirm_frame = frame_idx
-                    break
-            phases = np.random.default_rng(9).uniform(0.0, 2.0 * math.pi, 40)
-            false_count = 0
-            for phase in phases:
-                history = []
-                for boxes in sway_frames(8, 25, phase, count=50):
-                    history.extend(boxes)
-                    if confirmer.is_confirmed(history):
-                        false_count += 1
-                        break
-            print('  {:<5.2f}  {:<5.1f}  {:<13}  {}/40'.format(
-                d_min, t_min, confirm_frame or '-', false_count
-            ))
-
-
-class RegistryAndLegacyTests(WatchdogTestCase):
-    def test_new_statistical_settings_are_registered_common_new_and_guessed(self):
-        expected_ranges = {
-            'tracker_t_stat_min': (0.0, 20.0),
-            'tracker_straightness_min': (0.0, 1.0),
-            'tracker_stat_window_min': (2, 100),
-            'tracker_stat_window_max': (2, 200),
-            'tracker_sigma_floor_px': (0.0, 10.0),
-        }
-        for key, default in NEW_STAT_KEYS.items():
+class SettingsTests(WatchdogTestCase):
+    def test_every_threshold_is_a_new_advanced_setting_of_both_trackers(self):
+        for key, default in DEFAULTS.items():
             with self.subTest(key=key):
                 spec = params.PARAM_SPECS[key]
-                self.assertTrue(spec.ui)
-                self.assertTrue(spec.new)
-                self.assertTrue(spec.guessed)
-                self.assertEqual(spec.default, default)
-                self.assertEqual(DEFAULT_SETTINGS[key], default)
-                self.assertEqual(spec.section, 'Трекінг')
-                self.assertEqual(spec.tracker_class, params.TRACKER_COMMON)
-                self.assertIn(key, params.visible_tracker_keys('simple'))
-                self.assertIn(key, params.visible_tracker_keys('ocsort'))
-                self.assertEqual((spec.min, spec.max), expected_ranges[key])
+                self.assertEqual((spec.default, DEFAULT_SETTINGS[key]), (default, default))
+                self.assertEqual((spec.section, spec.group, spec.tracker_class), ('Трекінг', 'Advanced', params.TRACKER_COMMON))
+                self.assertTrue(spec.ui and spec.new and spec.guessed)
                 self.assertIn('[NEW]', spec.tooltip)
+                for kind in TRACKERS:
+                    self.assertIn(key, params.visible_tracker_keys(kind))
 
-    def test_reused_d_min_setting_means_net_body_and_growth_settings_survive(self):
-        for key, default in REUSED_KEYS.items():
+    def test_both_trackers_use_them(self):
+        changed = {key: value * 1.5 for key, value in DEFAULTS.items()}
+        settings = dict(DEFAULT_SETTINGS, **changed)
+        simple = SimpleTracker()
+        simple.update_settings(settings)
+        ocsort = OCSortTracker(dict(settings, tracker_type='ocsort'))
+        for tracker in (simple, ocsort):
+            self.assertEqual(tracker.motion_confirmer.thresholds, changed)
+
+    def test_the_replaced_keys_still_load_are_hidden_and_change_nothing(self):
+        for key in LEGACY:
             with self.subTest(key=key):
                 spec = params.PARAM_SPECS[key]
-                self.assertEqual(spec.default, default)
-                self.assertEqual(DEFAULT_SETTINGS[key], default)
-                self.assertEqual(spec.tracker_class, params.TRACKER_COMMON)
-        self.assertIn('зсув / тіло', params.PARAM_SPECS[
-            'tracker_min_displacement_bodies'
-        ].what.lower())
-
-    def test_replaced_heuristic_settings_are_neutralized_and_hidden(self):
-        for key in NEUTRALIZED_KEYS + DEPRECATED_KEYS:
-            with self.subTest(key=key):
-                spec = params.PARAM_SPECS[key]
+                self.assertIn(key, DEFAULT_SETTINGS)
                 self.assertFalse(spec.ui)
-                self.assertNotIn(key, params.visible_tracker_keys('simple'))
-                self.assertNotIn(key, params.visible_tracker_keys('ocsort'))
-                self.assertIn('не впливає', spec.tooltip.lower())
+                self.assertIn('застаріл', spec.tooltip.lower() + spec.note.lower())
+        old = dict(DEFAULT_SETTINGS, **{key: params.PARAM_SPECS[key].max for key in LEGACY
+                                        if params.PARAM_SPECS[key].type in ('int', 'float')})
+        tracker = SimpleTracker()
+        tracker.update_settings(old)
+        self.assertEqual(tracker.motion_confirmer.thresholds, {key: DEFAULT_SETTINGS[key] for key in DEFAULTS})
 
-    def test_minimum_confirmed_speed_helper_exists(self):
-        self.assertTrue(hasattr(params, 'minimum_confirmed_speed_bodies_per_second'))
-        speed = params.minimum_confirmed_speed_bodies_per_second(
-            DEFAULT_SETTINGS, fps=25.0
-        )
-        self.assertGreater(speed, 0.0)
+    def test_the_slowest_motion_shown_to_the_user(self):
+        settings = dict(DEFAULT_SETTINGS, tracker_shift_w200=0.4, tracker_shift_w100=0.4)
+        self.assertAlmostEqual(minimum_confirmed_speed_bodies_per_second(settings), 0.2)
 
 
 class SourceFpsTests(WatchdogTestCase):
     def test_capture_fps_prefers_capture_metadata(self):
         worker = CaptureWorker('video', 'clip.avi', None, dict(DEFAULT_SETTINGS))
-        capture = Mock()
-        capture.get.return_value = 30.0
-        worker._capture = capture
-
+        worker._capture = Mock()
+        worker._capture.get.return_value = 30.0
         self.assertEqual(worker._capture_fps(), 30.0)
 
     def test_capture_fps_falls_back_to_capture_timestamps(self):
         worker = CaptureWorker('video', 'clip.avi', None, dict(DEFAULT_SETTINGS))
-        capture = Mock()
-        capture.get.return_value = 0.0
-        worker._capture = capture
+        worker._capture = Mock()
+        worker._capture.get.return_value = 0.0
         for index in range(12):
             worker._record_capture_timestamp(100.0 + index / 15.0)
-
         self.assertAlmostEqual(worker._capture_fps(), 15.0, places=1)
-
-    def test_minimum_confirmed_speed_scales_with_source_fps(self):
-        settings = dict(DEFAULT_SETTINGS)
-        reference = minimum_confirmed_speed_bodies_per_second(settings, fps=25.0)
-        slow = minimum_confirmed_speed_bodies_per_second(settings, fps=15.0)
-        fast = minimum_confirmed_speed_bodies_per_second(settings, fps=30.0)
-
-        # d_min 0.25 body over the max window (16 frames at 25 FPS, scaled to 10 at 15 FPS)
-        self.assertAlmostEqual(reference, 0.25 * 25.0 / 15.0, places=3)
-        self.assertAlmostEqual(slow, 0.25 * 15.0 / 9.0, places=3)
-        self.assertAlmostEqual(fast, 0.25 * 30.0 / 18.0, places=3)  # window scaled to 19 at 30 FPS
 
 
 if __name__ == '__main__':

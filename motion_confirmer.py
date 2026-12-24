@@ -1,410 +1,254 @@
-"""Tracker-independent statistical motion confirmation.
+"""Tracker-independent proof that a tracked blob really moves (S13 T2).
 
-Both SimpleTracker and OC-SORT use the same decision rule.  Over the last
-``L = min(history, Lmax)`` observations we fit ``x(t)`` and ``y(t)`` by ordinary
-least squares and require all three of:
+Both trackers ask the same question: do the observed boxes of this track show motion that swaying grass, flicker and a
+shaking camera do not show? Everything is in seconds, so lost frames, a link pause or another frame rate do not change it.
 
-* the slope magnitude divided by its standard error is at least ``t_min``;
-* the net centre displacement is at least ``d_min`` object bodies;
-* the path is straight enough, ``net / path >= straight_min``.
+Several windows are tried at once. A fast object is proven in a short one, a slow one in a long one: the longer the window,
+the smaller the needed shift and the stricter the statistics. In a window the centre must
 
-A registered guard also rejects implausible per-frame jumps greater than
-``tracker_max_step_bodies`` (default ``DEFAULT_MAX_STEP_BODIES``).  Raising it
-lets faster movers confirm but makes detached-blob re-association more likely;
-lowering it suppresses those merges at the cost of missed fast movers.  It is
-included in the diagnostic conditions and in the trade-off report.
+* go at least ``shift`` body lengths from the first to the last observation;
+* have a least-squares speed at least ``t`` times its standard error (noise never below ``sigma_floor_px`` at 320 px);
+* go straight: way from first to last / way walked >= ``straight``;
+* keep its direction in every third of the window (something that sways turns back in one of them);
+* never jump faster than ``max_step_bodies`` body lengths per 1/25 s (a box that hops to another blob).
 
-A separate, explicitly reported exception keeps the old "approaching object"
-behaviour: monotonically growing boxes with an almost fixed centre may confirm
-even though the centre does not translate.
-
-All thresholds are expressed in processing-pixel coordinates.  The window
-lengths and the noise floor scale linearly with the capture FPS relative to
-25 FPS, and the noise floor scales linearly with the processing width relative
-to 320 px.
+An object that comes towards the camera or goes away hardly moves its centre: it is proven by its size, the mean of
+ln(width) and ln(height). It must grow, or shrink, by ``change`` as steadily as above, and width **and** height must both go
+that way. (Each side alone is too noisy: a person 12 px wide swings the legs; a car that turns changes only one side.)
 """
 
 import math
 
+import numpy as np
+
 REFERENCE_FPS = 25.0
 REFERENCE_WIDTH_PX = 320.0
 
+WINDOWS_S = (0.4, 0.65, 1.0, 2.0)
+GROWTH_WINDOWS_S = (1.0, 2.0)
+# setting key -> default, one row per window
+SHIFT_KEYS = ('tracker_shift_w040', 'tracker_shift_w065', 'tracker_shift_w100', 'tracker_shift_w200')
+T_KEYS = ('tracker_t_w040', 'tracker_t_w065', 'tracker_t_w100', 'tracker_t_w200')
+STRAIGHT_KEYS = ('tracker_straight_w040', 'tracker_straight_w065', 'tracker_straight_w100', 'tracker_straight_w200')
+GROWTH_KEYS = ('tracker_growth_w100', 'tracker_growth_w200')
+GROWTH_T_KEYS = ('tracker_growth_t_w100', 'tracker_growth_t_w200')
+DEFAULTS = {
+    'tracker_shift_w040': 0.6, 'tracker_t_w040': 8.0, 'tracker_straight_w040': 0.8,
+    'tracker_shift_w065': 0.5, 'tracker_t_w065': 8.0, 'tracker_straight_w065': 0.8,
+    'tracker_shift_w100': 0.42, 'tracker_t_w100': 10.0, 'tracker_straight_w100': 0.85,
+    'tracker_shift_w200': 0.38, 'tracker_t_w200': 14.0, 'tracker_straight_w200': 0.88,
+    'tracker_growth_w100': 0.18, 'tracker_growth_t_w100': 12.0,
+    'tracker_growth_w200': 0.18, 'tracker_growth_t_w200': 14.0,
+    'tracker_turn_share': 0.25,
+}
 DEFAULT_MIN_HITS = 3
-DEFAULT_T_MIN = 5.0
-DEFAULT_MIN_DISPLACEMENT_BODIES = 0.25
-DEFAULT_STRAIGHTNESS_MIN = 0.7
 DEFAULT_MAX_STEP_BODIES = 0.6
-DEFAULT_STAT_WINDOW_MIN = 4
-DEFAULT_STAT_WINDOW_MAX = 24
 DEFAULT_SIGMA_FLOOR_PX = 0.4
-DEFAULT_MIN_SIZE_GROWTH = 1.5
-DEFAULT_SIZE_GROWTH_CV = 0.8
-DEFAULT_STILLNESS_BODIES = 0.2
-EDGE_MARGIN_PX = 5
+MIN_POINTS = 4                        # observations in a window; the size test needs 6
+MIN_GROWTH_POINTS = 6
+INDEPENDENT_PER_S = 16.0             # boxes nearer in time repeat the same error: they add no certainty
+BOTH_SIDES = 0.4                      # width and height each change at least this share of their mean
 
 
-def scaled_window(value, fps=REFERENCE_FPS, minimum=2):
-    """Scale a 25-FPS reference window to the capture frame rate."""
-    scale = max(0.01, float(fps)) / REFERENCE_FPS
-    return max(minimum, int(round(float(value) * scale)))
+def center(box):
+    return (float(box[0]) + float(box[2])) / 2.0, (float(box[1]) + float(box[3])) / 2.0
 
 
-def scaled_sigma_floor(value, fps=REFERENCE_FPS, frame_width=None):
-    """Scale a 0.4 px @ 320 px / 25 FPS floor to the current frame."""
-    scale = max(0.01, float(fps)) / REFERENCE_FPS
-    width = REFERENCE_WIDTH_PX if frame_width is None else float(frame_width)
-    return max(0.0, float(value)) * max(width, 1.0) / REFERENCE_WIDTH_PX * scale
+def body_size(box):
+    return max(abs(float(box[2]) - float(box[0])), abs(float(box[3]) - float(box[1])))
+
+
+def velocity(times, boxes, window_s=0.5):
+    """Centre speed (x, y) in px/s: least squares over the last ``window_s``; (0, 0) with one observation."""
+    points = [(t, center(b)) for t, b in zip(times, boxes) if b is not None and t >= times[-1] - window_s - 1e-6]
+    if len(points) < 2:
+        points = [(t, center(b)) for t, b in zip(times, boxes) if b is not None][-2:]
+    if len(points) < 2:
+        return 0.0, 0.0
+    mean = sum(p[0] for p in points) / len(points)
+    spread = sum((p[0] - mean) ** 2 for p in points)
+    if spread <= 1e-9:
+        return 0.0, 0.0
+    return tuple(sum((t - mean) * c[axis] for t, c in points) / spread for axis in (0, 1))
+
+
+def _slope(t, y):
+    """(slope, sum of squared times, residuals) of a least-squares line; ``t`` is centred."""
+    spread = float(t @ t)
+    y = y - y.mean()
+    b = float(t @ y) / spread
+    return b, spread, y - b * t
+
+
+def _weight(points, window):
+    """The same motion gives the same t at 16, 25 and 60 frames per second."""
+    return min(1.0, math.sqrt(INDEPENDENT_PER_S * window / points))
+
+
+def _same_way(values, share):
+    """The value keeps its direction from third to third, and no third stands (nearly) still."""
+    k = len(values) // 3
+    if k < 1:
+        return False
+    a, b, c = values[:k].mean(), values[k:2 * k].mean(), values[2 * k:].mean()
+    first, second = b - a, c - b
+    return bool(first * second > 0 and min(abs(first), abs(second)) > share * max(abs(first), abs(second)))
 
 
 def minimum_confirmed_speed_bodies_per_second(settings, fps=None):
-    """Slowest translation that can satisfy ``d_min`` inside the max window."""
-    reference_fps = REFERENCE_FPS if fps is None else float(fps)
-    if reference_fps <= 0.0:
-        return 0.0
-    window_max = scaled_window(
-        settings.get('tracker_stat_window_max', DEFAULT_STAT_WINDOW_MAX),
-        reference_fps,
-    )
-    d_min = float(settings.get(
-        'tracker_min_displacement_bodies', DEFAULT_MIN_DISPLACEMENT_BODIES
-    ))
-    intervals = max(1, window_max - 1)
-    return d_min * reference_fps / intervals
+    """Slowest sideways motion the longest window can prove, in body lengths per second."""
+    return min(float(settings.get(key, DEFAULTS[key])) / window for key, window in zip(SHIFT_KEYS, WINDOWS_S))
 
 
 class MotionConfirmer:
-    """Decide whether an aligned box history proves motion.
+    """``metrics(boxes, times)`` decides; ``times`` in seconds, ``None`` boxes are frames without the object."""
 
-    ``boxes`` may contain ``None`` for missed frames.  ``frame_indices``, when
-    supplied, gives the real frame numbers so gaps stretch the time axis instead
-    of being compressed into consecutive samples.
-    """
-
-    def __init__(
-        self,
-        min_hits=DEFAULT_MIN_HITS,
-        window=None,
-        min_displacement_bodies=DEFAULT_MIN_DISPLACEMENT_BODIES,
-        t_min=DEFAULT_T_MIN,
-        t_stat_min=None,
-        straightness_min=DEFAULT_STRAIGHTNESS_MIN,
-        max_step_bodies=DEFAULT_MAX_STEP_BODIES,
-        stat_window_min=DEFAULT_STAT_WINDOW_MIN,
-        stat_window_max=DEFAULT_STAT_WINDOW_MAX,
-        sigma_floor_px=DEFAULT_SIGMA_FLOOR_PX,
-        fps=REFERENCE_FPS,
-        frame_size=None,
-        min_size_growth=DEFAULT_MIN_SIZE_GROWTH,
-        size_growth_cv=DEFAULT_SIZE_GROWTH_CV,
-        stillness_bodies=DEFAULT_STILLNESS_BODIES,
-        path_efficiency=None,
-        direction_consistency=None,
-        gating_factor=None,
-    ):
-        # window/path_efficiency/direction_consistency/gating_factor are kept
-        # as accepted arguments for old callers but deliberately unused.
-        self.min_hits = max(1, int(min_hits))
-        if t_stat_min is not None:
-            t_min = t_stat_min
-        self.t_min = max(0.0, float(t_min))
-        self.min_displacement_bodies = max(0.0, float(min_displacement_bodies))
-        self.straightness_min = max(0.0, float(straightness_min))
-        self.max_step_bodies = max(0.01, float(max_step_bodies))
-        self.stat_window_min_base = max(2, int(stat_window_min))
-        self.stat_window_max_base = max(
-            self.stat_window_min_base, int(stat_window_max)
-        )
-        self.sigma_floor_px = max(0.0, float(sigma_floor_px))
-        self.fps = max(0.01, float(fps))
-        self.frame_size = None if frame_size is None else tuple(frame_size)
-        self.min_size_growth = max(1.0, float(min_size_growth))
-        self.size_growth_cv = max(0.0, float(size_growth_cv))
-        self.stillness_bodies = max(0.0, float(stillness_bodies))
+    def __init__(self, min_hits=DEFAULT_MIN_HITS, max_step_bodies=DEFAULT_MAX_STEP_BODIES,
+                 sigma_floor_px=DEFAULT_SIGMA_FLOOR_PX, fps=REFERENCE_FPS, frame_size=None, thresholds=None):
+        self.thresholds = dict(DEFAULTS)
         self.last_metrics = {}
-        self._recompute()
+        self.min_hits, self.max_step_bodies = DEFAULT_MIN_HITS, DEFAULT_MAX_STEP_BODIES
+        self.sigma_floor_px, self.fps, self.frame_size = DEFAULT_SIGMA_FLOOR_PX, REFERENCE_FPS, None
+        self.configure(min_hits=min_hits, max_step_bodies=max_step_bodies, sigma_floor_px=sigma_floor_px, fps=fps,
+                       frame_size=frame_size, thresholds=thresholds)
 
-    def _recompute(self):
-        # A window shorter than ``min_hits`` can never be filled, so both
-        # effective bounds are clamped to the hit requirement as well.
-        min_required = max(2, self.min_hits)
-        self.stat_window_min = max(
-            min_required,
-            int(math.ceil(self.stat_window_min_base * self.fps / REFERENCE_FPS)),
-        )
-        self.stat_window_max = max(
-            self.stat_window_min,
-            min_required,
-            scaled_window(self.stat_window_max_base, self.fps),
-        )
-        width = REFERENCE_WIDTH_PX
-        if self.frame_size and self.frame_size[0] > 0:
-            width = float(self.frame_size[0])
-        self.effective_sigma_floor = scaled_sigma_floor(
-            self.sigma_floor_px, self.fps, width
-        )
-        # Older callers size track deques by ``window``; keep it equal to the
-        # effective maximum so history is never truncated too early.
-        self.window = self.stat_window_max
-
-    def configure(self, **values):
-        """Update individual thresholds in place; ``None`` means unchanged."""
-        if values.get('t_stat_min') is not None and values.get('t_min') is None:
-            values = dict(values)
-            values['t_min'] = values['t_stat_min']
-        for name in ('min_hits', 't_min', 'min_displacement_bodies',
-                     'straightness_min', 'max_step_bodies',
-                     'stat_window_min', 'stat_window_max',
-                     'sigma_floor_px', 'fps', 'frame_size', 'min_size_growth',
-                     'size_growth_cv', 'stillness_bodies'):
-            if values.get(name) is None:
-                continue
-            value = values[name]
-            if name == 'min_hits':
-                value = max(1, int(value))
-            elif name == 'stat_window_min':
-                self.stat_window_min_base = max(2, int(value))
-                continue
-            elif name == 'stat_window_max':
-                self.stat_window_max_base = max(2, int(value))
-                continue
-            elif name == 'fps':
-                value = max(0.01, float(value))
-            elif name == 'frame_size':
-                value = None if value is None else tuple(value)
-            else:
-                value = float(value)
-            setattr(self, name, value)
-        self.stat_window_min_base = max(2, int(self.stat_window_min_base))
-        self.stat_window_max_base = max(
-            self.stat_window_min_base, int(self.stat_window_max_base)
-        )
-        self.t_min = max(0.0, float(self.t_min))
-        self.min_displacement_bodies = max(0.0, float(self.min_displacement_bodies))
-        self.straightness_min = max(0.0, float(self.straightness_min))
-        self.max_step_bodies = max(0.01, float(self.max_step_bodies))
-        self.sigma_floor_px = max(0.0, float(self.sigma_floor_px))
-        self.min_size_growth = max(1.0, float(self.min_size_growth))
-        self.size_growth_cv = max(0.0, float(self.size_growth_cv))
-        self.stillness_bodies = max(0.0, float(self.stillness_bodies))
-        self._recompute()
+    def configure(self, min_hits=None, max_step_bodies=None, sigma_floor_px=None, fps=None, frame_size=None,
+                  thresholds=None):
+        """Change single values; None keeps one."""
+        if min_hits is not None:
+            self.min_hits = max(1, int(min_hits))
+        if max_step_bodies is not None:
+            self.max_step_bodies = max(0.01, float(max_step_bodies))
+        if sigma_floor_px is not None:
+            self.sigma_floor_px = max(0.0, float(sigma_floor_px))
+        if fps is not None:
+            self.fps = max(0.01, float(fps))
+        if frame_size is not None:
+            self.frame_size = tuple(frame_size)
+        for key, value in (thresholds or {}).items():
+            if key in DEFAULTS and value is not None:
+                self.thresholds[key] = max(0.0, float(value))
+        width = self.frame_size[0] if self.frame_size and self.frame_size[0] > 0 else REFERENCE_WIDTH_PX
+        self.effective_sigma_floor = max(1e-6, self.sigma_floor_px * width / REFERENCE_WIDTH_PX)
+        self._motion = tuple(zip(WINDOWS_S, *([self.thresholds[k] for k in keys]
+                                              for keys in (SHIFT_KEYS, T_KEYS, STRAIGHT_KEYS))))
+        self._growth = tuple(zip(GROWTH_WINDOWS_S, *([self.thresholds[k] for k in keys]
+                                                     for keys in (GROWTH_KEYS, GROWTH_T_KEYS))))
         return self
 
-    @staticmethod
-    def center(box):
-        return ((float(box[0]) + float(box[2])) / 2.0,
-                (float(box[1]) + float(box[3])) / 2.0)
-
-    @staticmethod
-    def distance(first, second):
-        return ((first[0] - second[0]) ** 2 + (first[1] - second[1]) ** 2) ** 0.5
-
-    @staticmethod
-    def area(box):
-        width = max(0.0, float(box[2]) - float(box[0]))
-        height = max(0.0, float(box[3]) - float(box[1]))
-        return width * height
-
-    @staticmethod
-    def body_size(box):
-        width = abs(float(box[2]) - float(box[0]))
-        height = abs(float(box[3]) - float(box[1]))
-        return max(width, height)
-
-    @staticmethod
-    def _growth(areas):
-        """Return (last/first, relative variance of deltas) for growth."""
-        if len(areas) < 2 or areas[0] <= 0.0:
-            return 0.0, float('inf')
-        for first, second in zip(areas, areas[1:]):
-            if second <= first:
-                return 0.0, float('inf')
-        deltas = [second - first for first, second in zip(areas, areas[1:])]
-        mean_delta = sum(deltas) / len(deltas)
-        if mean_delta <= 0.0:
-            return 0.0, float('inf')
-        variance = sum((delta - mean_delta) ** 2 for delta in deltas) / len(deltas)
-        return areas[-1] / areas[0], (variance ** 0.5) / mean_delta
+    @property
+    def history_s(self):
+        """How much of a track the decision needs."""
+        return max(WINDOWS_S) + 0.1
 
     @property
     def required_observations(self):
-        """Fewest observations in the window that metrics() accepts."""
-        return max(self.min_hits, self.stat_window_min)
-
-    def reject_insufficient(self):
-        """Record and return the 'insufficient_history' decision without computing it."""
-        self.last_metrics = self._reject()
-        return dict(self.last_metrics)
+        return max(MIN_POINTS, self.min_hits)
 
     @staticmethod
     def _reject(reason='insufficient_history'):
-        return {
-            'confirmed': False,
-            'reason': reason,
-            'points': 0,
-            'frames': [],
-            'speed': 0.0,
-            't_stat': 0.0,
-            'net': 0.0,
-            'net_body': 0.0,
-            'path': 0.0,
-            'straightness': 0.0,
-            'body': 0.0,
-            'sigma': 0.0,
-            'sxx': 0.0,
-            'max_step': 0.0,
-            'area_ratio': 0.0,
-            'growth_cv': float('inf'),
-            'conditions': {},
-        }
+        return {'confirmed': False, 'reason': reason, 'points': 0, 'window': 0.0, 'speed': 0.0, 't_stat': 0.0,
+                'net_body': 0.0, 'straightness': 0.0, 'max_step': 0.0, 'body': 0.0, 'growth': 0.0, 'conditions': {}}
 
-    def metrics(self, boxes, frame_indices=None):
-        """Return the full statistical decision for ``boxes``."""
-        items = list(boxes)
-        if frame_indices is None:
-            indices = list(range(len(items)))
-        else:
-            indices = list(frame_indices)[:len(items)]
-        if len(items) > self.stat_window_max:
-            items = items[-self.stat_window_max:]
-            indices = indices[-self.stat_window_max:]
-        observations = [
-            (float(index), box) for index, box in zip(indices, items)
-            if box is not None
-        ]
-        required = self.required_observations
-        if len(observations) < required:
-            self.last_metrics = self._reject()
-            return dict(self.last_metrics)
+    def is_confirmed(self, boxes, times=None):
+        return bool(self.metrics(boxes, times)['confirmed'])
 
-        times = [item[0] for item in observations]
-        valid = [item[1] for item in observations]
-        count = len(times)
-        mean_time = sum(times) / count
-        sxx = sum((time - mean_time) ** 2 for time in times)
-        if sxx <= 0.0:
-            self.last_metrics = self._reject('zero_time_span')
-            return dict(self.last_metrics)
-
-        xs = [float(box[0]) + (float(box[2]) - float(box[0])) / 2.0 for box in valid]
-        ys = [float(box[1]) + (float(box[3]) - float(box[1])) / 2.0 for box in valid]
-        centered = [time - mean_time for time in times]
-        mean_x = sum(xs) / count
-        mean_y = sum(ys) / count
-        vx = sum(dt * (x - mean_x) for dt, x in zip(centered, xs)) / sxx
-        vy = sum(dt * (y - mean_y) for dt, y in zip(centered, ys)) / sxx
-        speed = math.hypot(vx, vy)
-        residual_squares = 0.0
-        for dt, x, y in zip(centered, xs, ys):
-            residual_squares += (x - mean_x - vx * dt) ** 2
-            residual_squares += (y - mean_y - vy * dt) ** 2
-        residual_std = math.sqrt(residual_squares / count)
-        sigma = max(residual_std, self.effective_sigma_floor)
-        t_stat = speed * math.sqrt(sxx) / sigma if sigma > 0.0 else 0.0
-
-        centers = list(zip(xs, ys))
-        net = self.distance(centers[0], centers[-1])
-        path = sum(
-            self.distance(first, second)
-            for first, second in zip(centers, centers[1:])
-        )
-        straightness = net / path if path > 0.0 else 0.0
-        bodies = [self.body_size(box) for box in valid]
-        body = sum(bodies) / count if count else 0.0
-        net_body = net / body if body > 0.0 else 0.0
-        max_step = 0.0
-        observations_3d = list(zip(times, centers, bodies))
-        for first, second in zip(observations_3d, observations_3d[1:]):
-            first_time, first_center, first_body = first
-            second_time, second_center, second_body = second
-            elapsed = max(0.001, second_time - first_time)
-            step_body = (first_body + second_body) / 2.0
-            if step_body > 0.0:
-                max_step = max(
-                    max_step,
-                    self.distance(first_center, second_center) / step_body / elapsed,
-                )
-
-        areas = [self.area(box) for box in valid]
-        area_ratio, growth_cv = self._growth(areas)
-        conditions = {
-            't_stat': t_stat >= self.t_min,
-            'net_body': net_body >= self.min_displacement_bodies,
-            'straightness': straightness >= self.straightness_min,
-            'max_step': max_step <= self.max_step_bodies,
-        }
-        statistical = all(conditions.values())
-        growth = (
-            area_ratio >= self.min_size_growth
-            and growth_cv <= self.size_growth_cv
-            and net_body <= self.stillness_bodies
-        )
-        reason = 'statistical' if statistical else ('growth' if growth else 'none')
-        self.last_metrics = {
-            'confirmed': statistical or growth,
-            'reason': reason,
-            'points': count,
-            'frames': times,
-            'speed': speed,
-            't_stat': t_stat,
-            'net': net,
-            'net_body': net_body,
-            'path': path,
-            'straightness': straightness,
-            'body': body,
-            'sigma': sigma,
-            'sxx': sxx,
-            'max_step': max_step,
-            'area_ratio': area_ratio,
-            'growth_cv': growth_cv,
-            'conditions': conditions,
-            'growth': growth,
-        }
+    def metrics(self, boxes, times=None):
+        """The decision and the numbers of the window that proved it (else of the window nearest to a proof)."""
+        self.last_metrics = self._decide(boxes, times)
         return dict(self.last_metrics)
 
-    def is_confirmed(self, boxes, frame_indices=None):
-        """Return True when the aligned box history proves motion."""
-        return bool(self.metrics(boxes, frame_indices)['confirmed'])
+    def _decide(self, boxes, times):
+        if times is None:
+            times = [index / self.fps for index in range(len(boxes))]
+        seen = [(t, b) for t, b in zip(times, boxes) if b is not None]
+        if len(seen) < self.required_observations:
+            return self._reject()
+        since = seen[-1][0] - self.history_s
+        seen = [item for item in seen if item[0] >= since]
+        if len(seen) < self.required_observations:
+            return self._reject()
+        t = np.array([item[0] for item in seen], dtype=np.float64)
+        b = np.array([item[1][:4] for item in seen], dtype=np.float64)
+        x, y = (b[:, 0] + b[:, 2]) / 2.0, (b[:, 1] + b[:, 3]) / 2.0
+        w, h = np.maximum(b[:, 2] - b[:, 0], 1e-3), np.maximum(b[:, 3] - b[:, 1], 1e-3)
+        size = np.maximum(w, h)
+        steps = np.hypot(np.diff(x), np.diff(y))
+        jump = steps / ((size[1:] + size[:-1]) / 2.0) / np.maximum(np.diff(t), 1e-3) / REFERENCE_FPS
+        best = None
+        for window, shift, t_min, straight in self._motion:
+            result = self._moves(window, shift, t_min, straight, t, x, y, size, jump)
+            if result is None:
+                continue
+            if result['confirmed']:
+                return result
+            if best is None or sum(result['conditions'].values()) > sum(best['conditions'].values()):
+                best = result
+        for window, change, t_min in self._growth:
+            result = self._grows(window, change, t_min, t, w, h, size)
+            if result is not None:
+                return result
+        return best if best is not None else self._reject('window_too_short')
 
-    def explain(self, boxes, frame_indices=None):
-        """Human-readable passing/failing conditions for diagnostics."""
-        metrics = self.metrics(boxes, frame_indices)
-        if metrics['reason'] == 'statistical':
-            return (
-                'statistical: t_stat={:.2f}>={:.2f}, '
-                'net/body={:.3f}>={:.3f}, straightness={:.3f}>={:.3f}, '
-                'max_step={:.3f}<={:.3f}'
-            ).format(
-                metrics['t_stat'], self.t_min,
-                metrics['net_body'], self.min_displacement_bodies,
-                metrics['straightness'], self.straightness_min,
-                metrics.get('max_step', 0.0), self.max_step_bodies,
-            )
-        if metrics['reason'] == 'growth':
-            return (
-                'growth: area_ratio={:.2f}>={:.2f}, cv={:.2f}<={:.2f}, '
-                'net/body={:.3f}<={:.3f}'
-            ).format(
-                metrics['area_ratio'], self.min_size_growth,
-                metrics['growth_cv'], self.size_growth_cv,
-                metrics['net_body'], self.stillness_bodies,
-            )
-        conditions = metrics.get('conditions') or {}
-        return (
-            'rejected: t_stat={:.2f}<{:.2f}, net/body={:.3f}<{:.3f}, '
-            'straightness={:.3f}<{:.3f}, max_step={:.3f}>{:.3f}'
-        ).format(
-            metrics.get('t_stat', 0.0), self.t_min,
-            metrics.get('net_body', 0.0), self.min_displacement_bodies,
-            metrics.get('straightness', 0.0), self.straightness_min,
-            metrics.get('max_step', 0.0), self.max_step_bodies,
-        )
+    def _moves(self, window, shift, t_min, straight, t, x, y, size, jump):
+        first = int(np.searchsorted(t, t[-1] - window - 1e-6))
+        n = len(t) - first
+        span = t[-1] - t[first]
+        if n < MIN_POINTS or span <= 0 or (window > 0.4 and span < 0.6 * window):
+            return None
+        x, y, body = x[first:], y[first:], float(size[first:].mean())
+        net = math.hypot(x[-1] - x[0], y[-1] - y[0])
+        result = dict(self._reject('none'), points=n, window=window, net_body=net / body, body=body,
+                      max_step=float(jump[first:].max()))
+        conditions = result['conditions'] = {'net_body': result['net_body'] >= shift,
+                                             'max_step': result['max_step'] <= self.max_step_bodies}
+        if not all(conditions.values()):
+            return result                                    # the cheap tests first: most swaying ends here
+        centred = t[first:] - t[first:].mean()
+        bx, spread, rx = _slope(centred, x)
+        by, _, ry = _slope(centred, y)
+        sigma = max(math.sqrt(float(rx @ rx + ry @ ry) / n), self.effective_sigma_floor)
+        speed = math.hypot(bx, by)
+        stride = max(1, n // 5)                              # the way walked in ~5 steps: box noise is no detour
+        px, py = np.append(x[::stride], x[-1]), np.append(y[::stride], y[-1])
+        way = float(np.hypot(np.diff(px), np.diff(py)).sum()) + 1e-6
+        result.update(speed=speed, t_stat=speed * math.sqrt(spread) / sigma * _weight(n, window), straightness=net / way)
+        conditions['t_stat'] = result['t_stat'] >= t_min
+        conditions['straightness'] = result['straightness'] >= straight
+        conditions['same_way'] = _same_way((x * bx + y * by) / (speed + 1e-9), self.thresholds['tracker_turn_share'])
+        if all(conditions.values()):
+            result.update(confirmed=True, reason='motion')
+        return result
 
+    def _grows(self, window, change, t_min, t, w, h, size):
+        first = int(np.searchsorted(t, t[-1] - window - 1e-6))
+        n = len(t) - first
+        if n < MIN_GROWTH_POINTS or t[-1] - t[first] < 0.8 * window:
+            return None
+        body = float(size[first:].mean())
+        centred = t[first:] - t[first:].mean()
+        span = float(t[-1] - t[first])
+        floor = self.effective_sigma_floor / body
+        wide, high = np.log(w[first:]), np.log(h[first:])
+        z = (wide + high) / 2.0
+        slope, spread, rest = _slope(centred, z)
+        if abs(slope) * span < change:
+            return None
+        strength = abs(slope) * math.sqrt(spread) / max(math.sqrt(float(rest @ rest) / n), floor) * _weight(n, window)
+        if strength < t_min or not _same_way(z, self.thresholds['tracker_turn_share']):
+            return None
+        for side in (wide, high):
+            if float(centred @ (side - side.mean())) / spread * slope < BOTH_SIDES * slope * slope:
+                return None
+        return dict(self._reject('growth' if slope > 0 else 'shrink'), confirmed=True, points=n, window=window, body=body,
+                    t_stat=strength, growth=slope * span, conditions={'growth': True})
 
-__all__ = [
-    'MotionConfirmer',
-    'REFERENCE_FPS',
-    'REFERENCE_WIDTH_PX',
-    'scaled_window',
-    'scaled_sigma_floor',
-    'minimum_confirmed_speed_bodies_per_second',
-]
+    def explain(self, boxes, times=None):
+        """One line for diagnostics."""
+        m = self.metrics(boxes, times)
+        if m['reason'] in ('growth', 'shrink'):
+            return '{}: size x{:.2f} in {:g} s, t={:.1f}'.format(m['reason'], math.exp(m['growth']), m['window'], m['t_stat'])
+        failed = [name for name, ok in m['conditions'].items() if not ok]
+        return '{}: window {:g} s, net/body={:.2f}, t={:.1f}, straightness={:.2f}, max_step={:.2f}{}'.format(
+            m['reason'], m['window'], m['net_body'], m['t_stat'], m['straightness'], m['max_step'],
+            '; failed: ' + ', '.join(failed) if failed else '')
