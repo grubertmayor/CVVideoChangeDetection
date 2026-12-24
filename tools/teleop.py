@@ -1474,8 +1474,11 @@ def parse_args(argv=None):
                              'кожен 1 Гц. Менше: трафіку менше, але на поганому зв’язку GCS failsafe ближче')
     parser.add_advanced('--observe-after-quit', type=float, default=0.0, metavar='S',
                         help='тримати зв’язок і запис ще S секунд після зупинки teleop, 0 (за замовчуванням)')
-    parser.add_advanced('--rate', type=float, default=TeleopSettings.control_rate_hz,
-                        help='команд керування за секунду, 10..50, %(default)g Гц (за замовчуванням)')
+    rate = parser.add_advanced('--rate', type=float, default=None,
+                        help='команд керування за секунду, 10..50, UDP {:g} Гц, TCP {:g} Гц (за замовчуванням). На TCP '
+                             'частіші команди стають у чергу за втраченими'.format(
+                                 TeleopSettings.control_rate_hz, TCP_RATE_HZ))
+    rate.default_label = 'UDP {:g} Гц, TCP {:g} Гц'.format(TeleopSettings.control_rate_hz, TCP_RATE_HZ)
     parser.add_advanced('--sysid', type=int, default=0, help=SYSID_HELP)
     parser.add_advanced('--no-tailscale', '--no-tunnel-check', dest='tailscale', action='store_false',
                         help='не перевіряти тунель до робота (Tailscale: напряму / DERP; WireGuard: handshake; '
@@ -1488,7 +1491,9 @@ def parse_args(argv=None):
     try:
         args.control_from_profile = apply_profile_control(parser, args, sys.argv[1:] if argv is None else argv,
                                                           ProfileStore(args.mapping_dir or None))
-        TeleopSettings(control_rate_hz=args.rate, throttle_slew_per_s=args.throttle_slew,
+        if args.rate is not None and 'rate' in args.control_from_profile and args.rate == OLD_RATE_HZ:
+            args.rate = None             # S12 F: a profile's 25 Hz was the old default: the transport's default now
+        TeleopSettings(control_rate_hz=args.rate or TeleopSettings.control_rate_hz, throttle_slew_per_s=args.throttle_slew,
                        steering_slew_per_s=args.steering_slew).validate()
         JoystickSettings(expo_max=args.expo_max, expo_levels=args.expo_levels).validate()
         if args.journal is not None:
@@ -1502,9 +1507,20 @@ def parse_args(argv=None):
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), **overrides)   # S6.10.1
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
         args.detected = resolved.detected                              # S9.2
+        if args.rate is None:
+            args.rate = rate_for(args.settings.transport)
     except ValueError as exc:
         parser.error(privacy.mask(exc))
     return args
+
+
+OLD_RATE_HZ = 25.0          # the default before S12 T2
+TCP_RATE_HZ = 25.0          # S12 F: TCP keeps 25 Hz (40 Hz: command age p50 on the replay 3.6-5.1 s against 0.9-2.9 s)
+
+
+def rate_for(transport):
+    """S12 T2/F: the default MANUAL_CONTROL rate of a link: UDP 40 Hz (TeleopSettings), TCP 25 Hz."""
+    return TCP_RATE_HZ if str(transport).startswith('tcp') else TeleopSettings.control_rate_hz
 
 
 def given_dests(parser, argv):

@@ -79,7 +79,7 @@ class RateUnderLoadTest(WatchdogTestCase):
             while not stop.is_set():
                 for i in range(2000):
                     x += i * i
-        rig = Rig(self)
+        rig = Rig(self, control_rate_hz=25.0)     # pinned: the timer, not the default rate (S12 T2 made it 40)
         thread = threading.Thread(target=busy, daemon=True)
         thread.start()
         self.addCleanup(lambda: (stop.set(), thread.join(2)))

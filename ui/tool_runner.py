@@ -309,6 +309,9 @@ def _advanced_actions(parser):
 
 
 def default_text(action):
+    label = getattr(action, 'default_label', None)      # a default that is not one value (S12: --rate by transport)
+    if label:
+        return '{} (за замовчуванням)'.format(label)
     value = action.default
     if value in (None, '', [], argparse.SUPPRESS):
         return ''
