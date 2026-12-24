@@ -333,7 +333,9 @@ def run_cell(args, camera, link, mode, run_dir, repeat=0):
         control = _start(['tools.sim.command_age', '--robot', 'fake', '--transport', transport, '--seconds',
                           str(args.seconds), '--warmup-s', str(START_AHEAD_S - 1.0), '--events', '--out',
                           str(paths['control'])] + (impair if name != 'none' else [])
-                         + (['--newest-wins'] if args.relay_newest_wins else []), run_dir / 'control.log')
+                         + (['--newest-wins'] if args.relay_newest_wins else [])
+                         + (['--rate-hz', str(args.control_rate_hz)] if args.control_rate_hz else []),
+                         run_dir / 'control.log')
     time.sleep(1.0)
     command = ['tools.video_link_check', 'rtsp://127.0.0.1:{}/{}'.format(port, camera), '--backend', backend,
                '--transport', transport, '--seconds', str(args.seconds + START_AHEAD_S - 1.0), '--analyze-s', '0',
@@ -400,6 +402,8 @@ def parse_args(argv=None):
     p.add_argument('--no-control', action='store_true', help='video only')
     p.add_argument('--run-dir', default=str(ROOT / '.bench' / 'link_run'),
                    help='logs and cell files (a second bench at the same time needs its own, and other ports)')
+    p.add_argument('--control-rate-hz', type=float, default=None,
+                   help='S12 T2: MANUAL_CONTROL per second of the control client (default: command_age\'s 25)')
     p.add_argument('--relay-newest-wins', action='store_true',
                    help='S12 R2: the control relay takes a new TCP connection in place of the old one')
     p.add_argument('--scene', choices=('pan', 'drive'), default='pan',
