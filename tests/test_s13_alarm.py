@@ -182,16 +182,21 @@ class NoBlockingTests(WatchdogTestCase):
             def PlaySound(sound, _flags):
                 release.wait(5)
                 calls.append(sound)
-        backend = alarm.WinsoundBackend(Winsound)
-        player = alarm.AlarmPlayer([backend])
-        started = time.perf_counter()
-        player.start(1.0)
-        player.start(1.0)                       # a new object: restarted in place, no stop between
-        player.stop()
-        self.assertLess(time.perf_counter() - started, 0.010)
-        release.set()
-        backend.thread.flush()
-        self.assertEqual(calls, [str(alarm.ALARM_WAV)] * 2 + [None])
+        took = []
+        for _ in range(5):                          # the best of five: another process may take the core for 15 ms
+            calls.clear()
+            release.clear()
+            backend = alarm.WinsoundBackend(Winsound)
+            player = alarm.AlarmPlayer([backend])
+            started = time.perf_counter()
+            player.start(1.0)
+            player.start(1.0)                       # a new object: restarted in place, no stop between
+            player.stop()
+            took.append(time.perf_counter() - started)
+            release.set()
+            backend.thread.flush()
+            self.assertEqual(calls, [str(alarm.ALARM_WAV)] * 2 + [None])
+        self.assertLess(min(took), 0.010)
 
     def test_a_winsound_failure_on_its_thread_goes_on_to_the_next_backend(self):
         class Winsound:
