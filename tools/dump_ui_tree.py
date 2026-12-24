@@ -125,6 +125,9 @@ def collect_lines(window):
 DETECTOR = 'Детектор'
 VIDEO = 'Налаштування → Відео'
 FEATURES = {
+    'video_pair': ('S12 P1: which backend + transport pair\'s video values are shown (video_pairs)',
+                   VIDEO + ' → «Набір значень відео»'),
+    'video_pair_reset': ('S12 P1: reset the shown pair to its recommended values', VIDEO + ' → «Повернути рекомендовані»'),
     'source_type_combo': ('start form: input source (webcam / video file / RTSP)',
                           'Стартове вікно: «Веб-камера» / «Відеофайл» / «IP-камери і робот»'),
     'algorithm_combo': ('start form: background-subtraction algorithm', DETECTOR + ' → алгоритм'),

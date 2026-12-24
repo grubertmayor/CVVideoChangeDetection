@@ -82,7 +82,7 @@ class PairsTests(WatchdogTestCase):
     def test_the_recommended_value_is_no_own_value(self):
         settings = video_pairs.set_own({}, 'pyav', 'tcp', 'rtsp_latency_guard_ms', 900)
         settings = video_pairs.set_own(settings, 'pyav', 'tcp', 'rtsp_latency_guard_ms', 600)
-        self.assertEqual(settings[video_pairs.SETTINGS_KEY], {})
+        self.assertEqual(video_pairs.own_values(settings, 'pyav', 'tcp'), {})
 
     def test_two_cameras_with_other_transports_each_use_their_own_set(self):
         settings = video_pairs.set_own({}, 'pyav', 'udp', 'rtsp_udp_max_delay_ms', 50)
@@ -122,3 +122,60 @@ class GstreamerBacklogTests(WatchdogTestCase):
         self.assertLess(lags[9], 1.0)
         self.assertGreater(lags[-1], 2900.0)
         self.assertGreater(lags[-1], float(w._settings_snapshot()['rtsp_latency_guard_ms']))
+
+
+class WindowPairsTests(WatchdogTestCase):
+    """The page «Налаштування → Відео» shows the pair in use, only its values, which are recommended, the other
+    pairs on request; an own value survives a restart; old settings are moved once."""
+
+    def window(self, folder, **stored):
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        path = os.path.join(folder, 'settings.ini')
+        store = QSettings(path, QSettings.Format.IniFormat)
+        for key, value in stored.items():
+            store.setValue(key, value)
+        store.sync()
+        with patch.dict(os.environ, {app.SETTINGS_FILE_ENV: path}):
+            window = app.MainWindow(None, None)
+        self.addCleanup(window.close)
+        return window
+
+    def test_the_page_shows_the_pair_in_use_and_only_its_values(self):
+        import tempfile
+        window = self.window(tempfile.mkdtemp(), capture_backend='pyav', rtsp_transport='udp')
+        self.assertEqual(window.video_pair.currentText(), 'PyAV · UDP')
+        visible = {k for k in video_pairs.PAIR_KEYS
+                   if not window.findChild(app.QWidget, 'sourceWidget:' + k).isHidden()}
+        self.assertEqual(visible, set(video_pairs.recommended('pyav', 'udp')))
+        self.assertIn('(за замовчуванням)', window.video_pair_values.text())
+        self.assertIn('(у роботі)', window.video_pair_values.text())
+        window.video_pair.setCurrentIndex(window.video_pair.findData('gstreamer-tcp'))
+        self.assertEqual(int(window.gst_latency.value()), 0)
+        self.assertNotIn('(у роботі)', window.video_pair_values.text())
+
+    def test_an_own_value_belongs_to_the_shown_pair_survives_a_restart_and_resets(self):
+        import tempfile
+        folder = tempfile.mkdtemp()
+        window = self.window(folder, capture_backend='pyav', rtsp_transport='tcp')
+        window.video_pair.setCurrentIndex(window.video_pair.findData('ffmpeg-udp'))
+        window.rtsp_udp_max_delay.setValue(150)
+        self.assertEqual(video_pairs.values(window.settings_values, 'ffmpeg', 'udp')['rtsp_udp_max_delay_ms'], 150)
+        self.assertEqual(video_pairs.values(window.settings_values, 'pyav', 'udp')['rtsp_udp_max_delay_ms'], 100)
+        self.assertIn('(ваше)', window.video_pair_values.text())
+        window.close()
+        again = self.window(folder)
+        self.assertEqual(video_pairs.values(again.settings_values, 'ffmpeg', 'udp')['rtsp_udp_max_delay_ms'], 150)
+        again.video_pair.setCurrentIndex(again.video_pair.findData('ffmpeg-udp'))
+        again.video_pair_reset.click()
+        self.assertEqual(video_pairs.own_values(again.settings_values, 'ffmpeg', 'udp'), {})
+
+    def test_old_settings_keep_a_changed_value_for_their_pair_once(self):
+        import tempfile
+        window = self.window(tempfile.mkdtemp(), capture_backend='gstreamer', rtsp_transport='udp',
+                             gst_latency_ms=120, rtsp_latency_guard_ms=600)
+        self.assertEqual(video_pairs.own_values(window.settings_values, 'gstreamer', 'udp'), {'gst_latency_ms': 120})
+        self.assertEqual(video_pairs.values(window.settings_values, 'gstreamer', 'tcp')['gst_latency_ms'], 0)
+        texts = [e.text for e in window.journal.entries()]
+        self.assertTrue(any('GStreamer · UDP' in t for t in texts), texts)

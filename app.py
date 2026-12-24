@@ -159,7 +159,8 @@ SOURCE_WIDGET_KEYS = frozenset({
     'weak_link_mode',
     'srt_latency_ms',
 })
-VIDEO_OPTIONS = sorted(SOURCE_WIDGET_KEYS - {'rtsp_url', 'rtsp_transport', 'weak_link_mode'})
+# S12 P1: 'video_pairs' (each backend + transport pair's own values) travels with the other video options
+VIDEO_OPTIONS = sorted((SOURCE_WIDGET_KEYS - {'rtsp_url', 'rtsp_transport', 'weak_link_mode'}) | {'video_pairs'})
 
 
 def camera_options(camera, options):
@@ -169,14 +170,15 @@ def camera_options(camera, options):
     if camera.transport == 'srt':
         keys.add('srt_latency_ms')
     if backend == 'pyav':
-        keys.update(('rtsp_latency_guard_ms', 'rtsp_catchup_timeout_s', 'rtsp_gap_hold', 'rtsp_old_session_keep_s'))
-        if camera.transport == 'udp':
-            keys.add('rtsp_udp_buffer_kb')
+        keys.update(('rtsp_gap_hold', 'rtsp_old_session_keep_s'))
     elif backend == 'gstreamer':
-        keys.update(('gst_latency_ms', 'gst_drop_on_latency', 'gst_decoder'))
+        keys.add('gst_decoder')
         if camera.transport == 'udp':
             keys.update(('gst_retransmission', 'rtsp_old_session_keep_s'))
-    return {key: options[key] for key in keys}
+    used = {key: options[key] for key in keys}
+    # S12 P1: the values of this camera's own pair (another pair's change does not reopen it)
+    used.update({'pair:' + key: value for key, value in video_pairs.values(options, backend, camera.transport).items()})
+    return used
 
 LOG = logging.getLogger('app')
 _LOG_INTERVAL_S = 10.0
@@ -741,6 +743,24 @@ def first_open_wait_s(backend, transport):
     GStreamer's rtspsrc keeps reading over TCP and its old session often came back after a new open had started
     (R1 bench: 12 of 36 opens wasted)."""
     return GST_TCP_FIRST_OPEN_WAIT_S if (backend, transport) == ('gstreamer', 'tcp') else 0.0
+
+
+VIDEO_PAIRS_MIGRATION = 'video_pairs_migrated'      # S12 P1: the old common values were moved once
+
+
+def migrate_video_pairs(settings):
+    """S12 P1: (settings, moved keys) for the pair selected in old settings (video_pairs.migrate)."""
+    transport = normalize_rtsp_transport(settings.get('rtsp_transport', 'tcp'))
+    return video_pairs.migrate(settings, settings.get('capture_backend', 'ffmpeg'),
+                               'udp' if transport == 'udp' else 'tcp')
+
+
+def pairs_migration_text(settings, moved):
+    transport = normalize_rtsp_transport(settings.get('rtsp_transport', 'tcp'))
+    pair = video_pairs.pair_title(settings.get('capture_backend', 'ffmpeg'), 'udp' if transport == 'udp' else 'tcp')
+    return ('Значення відео тепер свої для кожної пари бекенд · транспорт. Ваші змінені значення ({}) збережено для '
+            'пари {}; інші пари отримали рекомендовані (Налаштування → Відео → «Набір значень відео»).'.format(
+                ', '.join(PARAM_SPECS[k].label for k in moved), pair))
 
 
 def _old_session_keep_ms(settings):
@@ -3364,12 +3384,14 @@ class MainWindow(QMainWindow):
         self._last_info_sequence = 0
         # S10 U2: the window's journal, STOP and its global key (Pause)
         self.journal = UiJournal()
+        if getattr(self, '_pairs_migrated', None):
+            self.journal.add(JOURNAL_INFO, 'відео', pairs_migration_text(self.settings_values, self._pairs_migrated))
         self.actions = Actions(self.journal, self)
         self.global_hotkey = GlobalHotkey(lambda: self.actions.stop(*STOP_PAUSE))
         # FRAMEGUARD_GLOBAL_HOTKEY=0 (the tests): never take the system-wide Pause key
         self._global_hotkey_enabled = os.environ.get('FRAMEGUARD_GLOBAL_HOTKEY', '1') != '0'
         self.ip_profile = ''
-        self._video_defaults = {key: self.settings_values[key] for key in VIDEO_OPTIONS}
+        self._video_defaults = {key: self.settings_values.get(key, '') for key in VIDEO_OPTIONS}
         self._applied_video = {}
         # S10 U3: the cameras of the IP window (profile / «без робота»), extra cameras display only
         self.cameras = CameraSession(self.journal, self._make_extra_camera,
@@ -3614,6 +3636,15 @@ class MainWindow(QMainWindow):
         settings = dict(DEFAULT_SETTINGS)
         settings.update(stored)
         settings = self._sanitize_settings(settings)
+        # S12 P1: each backend + transport pair's own video values (JSON, video_pairs); not a PARAM_SPECS key
+        settings['video_pairs'] = str(self.settings_store.value('video_pairs', '') or '')
+        self._pairs_migrated = []
+        if stored and not self.settings_store.contains(VIDEO_PAIRS_MIGRATION):
+            # once: a common value the user had changed goes to the pair selected in these settings
+            settings, self._pairs_migrated = migrate_video_pairs(settings)
+            self.settings_store.setValue('video_pairs', settings['video_pairs'])
+        if not self.settings_store.contains(VIDEO_PAIRS_MIGRATION):
+            self.settings_store.setValue(VIDEO_PAIRS_MIGRATION, True)
         if old_morph_keys:
             # P2.2, converted once: the shared keys hold the values, the SuBSENSE copies go.
             for key in LEGACY_SUBSENSE_MORPH_KEYS:
@@ -3991,7 +4022,12 @@ class MainWindow(QMainWindow):
         migrated = self.cameras.load(profile, weak_link_mode=bool(self.settings_values.get('weak_link_mode')),
                                      cli_only=cli_only)
         options = sanitize_settings({**self._video_defaults, **self.cameras.stream_options})
-        self._applied_video = {key: options[key] for key in VIDEO_OPTIONS}
+        if self.cameras.stream_options and 'video_pairs' not in self.cameras.stream_options:
+            # S12 P1: a profile saved before the pairs: its changed common values go to its selected pair
+            options, moved = migrate_video_pairs(dict(options, video_pairs=''))
+            if moved:
+                self.journal.add(JOURNAL_INFO, 'відео', pairs_migration_text(options, moved))
+        self._applied_video = {key: options.get(key, '') for key in VIDEO_OPTIONS}
         self.settings_values.update(self._applied_video)
         self._restore_controls()
         self.video_result.clear()
@@ -4029,7 +4065,7 @@ class MainWindow(QMainWindow):
             return
         if not self._capture_backend_ready():
             return
-        options = {key: self.settings_values[key] for key in VIDEO_OPTIONS}
+        options = {key: self.settings_values.get(key, '') for key in VIDEO_OPTIONS}
         previous = self._applied_video
         try:
             session.save_stream_options(options)
@@ -4065,7 +4101,10 @@ class MainWindow(QMainWindow):
             self._camera_menu_reconnect(camera.name)
             reopened.append(camera.name)
         values = ', '.join('{} — {}'.format(PARAM_SPECS[k].label,
-                          ('так' if v else 'ні') if isinstance(v, bool) else v) for k, v in options.items())
+                          ('так' if v else 'ні') if isinstance(v, bool) else v) for k, v in options.items()
+                           if k in PARAM_SPECS and k not in video_pairs.PAIR_KEYS)
+        pair = self._pair_in_use()
+        values += '; ' + video_pairs.summary(options, pair[0], pair[1], lambda key: PARAM_SPECS[key].label)
         names = ', '.join(c.name for c in session.setup.cameras) or 'камер поки немає'
         text = 'Застосовано до HD і SD ({}) · {}. Перепідключення: {}.'.format(
             names, values, ', '.join(reopened) or 'не потрібне')
@@ -4800,6 +4839,7 @@ class MainWindow(QMainWindow):
         self.rtsp_old_session_keep.valueChanged.connect(
             lambda value: self._setting_changed('rtsp_old_session_keep_s', value))
         self._add_source_row(rtsp_controls_layout, 'rtsp_old_session_keep_s', self.rtsp_old_session_keep)
+        self._build_pair_chooser(rtsp_controls_layout)
         guard_spec = PARAM_SPECS['rtsp_latency_guard_ms']
         self.rtsp_latency_guard = NoWheelSpinBox()
         self.rtsp_latency_guard.setObjectName('sourceRtspLatencyGuard')
@@ -4844,6 +4884,18 @@ class MainWindow(QMainWindow):
         self.rtsp_udp_buffer.valueChanged.connect(
             lambda value: self._setting_changed('rtsp_udp_buffer_kb', value))
         self._add_source_row(rtsp_controls_layout, 'rtsp_udp_buffer_kb', self.rtsp_udp_buffer)
+        for key, name in (('rtsp_udp_max_delay_ms', 'rtsp_udp_max_delay'), ('rtsp_udp_reorder_queue',
+                                                                          'rtsp_udp_reorder_queue')):
+            spec = PARAM_SPECS[key]
+            field = NoWheelSpinBox()
+            field.setObjectName('source' + ''.join(part.title() for part in name.split('_')))
+            field.setRange(int(spec.min), int(spec.max))
+            field.setSingleStep(int(spec.step))
+            field.setKeyboardTracking(False)
+            field.setValue(int(spec.default))
+            field.valueChanged.connect(lambda value, key=key: self._setting_changed(key, value))
+            setattr(self, name, field)
+            self._add_source_row(rtsp_controls_layout, key, field)
         self.gst_latency = NoWheelSpinBox()
         self.gst_latency.setObjectName('sourceGstLatency')
         latency_spec = PARAM_SPECS['gst_latency_ms']
@@ -5711,12 +5763,8 @@ class MainWindow(QMainWindow):
         self._set_control_value(self.capture_backend, self.settings_values['capture_backend'])
         self._set_control_value(self.rtsp_backoff, self.settings_values['rtsp_reconnect_backoff_max_s'])
         self._set_control_value(self.rtsp_old_session_keep, self.settings_values['rtsp_old_session_keep_s'])
-        self._set_control_value(self.rtsp_latency_guard, self.settings_values['rtsp_latency_guard_ms'])
-        self._set_control_value(self.gst_latency, self.settings_values['gst_latency_ms'])
-        self._set_control_value(self.rtsp_udp_buffer, self.settings_values['rtsp_udp_buffer_kb'])
-        self._set_control_value(self.rtsp_catchup, self.settings_values['rtsp_catchup_timeout_s'])
         self._set_control_value(self.gst_decoder, self.settings_values['gst_decoder'])
-        self._set_control_value(self.gst_drop_on_latency, self.settings_values['gst_drop_on_latency'])
+        self._show_pair(self._pair_in_use())
         self._set_control_value(self.rtsp_gap_hold, self.settings_values['rtsp_gap_hold'])
         self._set_control_value(self.gst_retransmission, self.settings_values['gst_retransmission'])
         self._set_control_value(self.srt_latency, self.settings_values['srt_latency_ms'])
@@ -5815,7 +5863,21 @@ class MainWindow(QMainWindow):
         self._set_status('Параметри розділу «{}» скинуто.'.format(section))
 
     def _setting_changed(self, key, value):
+        if key in video_pairs.PAIR_KEYS and hasattr(self, 'video_pair'):
+            # S12 P1: a value of the pair shown belongs to that pair only (a key the shown pair does not use: the
+            # same backend's other transport, which does); the common key mirrors it for tools reading it
+            backend, transport = self._pair_shown()
+            if key not in video_pairs.recommended(backend, transport):
+                transport = 'udp' if transport == 'tcp' else 'tcp'
+            if key in video_pairs.recommended(backend, transport):
+                self.settings_values[key] = value
+                key, value = 'video_pairs', video_pairs.set_own(self.settings_values, backend, transport, key,
+                                                                 value)['video_pairs']
+                self.settings_values[key] = value
+                self._show_pair(self._pair_shown())
         self.settings_values[key] = value
+        if key in ('capture_backend', 'rtsp_transport') and hasattr(self, 'video_pair'):
+            self._show_pair(self._pair_in_use())
         if key in VIDEO_OPTIONS:
             if self.selected_source_type == 'rtsp' and not self.cameras.cli_only:
                 self.video_result.setText('Є зміни. Натисніть «Застосувати» для HD і SD всіх камер профілю.')
@@ -6040,6 +6102,71 @@ class MainWindow(QMainWindow):
     def _start_camera(self, camera_index):
         if self._ensure_stopped():
             self._start_worker('camera', camera_index, '', None)
+
+    # -- S12 P1: the video values of a backend + transport pair ---------------------------------------------------
+    def _build_pair_chooser(self, layout):
+        row = QWidget()
+        row.setObjectName('sourceWidget:video_pair')
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        label = QLabel('Набір значень відео · NEW')
+        tip = ('Значення відео підібрані окремо для кожної пари бекенд · транспорт; для кожної камери береться '
+               'набір її власного транспорту. Тут видно набір пари, що зараз у роботі, і можна переглянути інші. '
+               'Змінене значення належить лише показаній парі; «Повернути рекомендовані» скидає лише її.')
+        label.setToolTip(tip)
+        self.video_pair = QComboBox()
+        self.video_pair.setObjectName('sourceVideoPair')
+        self.video_pair.setToolTip(tip)
+        for backend, transport in video_pairs.PAIRS:
+            self.video_pair.addItem(video_pairs.pair_title(backend, transport), video_pairs.pair_name(backend, transport))
+        self.video_pair.currentIndexChanged.connect(lambda _i: self._show_pair(self._pair_shown()))
+        self.video_pair_reset = QPushButton('Повернути рекомендовані')
+        self.video_pair_reset.setObjectName('sourceVideoPairReset')
+        self.video_pair_reset.setToolTip('Скинути власні значення показаної пари до рекомендованих (інші пари не змінюються).')
+        self.video_pair_reset.clicked.connect(self._reset_pair)
+        row_layout.addWidget(label)
+        row_layout.addStretch(1)
+        row_layout.addWidget(self.video_pair)
+        row_layout.addWidget(self.video_pair_reset)
+        layout.addWidget(row)
+        self.video_pair_values = QLabel()
+        self.video_pair_values.setObjectName('sourceVideoPairValues')
+        self.video_pair_values.setWordWrap(True)
+        layout.addWidget(self.video_pair_values)
+
+    def _pair_in_use(self):
+        transport = normalize_rtsp_transport(self._session_rtsp_transport or self.settings_values.get('rtsp_transport'))
+        return self.settings_values.get('capture_backend', 'pyav'), 'udp' if transport == 'udp' else 'tcp'
+
+    def _pair_shown(self):
+        name = self.video_pair.currentData()
+        return tuple(name.split('-', 1)) if name else self._pair_in_use()
+
+    def _pair_controls(self):
+        return {'rtsp_latency_guard_ms': self.rtsp_latency_guard, 'rtsp_catchup_timeout_s': self.rtsp_catchup,
+                'rtsp_udp_buffer_kb': self.rtsp_udp_buffer, 'rtsp_udp_max_delay_ms': self.rtsp_udp_max_delay,
+                'rtsp_udp_reorder_queue': self.rtsp_udp_reorder_queue, 'gst_latency_ms': self.gst_latency,
+                'gst_drop_on_latency': self.gst_drop_on_latency}
+
+    def _show_pair(self, pair):
+        """Show the pair's values: only the rows it uses, its values, which ones are recommended."""
+        backend, transport = pair
+        self._set_control_value(self.video_pair, video_pairs.pair_name(backend, transport))
+        vals = video_pairs.values(self.settings_values, backend, transport)
+        for key, field in self._pair_controls().items():
+            row = self.findChild(QWidget, 'sourceWidget:{}'.format(key))
+            if row is not None:
+                row.setVisible(key in vals)
+            if key in vals:
+                self._set_control_value(field, vals[key])
+        in_use = ' (у роботі)' if (backend, transport) == self._pair_in_use() else ''
+        self.video_pair_values.setText(video_pairs.summary(
+            self.settings_values, backend, transport, lambda key: PARAM_SPECS[key].label) + in_use)
+
+    def _reset_pair(self):
+        backend, transport = self._pair_shown()
+        self._setting_changed('video_pairs', video_pairs.reset(self.settings_values, backend, transport)['video_pairs'])
+        self._show_pair((backend, transport))
 
     def _add_source_row(self, layout, key, field):
         """A hand-written IP-camera row for a registered setting (label, NEW marker, tooltip)."""
