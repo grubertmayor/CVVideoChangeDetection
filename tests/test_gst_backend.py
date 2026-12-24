@@ -59,7 +59,8 @@ class BackendSelectionTests(WatchdogTestCase):
         make.assert_called_once_with(URL, transport='udp', latency_ms=120, decoder='software',
                                      open_timeout_ms=4000, stall_timeout_ms=1500,
                                      drop_on_latency=True, retransmission=False,
-                                     udp_timeout_ms=20000)          # S12 R1: rtsp_old_session_keep_s
+                                     udp_timeout_ms=20000,          # S12 R1: rtsp_old_session_keep_s
+                                     rtp_timestamps=False)          # S12 T1: RTP frame times on TCP only
 
     def test_gstreamer_failure_never_falls_back_to_ffmpeg_or_the_other_transport(self):
         from gst_capture import GstreamerOpenError

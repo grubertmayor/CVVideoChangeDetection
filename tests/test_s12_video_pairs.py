@@ -47,8 +47,8 @@ class PairsTests(WatchdogTestCase):
             ('pyav', 'udp'): dict(max_delay_ms=100, reorder_queue=64, udp_buffer_kb=4096),
             ('ffmpeg', 'tcp'): {'max_delay': '200000', 'reorder_queue_size': '0', 'buffer_size': str(2048 * 1024)},
             ('ffmpeg', 'udp'): {'max_delay': '200000', 'reorder_queue_size': '0', 'buffer_size': str(2048 * 1024)},
-            ('gstreamer', 'tcp'): dict(latency_ms=0, drop_on_latency=True),
-            ('gstreamer', 'udp'): dict(latency_ms=0, drop_on_latency=True),
+            ('gstreamer', 'tcp'): dict(latency_ms=0, drop_on_latency=True, rtp_timestamps=True),
+            ('gstreamer', 'udp'): dict(latency_ms=0, drop_on_latency=True, rtp_timestamps=False),
         }
         for (backend, transport), want in expected.items():
             with self.subTest(backend=backend, transport=transport):
@@ -96,3 +96,29 @@ class PairsTests(WatchdogTestCase):
             opened_with('pyav', 'udp')
         self.assertTrue(any('PyAV · UDP' in line and 'rtsp_udp_max_delay_ms=100' in line for line in logs.output),
                         logs.output)
+
+
+class GstreamerBacklogTests(WatchdogTestCase):
+    """S12 T1: GStreamer over TCP takes the frame times from RTP (buffer-mode none), so a backlog shows as stream lag
+    and the latency guard reopens it (measured: 19.5 s estimated for a 19.6 s old picture after a 20 s outage)."""
+
+    def test_rtp_frame_times_make_the_backlog_visible(self):
+        w = worker('gstreamer', 'tcp')
+
+        class Capture:
+            pts = 0.0
+
+            def get(self, prop):
+                return self.pts
+        w_reader = app.LatestFrameReader.__new__(app.LatestFrameReader)
+        w_reader.capture = Capture()
+        w_reader._lag_baseline_ms = None
+        w_reader._lag_last = None
+        lags = []
+        for i in range(20):                       # 10 fps, then a 3-s backlog: frames arrive 3 s late
+            w_reader.capture.pts = 100.0 * (i + 1)
+            arrival = 1000.0 + 0.1 * i + (3.0 if i >= 10 else 0.0)
+            lags.append(w_reader._measure_stream_lag(arrival))
+        self.assertLess(lags[9], 1.0)
+        self.assertGreater(lags[-1], 2900.0)
+        self.assertGreater(lags[-1], float(w._settings_snapshot()['rtsp_latency_guard_ms']))

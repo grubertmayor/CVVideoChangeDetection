@@ -21,7 +21,7 @@ RECOMMENDED = {
     'pyav-udp': {'rtsp_udp_max_delay_ms': 100, 'rtsp_udp_reorder_queue': 64, 'rtsp_udp_buffer_kb': 4096},
     'ffmpeg-tcp': {'rtsp_latency_guard_ms': 600},
     'ffmpeg-udp': {'rtsp_udp_max_delay_ms': 200, 'rtsp_udp_reorder_queue': 0, 'rtsp_udp_buffer_kb': 2048},
-    'gstreamer-tcp': {'gst_latency_ms': 0, 'gst_drop_on_latency': True},
+    'gstreamer-tcp': {'gst_latency_ms': 0, 'gst_drop_on_latency': True, 'rtsp_latency_guard_ms': 600},
     'gstreamer-udp': {'gst_latency_ms': 0, 'gst_drop_on_latency': True},
 }
 PAIR_KEYS = tuple(sorted({key for row in RECOMMENDED.values() for key in row}))

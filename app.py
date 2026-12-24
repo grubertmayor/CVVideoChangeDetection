@@ -1644,6 +1644,8 @@ class CaptureWorker(QThread):
                         open_timeout_ms=timeout_ms,
                         stall_timeout_ms=int(settings.get('rtsp_stall_timeout_ms', 2000)),
                         udp_timeout_ms=_old_session_keep_ms(settings),
+                        # S12 T1: on TCP frame times from RTP, so a backlog shows as stream lag (latency guard)
+                        rtp_timestamps=transport == 'tcp',
                     )
                 else:
                     capture = self._open_rtsp_once(transport, timeout_ms)
