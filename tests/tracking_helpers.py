@@ -31,11 +31,11 @@ class Raw:
         self.number, self.keep_s = number, keep_s
         self.times, self.boxes = [], []
 
-    def state(self, now, box, confirmed=False):
+    def state(self, now, box, confirmed=False, reason='motion'):
         """``box`` None: the track coasts."""
         if box is not None:
             self.times.append(now)
             self.boxes.append(tuple(float(v) for v in box))
         return {'id': self.number, 'box': self.boxes[-1], 'times': list(self.times), 'boxes': list(self.boxes),
                 'velocity': velocity(self.times, self.boxes) if self.times else (0.0, 0.0), 'confirmed': confirmed,
-                'coasting': box is None, 'metrics': {'reason': 'motion', 'confirmed': confirmed}}
+                'coasting': box is None, 'metrics': {'reason': reason, 'confirmed': confirmed}}

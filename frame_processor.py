@@ -713,6 +713,7 @@ class BaseProcessor:
         self.scene_resets = 0
         self.exposure_guard = ExposureGuard(settings)
         self.brightness = BrightnessCompensation()
+        self._light_meter = BrightnessCompensation()    # finds the jumps while the compensation is switched off
         self._light = ShadowFilter()
         self._light_seen_at = None       # clock time of the last frame the empty scene was learned from
         self.light_counts = {'dropped': 0, 'doubt': 0}
@@ -825,9 +826,17 @@ class BaseProcessor:
             'brightness_compensation_enabled', PARAM_SPECS['brightness_compensation_enabled'].default))
         if not self.detection_enabled and not self.warmup_active and not self.calibration_active:
             self.brightness.reset()
+            self._light_meter.reset()
             return bgr_frame
         ignored = self.brightness_mask_cache.get(self.roi_zones, *BRIGHTNESS_SIZE) if self.roi_zones else None
+        if self.brightness.enabled or not self._large_rule_on():
+            self._light_meter.reset()
+        else:
+            self._light_meter.measure(bgr_frame, ignored)     # the large-object rule waits on a jump in any case
         return self.brightness.apply(bgr_frame, ignored)
+
+    def _large_rule_on(self):
+        return float(self.settings.get('large_object_min_pct', PARAM_SPECS['large_object_min_pct'].default)) > 0
 
     def _learned_light(self, bgr_frame):
         """The frame for the model: at the learned brightness, or as it is when the guard has just started a new model
@@ -846,7 +855,7 @@ class BaseProcessor:
         if self.scene_resets != resets and steady is not bgr_frame:
             self.exposure_guard.forget_level()                # it has seen the scaled frame
             steady = self._steady_light(bgr_frame)
-        gain, before = self.brightness.gain, self._gain_seen
+        gain, before = (self.brightness if self.brightness.enabled else self._light_meter).gain, self._gain_seen
         self._gain_seen = gain
         if abs(gain / before - 1.0) > LARGE_GAIN_STEP:
             now, period = self.clock.now, 1.5 / float(self.settings.get('_capture_fps') or REFERENCE_FPS)
@@ -888,6 +897,7 @@ class BaseProcessor:
 
     def _relearn_background(self, warmup_frames=None):
         self.brightness.reset()
+        self._light_meter.reset()
         reset_model = getattr(self, '_reset_model', None)
         if reset_model is not None:
             reset_model()  # recreates the model and restarts warm-up
@@ -1000,6 +1010,9 @@ class BaseProcessor:
         if not self._shadow_setting('shadow_filter_enabled'):
             self._light.reset()                                  # switched on later it starts with a fresh picture
             timer.timings['shadow'] = 0.0
+            return
+        if self._mask is None:                                   # no mask kept (tools/opt records it itself): nothing to judge
+            timer.lap('shadow')
             return
         self._judge_light(bgr_frame)
         self.blobs[:] = self._without_light(self.blobs)
@@ -1322,6 +1335,7 @@ class BaseProcessor:
         confirmed_boxes=None,
         new_tracks=None,
     ):
+        light, self.light_counts = self.light_counts, {'dropped': 0, 'doubt': 0}     # of this frame only
         result = {
             'frame': output,
             'detection_enabled': self.detection_enabled,
@@ -1339,7 +1353,7 @@ class BaseProcessor:
             'track_boxes': self._track_boxes_for(confirmed_boxes),
             'alert_generation': getattr(self, 'alert_generation', 0),
             'new_tracks': list(new_tracks or []),
-            'light': dict(self.light_counts),
+            'light': light,
             'box_gaps': list(self.box_gaps),
             'box_lost': list(self.box_lost),
             'active_ids': list(self.active_ids),

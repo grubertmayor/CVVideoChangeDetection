@@ -495,10 +495,11 @@ class OCSort:
 
     def _overlap(self, dets, boxes, measure):
         """(score, allowed). The blob splits, merges and grows all the time: what lies inside the other box counts too,
-        and among several such pairs the larger piece wins."""
+        and among several such pairs the larger piece wins. Some measures are positive for boxes that do not touch: those
+        are left to the centre distance with its limits."""
         overlap, share = np.asarray(measure(dets, boxes)), smaller_share_batch(dets, boxes)
         inside = (share >= self.ioumin_threshold) if self.ioumin_threshold > 0 else np.zeros_like(share, dtype=bool)
-        return overlap + share, (overlap > self.iou_threshold) | inside
+        return overlap + share, ((overlap > self.iou_threshold) & (share > 0)) | inside
 
     def update(self, dets, now=None):
         """``dets``: [[x1, y1, x2, y2], ...] of this frame, ``now`` its time in seconds. Returns

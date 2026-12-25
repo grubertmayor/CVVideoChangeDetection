@@ -222,12 +222,20 @@ class ObjectMemory:
 
     def _proof(self, raw, state):
         """The raw track's own proof, or None. One that was separated proves itself from there on."""
-        since = self._since.get(raw)
-        if since is None:
+        if raw not in self._since:
             return dict(state.get('metrics') or {}) if state['confirmed'] else None
-        kept = [(t, b) for t, b in zip(state['times'], state['boxes']) if t >= since]
-        metrics = self.confirmer.metrics([b for _, b in kept], [t for t, _ in kept])
+        metrics = self._since_reset(raw, state)
         return metrics if metrics['confirmed'] else None
+
+    def _moves(self, raw, state):
+        """The proof that a track confirmed by its size really goes somewhere: the tracker does not judge it again."""
+        metrics = self._since_reset(raw, state)
+        return metrics if metrics['confirmed'] and metrics['reason'] == 'motion' else None
+
+    def _since_reset(self, raw, state):
+        since = self._since.get(raw, -math.inf)
+        kept = [(t, b) for t, b in zip(state['times'], state['boxes']) if t >= since]
+        return self.confirmer.metrics([b for _, b in kept], [t for t, _ in kept])
 
     def _judge(self, raw, state, now, frame):
         item = self.objects.get(self._owner.get(raw))
@@ -236,7 +244,10 @@ class ObjectMemory:
             return
         proof = self._proof(raw, state)
         if item is not None:
-            if proof is not None and proof.get('reason') != 'large':       # its size says nothing about its way
+            large = proof if proof is not None and proof.get('reason') == 'large' else None
+            if large is not None:
+                proof = self._moves(raw, state)              # its size says nothing about its way
+            if proof is not None:
                 if self._other_way(item, state):
                     self._give_back(item, raw, now)
                     self._new(raw, state, now, frame, proof)
@@ -245,7 +256,12 @@ class ObjectMemory:
             elif now - item['taken'] >= STILL_S:
                 body = max(body_size(item['full']), 1.0)
                 if _distance(item['taken_box'], state['box']) < STILL_BODIES * body:
+                    came_later = state.get('born', state['times'][0]) > item['before'][1]
                     self._give_back(item, raw, now)          # rule 4
+                    if large is not None and came_later:     # not the lost object, large and new: in doubt an alert (S14 H)
+                        item['aged'] = math.inf
+                        self._new(raw, state, now, frame, large)
+                        return
                     self._since[raw] = now                   # it is not new any more: only its motion counts
                     item['aged'] = math.inf
                     return

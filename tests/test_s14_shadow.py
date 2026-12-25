@@ -104,6 +104,25 @@ class EmptyScenePictureTests(WatchdogTestCase):
         self.assertAlmostEqual(seen[0], seen[2], delta=1.0)
 
 
+    def test_what_stands_there_when_it_starts_is_not_the_empty_scene(self):
+        # switched on while a person is in view: the picture of the scene knows nothing about that place
+        with_person = scene()
+        x1, y1, x2, y2 = BOX
+        with_person[y1:y2, x1:x2] = np.random.default_rng(3).integers(20, 90, (y2 - y1, x2 - x1, 3), np.uint8)
+        light, mask = ShadowFilter(), filled()
+        light.follow(with_person, mask, 0.0)
+        for _ in range(5):
+            light.follow(with_person, mask, 1 / 16.0)
+        self.assertIsNone(light.light_share(with_person, mask, BOX))
+        # it leaves: the place is seen empty, from then on a shadow on it is told from an object
+        nothing = np.zeros_like(mask)
+        for index in range(3):
+            light.follow(noisy(scene(), index), nothing, 1 / 16.0)
+        shadow = scene()
+        shadow[y1:y2, x1:x2] = shadow[y1:y2, x1:x2] * 0.5
+        self.assertGreaterEqual(light.light_share(noisy(shadow, 9), mask, BOX), 0.6)
+
+
 class PipelineTests(WatchdogTestCase):
     """The whole processor on drawn clips; all of them: ``python -m tools.obvious_bench``."""
 
@@ -126,6 +145,17 @@ class PipelineTests(WatchdogTestCase):
                 processor, results = self.run_clip(algorithm, frames, **extra)
                 self.assertEqual(sum(len(r['new_tracks']) for r in results), 0)
                 self.assertGreater(sum(r['light']['dropped'] for r in results), 10)
+
+    def test_the_counter_stands_still_when_nothing_is_analysed(self):
+        frames, _ = obvious_scenes.light('patch', 0.5, 0, seconds=8.0)
+        processor, results = self.run_clip('gsoc', frames)
+        last = next(i for i, r in enumerate(results) if r['light']['dropped'])
+        processor, results = self.run_clip('gsoc', frames[:last + 1])
+        self.assertGreater(results[-1]['light']['dropped'], 0)
+        processor.detection_enabled = False
+        for index in range(3):
+            result = processor.process_frame(frames[last].copy(), frame_idx=last + 1 + index, timestamp=(last + 1 + index) / 16)
+            self.assertEqual(result['light']['dropped'], 0)
 
     def test_a_dark_car_and_dark_clothes_on_asphalt_alert(self):
         still = scene()

@@ -92,6 +92,7 @@ class ShadowFilter:
         """The model starts anew: so does the picture of the empty scene."""
         self.background = None
         self._learned = 0
+        self._unseen = None                      # places never seen empty: nothing can be said about them
 
     def learn(self, frame):
         """One warm-up frame: the picture is their mean."""
@@ -99,16 +100,28 @@ class ShadowFilter:
         if self.background is None or self.background.shape != frame.shape:
             self.background, self._learned = np.zeros(frame.shape, np.float32), 0
         self._learned += 1
+        self._unseen = None
         cv2.accumulateWeighted(frame, self.background, 1.0 / self._learned)
 
     def follow(self, frame, mask, seconds):
         """Learn the places where nothing is found; ``seconds`` since the last frame."""
         frame = _fit(frame)
-        if self.background is None or self.background.shape != frame.shape:
-            self.background, self._learned = frame.astype(np.float32), 1
+        begins = self.background is None or self.background.shape != frame.shape
+        if begins and mask is None:
             return
+        found = cv2.dilate(_fit(mask), _GROW)                        # a pixel with any foreground in it is not empty
+        if begins:                                                   # started in the middle: an object may stand there
+            self.background, self._learned = frame.astype(np.float32), 1
+            self._unseen = (found > 0).astype(np.uint8) if found.any() else None
+            return
+        empty = cv2.bitwise_not(found)
+        if self._unseen is not None:
+            first = cv2.bitwise_and(self._unseen, self._unseen, mask=empty)
+            cv2.accumulateWeighted(frame, self.background, 1.0, first)
+            self._unseen = cv2.subtract(self._unseen, first)
+            if not self._unseen.any():
+                self._unseen = None
         rate = 1.0 - (1.0 - FOLLOW_RATE) ** (min(max(seconds, 0.0), 1.0) * FOLLOW_FPS)
-        empty = cv2.bitwise_not(cv2.dilate(_fit(mask), _GROW))      # a pixel with any foreground in it is not empty
         cv2.accumulateWeighted(frame, self.background, rate, empty)
 
     def light_share(self, frame, mask, box, *limits, **more):
@@ -163,7 +176,11 @@ class ShadowFilter:
         steps = cv2.log(cv2.divide(local_a, local_b))
         steep = cv2.magnitude(cv2.Sobel(steps, cv2.CV_32F, 1, 0, scale=0.125),
                               cv2.Sobel(steps, cv2.CV_32F, 0, 1, scale=0.125)) > STEEP_EDGE
-        return ratio, (var_b > TEXTURE_VARIANCE) & (~steep | (var_b > STRONG_VARIANCE)), light, gone
+        textured = (var_b > TEXTURE_VARIANCE) & (~steep | (var_b > STRONG_VARIANCE))
+        if self._unseen is not None:
+            seen = self._unseen[y1:y2, x1:x2] == 0
+            textured, gone = textured & seen, gone & seen
+        return ratio, textured, light, gone
 
     def _share(self, blob, maps, solid_px):
         ratio, textured, light, gone = maps

@@ -42,7 +42,7 @@ class IdMappingTests(WatchdogTestCase):
         from tests.test_alerts import AlertEventTests
         case = AlertEventTests('test_result_exposes_confirmed_boxes_and_new_tracks')
         processor = case._processor([case._mask((4, 8, 16, 20)), case._mask((6, 8, 18, 20))])
-        frame = np.zeros((32, 32, 3), np.uint8)
+        frame = np.zeros((48, 64, 3), np.uint8)                      # as large as the masks
         processor.process_frame(frame, frame_idx=1)
         result = processor.process_frame(frame, frame_idx=2)
         self.assertEqual(result['confirmed_ids'], [1])

@@ -336,7 +336,7 @@ class ProcessorTrackBoxesTests(WatchdogTestCase):
         from tests.test_alerts import AlertEventTests
         case = AlertEventTests('test_result_exposes_confirmed_boxes_and_new_tracks')
         processor = case._processor([case._mask((4, 8, 16, 20)), case._mask((6, 8, 18, 20))])
-        image = np.zeros((32, 32, 3), np.uint8)
+        image = np.zeros((48, 64, 3), np.uint8)                      # as large as the masks
         first = processor.process_frame(image, frame_idx=1)
         second = processor.process_frame(image, frame_idx=2)
         self.assertEqual(first['new_tracks'], [])

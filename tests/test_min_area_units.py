@@ -132,7 +132,8 @@ class DetectionEqualityTests(WatchdogTestCase):
         expected = {
             # the blobs are those of the old code; the alert frames follow the proof by time (S13 T1, T2)
             (36, 'simple'): (2, [(22, 2)], '58c53abb0f6077f1', 40),
-            (36, 'ocsort'): (2, [(22, 2)], '58c53abb0f6077f1', 40),
+            # S14 O: the flicker of 2 px no longer holds the track up, it alerts on the frame of the clean blobs below
+            (36, 'ocsort'): (2, [(17, 3)], '58c53abb0f6077f1', 40),
             (320, 'simple'): (20, [(17, 1)], '7e509cd5464628f5', 36),
             (320, 'ocsort'): (20, [(17, 1)], '7e509cd5464628f5', 36),
         }

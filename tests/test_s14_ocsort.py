@@ -68,6 +68,16 @@ class SmallerShareTests(WatchdogTestCase):
         self.assertEqual(app.DEFAULT_SETTINGS['ocsort_ioumin_threshold'], spec.default)
 
 
+class OtherMeasuresTests(WatchdogTestCase):
+    def test_only_a_real_overlap_counts_as_one(self):
+        # the car is not seen for a frame; a leaf blinks beside it, another one far away
+        car = [[(40 + 4 * i, 100, 120 + 4 * i, 140)] for i in range(8)]
+        for measure in ('giou', 'diou', 'ciou', 'ct_dist'):
+            with self.subTest(measure):
+                _made, seen = run(car + [[(172, 114, 184, 124), (300, 10, 312, 20)]], ocsort_asso_func=measure)
+                self.assertNotIn(owner(seen, 7, car[7][0]), seen[8])
+
+
 class TwoObjectsTests(WatchdogTestCase):
     def test_two_people_who_pass_each_other_keep_their_tracks(self):
         def person(x, y):

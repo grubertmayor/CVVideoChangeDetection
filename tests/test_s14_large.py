@@ -113,6 +113,12 @@ class QuietTimesTests(WatchdogTestCase):
         bright = np.clip(sky * 1.3, 0, 255).astype(np.uint8)
         self.assertFalse(any(self.run_frames([sky] * 60 + [bright] * 12, exposure_guard_enabled=False)))
 
+    def test_not_on_a_jump_with_the_compensation_switched_off(self):
+        bright = np.clip(picture() * 1.35, 0, 255).astype(np.uint8)
+        quiet = {'exposure_guard_enabled': False, 'brightness_compensation_enabled': False}
+        self.assertFalse(any(self.run_frames([picture()] * 60 + [bright] * 12, **quiet)))
+        self.assertTrue(any(self.run_frames([picture()] * 60 + [self.with_block()] * 10, **quiet)))
+
     def test_a_large_object_during_a_jump_alerts_soon_after_it(self):
         frames = [picture()] * 60 + [self.with_block()] * 2 + [np.clip(self.with_block() * 1.2, 0, 255).astype(np.uint8)] * 8
         alerts = self.run_frames(frames, exposure_guard_enabled=False)
