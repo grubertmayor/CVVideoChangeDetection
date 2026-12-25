@@ -235,7 +235,6 @@ class IpPage(QWidget):
         rows = QVBoxLayout(bottom)
         rows.setContentsMargins(8, 3, 8, 3)
         rows.setSpacing(3)
-        rows.setSpacing(6)
         bottom_layout = QHBoxLayout()
         rows.addLayout(bottom_layout)
         rows.addLayout(self._build_robot_row())
@@ -255,11 +254,12 @@ class IpPage(QWidget):
         for preset in LAYOUTS:
             self.layout_combo.addItem(LAYOUT_NAMES[preset], preset)
         self.layout_combo.setToolTip('[NEW] Розкладка камер: основна велика + смуга збоку, сітка 2×2, окремі '
-                                     'вікна або власна (тягніть заголовок камери, щоб перемістити, край — щоб '
-                                     'змінити розмір). За замовчуванням: основна велика + смуга збоку.')
+                                     'вікна або власна (тягніть камеру за будь-яке місце, щоб перемістити, за край '
+                                     'або кут — щоб змінити розмір; форма відео зберігається). За замовчуванням: основна велика + смуга збоку.')
         self.save_layout_button = QPushButton('Зберегти як розкладку цього робота')
-        self.save_layout_button.setToolTip('Запам’ятати поточну розкладку (і розміри камер у власній) у профілі '
-                                           'робота, або для режиму «без робота».')
+        self.save_layout_button.setToolTip('Запам’ятати те, що зараз на екрані, як власну розкладку профілю робота або '
+                                           'режиму «без робота»; «окремі вікна» лишаються окремими вікнами. Клавіша C '
+                                           'робить те саме, якщо її не призначено іншій дії.')
         self.reset_layout_button = QPushButton('Скинути')
         self.reset_layout_button.setToolTip('Повернути розкладку за замовчуванням (основна велика + смуга збоку).')
         self.pause_extras_box = QCheckBox('Пауза додаткових камер')

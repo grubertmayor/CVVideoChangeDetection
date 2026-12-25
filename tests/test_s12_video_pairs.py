@@ -178,16 +178,20 @@ class WindowPairsTests(WatchdogTestCase):
         self.addCleanup(window.close)
         return window
 
+    def pick(self, window, backend, transport):
+        window.capture_backend.setCurrentIndex(window.capture_backend.findData(backend))
+        window.video_transport.setCurrentIndex(window.video_transport.findData(transport))
+
     def test_the_page_shows_the_pair_in_use_and_only_its_values(self):
         import tempfile
         window = self.window(tempfile.mkdtemp(), capture_backend='pyav', rtsp_transport='udp')
-        self.assertEqual(window.video_pair.currentText(), 'PyAV · UDP')
+        self.assertEqual((window.capture_backend.currentData(), window.video_transport.currentData()), ('pyav', 'udp'))
         visible = {k for k in video_pairs.PAIR_KEYS
                    if not window.findChild(app.QWidget, 'sourceWidget:' + k).isHidden()}
         self.assertEqual(visible, set(video_pairs.recommended('pyav', 'udp')))
         self.assertIn('(за замовчуванням)', window.video_pair_values.text())
         self.assertIn('(у роботі)', window.video_pair_values.text())
-        window.video_pair.setCurrentIndex(window.video_pair.findData('gstreamer-tcp'))
+        self.pick(window, 'gstreamer', 'tcp')
         self.assertEqual(int(window.gst_latency.value()), 0)
         self.assertNotIn('(у роботі)', window.video_pair_values.text())
 
@@ -195,7 +199,7 @@ class WindowPairsTests(WatchdogTestCase):
         import tempfile
         folder = tempfile.mkdtemp()
         window = self.window(folder, capture_backend='pyav', rtsp_transport='tcp')
-        window.video_pair.setCurrentIndex(window.video_pair.findData('ffmpeg-udp'))
+        self.pick(window, 'ffmpeg', 'udp')
         window.rtsp_udp_max_delay.setValue(150)
         self.assertEqual(video_pairs.values(window.settings_values, 'ffmpeg', 'udp')['rtsp_udp_max_delay_ms'], 150)
         self.assertEqual(video_pairs.values(window.settings_values, 'pyav', 'udp')['rtsp_udp_max_delay_ms'], 100)
@@ -203,7 +207,7 @@ class WindowPairsTests(WatchdogTestCase):
         window.close()
         again = self.window(folder)
         self.assertEqual(video_pairs.values(again.settings_values, 'ffmpeg', 'udp')['rtsp_udp_max_delay_ms'], 150)
-        again.video_pair.setCurrentIndex(again.video_pair.findData('ffmpeg-udp'))
+        self.pick(again, 'ffmpeg', 'udp')
         again.video_pair_reset.click()
         self.assertEqual(video_pairs.own_values(again.settings_values, 'ffmpeg', 'udp'), {})
 

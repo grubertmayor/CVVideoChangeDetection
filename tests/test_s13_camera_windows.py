@@ -61,6 +61,9 @@ class FakeWorker(QObject):
     def switch_transport(self, transport):
         self.transport = transport
 
+    def set_algorithm(self, algorithm):
+        self.algorithm = algorithm
+
     def update_settings(self, *_args, **_kwargs):
         pass
 

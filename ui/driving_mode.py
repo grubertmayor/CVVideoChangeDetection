@@ -11,7 +11,8 @@ import time
 
 from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QLabel
+from shiboken6 import isValid
 
 from ui import robot_view as view
 from ui.journal_model import ERROR, SOURCE_KEYBOARD, SOURCE_SCREEN, WARNING
@@ -46,6 +47,8 @@ def line_parts(status, video_ms):
 def is_typing():
     from ui.main_window import TEXT_INPUTS
     focus = QApplication.focusWidget()
+    if isinstance(focus, QAbstractItemView) and focus.editTriggers() != QAbstractItemView.EditTrigger.NoEditTriggers:
+        return True                          # a letter starts editing its cell
     return isinstance(focus, TEXT_INPUTS) and not (hasattr(focus, 'isReadOnly') and focus.isReadOnly())
 
 
@@ -64,17 +67,29 @@ class DrivingMode(QObject):
         self.page.video_host.top_line = self.line
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
+        self.page.tabs.currentChanged.connect(self._tab_changed)
         self.page.driving_button.clicked.connect(lambda: self.toggle(SOURCE_SCREEN))
         self._unsubscribe = window.journal.subscribe(self._journal_line)
         self.shortcuts = {}
         for key, call in (('Q', lambda: self.toggle(SOURCE_KEYBOARD)), ('Esc', lambda: self.leave(SOURCE_KEYBOARD)),
-                          ('C', window._camera_layout_save)):
+                          ('C', self._save_layout)):
             shortcut = QShortcut(QKeySequence(key), self.page)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             shortcut.setAutoRepeat(False)
             shortcut.activated.connect(lambda call=call: None if is_typing() else call())
             self.shortcuts[key] = shortcut
         self.shortcuts['Esc'].setEnabled(False)
+
+    def _save_layout(self):
+        """C: only where the cameras are seen."""
+        if self.page.tabs.currentIndex() == 0:
+            self.window._camera_layout_save()
+
+    def _tab_changed(self, index):
+        """Something opened another page (a line of «Готовність» leads to its step): not in full screen."""
+        if self.active and index != 0:
+            self._before['tab'] = index
+            self.leave()
 
     def _journal_line(self, entry):
         if getattr(entry, 'level', None) in (WARNING, ERROR):
@@ -134,7 +149,7 @@ class DrivingMode(QObject):
         if not before['state'] & (Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen):
             window.setGeometry(before['geometry'])
         page.cameras_view.set_layout(window.cameras.setup.layout)       # C may have saved another one meanwhile
-        if before['focus'] is not None and before['focus'].isVisible():
+        if before['focus'] is not None and isValid(before['focus']) and before['focus'].isVisible():
             before['focus'].setFocus()
         if origin:
             self.window.journal.operator(origin, 'режим їзди вимкнено')
@@ -143,7 +158,7 @@ class DrivingMode(QObject):
     def refresh(self):
         """The line: the state, or the detector's alert in red; a fresh warning follows the state."""
         alert = self.window.active_alert_text()
-        parts = [] if alert else line_parts(self.window.robot_ui.status, self.window.video_delay_ms())
+        parts = line_parts(self.window.robot_ui.status, self.window.video_delay_ms())
         said, warning = self._warning
         if warning and time.monotonic() - said <= WARNING_S:
             parts.append((warning, view.WARN))

@@ -34,7 +34,8 @@ Ukrainian.
 - `frame_processor.py`, `library/`: legacy algorithm ('cvvideochange'), scheduled for removal; do not extend.
 - `robot/`: Qt-free robot core: MAVLink link, autodetect, profiles, teleop (runs as a separate process because pybgs
   holds the GIL), readiness, run lock, journal, privacy masking, camera list.
-- `ui/`: window tabs Керування / Робот / Детектор / Налаштування / Журнал, the tool runner, `coverage.py` (every console
+- `ui/`: window tabs Керування / Робот / Детектор / Налаштування / Журнал, `camera_layout.py` (camera tiles and layouts),
+  `driving_mode.py`, the tool runner, `coverage.py` (every console
   tool is reachable from the window; a test keeps it at 100 %).
 - `tools/`: console programs (detector evaluation, `track_bench.py` + `track_scenes.py` the tracker test bench, robot setup, video checks). `tools/sim/` holds simulators and benches
   (fake robot, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
@@ -154,8 +155,14 @@ Detector:
   `min_area` (source pixels) is converted once on load.
 - The detector works on the stream that is shown; it never opens its own stream. «Камера для детекції» moves it at once,
   also while the video runs; ignore zones belong to the camera they were drawn on (S13 A3).
-- Cameras belong to profiles, including the connectionless «без робота» profile. Applying shared HD/SD stream
-  options preserves each camera's identity, URLs, role, credentials and transport.
+- Cameras belong to profiles, including the connectionless «без робота» profile. «Застосувати» in Налаштування -> Відео
+  keeps each camera's identity, URLs, role and credentials and sets backend, transport and values for every camera (one
+  reconnect each); `srt://` cameras keep SRT. A right-click changes one camera; the last action wins (S13 U6).
+- A camera window is only the picture, in the shape of its video; labels and alerts lie over it (S13 U1, U2).
+- «Режим їзди» is the same window with everything else hidden: entering and leaving never touches video, detection or
+  control, and STOP works in it (S13 U4).
+- Algorithm and processing size belong to the Детектор tab and act at once on the open video (S13 U7). Parameters that do
+  nothing for the chosen algorithm, tracker or video pair are not shown (S13 U6, U8).
 - GStreamer «авто» is the software decoder; a slow decoder is named next to its choice and once in the journal, never
   switched silently (S13 A7).
 - Disconnect video before editing or deleting its profile or importing profiles. A stale camera session must never
@@ -176,7 +183,8 @@ Robot safety:
 - Robot parameters are written only after the user types «так», never automatically.
 - One program per robot on one PC: a warning the user confirms with «так», never a hard block.
 - Robot control works only in IP-camera mode; robot setup is the «Робот» tab.
-- In the window G opens readiness and R edits ROI. Existing user bindings take priority.
+- In the window G opens readiness, R edits ROI, Q switches «Режим їзди», C saves the camera layout. Existing user
+  bindings take priority.
 - While connected, each mapped camera_swap press cycles the visible cameras once, even before ARM.
   Keep the detector on its camera and all streams running. Only the window reports the result.
 

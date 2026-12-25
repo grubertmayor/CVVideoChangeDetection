@@ -109,7 +109,7 @@ class DebounceTests(WatchdogTestCase):
             with patch.object(app, 'PRESETS_DIR', Path(folder)):
                 combo = self.window.preset_combo
                 self.assertEqual([combo.itemData(i) for i in range(combo.count())],
-                                 ['subsense_day', 'subsense_night', 'gsoc_day', 'gsoc_night'])
+                                 ['subsense_day', 'subsense_night'])        # only the chosen algorithm's (S13 U8)
                 self.assertTrue(combo.toolTip() and self.window.reset_optimal_button.toolTip())
                 self.assertEqual(self.window.reset_optimal_button.text(), 'Скинути до оптимальних')
                 worker = self.attach('subsense')

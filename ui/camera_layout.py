@@ -9,7 +9,7 @@ belongs to the zones. Double-click stays for ROI (on the detector camera's canva
 """
 import math
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFrame, QLabel, QMenu, QVBoxLayout, QWidget
 
@@ -49,7 +49,9 @@ def reshape(rect, aspect, width, height):
 
 
 def _rounded(rects):
-    return {name: tuple(round(v) for v in rect) for name, rect in rects.items()}
+    """Whole pixels; the far edges are never rounded past themselves: nothing sticks out of the area."""
+    return {name: (round(x), round(y), min(round(w), math.floor(x + w + 0.5) - round(x)),
+                   min(round(h), math.floor(y + h + 0.5) - round(y))) for name, (x, y, w, h) in rects.items()}
 
 
 def preset_rects(preset, names, main, width, height, gap=GAP, aspects=None):
@@ -317,6 +319,15 @@ class CameraWindow(QWidget):
         if self.tile is not None and self.tile.parentWidget() is self:
             self.tile.setGeometry(QRect(*(round(v) for v in fit(self.tile.aspect, (0, 0, self.width(), self.height())))))
 
+    def take_shape(self):
+        """Another picture shape: the centre and the area of the window stay."""
+        if self.isMaximized() or self.isFullScreen():
+            return self.place()
+        old, aspect = self.geometry(), self.tile.aspect
+        width = math.sqrt(old.width() * old.height() * aspect)
+        size = QSize(round(width), round(width / aspect))
+        self.setGeometry(QRect(old.center() - QPoint(size.width() // 2, size.height() // 2), size))
+
     def _settled(self):
         if self.tile is None or not self.isVisible():
             return
@@ -431,15 +442,16 @@ class CameraArea(QWidget):
 
     def check_shapes(self, place=True):
         """Another picture shape (the first frame, HD <-> SD): the tile takes it."""
-        changed = False
+        changed = set()
         for tile in self.tiles.values():
             shape = tile.picture_shape()
             if shape and abs(shape / tile.aspect - 1.0) > 0.005:
-                tile.aspect, changed = shape, True
+                tile.aspect = shape
+                changed.add(tile.name)
         if changed and place:
             self.relayout()
-            for window in self.windows.values():
-                window.resize(window.width(), round(window.width() / window.tile.aspect))
+            for name in changed & set(self.windows):
+                self.windows[name].take_shape()
 
     def _custom_rects(self, width, height):
         base_w, base_h = self.reference or (width, height)
@@ -458,9 +470,12 @@ class CameraArea(QWidget):
         width, height = self.width(), self.height()
         if width <= 0 or height <= 0:
             return                           # not laid out yet (hidden tab, minimised): nothing to place
-        custom = self.layout_.preset == 'custom'
+        preset = self.layout_.preset
+        if preset == 'windows' and self.reference is not None:
+            preset = 'main_side'             # «Режим їзди» covers the screen: every camera is in it
+        custom = preset == 'custom'
         rects = self._custom_rects(width, height) if custom else preset_rects(
-            self.layout_.preset, list(self.tiles), self.main, width, height,
+            preset, list(self.tiles), self.main, width, height,
             aspects={name: tile.aspect for name, tile in self.tiles.items()})
         for name, tile in self.tiles.items():
             tile.editable = custom and self.reference is None

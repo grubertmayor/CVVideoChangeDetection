@@ -300,7 +300,6 @@ class ParamUiTests(WatchdogTestCase):
             self.assertEqual(visible_in_section, expected, section)
 
     def test_every_spec_has_a_control_label_and_tooltips(self):
-        # with SuBSENSE (the default) the blur tooltip gets a 'not used' note: see test_subsense_blur_control
         self.window._select_algorithm('gsoc')
         self.window._update_algorithm_controls()
         controls = self.window._parameter_controls()

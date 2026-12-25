@@ -125,8 +125,10 @@ def collect_lines(window):
 DETECTOR = 'Детектор'
 VIDEO = 'Налаштування → Відео'
 FEATURES = {
-    'video_pair': ('S12 P1: which backend + transport pair\'s video values are shown (video_pairs)',
-                   VIDEO + ' → «Набір значень відео»'),
+    'video_transport': ('S13 U6: the transport «Застосувати» gives to every camera of the profile', VIDEO + ' → «Крок 2»'),
+    'driving_shortcut': ('S13 U4: Q, «Режим їзди» on / off', 'Керування → «Режим їзди»'),
+    'leave_driving_shortcut': ('S13 U4: Esc leaves «Режим їзди»', 'Керування → «Режим їзди»'),
+    'save_layout_shortcut': ('S13 U3: C saves the camera layout', 'Керування → «Зберегти як розкладку цього робота»'),
     'video_pair_reset': ('S12 P1: reset the shown pair to its recommended values', VIDEO + ' → «Повернути рекомендовані»'),
     'source_type_combo': ('start form: input source (webcam / video file / RTSP)',
                           'Стартове вікно: «Веб-камера» / «Відеофайл» / «IP-камери і робот»'),

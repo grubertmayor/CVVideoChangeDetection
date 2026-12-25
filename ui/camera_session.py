@@ -218,13 +218,17 @@ class CameraSession:
         """«Застосувати» of the video settings: every camera but srt:// gets ``transport``; the caller reopens them
         (S13 U6). False when the profile was not saved."""
         previous = self.setup
-        cameras = tuple(c if c.transport == 'srt' else dataclasses.replace(c, transport=transport)
-                        for c in previous.cameras)
+        cameras = tuple(c if c.transport == 'srt' or any(str(url or '').lower().startswith('srt://') for url in (c.hd_url, c.sd_url))
+                        else dataclasses.replace(c, transport=transport) for c in previous.cameras)
         if cameras == previous.cameras:
             return True
-        self.setup = dataclasses.replace(previous, cameras=cameras)
-        if not self.save():
-            self.setup = previous
+        self.setup, saved = dataclasses.replace(previous, cameras=cameras), False
+        try:
+            saved = self.save()
+        finally:
+            if not saved:
+                self.setup = previous
+        if not saved:
             return False
         for name, extra in self.extras.items():
             extra.camera = self.setup.get(name)

@@ -19,7 +19,6 @@ from robot.cameras import STREAMS
 log = logging.getLogger(__name__)
 REFRESH_MS = 40                 # 25 Hz is enough for a side tile; the detector camera keeps its 16 ms
 STALL_S = 2.0
-TILE_MIN_CANVAS = (160, 90)
 _STOPPING = set()               # captures asked to stop that have not ended yet
 
 
@@ -32,7 +31,7 @@ class ExtraCamera:
         self.stream = camera.url_role
         self.canvas = make_canvas()
         self.canvas.roi_allowed = False          # double-click edits ROI only on the detector camera
-        self.canvas.setMinimumSize(*TILE_MIN_CANVAS)   # a side tile: the canvas fits it, never clipped
+        self.canvas.setMinimumSize(1, 1)            # the tile gives the size (S13 U2)
         self._make_worker = make_worker
         self._make_scaler = make_scaler
         self._state_text = state_text or (lambda _worker: '')   # worker -> '' when the video is fine
