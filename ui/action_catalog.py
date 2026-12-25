@@ -29,6 +29,7 @@ FIXED = (
     ('video.pause_extras', G_VIDEO, 'пауза додаткових камер'),
     ('video.reconnect', G_VIDEO, 'перепідключити відео'),
     ('video.hud', G_VIDEO, 'HUD: показати / сховати'),
+    ('view.driving', G_VIDEO, 'режим їзди: увімк / вимк'),
     ('detector.on', G_DETECTOR, 'детекція увімк'),
     ('detector.off', G_DETECTOR, 'детекція вимк'),
     ('detector.toggle', G_DETECTOR, 'детекція увімк / вимк'),
@@ -129,6 +130,10 @@ class ActionCatalog(QObject):
         if action == 'robot.stop':
             w.actions.stop(source.split(' ', 1)[0], source)
             return None                                  # STOP journals itself
+        if action == 'view.driving':
+            if not w.driving.toggle(source):
+                return False, 'режим їзди працює лише у вікні IP-камер'
+            return True, 'режим їзди {}'.format('увімк' if w.driving.active else 'вимк')
         if action == 'robot.readiness':
             robot.readiness(source)
             return True, 'готовність'

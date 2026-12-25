@@ -687,6 +687,8 @@ class BaseProcessor:
         self._blind_reason = None        # why frames did not reach the tracker: the model relearned
         self._keep_objects = False       # this warm-up comes from an exposure change: the scene is the same
         self.box_gaps = []               # (id, seconds, reason) of boxes that came back on this frame (S13 T7)
+        self._light_error_at = float('-inf')
+        self.light_ms = 0.0              # compensation + exposure guard on the last frame, for the stage table
         self.box_lost = []               # the same for boxes that never came back
         self._mask = None
         self.confirmed_tracks = {}
@@ -813,13 +815,23 @@ class BaseProcessor:
     def _learned_light(self, bgr_frame):
         """The frame for the model: at the learned brightness, or as it is when the guard has just started a new model
         (its first frame must have the brightness of all the later ones)."""
-        steady = self._steady_light(bgr_frame)
+        started = time.perf_counter()
+        try:
+            steady = self._steady_light(bgr_frame)
+        except cv2.error as error:                            # the detector goes on with the frame as it is
+            if started - self._light_error_at >= 10.0:
+                self._light_error_at = started
+                logging.getLogger(__name__).warning('brightness compensation failed: %s', error)
+            self.brightness.reset()
+            steady = bgr_frame
         resets = self.scene_resets
         self._guard_exposure(steady)
-        if self.scene_resets == resets or steady is bgr_frame:
-            return steady
-        self.exposure_guard.forget_level()                    # it has seen the scaled frame
-        return self._steady_light(bgr_frame)
+        if self.scene_resets != resets and steady is not bgr_frame:
+            self.exposure_guard.forget_level()                # it has seen the scaled frame
+            steady = self._steady_light(bgr_frame)
+        # both switched off: no work at all (S13 U8)
+        self.light_ms = (time.perf_counter() - started) * 1000.0 if self.brightness.enabled or self.exposure_guard.enabled else 0.0
+        return steady
 
     def _guard_exposure(self, bgr_frame):
         """Feed the exposure guard; relearn the background on a jump."""

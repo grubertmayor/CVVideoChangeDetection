@@ -31,6 +31,7 @@ ALLOWED = {
     'yuv', 'qsv', 'vaapi', 'mavlink', 'blob', 'blobs', 'warm-up', 'warmup', 'pause', 'break', 'ctrl',
     # library, element and product names; metric and algorithm-parameter names from the papers
     'ardupilot', 'rover', 'sitl', 'sim', 'ping',      # simulators (Налаштування → Сервіс) and the ping tool
+    'quick', 'sync', 'esc',                             # Intel Quick Sync, the key
     'pygobject', 'appsink', 'rtspsrc', 'avdec', 'drop-on-latency', 'igpu', 'starlink', 'dbfs', 'presets',
     'alpha', 'beta', 'delta', 'giou', 'ciou', 'diou', 'typical480', 'field-starlink',
 }

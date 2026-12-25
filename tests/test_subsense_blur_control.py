@@ -47,31 +47,55 @@ class SubsenseBlurControlTests(WatchdogTestCase):
         QApplication.processEvents()
 
     def _select(self, algorithm):
-        self.window.selected_algorithm = algorithm
-        self.window._update_algorithm_controls()
+        combo = self.window.algorithm_combo                 # as the user does it
+        combo.setCurrentIndex(combo.findData(algorithm))
+        self.assertEqual(self.window.selected_algorithm, algorithm)
 
-    def test_blur_control_is_greyed_only_for_subsense(self):
+    def _shown(self, widget):
+        """S13 U8: a parameter that does nothing for the algorithm is not shown: its whole row is hidden."""
+        return not widget.parentWidget().isHidden()
+
+    def test_the_default_subsense_window_opens_without_blur(self):
+        # opened without the start page (-w 0, -i FILE): nobody has touched the algorithm list yet
+        self.assertEqual(self.window.selected_algorithm, 'subsense')
+        self.assertFalse(self._shown(self.window._param_controls['preprocessing_blur_size']))
+
+    def test_blur_control_is_hidden_only_for_subsense(self):
         control = self.window._param_controls['preprocessing_blur_size']
         label = self.window._param_labels['preprocessing_blur_size']
-        self._select('subsense')
-        self.assertFalse(control.isEnabled())
-        self.assertFalse(label.isEnabled())
-        self.assertIn('SuBSENSE', control.toolTip())
         for algorithm in ('gsoc', 'mog2'):
             self._select(algorithm)
+            self.assertTrue(self._shown(control), algorithm)
+            self.assertTrue(self._shown(label), algorithm)
             self.assertTrue(control.isEnabled(), algorithm)
-            self.assertTrue(label.isEnabled(), algorithm)
+            self._select('subsense')
+            self.assertFalse(self._shown(control), algorithm)
+            self.assertFalse(self._shown(label), algorithm)
+        self.assertIn('SuBSENSE', control.toolTip())
 
-    def test_running_state_keeps_blur_greyed_for_subsense_and_enabled_for_mog2(self):
+    def test_running_state_keeps_blur_hidden_for_subsense_and_enabled_for_mog2(self):
         control = self.window._param_controls['preprocessing_blur_size']
-        self._select('subsense')
-        self.window._set_running_controls(True)
-        self.assertFalse(control.isEnabled())
-        self.window._set_running_controls(False)
-        self.assertFalse(control.isEnabled())
-        self._select('mog2')
-        self.window._set_running_controls(True)
-        self.assertTrue(control.isEnabled())       # blur applies to the running MOG2 model
+        for running in (True, False):
+            self.window._set_running_controls(running)
+            self.assertFalse(self._shown(control))
+        for algorithm in ('mog2', 'gsoc'):
+            self._select(algorithm)
+            self.window._set_running_controls(True)
+            self.assertTrue(self._shown(control), algorithm)
+            self.assertTrue(control.isEnabled(), algorithm)       # blur applies to the running model
+
+    def test_every_field_of_the_running_algorithm_can_be_changed_and_no_other(self):
+        window = self.window
+        groups = {'mog2': window._mog2_numeric_fields(), 'gsoc': window._gsoc_fields(),
+                  'subsense': window._subsense_fields()}
+        for algorithm, own in groups.items():
+            self._select(algorithm)
+            window._set_running_controls(True)
+            for group in groups.values():
+                for key, field in group.items():
+                    self.assertEqual(field.isEnabled(), any(field is mine for mine in own.values()), (algorithm, key))
+        window._set_running_controls(False)
+        self.assertTrue(all(field.isEnabled() for group in groups.values() for field in group.values()))
 
 
 if __name__ == '__main__':

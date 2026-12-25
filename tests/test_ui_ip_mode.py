@@ -107,7 +107,7 @@ class IpModeTests(WatchdogTestCase):
         self.assertTrue(contains(page.robot_tab, page.camera_editor))
         self.assertTrue(contains(page.settings_tab, self.window.capture_backend))
         self.assertTrue(contains(page.control_tab, self.window.canvas))
-        self.assertTrue(contains(page.control_tab, self.window.alert_banner))
+        self.assertTrue(contains(page, self.window.confirm_change_button))       # the alert lies over the picture (S13 U1)
         # nothing lost: every registered parameter control is in the IP window
         for key, spec in PARAM_SPECS.items():
             if spec.ui:

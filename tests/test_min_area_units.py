@@ -42,6 +42,7 @@ def flicker_frames():
 # The expected alerts were recorded with the defaults before the stage-6 presets (params.py now follows
 # subsense_day); the test compares min_area units, so it keeps the defaults it was recorded with.
 OLD_SHARED_DEFAULTS = {
+    'brightness_compensation_enabled': False,         # recorded before S13 T6: the same blobs need the same frames
     'fill_ratio': 0.0, 'tracker_stat_window_max': 24, 'tracker_max_age': 15, 'tracker_identity_reuse_frames': 15,
 }
 
@@ -129,10 +130,11 @@ class DetectionEqualityTests(WatchdogTestCase):
 
     def test_mog2_blobs_and_alerts_equal_the_old_code(self):
         expected = {
-            (36, 'simple'): (2, [(35, 2)], '58c53abb0f6077f1', 40),
-            (36, 'ocsort'): (2, [(16, 3)], '58c53abb0f6077f1', 40),
-            (320, 'simple'): (20, [(16, 1)], '7e509cd5464628f5', 36),
-            (320, 'ocsort'): (20, [(16, 1)], '7e509cd5464628f5', 36),
+            # the blobs are those of the old code; the alert frames follow the proof by time (S13 T1, T2)
+            (36, 'simple'): (2, [(22, 2)], '58c53abb0f6077f1', 40),
+            (36, 'ocsort'): (2, [(22, 2)], '58c53abb0f6077f1', 40),
+            (320, 'simple'): (20, [(17, 1)], '7e509cd5464628f5', 36),
+            (320, 'ocsort'): (20, [(17, 1)], '7e509cd5464628f5', 36),
         }
         for (old, tracker), want in expected.items():
             with self.subTest(old=old, tracker=tracker):

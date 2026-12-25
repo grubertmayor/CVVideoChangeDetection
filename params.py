@@ -7,7 +7,7 @@ tooltips and validation.  Values in ``DEFAULT_SETTINGS`` are derived from it.
 import importlib.util
 import logging
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Tuple
 
 from motion_confirmer import minimum_confirmed_speed_bodies_per_second
@@ -1850,3 +1850,16 @@ def sanitize_settings(settings):
             max(result['mog2_var_min'], result['mog2_var_init']),
         )
     return result
+
+
+# S13 U8: what the Детектор tab shows without «Показати всі параметри»; the rest is 'Advanced'
+BASIC_PARAMS = frozenset({
+    'corruption_filter_enabled', 'wind_stabilization', 'exposure_guard_enabled', 'brightness_compensation_enabled',
+    'preprocessing_blur_size', 'warmup_frames', 'gsoc_replace_rate', 'gsoc_hits_threshold',
+    'subsense_min_color_dist_threshold', 'subsense_color_input', 'mog2_var_threshold', 'mog2_history',
+    'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',
+    'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
+})
+for _key, _spec_of in list(PARAM_SPECS.items()):
+    if _spec_of.ui:
+        PARAM_SPECS[_key] = replace(_spec_of, group='Basic' if _key in BASIC_PARAMS else 'Advanced')

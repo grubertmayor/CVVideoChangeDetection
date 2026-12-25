@@ -1,4 +1,5 @@
 import os
+import tempfile
 import unittest
 
 from tests import WatchdogTestCase
@@ -7,6 +8,8 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PySide6.QtWidgets import QApplication, QWidget
 
+import app
+from unittest.mock import patch
 from app import MainWindow
 
 
@@ -16,6 +19,8 @@ class SourceSelectionTests(WatchdogTestCase):
         cls.application = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        folder = tempfile.mkdtemp()                          # a remembered algorithm of another test would open
+        self.enterContext(patch.dict(os.environ, {app.SETTINGS_FILE_ENV: os.path.join(folder, 'settings.ini')}))
         self.window = MainWindow(None, None)
 
     def tearDown(self):

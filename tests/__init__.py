@@ -147,6 +147,17 @@ def real_store_fingerprint():
     return tuple(sorted((key, repr(store.value(key))) for key in store.allKeys()))
 
 
+def forget_algorithm():
+    """The last chosen algorithm is remembered at once (S13 U7): a test must not start with another test's choice."""
+    path = os.environ.get('FRAMEGUARD_SETTINGS_FILE')
+    if path and os.path.exists(path):
+        from PySide6.QtCore import QSettings
+        store = QSettings(path, QSettings.Format.IniFormat)
+        if store.contains('algorithm'):
+            store.remove('algorithm')
+            store.sync()
+
+
 class WatchdogTestCase(unittest.TestCase):
     """Abort a hung test with a Python stack trace instead of blocking forever."""
 
@@ -169,6 +180,7 @@ class WatchdogTestCase(unittest.TestCase):
         # (A user editing settings in a running app at the same moment fails it as well.)
         before = real_store_fingerprint()
         self.addCleanup(self._assert_real_store_unchanged, before)
+        forget_algorithm()
         arm_watchdog(self.WATCHDOG_SECONDS)
         try:
             return super().run(result)

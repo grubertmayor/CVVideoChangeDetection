@@ -19,6 +19,7 @@ from PySide6.QtGui import QCloseEvent, QMouseEvent, QValidator
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QLabel
 
+import app
 from app import DEFAULT_SETTINGS, CaptureWorker, LatestFrameReader, MainWindow
 
 
@@ -163,6 +164,8 @@ class UiWorkflowTests(WatchdogTestCase):
         cls.settings_directory.cleanup()
 
     def setUp(self):
+        folder = tempfile.mkdtemp()                          # a remembered algorithm of another test would open
+        self.enterContext(patch.dict(os.environ, {app.SETTINGS_FILE_ENV: os.path.join(folder, 'settings.ini')}))
         super().setUp()
         # A worker error must never open a modal dialog and block an event loop.
         self._modal_patchers = [

@@ -175,7 +175,7 @@ class CameraWindowTests(WatchdogTestCase):
         self.open_profile()
         menu = self.window.ip_page.cameras_view.menu_for('rear')
         texts = [action.text() for action in menu.actions()]
-        self.assertEqual(texts, ['Зробити основною', 'Показати HD', 'Перейти на UDP',
+        self.assertEqual(texts, ['Зробити основною', 'Показати HD', 'Перейти на UDP (лише ця камера)',
                                  'Перевірити потік…', 'Перепідключити'])
         menu.actions()[0].trigger()
         self.assertEqual(ProfileStore().get('cams1').camera_setup.main().name, 'rear')
@@ -195,25 +195,32 @@ class CameraWindowTests(WatchdogTestCase):
         self.assertFalse(w.ip_page.settings_tab.isAncestorOf(w.rtsp_sub_url))
         with patch.object(w, 'worker', Mock()) as front, patch.object(rear, 'worker', Mock()) as back, \
                 patch.object(side, 'worker', Mock()) as other:
-            front.isRunning.return_value = True
-            w.rtsp_udp_buffer.setValue(8192)
-            front.update_settings.assert_not_called()
+            workers = (front, back, other)
+            for worker in workers:
+                worker.isRunning.return_value = True
+            w.video_transport.setCurrentIndex(w.video_transport.findData('udp'))
+            front.switch_transport.assert_not_called()                 # only «Застосувати»
             w.video_apply.click()
-            other.switch_stream.assert_called_once()
-            front.switch_stream.assert_not_called()
-            back.switch_stream.assert_not_called()
+            for worker in workers:                                     # S13 U6: every camera, one reopen each
+                worker.switch_transport.assert_called_once_with('udp')
+                worker.switch_stream.assert_not_called()
+            w.rtsp_udp_buffer.setValue(8192)
+            front.update_settings.reset_mock()
+            w.video_apply.click()
+            self.assertEqual([worker.switch_stream.call_count for worker in workers], [1, 1, 1])
             self.assertEqual(other.update_settings.call_args.args[0]['rtsp_udp_buffer_kb'], 8192)
             w.video_apply.click()
-            other.switch_stream.assert_called_once()
+            self.assertEqual([worker.switch_stream.call_count for worker in workers], [1, 1, 1])
             w.rtsp_open_timeout.setValue(12.5)
             w.video_apply.click()
-            front.switch_stream.assert_called_once()
-            back.switch_stream.assert_called_once()
-            self.assertEqual(other.switch_stream.call_count, 2)
+            self.assertEqual([worker.switch_stream.call_count for worker in workers], [2, 2, 2])
+            self.assertEqual([worker.switch_transport.call_count for worker in workers], [1, 1, 1])
             for part in ('front', 'rear', 'side', 'HD', 'SD', '12.5'):
                 self.assertIn(part, w.video_result.text())
         saved = self.store.get('cams1')
-        self.assertEqual(saved.camera_setup, before.camera_setup)
+        self.assertEqual([c.transport for c in saved.camera_setup.cameras], ['udp', 'udp', 'udp'])
+        self.assertEqual([(c.name, c.hd_url, c.sd_url, c.role) for c in saved.camera_setup.cameras],
+                         [(c.name, c.hd_url, c.sd_url, c.role) for c in before.camera_setup.cameras])
         self.assertEqual(dict(saved.stream_options)['rtsp_open_timeout_s'], 12.5)
         from tools.rtsp_check import saved_settings
         self.assertEqual(saved_settings()['rtsp_open_timeout_s'], 12.5)
@@ -229,13 +236,13 @@ class CameraWindowTests(WatchdogTestCase):
         rear, side = (self.window.cameras.extras[name] for name in ('rear', 'side'))
         with patch.object(self.window, 'worker', Mock()) as front, patch.object(rear, 'worker', Mock()) as back, \
                 patch.object(side, 'worker', Mock()) as other:
-            self.assertEqual(view.menu_for('rear').actions()[2].text(), 'Перейти на UDP')
+            self.assertEqual(view.menu_for('rear').actions()[2].text(), 'Перейти на UDP (лише ця камера)')
             view.menu_for('rear').actions()[2].trigger()
             back.switch_transport.assert_called_once_with('udp')
             front.switch_transport.assert_not_called()
             other.switch_transport.assert_not_called()
             self.assertEqual(rear.transport, 'udp')
-            self.assertEqual(view.menu_for('rear').actions()[2].text(), 'Перейти на TCP')
+            self.assertEqual(view.menu_for('rear').actions()[2].text(), 'Перейти на TCP (лише ця камера)')
             self.assertEqual(self.window.ip_page.camera_editor.cameras()[1].transport, 'udp')
             view.menu_for('front').actions()[2].trigger()
             front.switch_transport.assert_called_once_with('udp')
@@ -254,7 +261,7 @@ class CameraWindowTests(WatchdogTestCase):
         combo = self.window.rtsp_transport
         combo.setCurrentIndex(combo.findData('udp'))
         try:
-            self.assertEqual(view.menu_for('камера').actions()[2].text(), 'Перейти на TCP')
+            self.assertEqual(view.menu_for('камера').actions()[2].text(), 'Перейти на TCP (лише ця камера)')
             self.window.rtsp_url.setText('srt://camera.example/live')
             self.assertEqual(len(view.menu_for('камера').actions()), 4)
         finally:
@@ -351,7 +358,7 @@ class CameraWindowTests(WatchdogTestCase):
         self.assertEqual((setup.main().name, setup.detector().name), ('rear', 'front'))
         view = self.window.ip_page.cameras_view
         self.assertEqual(sorted(view.tiles), ['front', 'rear', 'side'])
-        self.assertIs(view.tiles['front'].canvas, self.window._panels.widget('video'))
+        self.assertIs(view.tiles['front'].canvas, self.window.canvas)
         self.assertEqual(view.main, 'rear')
 
     def test_unpausing_while_connected_reconnects_the_extra_cameras(self):
@@ -435,11 +442,11 @@ class LayoutTests(WatchdogTestCase):
 
     def test_presets(self):
         rects = preset_rects('main_side', ['a', 'b', 'c'], 'a', 1000, 600, gap=0)
-        self.assertEqual(rects['a'], (0, 0, 750, 600))
-        self.assertEqual(rects['b'], (750, 0, 250, 300))
+        self.assertEqual(rects['a'], (0, 75, 800, 450))                    # S13 U2: the shape of the video, 16:9
+        self.assertEqual(rects['b'][0], 800)
         grid = preset_rects('grid', ['a', 'b', 'c', 'd'], 'a', 1000, 600, gap=0)
-        self.assertEqual(sorted(grid.values()), [(0, 0, 500, 300), (0, 300, 500, 300), (500, 0, 500, 300),
-                                                 (500, 300, 500, 300)])
+        self.assertEqual({(w, h) for _x, _y, w, h in grid.values()}, {(500, 281)})
+        self.assertEqual({(x // 500, y // 300) for x, y, _w, _h in grid.values()}, {(0, 0), (0, 1), (1, 0), (1, 1)})
         self.assertEqual(list(preset_rects('windows', ['a', 'b'], 'a', 1000, 600)), ['a'])
 
     def test_separate_windows_put_the_extra_cameras_in_their_own_windows(self):

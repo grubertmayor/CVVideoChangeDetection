@@ -108,23 +108,19 @@ class DetectorTabWindowTests(WatchdogTestCase):
         window._ip_profile_chosen(profile)
         QApplication.processEvents()
 
-    WHOLE = ('MOG2', 'OC-SORT')                  # algorithm subsections with no basic row: shown whole
-
     def advanced_rows_visible(self):
         rows = {key: label.parentWidget() for key, label in self.window._param_labels.items()}
-        return [key for key, row in rows.items() if PARAM_SPECS[key].group == 'Advanced' and not row.isHidden()
-                and PARAM_SPECS[key].subsection not in self.WHOLE]
+        return [key for key, row in rows.items() if PARAM_SPECS[key].group == 'Advanced' and not row.isHidden()]
 
     def test_advanced_parameters_behind_the_toggle_in_the_ip_window_only(self):
         self.open()
         self.assertEqual(self.advanced_rows_visible(), [])
         basic = [k for k, label in self.window._param_labels.items() if PARAM_SPECS[k].group == 'Basic']
-        self.assertTrue(basic and not any(self.window._param_labels[k].parentWidget().isHidden() for k in basic))
+        hidden = [k for k in basic if self.window._param_labels[k].parentWidget().isHidden()]
+        self.assertEqual(hidden, ['preprocessing_blur_size'])                    # SuBSENSE never blurs (S13 U8)
         self.window.show_advanced_params.setChecked(True)
         self.assertGreater(len(self.advanced_rows_visible()), 10)
         self.window.show_advanced_params.setChecked(False)
-        mog2 = [k for k, s in PARAM_SPECS.items() if s.subsection == 'MOG2' and k in self.window._param_labels]
-        self.assertTrue(mog2 and not any(self.window._param_labels[k].parentWidget().isHidden() for k in mog2))
         self.window._show_selection_page()
         self.assertGreater(len(self.advanced_rows_visible()), 10)                # the classic window: all
 

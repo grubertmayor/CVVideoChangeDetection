@@ -93,7 +93,7 @@ class SpaceStop(QObject):
         """The IP window itself, a modal dialog over it (a message box), or a robot question (S10 U4: not modal, so
         the STOP button stays clickable): Space is STOP there too."""
         main = self.page.window()
-        if window is main:
+        if window is main or window.objectName() == 'cameraWindow':      # S13 U3: a camera in its own window
             return True
         parent = window.parentWidget()
         return ((window.isModal() or window.objectName() == 'robotQuestion') and parent is not None
@@ -107,6 +107,7 @@ class VideoHost(QWidget):
     def __init__(self, area, panel):
         super().__init__()
         self.panel = panel
+        self.top_line = None                     # the line of «Режим їзди» lies over the top of the video (S13 U4)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(area)
@@ -127,7 +128,16 @@ class VideoHost(QWidget):
     def _place(self):
         width = self.panel.maximumWidth()
         self.panel.setGeometry(max(0, self.width() - width), 0, width, self.height())
+        self.place_line()
         self.panel.raise_()
+
+    def place_line(self):
+        line = self.top_line
+        if line is not None and not line.isHidden():
+            line.setGeometry(0, 0, self.width(), line.sizeHint().height())
+            line.raise_()
+            if not self.panel.isHidden():
+                self.panel.raise_()
 
 
 class FixedRow(QScrollArea):
@@ -189,7 +199,7 @@ class IpPage(QWidget):
         self.journal = journal
         self.actions = actions
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 10, 14, 10)
+        root.setContentsMargins(6, 4, 6, 4)          # S13 U1: the picture gets the room
         root.setSpacing(8)
         self.top_bar = TopBar()
         self.top_bar.stopClicked.connect(lambda: actions.stop(*STOP_BUTTON))
@@ -218,12 +228,13 @@ class IpPage(QWidget):
         layout.setSpacing(8)
         self.cameras_view = CameraArea()         # S10 U3: one tile per shown camera, by the chosen layout
         self.readiness_panel = ReadinessPanel()  # S10 U4: over the right side, never in the way of driving
-        layout.addWidget(VideoHost(self.cameras_view, self.readiness_panel), 1)
+        self.video_host = VideoHost(self.cameras_view, self.readiness_panel)
+        layout.addWidget(self.video_host, 1)
         bottom = self.bottom_panel = QFrame()
         bottom.setObjectName('card')
         rows = QVBoxLayout(bottom)
-        rows.setContentsMargins(12, 8, 12, 8)
-        rows.setSpacing(6)
+        rows.setContentsMargins(8, 3, 8, 3)
+        rows.setSpacing(3)
         bottom_layout = QHBoxLayout()
         rows.addLayout(bottom_layout)
         rows.addLayout(self._build_robot_row())
@@ -243,11 +254,12 @@ class IpPage(QWidget):
         for preset in LAYOUTS:
             self.layout_combo.addItem(LAYOUT_NAMES[preset], preset)
         self.layout_combo.setToolTip('[NEW] Розкладка камер: основна велика + смуга збоку, сітка 2×2, окремі '
-                                     'вікна або власна (тягніть заголовок камери, щоб перемістити, край — щоб '
-                                     'змінити розмір). За замовчуванням: основна велика + смуга збоку.')
+                                     'вікна або власна (тягніть камеру за будь-яке місце, щоб перемістити, за край '
+                                     'або кут — щоб змінити розмір; форма відео зберігається). За замовчуванням: основна велика + смуга збоку.')
         self.save_layout_button = QPushButton('Зберегти як розкладку цього робота')
-        self.save_layout_button.setToolTip('Запам’ятати поточну розкладку (і розміри камер у власній) у профілі '
-                                           'робота, або для режиму «без робота».')
+        self.save_layout_button.setToolTip('Запам’ятати те, що зараз на екрані, як власну розкладку профілю робота або '
+                                           'режиму «без робота»; «окремі вікна» лишаються окремими вікнами. Клавіша C '
+                                           'робить те саме, якщо її не призначено іншій дії.')
         self.reset_layout_button = QPushButton('Скинути')
         self.reset_layout_button.setToolTip('Повернути розкладку за замовчуванням (основна велика + смуга збоку).')
         self.pause_extras_box = QCheckBox('Пауза додаткових камер')
@@ -255,7 +267,13 @@ class IpPage(QWidget):
         self.pause_extras_box.setToolTip('[NEW] Додаткові камери не підключаються (нуль трафіку від них); '
                                          'основна і камера детектора працюють. Для слабкого зв’язку. Зберігається '
                                          'для робота. Варіанти: так / ні. За замовчуванням: ні.')
-        for widget in (self.layout_combo, self.save_layout_button, self.reset_layout_button,
+        self.driving_button = QPushButton('Режим їзди (Q)')
+        self.driving_button.setObjectName('drivingButton')
+        self.driving_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.driving_button.setToolTip('[NEW] На весь екран: лише камери в поточній розкладці й один рядок стану зверху. '
+                                       'Відео, детекція та керування не перериваються; Q або Esc повертає вікно. '
+                                       'Якщо клавішу Q призначено іншій дії, діє ваше призначення, а режим вмикає ця кнопка.')
+        for widget in (self.driving_button, self.layout_combo, self.save_layout_button, self.reset_layout_button,
                        self.pause_extras_box):
             widget.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             bottom_layout.addWidget(widget)

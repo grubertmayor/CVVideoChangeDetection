@@ -66,7 +66,7 @@ _PLAN = (
     ('app', '--input', _START + ' → «Відеофайл»', 'U2'),
     ('app', '--webcam', _START + ' → «Веб-камера»', 'U2'),
     ('app', '--rtsp', 'Робот → Профіль → Камери → HD URL', 'S11'),
-    ('app', '--transport', 'Робот → Профіль → Камери → Транспорт або ПКМ на камері → TCP / UDP', 'S11'),
+    ('app', '--transport', 'Налаштування → Відео → «Транспорт» або ПКМ на камері → TCP / UDP', 'S11'),
     ('app', '--sub-url', 'Робот → Профіль → Камери → SD URL', 'S11'),
     ('app', '--weak-link', 'Камера: ПКМ → «HD / SD»; Керування → «Пауза додаткових камер»', 'U3'),
     ('app', '--output', 'Класичне вікно (відеофайл): «Вихідне відео» → шлях', 'U8'),
@@ -221,7 +221,7 @@ def coverage_table():
 PARAM_WIDGET_PREFIXES = ('paramRow:', 'sourceWidget:', 'legacyRow:', 'settingControl:')
 PARAM_OTHER_PLACES = {   # key -> (window attribute, place)
     'capture_backend': ('capture_backend', 'Налаштування → Відео → «Бекенд захоплення»'),
-    'rtsp_transport': ('camera_editor', 'Робот → Профіль → Камери → Транспорт'),
+    'rtsp_transport': ('video_transport', 'Налаштування → Відео → «Транспорт»'),
     'weak_link_mode': ('camera_editor', 'Робот → Профіль → Камери: показаний потік HD / SD кожної камери (старе '
                                         'значення переноситься в камери один раз)'),
 }

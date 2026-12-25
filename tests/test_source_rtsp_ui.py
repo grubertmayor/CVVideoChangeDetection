@@ -187,6 +187,13 @@ for _key in LEGACY_ROW_KEYS:
         'P0.P generated sidebar control is authoritative; this old duplicate control is hidden.'
     )
 
+for _name, _why in (('cameraAreaMessage', 'S13 U3: «Розкладку збережено», shown for a few seconds'),
+                    ('cameraTileAlert', 'S13 U1: the alert over the picture, only while there is one'),
+                    ('cameraTileHint', 'S13 U1: ROI help, only while zones are edited'),
+                    ('drivingLine', 'S13 U4: the line of «Режим їзди»'),
+                    ('rowArrow', 'S13 A6: only when a row is wider than the window')):
+    HIDDEN_BY_DESIGN[_name] = _why
+
 
 def top_level_hidden_widgets(window):
     widgets = [window] + window.findChildren(QWidget)
