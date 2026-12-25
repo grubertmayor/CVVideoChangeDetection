@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from tests.test_s13_interface import CustomLayoutTests as _Mouse, InterfaceCase, cameras
+from tests import test_s13_interface
+from tests.test_s13_interface import InterfaceCase, cameras
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
@@ -20,7 +21,9 @@ BIG_AND_SMALL = (('cam1', (0.0, 0.0, 1.0, 1.0)), ('cam2', (0.6, 0.55, 0.3, 0.3))
 
 
 class LayoutCase(InterfaceCase):
-    mouse, drag, choose = _Mouse.mouse, _Mouse.drag, _Mouse.choose
+    mouse = test_s13_interface.CustomLayoutTests.mouse          # not the class itself: its tests would run here again
+    drag = test_s13_interface.CustomLayoutTests.drag
+    choose = test_s13_interface.CustomLayoutTests.choose
 
     def shot(self, name):
         SHOTS.mkdir(parents=True, exist_ok=True)
