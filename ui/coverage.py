@@ -41,7 +41,7 @@ SERVICE_TOOLS = ('sim_rover', 'sim_rover_wipe', 'fake_robot', 'sim_smoke', 'loss
                  'rtsp_impair_proxy', 'bench_camera', 'robot_deps')
 
 CONSOLE_ONLY = ('tools/opt', 'presets', 'eval_events', 'eval_corruption', 'eval_exposure_guard', 'make_eval_clips',
-                'latency_bench', 'gst_decoder_bench', 'track_bench', 'obvious_bench', 'video_bench', 'ui_paint_bench', 'gst_lock_diff', 'video_clock', 'test', 'build_bgs',
+                'latency_bench', 'gst_decoder_bench', 'track_bench', 'obvious_bench', 'session_bench', 'video_bench', 'ui_paint_bench', 'gst_lock_diff', 'video_clock', 'test', 'build_bgs',
                 'install_bgs', 'dump_ui_tree', 'make_alarm_wav', 'setup_gstreamer.ps1', 'tools/relay/install_board.sh',
                 'test_frame_processor',
                 # SITL probes and bench drivers of the robot work (tools/sim): developer checks

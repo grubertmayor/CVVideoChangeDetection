@@ -136,7 +136,8 @@ from ui.action_bindings import ActionBindings, BindingsSection
 from ui.driving_mode import DrivingMode
 from ui.recording import VideoRecordControl
 from ui.settings_pages import FilesPage, PrivacyPage, ServicePage
-from ui.detector_panels import DetectorCameraChoice, EventsGallery, StageTable
+from sample_recorder import AFTER_S, BEFORE_S, SampleRecorder, samples_folder
+from ui.detector_panels import DetectorCameraChoice, EventsGallery, SampleBox, StageTable
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 from ui.video_check import Source as VideoCheckSource, VideoCheckPage, setting_words
 from ui.video_plate import FFMPEG_TIP, MENU_TIP, STREAM_LABELS, VideoPlate, state_words, widest
@@ -1230,6 +1231,7 @@ class CaptureWorker(QThread):
     alertRaised = Signal(str)
     boxGapEnded = Signal(str)           # S13 T7: why an object had no box, for the journal
     cameraTurned = Signal(str)          # S15 D4: the line for the journal
+    sampleDone = Signal(str, int, str)  # S15 R: folder, frames, what went wrong
     shadowsDropped = Signal(str)        # S14 S: blobs that were only sun or shadow, for the journal
 
     def __init__(
@@ -1307,6 +1309,7 @@ class CaptureWorker(QThread):
             'corrupted': False,
         }
         self._commands = queue.Queue()
+        self.samples = SampleRecorder(on_done=self.sampleDone.emit)       # S15 R: «Записати приклад»
         self._stop_event = threading.Event()
         self._capture = None
         self._capture_timestamps = deque(maxlen=30)
@@ -1674,6 +1677,7 @@ class CaptureWorker(QThread):
             self.errorOccurred.emit(str(exc))
         finally:
             gc.enable()
+            self.samples.close()
             if self._snapshots is not None:
                 self._snapshots.flush()          # events still collecting their best frame
             if self._capture is not None:
@@ -2392,12 +2396,16 @@ class CaptureWorker(QThread):
                     continue
 
                 _t0 = time.perf_counter()
+                frame_time = _frame_time(frame_details)
+                seen = stabilized_frame.copy() if is_rtsp else None        # S15 R: as the detector gets it
                 result = processor.process_frame(
                     stabilized_frame,
                     use_artifact_filter=True,
                     frame_idx=frame_index,
-                    timestamp=_frame_time(frame_details),
+                    timestamp=frame_time,
                 )
+                if is_rtsp:
+                    self.samples.add(seen, frame_time, result, processor.settings, self.algorithm, processor.roi_zones)
                 self._add_stage_times(result, processor)
                 self._note_box_gaps(result)
                 self._note_shadows(result)
@@ -4183,6 +4191,10 @@ class MainWindow(QMainWindow):
         self.detector_camera_choice = DetectorCameraChoice()
         self.detector_camera_choice.chosen.connect(self._detector_camera_chosen)
         page.detector_left.addWidget(self.detector_camera_choice)
+        self.sample_box = SampleBox()
+        self.sample_box.button.clicked.connect(lambda: self.action_bindings.catalog.run('record.sample', SOURCE_SCREEN))
+        self.sample_box.open_folder.clicked.connect(self._open_samples)
+        page.detector_left.addWidget(self.sample_box)
         self.stage_table = StageTable()            # placed after the moved panels (_enter_ip_mode)
         snapshots = self.session_dir if self.session_dir is not None else ROOT_DIR / 'screenshots'
         self.events_gallery = EventsGallery(snapshots, open_url=self._open_folder)
@@ -4193,6 +4205,30 @@ class MainWindow(QMainWindow):
                                              'всі, як і раніше. Вимкнено (за замовчуванням).')
         self.show_advanced_params.toggled.connect(self._apply_param_level)
         page.detector_right.addWidget(self.show_advanced_params)
+
+    def _save_sample(self):
+        """S15 R: (began, what to say). The worker keeps the last seconds; the pictures stay in logs/samples."""
+        worker = self.worker
+        samples = getattr(worker, 'samples', None)
+        if samples is None or not worker.isRunning() or self.worker_source_type != 'rtsp':
+            return False, 'відео камери не працює, записувати нічого'
+        if samples.busy:
+            return False, 'приклад уже записується'
+        if not samples.save():
+            return False, 'детектор ще не отримав жодного кадру'
+        self.sample_box.recording()
+        return True, 'записую приклад: останні {:.0f} с і наступні {:.0f} с'.format(BEFORE_S, AFTER_S)
+
+    def _sample_done(self, folder, frames, error):
+        text = ('приклад не записано: {}'.format(error) if error
+                else 'приклад записано: {}, кадрів: {}'.format(Path(folder).name, frames))
+        self.sample_box.done(text)
+        self.journal.add(JOURNAL_WARNING if error else JOURNAL_INFO, 'детектор', text)
+
+    def _open_samples(self):
+        folder = samples_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        self._open_folder(str(folder))
 
     def _param_applies(self, spec):
         """S13 U8: a parameter that does nothing for the chosen algorithm or tracker is not shown at all."""
@@ -6916,6 +6952,8 @@ class MainWindow(QMainWindow):
         )
         if hasattr(worker, 'boxGapEnded'):
             worker.boxGapEnded.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
+        if hasattr(worker, 'sampleDone'):
+            worker.sampleDone.connect(self._sample_done)
         if hasattr(worker, 'cameraTurned'):
             worker.cameraTurned.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
         if hasattr(worker, 'shadowsDropped'):

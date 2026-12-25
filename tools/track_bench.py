@@ -322,6 +322,39 @@ def pooled(call, tasks, workers):
             return [row for rows in pool.map(call, tasks) for row in rows]
 
 
+def play_sample(folder, extra=None):
+    """The text of ``--sample``: the alerts and the boxes now, beside those that were recorded (S15 R)."""
+    import sample_recorder
+
+    sample, frames = sample_recorder.load(folder)
+    settings = dict(eval_events.BASE_SETTINGS, **sample['settings'])
+    settings.update(extra or {})
+    processor = eval_events.create_processor(sample['algorithm'], settings.get('tracker_type', 'simple'), settings)
+    if sample.get('zones'):
+        processor.set_roi_zones([tuple(zone) for zone in sample['zones']])
+    lines, alerts, start = [], [], None
+    lines += ['{} · {} · {}x{}'.format(sample['algorithm'], settings.get('tracker_type', 'simple'), *sample['size']),
+              '| t, s | boxes now | boxes then |', '|---|---|---|']
+    before = None
+    for index, (picture, record) in enumerate(frames):
+        start = record['t'] if start is None else start
+        result = _process(processor, picture, index, record['t'])
+        at = round(record['t'] - start, 2)
+        now = [[int(n)] + [int(v) for v in box] for n, box in zip(result.get('confirmed_ids') or (), result['confirmed_boxes'])]
+        alerts += [(at, number, 'now') for number in result['new_tracks']] + [(at, number, 'then') for number in record['new']]
+        shown = 'learning' if result.get('calibrating') else _boxes_text(now), _boxes_text(record['boxes'])
+        if (len(now), len(record['boxes']), shown[0] == 'learning') != before:       # a line when the number of boxes changes
+            lines.append('| {:.2f} | {} | {} |'.format(at, *shown))
+        before = len(now), len(record['boxes']), shown[0] == 'learning'
+    for when, title in (('now', 'alerts now'), ('then', 'alerts then')):
+        lines.append('{}: {}'.format(title, ', '.join('{:.2f} s id {}'.format(at, n) for at, n, w in alerts if w == when) or 'none'))
+    return '\n'.join(lines)
+
+
+def _boxes_text(boxes):
+    return ' '.join('#{}({},{},{},{})'.format(*box) for box in boxes) or '-'
+
+
 def _main_real(args, extra, begin):
     from tools import track_real
 
@@ -349,12 +382,18 @@ def main(argv=None):
     p.add_argument('--out', default=None)
     p.add_argument('--real', action='store_true', help='CDnet videos instead of the scenes (tools.track_real)')
     p.add_argument('--clips', default='', help='--real: only clips whose name starts with one of these')
+    p.add_argument('--sample', default=None, metavar='FOLDER', help='play a folder of «Записати приклад»: alerts and boxes')
     p.add_argument('--tracks', action='store_true', help='--real: only the trackers, on stored blobs')
     args = p.parse_args(argv)
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(errors='replace')
     extra = {k: eval_events._parse_override(v) for k, v in (item.split('=', 1) for item in args.set)}
     begin = time.perf_counter()
+    if args.sample:
+        with tempfile.TemporaryDirectory(prefix='track_bench_', ignore_cleanup_errors=True) as folder:
+            _own_folder(folder)
+            print(play_sample(args.sample, extra))
+        return 0
     if args.real:
         return _main_real(args, extra, begin)
     rows = run([s for s in args.scenes.split(',') if s], [int(s) for s in args.seeds.split(',')],
