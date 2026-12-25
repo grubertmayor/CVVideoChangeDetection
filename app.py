@@ -4679,7 +4679,9 @@ class MainWindow(QMainWindow):
         self.canvas.setMinimumSize(520, 360)
         self.canvas._empty_label.setText(S.EMPTY_CANVAS)
         self._panels.restore_all()
-        self.ip_page.cameras_view.set_cameras([], '')              # no tile listens to the canvas' mouse any more
+        for tile in self.ip_page.cameras_view.tiles.values():      # no tile listens to the canvas' mouse any more; the
+            if tile.canvas is self.canvas:                         # others stay: the robot HUD may live on one of them
+                tile.release_canvas()
         self.canvas.unsetCursor()
         if self.canvas.parentWidget() is not self._video_box:       # it was the picture of a camera tile (S13 U1)
             self._video_box.layout().insertWidget(2, self.canvas, 1)

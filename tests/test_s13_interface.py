@@ -355,7 +355,7 @@ class DrivingModeTests(InterfaceCase):
         window.choose_setup_button.click()
         self.settle()
         self.assertIs(window.canvas.parentWidget(), window._video_box)
-        self.assertEqual(window.ip_page.cameras_view.tiles, {})
+        self.assertFalse(any(tile.canvas is window.canvas for tile in window.ip_page.cameras_view.tiles.values()))
         self.assertFalse(window.stop_source_button.isHidden())
 
 

@@ -30,6 +30,9 @@ WINDOW = 150                      # frames for the p95 (10 s at 15 fps)
 BUDGETS_MS = {'subsense': (50.0, 50.0), 'gsoc': (30.0, 40.0)}      # (target, hard limit); CLAUDE.md
 IMAGE_EXTS = ('.jpg', '.jpeg', '.png')
 GALLERY_SIZE = 24
+STAGE_NAMES = {'corrupt': 'фільтр битих кадрів', 'stabilize': 'стабілізація', 'light': 'захист від змін світла',
+               'blur': 'розмиття', 'apply': 'модель фону', 'morph': 'морфологія', 'blobs': 'блоби',
+               'filter': 'фільтр блобів', 'track': 'трекер', 'mask': 'маска'}
 MIN_MOVE_TEXT = ('«мін. рух» — найповільніший рух, який детектор ще підтвердить як новий рухомий об’єкт (з '
                  'налаштувань трекера: зміщення за вікно спостереження). Повільніший рух вважається тлом і тривоги не '
                  'дає.')
@@ -60,7 +63,7 @@ class StageTable(QWidget):
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setDefaultSectionSize(22)
-        self.table.setMinimumHeight(22 * 8 + 28)                  # seven stages and the total without a scroll
+        self.table.setMinimumHeight(22 * 11 + 28)                 # ten stages and the total without a scroll
         self.table.setToolTip('Час кожного етапу на останньому кадрі і 95-й процентиль за останні {} кадрів.'
                               .format(WINDOW))
         layout.addWidget(self.table)
@@ -85,7 +88,7 @@ class StageTable(QWidget):
         rows = list(self.samples.items())
         self.table.setRowCount(len(rows) + 1)
         for i, (stage, values) in enumerate(rows):
-            for j, text in enumerate((stage, '{:.1f}'.format(values[-1]), '{:.1f}'.format(p95(values)))):
+            for j, text in enumerate((STAGE_NAMES.get(stage, stage), '{:.1f}'.format(values[-1]), '{:.1f}'.format(p95(values)))):
                 self.table.setItem(i, j, QTableWidgetItem(text))
         total_p95 = p95(self.total)
         cells = ('усього', '{:.1f}'.format(self.total[-1]) if self.total else '—',

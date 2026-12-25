@@ -687,6 +687,7 @@ class BaseProcessor:
         self._blind_reason = None        # why frames did not reach the tracker: the model relearned
         self._keep_objects = False       # this warm-up comes from an exposure change: the scene is the same
         self.box_gaps = []               # (id, seconds, reason) of boxes that came back on this frame (S13 T7)
+        self._light_error_at = float('-inf')
         self.light_ms = 0.0              # compensation + exposure guard on the last frame, for the stage table
         self.box_lost = []               # the same for boxes that never came back
         self._mask = None
@@ -815,7 +816,14 @@ class BaseProcessor:
         """The frame for the model: at the learned brightness, or as it is when the guard has just started a new model
         (its first frame must have the brightness of all the later ones)."""
         started = time.perf_counter()
-        steady = self._steady_light(bgr_frame)
+        try:
+            steady = self._steady_light(bgr_frame)
+        except cv2.error as error:                            # the detector goes on with the frame as it is
+            if started - self._light_error_at >= 10.0:
+                self._light_error_at = started
+                logging.getLogger(__name__).warning('brightness compensation failed: %s', error)
+            self.brightness.reset()
+            steady = bgr_frame
         resets = self.scene_resets
         self._guard_exposure(steady)
         if self.scene_resets != resets and steady is not bgr_frame:
