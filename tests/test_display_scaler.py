@@ -150,6 +150,7 @@ class WindowUsesScalerTests(WatchdogTestCase):
         worker.take_metrics.return_value = {}
         worker.hud_state.return_value = ('ok', None)
         worker.video_kbps.return_value = None
+        worker.link_numbers.return_value = None
         window.worker = worker
         window.canvas.resize(640, 360)
         for index, (width, height, num, den, expected) in enumerate((
@@ -187,6 +188,7 @@ class WindowUsesScalerTests(WatchdogTestCase):
                 worker.isRunning.return_value = True
                 worker.take_overlay.return_value = {}
                 worker.take_metrics.return_value = {}
+                worker.link_numbers.return_value = None
                 worker.take_latest_frame.return_value = None
                 window.worker = worker
                 window.worker_source_type = 'rtsp'
@@ -233,7 +235,7 @@ class ScalerLifecycleTests(WatchdogTestCase):
                 window.canvas.resize(800, 450)
                 QApplication.sendEvent(window.canvas, QResizeEvent(QSize(800, 450), old))
                 ratio = window.canvas.devicePixelRatioF()
-                self.assertEqual(scaler._target, (round(800 * ratio), round(450 * ratio)))
+                self.assertEqual(scaler._target, (round(800 * ratio), round(450 * ratio), False))   # not stretched
                 window._worker_finished()
                 self.assertIsNone(window._display_scaler)
                 self.assertFalse(scaler.is_alive())

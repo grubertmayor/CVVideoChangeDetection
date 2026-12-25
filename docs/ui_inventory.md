@@ -5,7 +5,6 @@
 | Сторінка | Тип | Атрибут | Ключ налаштування | Текст | Що робить | Нове місце |
 | --- | --- | --- | --- | --- | --- | --- |
 | ip | QLineEdit | rtsp_url | rtsp_url | rtsp://адреса-камери:554/потік | RTSP URL for this session (not saved) | Робот → Профіль → камери (HD URL); U3 |
-| ip | QCheckBox | hud_kbps |  | Показувати кбіт/с на відео · NEW | S10 U3: video kbit/s on the HUD (display only) | Налаштування → Відео → «Показувати кбіт/с» |
 | ip | QLineEdit | rtsp_sub_url |  | rtsp://адреса-камери:554/під-потік | sub-stream URL for «слабкий зв'язок» (not saved) | Робот → Профіль → камери (SD URL); U3 |
 | ip | QComboBox | rtsp_transport | rtsp_transport | TCP / UDP | rtsp_transport TCP / UDP (strict) | Налаштування → Відео; транспорт камери в профілі (U3) |
 | ip | QComboBox | capture_backend | capture_backend | PyAV · NEW / FFmpeg / GStreamer · NEW | capture_backend PyAV / FFmpeg / GStreamer | Налаштування → Відео |

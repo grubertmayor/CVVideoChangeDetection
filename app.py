@@ -135,9 +135,12 @@ from ui.robot_pages import RobotPages
 from ui.action_bindings import ActionBindings, BindingsSection
 from ui.driving_mode import DrivingMode
 from ui.recording import VideoRecordControl
-from ui.settings_pages import FilesPage, PrivacyPage, ServicePage, VideoCheckPage
-from ui.detector_panels import DetectorCameraChoice, EventsGallery, StageTable
+from ui.settings_pages import FilesPage, PrivacyPage, ServicePage
+from sample_recorder import AFTER_S, BEFORE_S, SampleRecorder, samples_folder
+from ui.detector_panels import DetectorCameraChoice, EventsGallery, SampleBox, StageTable
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
+from ui.video_check import Source as VideoCheckSource, VideoCheckPage, setting_words
+from ui.video_plate import FFMPEG_TIP, MENU_TIP, STREAM_LABELS, VideoPlate, state_words, widest
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
@@ -401,7 +404,8 @@ def track_label_text(track_id):
 
 
 LAST_SOURCE_KEY = 'ui/last_source'        # S10 U2: the start window's last choice
-HUD_KBPS_KEY = 'ui/hud_kbps'              # S10 U3: kbit/s on the video (display only)
+HUD_KBPS_KEY = 'ui/hud_kbps'              # S10 U3: the old check box; read once and removed (_old_kbps_switch)
+HUD_PLATE_ALPHA = 150                      # S15 V4: white letters stay readable on a white wall (contrast > 4.5)
 ROI_HINT_CLASSIC = ('R або подвійний клік - режим редагування · ЛКМ+перетягування - додати · ПКМ - видалити · '
                     'потім «Ігнорувати вибрані зони»')
 ROI_HINT_IP = ROI_HINT_CLASSIC
@@ -423,6 +427,7 @@ def last_choice_text(source, profile, names):
 
 
 BOX_GAP_LINE_S = 5.0
+SHADOW_LINE_S = 60.0
 BOX_GAP_REASONS = {
     'frames': 'не було кадрів (зв’язок)',
     'reset': 'зміна яскравості',
@@ -447,6 +452,28 @@ def box_gap_totals(gaps):
     return 'Скільки разів бокс об’єкта зникав:\n' + '\n'.join(
         '{}: {} ({} с)'.format(BOX_GAP_REASONS.get(reason, reason), count, '{:.1f}'.format(total).replace('.', ','))
         for reason, (count, total) in rows)
+
+
+def shadow_line_text(count):
+    """The journal line of the shadow filter (S14 S)."""
+    return 'Тінь або сонце, не об’єкт: відкинуто плям — {}'.format(count)
+
+
+def shadow_totals_text(shadows):
+    dropped, doubt = shadows or (0, 0)
+    return ('Плями, які детектор визнав тінню чи сонцем і не передав трекеру (рахується кожна пляма на кожному кадрі): '
+            '{}. Плям на гладкому тлі, де відрізнити тінь від об’єкта не можна (вважаються об’єктами): {}.').format(dropped, doubt)
+
+
+CLEANED_NAMES = {'same': 'місце вже як порожня сцена', 'soft': 'м’яка тінь біля об’єкта', 'lit': 'лише інше освітлення',
+                 'uncovered': 'старе місце, звідки пішли'}
+CAMERA_TURNED_LINE = 'Камеру зрушено, вчу фон заново'
+
+
+def cleaned_text(cleaned):
+    """How many parts of the mask each step of mask_cleaner removed (S15 D1)."""
+    return 'Очищення маски прибрало зайвих частин: ' + ', '.join(
+        '{} — {}'.format(name, (cleaned or {}).get(step, 0)) for step, name in CLEANED_NAMES.items()) + '.'
 
 
 def _frame_time(details):
@@ -761,33 +788,6 @@ def _rtsp_stalled(capture, frame_age_s, stall_s):
 WEAK_LINK_MAX_DIMENSION = 640       # S7 V6 / S10 U3: an SD stream is processed at no more than 640 px
 SMALL_FRAME_WARNING = ('кадр менший за розмір обробки: параметри в пікселях діють інакше — перемкніть обробку на '
                        'менший розмір')
-STREAM_LABELS = {'hd': 'HD', 'sd': 'SD'}
-HUD_KBPS_STALE_S = 2.0               # no packet for this long: the HUD hides kbit/s
-HUD_STATES = {'ok': 'OK', 'loss': 'втрата пакетів', 'catchup': 'наздоганяю', 'no_signal': 'немає сигналу',
-              'dead': 'з’єднання втрачено', 'reconnect': 'перепідключення'}
-
-
-def video_hud_text(state, lag_ms, kbps, stream, attempt=None):
-    """S7 V6: the line over the live video: state, how far behind (ms), the video kbit/s, the shown stream (S10 U3:
-    'SD' / 'HD' when the camera has both, '' otherwise). While switching, attempt is the stream switched to.
-
-    The lag is measured against the best frame of the session (PTS vs arrival): the network's constant delay is
-    not in it, a backlog or a stall is."""
-    if state == 'switch':
-        return 'відео: перемикаю на {}'.format(attempt)
-    words = [HUD_STATES.get(state, state)]
-    if state == 'reconnect' and attempt:
-        words[0] += ' · спроба {}'.format(attempt)
-    parts = ['відео: ' + words[0]]
-    if lag_ms is not None and state != 'reconnect':
-        parts.append('відставання {:.0f} мс'.format(lag_ms))
-    if kbps is not None:
-        parts.append('{:.0f} кбіт/с'.format(kbps))
-    if stream:
-        parts.append(stream)
-    return ' · '.join(parts)
-
-
 def stale_signal_text(age_s, stall_s):
     """Overlay text once no new frame arrived for the stall timeout ('' before that)."""
     if age_s < stall_s:
@@ -1230,6 +1230,9 @@ class CaptureWorker(QThread):
     errorOccurred = Signal(str)
     alertRaised = Signal(str)
     boxGapEnded = Signal(str)           # S13 T7: why an object had no box, for the journal
+    cameraTurned = Signal(str)          # S15 D4: the line for the journal
+    sampleDone = Signal(str, int, str)  # S15 R: folder, frames, what went wrong
+    shadowsDropped = Signal(str)        # S14 S: blobs that were only sun or shadow, for the journal
 
     def __init__(
         self,
@@ -1253,6 +1256,7 @@ class CaptureWorker(QThread):
         self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
         self._requested_transport = None
         self._box_gap_line_at, self._box_gaps_unsaid = -math.inf, 0       # S13 T7
+        self._shadow_line_at, self._shadows_unsaid = -math.inf, 0         # S14 S
         self._active_rtsp_transport = None
         self.camera_name = None          # S7 V3: a robot profile's camera name; errors show it instead of the URL
         self.native_processing = False   # S7 V6 / S10 U3: an SD stream: processed at no more than 640 px
@@ -1305,6 +1309,7 @@ class CaptureWorker(QThread):
             'corrupted': False,
         }
         self._commands = queue.Queue()
+        self.samples = SampleRecorder(on_done=self.sampleDone.emit)       # S15 R: «Записати приклад»
         self._stop_event = threading.Event()
         self._capture = None
         self._capture_timestamps = deque(maxlen=30)
@@ -1403,16 +1408,11 @@ class CaptureWorker(QThread):
         measure = getattr(getattr(self, '_capture', None), 'decoder_delay', None)
         return measure() if callable(measure) else None
 
-    def video_kbps(self):
-        """Received video kbit/s (PyAV counts its packets); None when the capture does not count them."""
-        capture = getattr(self, '_capture', None)
-        snapshot = getattr(getattr(capture, 'packets', None), 'snapshot', None)
-        if not callable(snapshot):
-            return None
-        age = getattr(capture, 'packet_age_s', None)
-        if callable(age) and age() >= HUD_KBPS_STALE_S:
-            return None                      # no packets: an old rate would say data still flows
-        return snapshot().get('bitrate_kbps')
+    def link_numbers(self):
+        """S15 V4: loss, bitrate and transport of the last 10 s as the capture counts them (PyAV, GStreamer); None when
+        it does not count them (OpenCV) or nothing arrives."""
+        numbers = getattr(getattr(self, '_capture', None), 'link_numbers', None)
+        return numbers() if callable(numbers) else None
 
     def _processing_dimension(self, settings):
         """The largest side the detector gets (0 = the frame's own size). After an HD/SD switch the size of the
@@ -1509,6 +1509,32 @@ class CaptureWorker(QThread):
             return
         unsaid, self._box_gaps_unsaid, self._box_gap_line_at = self._box_gaps_unsaid + len(gaps) - 1, 0, now
         self.boxGapEnded.emit(box_gap_text(*gaps[-1], back=len(gaps) > len(lost)) + (' (і ще {})'.format(unsaid) if unsaid else ''))
+
+    def _note_shadows(self, result):
+        """S14 S: how many blobs were only light, and how many could not be told; one journal line per SHADOW_LINE_S."""
+        counts = result.get('light') or {}
+        dropped, doubt = int(counts.get('dropped', 0)), int(counts.get('doubt', 0))
+        removed = {step: count for step, count in (result.get('cleaned') or {}).items() if count}
+        if removed:
+            with self._metrics_lock:
+                before = self._metrics.get('cleaned') or {}
+                self._metrics['cleaned'] = {step: before.get(step, 0) + removed.get(step, 0) for step in CLEANED_NAMES}
+        if not dropped and not doubt:
+            return
+        with self._metrics_lock:
+            before = self._metrics.get('shadows') or (0, 0)
+            self._metrics['shadows'] = (before[0] + dropped, before[1] + doubt)
+        if not dropped:
+            return
+        self._shadows_unsaid += dropped
+        now = time.monotonic()
+        if now - self._shadow_line_at >= SHADOW_LINE_S:
+            self.shadowsDropped.emit(shadow_line_text(self._shadows_unsaid))
+            self._shadow_line_at, self._shadows_unsaid = now, 0
+
+    def _note_camera_turned(self, result):
+        if result.get('camera_turned'):
+            self.cameraTurned.emit(CAMERA_TURNED_LINE)
 
     def _settings_snapshot(self):
         """The settings with the video values of this camera's backend + transport pair (S12 P1, video_pairs)."""
@@ -2369,14 +2395,20 @@ class CaptureWorker(QThread):
                     continue
 
                 _t0 = time.perf_counter()
+                frame_time = _frame_time(frame_details)
+                seen = stabilized_frame.copy() if is_rtsp else None        # S15 R: as the detector gets it
                 result = processor.process_frame(
                     stabilized_frame,
                     use_artifact_filter=True,
                     frame_idx=frame_index,
-                    timestamp=_frame_time(frame_details),
+                    timestamp=frame_time,
                 )
+                if is_rtsp:
+                    self.samples.add(seen, frame_time, result, processor.settings, self.algorithm, processor.roi_zones)
                 self._add_stage_times(result, processor)
                 self._note_box_gaps(result)
+                self._note_shadows(result)
+                self._note_camera_turned(result)
                 model_notice = result.get('model_error')     # once per burst of model errors
                 if model_notice:
                     self.statusChanged.emit(model_notice)
@@ -2445,6 +2477,7 @@ class CaptureWorker(QThread):
                 # whole pipeline: model, morphology, blobs, tracker, publishing, alerts
                 stride.record((time.perf_counter() - pipeline_started) * 1000.0)
         finally:
+            self.samples.close()
             # reader is None when stop came during a reopen (the old one is stopped)
             if reader is not None and not reader.stop():
                 raise RuntimeError('Could not stop the live video reader thread.')
@@ -2832,6 +2865,8 @@ class CaptureWorker(QThread):
                 stabilized_frame, frame_idx=frame_index, timestamp=frame_index / max(self._capture_fps(), 1e-6))
             self._add_stage_times(result, processor)
             self._note_box_gaps(result)
+            self._note_shadows(result)
+            self._note_camera_turned(result)
             model_notice = result.get('model_error')     # once per burst of model errors
             if model_notice:
                 self.statusChanged.emit(model_notice)
@@ -2995,16 +3030,16 @@ class DisplayScaler:
     def __init__(self, source):
         self._source = source
         self._lock = threading.Lock()
-        self._target = (0, 0)
+        self._target = (0, 0, False)
         self._latest = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name='display-scaler', daemon=True)
         self._thread.start()
 
-    def set_target(self, width, height):
-        """Canvas size in physical pixels."""
+    def set_target(self, width, height, stretched=False):
+        """Canvas size in physical pixels; stretched: the picture takes exactly this shape (S14 C1)."""
         with self._lock:
-            self._target = (max(0, int(width)), max(0, int(height)))
+            self._target = (max(0, int(width)), max(0, int(height)), bool(stretched))
 
     def take(self):
         """The newest scaled frame dict (with 'source_size'), or None if nothing new."""
@@ -3020,10 +3055,13 @@ class DisplayScaler:
         self._thread.join(timeout)
 
     @staticmethod
-    def fit(frame, target, pixel_aspect=(1, 1)):
+    def fit(frame, target, pixel_aspect=(1, 1), stretched=False):
         height, width = frame.shape[:2]
         if target[0] <= 0 or target[1] <= 0:
             return frame
+        if stretched:                                     # each side on its own, never enlarged here
+            size = min(width, target[0]), min(height, target[1])
+            return frame if size == (width, height) else cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
         fitted = _display_size(width, height, pixel_aspect).scaled(QSize(*target), Qt.AspectRatioMode.KeepAspectRatio)
         if fitted.isEmpty():
             return frame
@@ -3039,9 +3077,9 @@ class DisplayScaler:
                     continue
                 frame = display['frame']
                 with self._lock:
-                    target = self._target
+                    *target, stretched = self._target
                 scaled = dict(display)
-                scaled['frame'] = self.fit(frame, target, display.get('pixel_aspect', (1, 1)))
+                scaled['frame'] = self.fit(frame, target, display.get('pixel_aspect', (1, 1)), stretched)
                 scaled['source_size'] = (frame.shape[1], frame.shape[0])
             except (cv2.error, KeyError, AttributeError, ValueError) as error:
                 _log_rate_limited('display-scaler', 'Display scaling failed: %s', error)
@@ -3063,10 +3101,11 @@ class VideoCanvas(QWidget):
         self.last_overlay_labels = []          # what the last paint wrote on the boxes (for tests)
         self.last_overlay_label_rects = []     # and where (canvas QRect per label)
         self.stale_text = ''
-        self.hud_text = ''                  # S7 V6: live video state / lag / kbit/s
+        self.hud_text = ''                  # S15 V4: ui.video_plate: ms, loss, kbit/s, or what is wrong
         self._source_size = None            # (w, h) of the camera frame the overlays refer to
         self._pixel_aspect = (1, 1)
         self.last_paint_scaled = False
+        self.stretched = False              # S14 C1: the custom layout fills the widget, whatever the video's shape
         self.resized = None                 # callback: the display target size changed
         self.corrupted_indicator = False
         self.draw_mode = False
@@ -3116,9 +3155,20 @@ class VideoCanvas(QWidget):
         size = _display_size(*self.source_frame_size(), self._pixel_aspect)
         return size.width() / size.height() if size.height() > 0 else None
 
+    def set_stretched(self, on):
+        """Fill the whole widget; x and y then have scales of their own, for the boxes, zones and clicks too."""
+        if bool(on) == self.stretched:
+            return
+        self.stretched = bool(on)
+        if self.resized is not None:
+            self.resized()
+        self.update()
+
     def _image_geometry(self):
         if self._image.isNull():
             return None
+        if self.stretched:
+            return self.rect() if self.width() > 0 and self.height() > 0 else None
         image_size = _display_size(*self.source_frame_size(), self._pixel_aspect).scaled(
             self.size(), Qt.AspectRatioMode.KeepAspectRatio
         )
@@ -3227,16 +3277,17 @@ class VideoCanvas(QWidget):
             self._paint_hud(painter, target)
 
     def _paint_hud(self, painter, target):
-        """S7 V6: state, lag and kbit/s of the live video in the bottom-left corner of the picture."""
+        """S15 V4: the numbers of the live video in the bottom-left corner of the picture."""
         font = QFont(painter.font())
         font.setPixelSize(max(12, self._label_font_px() - 2))
         metrics = QFontMetrics(font)
         pad = max(3, font.pixelSize() // 4)
         height = metrics.height() + pad          # bottom-left: the top-left is the БИТИЙ КАДР badge's
         plate = QRect(target.left() + pad, target.bottom() - pad - height,
-                      metrics.horizontalAdvance(self.hud_text) + 2 * pad, height)
-        warn = not self.hud_text.startswith('відео: OK')
-        painter.fillRect(plate, QColor(120, 20, 20, 200) if warn else QColor(8, 13, 22, 190))
+                      max(metrics.horizontalAdvance(self.hud_text), metrics.horizontalAdvance(widest(self.hud_text)))
+                      + 2 * pad, height)
+        warn = self.hud_text.startswith('відео: ')          # a state in words: something is wrong
+        painter.fillRect(plate, QColor(120, 20, 20, 200) if warn else QColor(8, 13, 22, HUD_PLATE_ALPHA))
         painter.setFont(font)
         painter.setPen(QColor(255, 255, 255))
         painter.drawText(plate, Qt.AlignmentFlag.AlignCenter, self.hud_text)
@@ -3527,6 +3578,7 @@ class MainWindow(QMainWindow):
             else None
         )
         self.settings_store = open_settings_store()
+        self._video_plates = {}                  # camera name -> VideoPlate (S15 V4)
         self.settings_values = self._load_settings()
         # --transport of a --rtsp session: shown instead of the saved choice until the user
         # picks a transport in the form (Reset / Load keep it); never saved
@@ -4115,7 +4167,7 @@ class MainWindow(QMainWindow):
         open_snapshots.clicked.connect(lambda: self._open_folder(snapshots_dir))
         output_layout.addWidget(open_snapshots, 0, Qt.AlignmentFlag.AlignLeft)
         page.add_settings_tab('Вивід', output)
-        self.video_check_page = VideoCheckPage()
+        self.video_check_page = VideoCheckPage(self._video_check_source)
         page.add_settings_tab('Перевірка відео', self.video_check_page)
         self.privacy_page = PrivacyPage(self.settings_store)
         self.privacy_page.changed.connect(self._show_addresses)
@@ -4139,6 +4191,10 @@ class MainWindow(QMainWindow):
         self.detector_camera_choice = DetectorCameraChoice()
         self.detector_camera_choice.chosen.connect(self._detector_camera_chosen)
         page.detector_left.addWidget(self.detector_camera_choice)
+        self.sample_box = SampleBox()
+        self.sample_box.button.clicked.connect(lambda: self.action_bindings.catalog.run('record.sample', SOURCE_SCREEN))
+        self.sample_box.open_folder.clicked.connect(self._open_samples)
+        page.detector_left.addWidget(self.sample_box)
         self.stage_table = StageTable()            # placed after the moved panels (_enter_ip_mode)
         snapshots = self.session_dir if self.session_dir is not None else ROOT_DIR / 'screenshots'
         self.events_gallery = EventsGallery(snapshots, open_url=self._open_folder)
@@ -4149,6 +4205,30 @@ class MainWindow(QMainWindow):
                                              'всі, як і раніше. Вимкнено (за замовчуванням).')
         self.show_advanced_params.toggled.connect(self._apply_param_level)
         page.detector_right.addWidget(self.show_advanced_params)
+
+    def _save_sample(self):
+        """S15 R: (began, what to say). The worker keeps the last seconds; the pictures stay in logs/samples."""
+        worker = self.worker
+        samples = getattr(worker, 'samples', None)
+        if samples is None or not worker.isRunning() or self.worker_source_type != 'rtsp':
+            return False, 'відео камери не працює, записувати нічого'
+        if samples.busy:
+            return False, 'приклад уже записується'
+        if not samples.save():
+            return False, 'детектор ще не отримав жодного кадру'
+        self.sample_box.recording()
+        return True, 'записую приклад: останні {:.0f} с і наступні {:.0f} с'.format(BEFORE_S, AFTER_S)
+
+    def _sample_done(self, folder, frames, error):
+        text = ('приклад не записано: {}'.format(error) if error
+                else 'приклад записано: {}, кадрів: {}'.format(Path(folder).name, frames))
+        self.sample_box.done(text)
+        self.journal.add(JOURNAL_WARNING if error else JOURNAL_INFO, 'детектор', text)
+
+    def _open_samples(self):
+        folder = samples_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        self._open_folder(str(folder))
 
     def _param_applies(self, spec):
         """S13 U8: a parameter that does nothing for the chosen algorithm or tracker is not shown at all."""
@@ -4287,6 +4367,10 @@ class MainWindow(QMainWindow):
         if profile_page is not None and hasattr(profile_page, 'eye'):
             profile_page.eye.setChecked(bool(on))
 
+    def _refresh_video_check(self):
+        if hasattr(self, 'video_check_page'):   # built after the first camera list
+            self.video_check_page.refresh()
+
     def _apply_privacy(self):
         if hasattr(self, 'privacy_page'):       # built after the first camera list
             self._show_addresses(self.privacy_page.show_addresses.isChecked())
@@ -4300,7 +4384,8 @@ class MainWindow(QMainWindow):
             lambda source, rtsp_transport: CaptureWorker('rtsp', source, '', self._capture_settings(), None, None,
                                                          self.selected_algorithm, rtsp_transport),
             lambda: VideoCanvas(S.IP_EMPTY_CANVAS), DisplayScaler, self._extra_state_text,
-            lambda text, name=camera.name: self.journal.add(JOURNAL_WARNING, 'камера {}'.format(name), text))
+            lambda text, name=camera.name: self.journal.add(JOURNAL_WARNING, 'камера {}'.format(name), text),
+            self._plate_text)
 
     @staticmethod
     def _extra_state_text(worker):
@@ -4309,7 +4394,7 @@ class MainWindow(QMainWindow):
         if pair is None or pair[0] == 'ok':
             return ''
         state, detail = pair
-        return video_hud_text(state, None, None, '', attempt=detail).replace('відео: ', '')
+        return state_words(state, detail)
 
     def _load_cameras(self, profile, cli_only=False):
         migrated = self.cameras.load(profile, weak_link_mode=bool(self.settings_values.get('weak_link_mode')),
@@ -4322,12 +4407,15 @@ class MainWindow(QMainWindow):
                 self.journal.add(JOURNAL_INFO, 'відео', pairs_migration_text(options, moved))
         self._applied_video = {key: options.get(key, '') for key in VIDEO_OPTIONS}
         self.settings_values.update(self._applied_video)
+        self._refresh_video_check()
         self._restore_controls()
         self._show_camera_transport()
         self.video_result.clear()
         if migrated:
             self._form_stream = 'hd'
             self._setting_changed('weak_link_mode', False)       # moved into the cameras: once
+        if not cli_only:
+            self._old_kbps_switch()
         setup = self.cameras.setup
         page = self.ip_page
         page.camera_editor.set_cameras(setup.cameras, 'Камери · {}'.format(self.cameras.where()))
@@ -4546,16 +4634,28 @@ class MainWindow(QMainWindow):
             self.cameras.extras[name].reconnect()
         self.journal.operator(SOURCE_SCREEN, 'перепідключити камеру {}'.format(name))
 
+    def _check_options(self):
+        """The applied values of Налаштування → Відео: the checks use them, not what is only typed there."""
+        return {**self.settings_values, **self._applied_video}
+
+    def _video_check_source(self):
+        """S14 C3: what «Перевірка відео» works on: the open profile's cameras and the applied video settings."""
+        cameras = self.cameras.setup.cameras or tuple(c for c in (self._form_camera(),) if c.url)
+        return VideoCheckSource(cameras=tuple(cameras), options=self._check_options(), transport=self._pair_in_use()[1],
+                                shown=self.ip_video_connected(), full_url=self.cameras.secrets.full_url)
+
     def _camera_menu_check(self, name):
         """«Перевірити потік…»: tools.video_link_check on this camera, its lines into the journal."""
         camera = self.cameras.setup.get(name) or self._form_camera()
-        options = []
+        video = self._check_options()                       # S14 C3: as in Налаштування → Відео
+        backend = video.get('capture_backend') or 'pyav'
+        options = ['--backend', backend] + setting_words(video, backend, camera.transport)
         if camera.transport == 'srt' and self.cameras.profile and self.cameras.setup.get(name):
             target = '{}/{}'.format(self.cameras.profile, name)
         else:
             target = self.cameras.secrets.full_url(camera.url)
             if camera.transport in ('tcp', 'udp'):
-                options = ['--transport', camera.transport]
+                options += ['--transport', camera.transport]
         if not target:
             return
         process = QProcess(self)
@@ -5007,6 +5107,8 @@ class MainWindow(QMainWindow):
             box_gap_totals(None),
             ('0', S.BOX_GAPS.format(9999, 9999)),
         )
+        self.shadows_label = self._metric_value(
+            '0', 'shadowsLabel', shadow_totals_text(None), ('0', _compact_count(9_999_999)))
         self.min_move_label = self._metric_value(
             S.BODY_SPEED_NONE,
             'motionMinSpeedLabel',
@@ -5026,6 +5128,8 @@ class MainWindow(QMainWindow):
             (S.METRIC_STAGES, self.stage_timing_label, 'Час етапів детектора.'),
             (S.METRIC_BOX_GAPS, self.box_gaps_label, 'Скільки разів бокс об’єкта зникав і повертався. Причини — у '
                                                      'підказці над числом.'),
+            (S.METRIC_SHADOWS, self.shadows_label, 'Скільки плям виявилися тінню чи сонцем. Подробиці — у підказці над '
+                                                   'числом.'),
             (S.METRIC_MIN_MOVE, self.min_move_label, 'Найповільніший рух, який ще підтверджується.'),
         )
         for column, (caption, value, tooltip) in enumerate(metric_pairs):
@@ -5132,13 +5236,6 @@ class MainWindow(QMainWindow):
         rtsp_controls_layout.addWidget(rtsp_hint)
         # S10 U3: no «слабкий зв'язок» switch any more: HD / SD per camera (right-click on the camera), the
         # extra cameras' pause in Керування; kbit/s on the video below. An old saved switch moves into the cameras.
-        self.hud_kbps = QCheckBox('Показувати кбіт/с на відео · NEW')
-        self.hud_kbps.setObjectName('hudKbps')
-        self.hud_kbps.setChecked(str(self.settings_store.value(HUD_KBPS_KEY, 'true')).lower() == 'true')
-        self.hud_kbps.setToolTip('[NEW] Кбіт/с відео в рядку стану на картинці (PyAV рахує пакети). Лише показ: '
-                                 'на детекцію і трафік не впливає. Варіанти: так / ні. За замовчуванням: так.')
-        self.hud_kbps.toggled.connect(lambda value: self.settings_store.setValue(HUD_KBPS_KEY, bool(value)))
-        rtsp_controls_layout.addWidget(self.hud_kbps)
         self.rtsp_sub_url = QLineEdit(session)
         self.rtsp_sub_url.setObjectName('sourceRtspSubUrl')
         self.rtsp_sub_url.setPlaceholderText(S.RTSP_SUB_URL_PLACEHOLDER)
@@ -5639,6 +5736,9 @@ class MainWindow(QMainWindow):
         view.makeMain.connect(self._camera_menu_main)
         view.reconnect.connect(self._camera_menu_reconnect)
         view.checkStream.connect(self._camera_menu_check)
+        view.data_shown_for = self._data_shown_for
+        view.showData.connect(self._camera_menu_data)
+        self.ip_page.camera_editor.arrange = (view.can_arrange, view.bring)
         self.ip_page.layout_combo.currentIndexChanged.connect(self._camera_layout_chosen)
         self.ip_page.save_layout_button.clicked.connect(self._camera_layout_save)
         self.ip_page.reset_layout_button.clicked.connect(self._camera_layout_reset)
@@ -5973,6 +6073,10 @@ class MainWindow(QMainWindow):
             ),
             'ocsort_iou_threshold': (
                 'IoU threshold for first-round association.'
+            ),
+            'ocsort_ioumin_threshold': (
+                'Share of the smaller box inside the other one that also ties a detection to a track.\n'
+                '0 switches it off.'
             ),
             'ocsort_center_gate_bodies': (
                 'Fallback association gate measured in body lengths. Detections '
@@ -6848,6 +6952,12 @@ class MainWindow(QMainWindow):
         )
         if hasattr(worker, 'boxGapEnded'):
             worker.boxGapEnded.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
+        if hasattr(worker, 'sampleDone'):
+            worker.sampleDone.connect(self._sample_done)
+        if hasattr(worker, 'cameraTurned'):
+            worker.cameraTurned.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
+        if hasattr(worker, 'shadowsDropped'):
+            worker.shadowsDropped.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
         worker.alertRaised.connect(
             lambda message, source_worker=worker: (
                 self._show_alert(message)
@@ -7162,7 +7272,8 @@ class MainWindow(QMainWindow):
         scaler = getattr(self, '_display_scaler', None)
         if scaler is not None:
             ratio = self.canvas.devicePixelRatioF()
-            scaler.set_target(round(self.canvas.width() * ratio), round(self.canvas.height() * ratio))
+            scaler.set_target(round(self.canvas.width() * ratio), round(self.canvas.height() * ratio),
+                              self.canvas.stretched)
 
     def _set_network_metric(self, metrics):
         if getattr(self, 'worker_source_type', None) != 'rtsp':
@@ -7205,21 +7316,44 @@ class MainWindow(QMainWindow):
                 self._set_status('підключено, кадрів немає {:.0f} с'.format(waited))
 
     def _hud_text(self, worker, now, last, stall_s):
-        if worker is None or self.worker_source_type != 'rtsp':
+        """The plate of the detector's camera; '' when its check mark is off."""
+        if worker is None or self.worker_source_type != 'rtsp' or not self._detector_camera().shows_data:
             return ''
-        pair = worker_hud_state(worker, 'детектор')
+        return self._plate_text(self._detector_camera(), worker, now, last is not None and now - last >= stall_s,
+                                getattr(self, '_show_stream_label', False))
+
+    def _plate_text(self, camera, worker, now, stalled, stream_label=None):
+        """S15 V4: the plate of any camera."""
+        if not camera.shows_data:
+            return ''
+        pair = worker_hud_state(worker, 'камера {}'.format(camera.name))
         if pair is None:                                # no state (stand-ins, a worker being replaced)
             return ''
-        state, attempt = pair
-        if state == 'ok' and last is not None and now - last >= stall_s:
-            state = 'no_signal'                        # OpenCV / GStreamer: no state of their own
-        metrics = worker.take_metrics()
-        # the lag comes with frames: in any other state it is an old number, the banner shows the age
-        lag = metrics.get('stream_lag_ms') if state in ('ok', 'catchup') else None
-        stream = STREAM_LABELS.get(getattr(worker, 'stream', 'hd'), '') if getattr(self, '_show_stream_label', False) else ''
-        kbps = worker.video_kbps() if self.hud_kbps.isChecked() else None
-        return video_hud_text(state, lag, kbps, stream,
-                              attempt=attempt if state in ('reconnect', 'switch') else None)
+        with_label = camera.has_both() if stream_label is None else stream_label
+        stream = STREAM_LABELS.get(getattr(worker, 'stream', 'hd'), '') if with_label else ''
+        plate = self._video_plates.setdefault(camera.name, VideoPlate())
+        return plate.text(worker, now, stream, stalled, camera.transport == 'srt', pair)
+
+    def _data_shown_for(self, name):
+        """For the camera's menu: (on, tooltip); None for a camera of no profile."""
+        camera = self.cameras.setup.get(name)
+        if camera is None:
+            return None
+        backend = self._check_options().get('capture_backend') or 'pyav'
+        return camera.shows_data, MENU_TIP + (FFMPEG_TIP if backend == 'ffmpeg' else '')
+
+    def _camera_menu_data(self, name, on):
+        if self.cameras.set_show_data(name, on):
+            self.ip_page.camera_editor.set_show_data(name, on)
+
+    def _old_kbps_switch(self):
+        """The check box «Показувати кбіт/с на відео» is gone (S15 V4): «ні» hides the main camera's plate, once."""
+        if not self.settings_store.contains(HUD_KBPS_KEY) or self.cameras.setup.main() is None:
+            return
+        if str(self.settings_store.value(HUD_KBPS_KEY)).lower() == 'false':
+            if not self.cameras.set_show_data(self.cameras.setup.main().name, False):
+                return                                  # not saved: asked again the next time
+        self.settings_store.remove(HUD_KBPS_KEY)
 
     def _set_latency_labels(self, display, metrics):
         captured_at = float(display.get('captured_at', 0.0))
@@ -7264,6 +7398,9 @@ class MainWindow(QMainWindow):
         self.box_gaps_label.setToolTip(box_gap_totals(gaps))
         self._set_metric_text(self.box_gaps_label, S.BOX_GAPS.format(
             sum(count for count, _s in gaps.values()), sum(s for _c, s in gaps.values())) if gaps else '0')
+        shadows = metrics.get('shadows') or (0, 0)
+        self.shadows_label.setToolTip(shadow_totals_text(shadows) + '\n' + cleaned_text(metrics.get('cleaned')))
+        self._set_metric_text(self.shadows_label, _compact_count(shadows[0]))
         timings = metrics.get('stage_timings') or {}
         shown = [
             '{}={:.2f}'.format(stage, value)

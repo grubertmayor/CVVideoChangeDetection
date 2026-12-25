@@ -8,16 +8,21 @@ Prints every 10 s and at the end:
 - received / shown fps, bitrate, codec / profile / resolution, B-frames;
 - measured GOP (s and frames), the average key frame size (KB and ~packets);
 - RTP losses / late packets and decode errors (PyAV only: FFmpeg's own messages, counted, not printed);
-- smeared frames (bench: compared with the frame the bench camera drew), freezes (picture held > 0.5 s);
+- freezes (picture held > 0.5 s); smeared frames only for our own bench camera (compared with the frame it drew);
+- lost packets in per cent and the bitrate over the whole check (S15 V4: on TCP and SRT a loss is repaired, no figure);
 - delay: with the bench camera's burnt-in clock the real delay of every shown frame (p50 / p95 / max);
   with a real camera an estimate: arrival vs the stream's pts, relative to the best frame of the last minute
   (it does not include the fixed path delay: for glass-to-glass film a phone stopwatch next to the screen).
 
 Backends:
-- ffmpeg / gstreamer: the app's own CaptureWorker (its saved settings, open code, reader, reconnect guards,
-  detector) with frames taken as the display takes them: what the operator sees, reopens included;
-- pyav: a direct PyAV read (packets and frames), the stream analysis. With ffmpeg / gstreamer,
-  --analyze-s N first reads N s with PyAV for the stream numbers (default 10; 0 = off).
+- pyav / ffmpeg / gstreamer: the app's own CaptureWorker (its saved settings, open code, reader, reconnect guards;
+  no detector) with frames taken as the display takes them: what the operator sees, reopens included. The stream
+  numbers of pyav come from that same session; with ffmpeg / gstreamer --analyze-s N first reads N s with PyAV for
+  them (default 10; 0 = off), and a failure of that is no fault of the camera;
+- pyav-raw: a direct PyAV read (packets and frames).
+
+Ctrl+C (the window's «Зупинити») ends the measurement and still gives the summary and the JSON ("stopped": true). The
+JSON is also written every second while it runs ("finished" only at the end), so a killed run leaves its numbers.
 
 S7 V1, what to change outside (video_advice: GOP, key frame size, bitrate against what the link carried,
 B-frames, H.265, resolution; each with its section of docs/weak_link_setup.md); --onvif reads the camera's
@@ -33,16 +38,19 @@ import logging
 import sys
 import threading
 import time
+from collections import OrderedDict
 
 import mkl_compat  # noqa: F401  (before numpy)
 
 from robot.secret_arg import from_env
 from params import PARAM_SPECS, default_settings, rtsp_open_seconds
-from tools.rtsp_check import saved_settings
+from tools.rtsp_check import WRITE_EVERY_S, ctrl_c_stops, saved_settings, write_json
 from tools import video_clock
-from video_stats import FrameStats, PacketStats, install_ffmpeg_log_counters
+from video_stats import FrameStats, PacketStats, install_ffmpeg_log_counters, loss_ratio, loss_text
 
 REPORT_EVERY_S = 10.0
+ANALYSIS_RETRY_S = 2.0
+NO_LOSS_FIGURE = {'tcp': 'TCP', 'srt': 'SRT'}        # the transport repairs a loss itself: it shows as delay
 
 
 def build_parser():
@@ -57,7 +65,7 @@ def build_parser():
                         help='бекенд застосунку (pyav — типовий, ffmpeg = OpenCV, gstreamer); pyav-raw — пряме '
                              'читання PyAV без застосунку (кожен декодований кадр, і битий теж)')
     parser.add_argument('--transport', choices=('udp', 'tcp'), default='udp')
-    parser.add_argument('--seconds', type=float, default=60.0)
+    parser.add_argument('--seconds', type=float, default=60.0, help='скільки секунд дивитися потік')
     parser.add_argument('--analyze-s', type=float, default=10.0,
                         help='для ffmpeg / gstreamer: спершу стільки секунд аналізу потоку через PyAV (0 = ні)')
     parser.add_argument('--name', default='камера', help='як показувати камеру замість адреси')
@@ -117,6 +125,13 @@ def _fmt(value, pattern='{:.0f}', missing='н/д'):
     return missing if value is None else pattern.format(value)
 
 
+def link_loss_text(link):
+    """The loss of a result's 'link' in words: per cent, 'TCP' / 'SRT', or '—' when the backend does not say."""
+    if link.get('loss') is not None:
+        return loss_text(link['loss'])
+    return NO_LOSS_FIGURE.get(link.get('kind'), '—')
+
+
 def describe(result):
     """Ukrainian lines for a result dict (stream / packets / frames)."""
     s, p, f, logs = result.get('stream', {}), result.get('packets', {}), result.get('frames', {}), result.get('logs')
@@ -128,24 +143,25 @@ def describe(result):
         lines.append('надходить {} кадр/с · {} кбіт/с · GOP {} с ({} кадрів) · ключовий кадр {} КБ ≈ {} пакетів'.format(
             _fmt(p.get('fps_in'), '{:.1f}'), _fmt(p.get('bitrate_kbps')), _fmt(p.get('gop_s'), '{:.2f}'),
             _fmt(p.get('gop_frames')), _fmt(p.get('iframe_kb'), '{:.1f}'), _fmt(p.get('iframe_packets'))))
+    link = result.get('link') or {}
+    if link:
+        lines.append('втрати {} · {} кбіт/с'.format(link_loss_text(link), _fmt(link.get('kbps'))))
     if logs is not None:
         lines.append('втрачено RTP-пакетів {} · запізнілих {} · таймаутів {}'.format(
             logs.get('rtp_missed', 0), logs.get('rtp_late', 0), logs.get('timeout', 0)))
     if f:
         errors = (logs or {}).get('decode_error')
         lines.append('помилок декодування {}'.format(errors if errors is not None else '— не вимірюється'))
-        missing = '— не вимірюється (не тестова камера)'
-        smeared = f.get('smeared', 0) if f.get('coded') else missing
-        lines.append('показано {} кадрів ({} кадр/с) · розмазаних {} · завмирань {} (разом {:.1f} с, найдовше {:.1f} с)'
+        # S15 V3: smeared frames and the full delay only for our own bench camera, which draws its clock
+        smeared = ' · розмазаних {}'.format(f.get('smeared', 0)) if f.get('coded') else ''
+        lines.append('показано {} кадрів ({} кадр/с){} · завмирань {} (разом {:.1f} с, найдовше {:.1f} с)'
                      .format(f.get('frames', 0), _fmt(f.get('fps_shown'), '{:.1f}'), smeared,
                              f.get('freezes', 0), f.get('frozen_s', 0.0), f.get('longest_freeze_s', 0.0)))
         if f.get('coded'):
             lines.append('затримка (годинник стенду) p50 {} · p95 {} · макс {} мс'.format(
                 _fmt(f.get('delay_p50_ms')), _fmt(f.get('delay_p95_ms')), _fmt(f.get('delay_max_ms'))))
-        else:
-            lines.append('затримка ' + missing)
-            if p.get('delay_estimate_ms') is not None:
-                lines.append('затримка (оцінка за pts) {} мс'.format(_fmt(p['delay_estimate_ms'])))
+        elif p.get('delay_estimate_ms') is not None:
+            lines.append('затримка (оцінка за pts) {} мс'.format(_fmt(p['delay_estimate_ms'])))
     if result.get('reopens') is not None:
         lines.append('перепідключень {} · перевищень затримки (behind) {}'.format(result['reopens'],
                                                                                  result.get('behind', 0)))
@@ -214,7 +230,9 @@ def advice_lines(result):
     import video_advice
     # The byte count and lost packets must refer to the same interval.
     packets, logs = result.get('packets') or {}, result.get('logs_analysis') or result.get('logs') or {}
-    loss = video_advice.rtp_loss_ratio(logs.get('rtp_missed', 0), packets.get('bytes', 0)) if packets else None
+    loss = (result.get('link') or {}).get('loss')
+    if loss is None and packets:
+        loss = video_advice.rtp_loss_ratio(logs.get('rtp_missed', 0), packets.get('bytes', 0))
     link = video_advice.link_estimate_kbps(packets.get('bitrate_kbps'), loss)
     lines = []
     if loss:
@@ -233,22 +251,22 @@ def advice_lines(result):
     return lines
 
 
-def run_pyav(url, transport, seconds, decode=True, say=print, stop=None, settings=None):
+def run_pyav(url, transport, seconds, decode=True, say=print, stop=None, settings=None, write=None):
     counters = install_ffmpeg_log_counters()
     try:
-        return _read_pyav(url, transport, seconds, decode, say, stop, settings, counters)
+        return _read_pyav(url, transport, seconds, decode, say, stop, settings, counters, write or (lambda _r: None))
     finally:
         logging.getLogger('libav').removeHandler(counters)
 
 
-def _read_pyav(url, transport, seconds, decode, say, stop, settings, counters):
+def _read_pyav(url, transport, seconds, decode, say, stop, settings, counters, write):
     import av
     result = {'backend': 'pyav', 'transport': transport}
     try:
         timeout = rtsp_open_seconds(settings or {})
         container = av.open(url, options=pyav_options(transport, timeout), timeout=(timeout, timeout))
-    except av.error.FFmpegError as exc:
-        result['error'] = str(exc)
+    except (av.error.FFmpegError, OSError) as exc:
+        result.update(error=str(exc), open_failed=True)
         return result
     packets, frames = PacketStats(window_s=max(10.0, seconds)), FrameStats()
     try:
@@ -257,7 +275,11 @@ def _read_pyav(url, transport, seconds, decode, say, stop, settings, counters):
         ctx = stream.codec_context
         result['stream'] = {'codec': ctx.name, 'profile': ctx.profile, 'width': ctx.width, 'height': ctx.height}
         tb = float(stream.time_base) if stream.time_base else None
-        start = last_report = time.perf_counter()
+        start = last_report = last_write = time.perf_counter()
+
+        def numbers(now):
+            return dict(result, packets=packets.snapshot(), frames=frames.snapshot(), logs=counters.snapshot(),
+                        watched_s=now - start)
         try:
             for packet in container.demux(stream):
                 now = time.perf_counter()
@@ -273,20 +295,22 @@ def _read_pyav(url, transport, seconds, decode, say, stop, settings, counters):
                         decoded = []
                     for frame in decoded:
                         _frame_sample(frames, frame.to_ndarray(format='bgr24'), time.perf_counter())
+                if now - last_write >= WRITE_EVERY_S:
+                    last_write = now
+                    write(numbers(now))
                 if now - last_report >= REPORT_EVERY_S:
                     last_report = now
-                    partial = dict(result, packets=packets.snapshot(), frames=frames.snapshot(),
-                                   logs=counters.snapshot())
-                    for line in describe(partial):
+                    for line in describe(numbers(now)):
                         say('  ' + line)
                     say('')
         except (av.error.FFmpegError, OSError) as exc:
             # a read timeout or a reset on a bad link ends the run, not the report: keep what was measured
             result['error'] = 'потік обірвався: {}'.format(exc)
-        frames.close(time.perf_counter())
+        ended = time.perf_counter()
+        frames.close(ended)
     finally:
         container.close()
-    result.update(packets=packets.snapshot(), logs=counters.snapshot())
+    result.update(packets=packets.snapshot(), logs=counters.snapshot(), watched_s=ended - start)
     if decode:
         result['frames'] = frames.snapshot()
     return result
@@ -309,7 +333,46 @@ class _LogCount(logging.Handler):
         self.lines.append(message)
 
 
-def run_app(url, transport, backend, seconds, say=print, settings=None, name=None, weak_link=False):
+class SessionNumbers:
+    """S15 V2, V4: what the check's own captures say of their stream; a reconnect brings a new capture."""
+
+    def __init__(self, transport):
+        self.transport = transport
+        self.stream = {}
+        self.packets = {}
+        self._kbps = None                     # of the last 10 s that had video: the opening is not in it
+        self._totals = OrderedDict()          # id(capture) -> (the capture itself, so that no id comes twice, totals)
+
+    def look(self, capture):
+        if capture is None:
+            return
+        ask = {name: getattr(capture, name, None) for name in ('link_totals', 'stream_info', 'link_numbers')}
+        if callable(ask['link_totals']):
+            self._totals[id(capture)] = capture, ask['link_totals']()
+        if callable(ask['stream_info']):
+            self.stream = ask['stream_info']()
+        if callable(ask['link_numbers']):
+            self._kbps = (ask['link_numbers']() or {}).get('kbps') or self._kbps
+        packets = getattr(getattr(capture, 'packets', None), 'snapshot', None)
+        if callable(packets):
+            now = packets()
+            if now.get('packets'):
+                self.packets = now
+
+    def link(self):
+        """{'kind', 'loss', 'lost', 'received', 'kbps'} over the whole check."""
+        totals = [numbers for _capture, numbers in self._totals.values()]
+        lost, received = (sum(each.get(key, 0) for each in totals) for key in ('lost', 'received'))
+        kind = totals[-1].get('kind', self.transport) if totals else self.transport
+        out = {'kind': kind, 'loss': loss_ratio(lost, received) if kind == 'udp' else None}
+        if totals:
+            out.update(lost=lost, received=received, kbps=self._kbps)
+        return out
+
+
+def run_app(url, transport, backend, seconds, say=print, settings=None, name=None, weak_link=False, stop=None,
+            write=None):
+    """``stop``: an Event that ends it early; ``write``(result) gets the numbers so far every WRITE_EVERY_S."""
     import app
     from PySide6.QtCore import QCoreApplication
     _qt = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841  (the worker is a QObject)
@@ -317,6 +380,7 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
     log_count = _LogCount()
     logging.getLogger('app').addHandler(log_count)
     worker = app.CaptureWorker('rtsp', url, None, settings, rtsp_transport=transport)
+    worker.display_only = True               # S15 V2: the video is checked, not the detector
     worker.camera_name = name                # S7 V3: errors name the camera instead of showing its URL
     worker.native_processing = weak_link     # S7 V6: as the app's «слабкий зв'язок»
     statuses = []
@@ -331,10 +395,27 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
     counters = install_ffmpeg_log_counters() if backend == 'pyav' else None
     first = None
     last_report = start
+    last_write = float('-inf')
     reopens_seen = 0
+    stop, write = stop or threading.Event(), write or (lambda _result: None)
+    session = SessionNumbers(transport)
+
+    def numbers(now):
+        session.look(getattr(worker, '_capture', None))
+        shown = frames.snapshot()
+        out = dict(result, frames=shown, reopens=worker.take_metrics().get('reconnects', 0), behind=log_count.behind,
+                   watched_s=now - start, stopped=stop.is_set(), errors=list(errors), link=session.link(),
+                   open_failed=bool(errors) and not shown['frames'])
+        if session.stream:
+            out['stream'] = session.stream
+        if session.packets:
+            out['packets'] = session.packets
+        if counters is not None:
+            out['logs'] = counters.snapshot()
+        return out
     try:
         worker.start()
-        while time.perf_counter() - start < seconds and worker.isRunning():
+        while time.perf_counter() - start < seconds and worker.isRunning() and not stop.is_set():
             display = worker.take_display_frame()
             now = time.perf_counter()
             if TIMELINE is not None:                 # S12 N3: when each reopen happened (wall clock)
@@ -348,16 +429,18 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
                 _frame_sample(frames, display['frame'], now)
             else:
                 time.sleep(1.0 / 60.0)
+            if now - last_write >= WRITE_EVERY_S:
+                last_write = now
+                write(numbers(now))
             if now - last_report >= REPORT_EVERY_S:
                 last_report = now
-                partial = dict(result, frames=frames.snapshot(), reopens=worker.take_metrics().get('reconnects', 0),
-                               behind=log_count.behind)
-                if counters is not None:
-                    partial['logs'] = counters.snapshot()
-                for line in describe(partial):
+                for line in describe(numbers(now)):
                     say('  ' + line)
                 say('')
-        frames.close(time.perf_counter())
+        ended = time.perf_counter()
+        frames.close(ended)
+        result = numbers(ended)
+        write(result)                            # before the capture is let go: that may take longer than a stop allows
         stats = getattr(getattr(worker, '_capture', None), 'stats', None)
         if callable(stats):
             result['capture'] = stats()          # PyAV: frames held back after a loss, waits for a key frame
@@ -378,7 +461,8 @@ def run_app(url, transport, backend, seconds, say=print, settings=None, name=Non
                   attempts=metrics.get('reconnect_attempts', 0), needless_attempts=metrics.get('needless_attempts', 0),
                   probes=metrics.get('reconnect_probes', 0),
                   behind=log_count.behind, reopen_failed=log_count.reopen_failed, first_frame_s=first,
-                  errors=errors, statuses=statuses[-20:])
+                  errors=errors, statuses=statuses[-20:],
+                  open_failed=bool(errors) and not frames.frames)
     return result
 
 
@@ -412,6 +496,25 @@ def extra_checks(args, result, say):
             say(line)
 
 
+def analyse(args, settings, stop, say):
+    """The stream numbers for a backend that does not give them: a PyAV session of its own before the check. One retry;
+    its failure says nothing about the camera (S15 V2)."""
+    say('аналіз потоку (PyAV, {:.0f} с)…'.format(args.analyze_s))
+    for attempt in range(2):
+        analysis = run_pyav(args.url, args.transport, args.analyze_s, decode=False, say=lambda _t: None,
+                            settings=settings, stop=stop)
+        if not analysis.get('error') or stop.is_set():
+            break
+        if attempt == 0:
+            stop.wait(ANALYSIS_RETRY_S)
+    out = {'stream': analysis.get('stream', {}), 'packets': analysis.get('packets', {}),
+           'logs_analysis': analysis.get('logs')}
+    if analysis.get('error') and not stop.is_set():
+        out['analysis_error'] = analysis['error']
+        say('додатковий аналіз не вдався, на перевірку це не впливає')
+    return out
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if hasattr(sys.stdout, 'reconfigure'):
@@ -419,7 +522,8 @@ def main(argv=None):
     if args.seconds <= 0:
         print('--seconds має бути більше 0', file=sys.stderr)
         return 3
-    if args.backend in ('pyav', 'pyav-raw') or args.analyze_s > 0:
+    analysed = args.backend not in ('pyav', 'pyav-raw') and args.analyze_s > 0
+    if args.backend in ('pyav', 'pyav-raw') or analysed:
         from tools.robot_deps import require_av
         require_av()
     try:
@@ -435,45 +539,53 @@ def main(argv=None):
 
     say('{} · {} · {} · {:.0f} с'.format(args.url if args.show_addresses else args.name, args.backend,
                                          args.transport.upper(), args.seconds))
-    result = {'label': args.label}
+    result = {'label': args.label, 'seconds': args.seconds}
+    stop = threading.Event()
+
+    def write(numbers):
+        write_json(args.json, mask(json.dumps({**result, **numbers}, ensure_ascii=False, default=str, indent=1)))
     settings = default_settings() if args.settings == 'defaults' else saved_settings()
     if args.set:
         settings = apply_overrides(settings, args.set, args.backend, args.transport)
     global TIMELINE
     if args.timeline:
         TIMELINE = {'frames': [], 'reopens': []}
-    if args.backend == 'pyav-raw':
-        result.update(run_pyav(args.url, args.transport, args.seconds, say=say, settings=settings))
-    else:
-        if args.analyze_s > 0:
-            say('аналіз потоку (PyAV, {:.0f} с)…'.format(args.analyze_s))
-            analysis = run_pyav(args.url, args.transport, args.analyze_s, decode=False, say=lambda _t: None,
-                                settings=settings)
-            result['stream'], result['packets'] = analysis.get('stream', {}), analysis.get('packets', {})
-            result['logs_analysis'] = analysis.get('logs')
-            if analysis.get('error'):
-                say('аналіз не вдався: {}'.format(analysis['error']))
-        app_result = run_app(args.url, args.transport, args.backend, args.seconds, say=say, settings=settings,
-                             name=args.name, weak_link=args.weak_link)
-        result.update({k: v for k, v in app_result.items() if k not in ('stream', 'packets')})
-    say('— підсумок —')
-    for line in describe(result):
-        say(line)
-    for line in advice_lines(result):
-        say(line)
-    try:
-        extra_checks(args, result, say)
-    except Exception as exc:          # an optional check must not lose the measurement and its JSON
-        result['extra_error'] = str(exc)
-        say('додаткова перевірка не вдалася: {}'.format(exc))
-    if result.get('error'):
-        say('помилка відкриття: {}'.format(result['error']))
-    for text in result.get('errors') or ():
-        say('помилка: {}'.format(text))
-    if args.json:
-        with open(args.json, 'w', encoding='utf-8') as handle:
-            json.dump(json.loads(mask(json.dumps(result, ensure_ascii=False, default=str))), handle,
-                      ensure_ascii=False, indent=1)
+    with ctrl_c_stops(stop):
+        write({'watched_s': 0.0})
+        if args.backend == 'pyav-raw':
+            result.update(run_pyav(args.url, args.transport, args.seconds, say=say, settings=settings, stop=stop,
+                                   write=write))
+        else:
+            if analysed:
+                result.update(analyse(args, settings, stop, say))
+            if not stop.is_set():
+                app_result = run_app(args.url, args.transport, args.backend, args.seconds, say=say, settings=settings,
+                                     name=args.name, weak_link=args.weak_link, stop=stop, write=write)
+                result.update({k: v for k, v in app_result.items() if k not in ('stream', 'packets') or not analysed})
+                if analysed and app_result.get('link') and app_result['link'].get('kbps') is None:
+                    result['link'] = dict(app_result['link'], kbps=(result.get('packets') or {}).get('bitrate_kbps'))
+        result['stopped'] = stop.is_set()
+        result.setdefault('watched_s', 0.0)
+        write({})
+        say('— підсумок —')
+        if stop.is_set():
+            say('перевірку зупинено через {:.0f} с'.format(result['watched_s']))
+        for line in describe(result):
+            say(line)
+        for line in advice_lines(result):
+            say(line)
+        if not stop.is_set():
+            try:
+                extra_checks(args, result, say)
+            except Exception as exc:          # an optional check must not lose the measurement and its JSON
+                result['extra_error'] = str(exc)
+                say('додаткова перевірка не вдалася: {}'.format(exc))
+        if result.get('error'):
+            say('помилка відкриття: {}'.format(result['error']))
+        for text in result.get('errors') or ():
+            say('помилка: {}'.format(text))
+        result['finished'] = True
+        write({})
     if args.timeline:
         with open(args.timeline, 'w', encoding='utf-8') as handle:
             json.dump(TIMELINE, handle)

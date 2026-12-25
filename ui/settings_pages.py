@@ -1,8 +1,8 @@
 """S10 U8: the Налаштування pages beyond Відео / Камери / Вивід.
 
-- «Перевірка відео»: video_link_check, rtsp_check, onvif_read, path_mtu_check — the console tools' own forms
-  (ui.tool_runner.ArgForm), run in their own process, the result in a dialog. A camera address with a password goes
-  to the tool by the environment (robot.secret_arg), never on its command line.
+- the form of a console tool (ToolForm, ui.tool_runner.ArgForm), run in its own process, the result in a dialog. A
+  camera address with a password goes to the tool by the environment (robot.secret_arg), never on its command line.
+  «Перевірка відео» itself is ui.video_check.
 - «Конфіденційність»: show addresses on this screen (the eye buttons start open); journal, logs and files always
   masked.
 - «Файли»: open the settings / logs / robot settings folders; what is in logs.
@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QPushButton,
-    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -142,7 +141,7 @@ class ToolDialog(QDialog):
 class ToolForm(QWidget):
     """One console tool: its positional fields, its options (ArgForm), «Запустити» → ToolDialog."""
 
-    def __init__(self, tool, about, parent=None):
+    def __init__(self, tool, about, parent=None, skip=()):
         super().__init__(parent)
         self.tool = tool
         self.setObjectName('toolForm:' + tool)
@@ -155,6 +154,7 @@ class ToolForm(QWidget):
         form = QFormLayout(holder)
         form.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(holder)
+        self.address_box = holder
         self.positional = {}
         self.many = set()                         # positionals of nargs '+' / '*': several words
         for action in self.parser._actions:
@@ -173,7 +173,7 @@ class ToolForm(QWidget):
                             + (' Кілька — через пробіл.' if action.dest in self.many else ''))
             form.addRow(QLabel(POSITIONAL_LABELS.get(action.dest, action.dest)), edit)
             self.positional[action.dest] = edit
-        self.options = ArgForm(self.parser)
+        self.options = ArgForm(self.parser, skip=skip)
         layout.addWidget(self.options)
         self.run_button = QPushButton('Запустити')
         self.run_button.setObjectName('{}:run'.format(tool))
@@ -202,28 +202,6 @@ class ToolForm(QWidget):
         self.dialog.runner.run(self.tool, argv, env=env)
         self.dialog.show()
         return self.dialog
-
-
-class VideoCheckPage(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(_hint('Перевірка відео тими самими інструментами, що й у консолі. Також: ПКМ на камері → '
-                               '«Перевірити потік…».'))
-        self.tabs = QTabWidget()
-        self.tabs.setObjectName('videoCheckTabs')
-        self.forms = {}
-        for tool, about in CHECK_TOOLS:
-            form = ToolForm(tool, about)
-            self.forms[tool] = form
-            self.tabs.addTab(form, tool)
-        layout.addWidget(self.tabs, 1)
-
-    def shutdown(self):
-        for form in self.forms.values():
-            if form.dialog is not None:
-                form.dialog.done(0)
 
 
 class PrivacyPage(QWidget):

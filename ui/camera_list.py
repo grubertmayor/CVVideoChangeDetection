@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 from robot import privacy
 from robot.camera_secrets import split_password
 from robot.cameras import ROLES, Camera
+from ui.camera_layout import add_order_actions
 
 COLUMNS = ('Назва', 'HD URL', 'SD URL', 'Роль')
 ROLE_TEXT = {'main': 'основна', 'extra': 'додаткова'}
@@ -63,6 +65,9 @@ class CameraListEditor(QWidget):
         for column, tip in enumerate(TOOLTIPS):
             self.table.horizontalHeaderItem(column).setToolTip(tip)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.arrange = None                  # S14 C2: (can(name), bring(name, front)) of the camera area
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_menu)
         layout.addWidget(self.table, 1)
         buttons = QHBoxLayout()
         self.add_button = QPushButton('Додати камеру')
@@ -86,11 +91,27 @@ class CameraListEditor(QWidget):
         self.error_label.setObjectName('hintLabel')
         self.error_label.setWordWrap(True)
         layout.addWidget(self.error_label)
-        self._shown = {}                     # (row, column) -> the stream an existing camera shows
+        self._shown = {}                     # row -> (stream, plate) of an existing camera: not columns of the table
         self._loaded = ()                    # the list as last set: dirty() compares with it
         self._rendering = False
         self.new_transport = 'tcp'           # the transport of the video settings
         self.table.itemChanged.connect(self._typed)
+
+    def menu_for(self, name):
+        """Which camera lies on which: here also a camera that another one hides completely can be reached."""
+        menu = QMenu(self)
+        can, bring = self.arrange or (lambda _name: False, lambda _name, _front: None)
+        actions = add_order_actions(menu, lambda front: bring(name, front))
+        if not can(name):
+            for action in actions:
+                action.setEnabled(False)
+            menu.addAction('Порядок камер є лише в розкладці «Власна»').setEnabled(False)
+        return menu
+
+    def _show_menu(self, position):
+        row = self.table.rowAt(position.y())
+        if row >= 0:
+            self.menu_for(self._cell(row, 0)).exec(self.table.viewport().mapToGlobal(position))
 
     def set_cameras(self, cameras, title='Камери'):
         self.heading.setText(title)
@@ -136,7 +157,7 @@ class CameraListEditor(QWidget):
         role.setToolTip(TOOLTIPS[3])
         self.table.setCellWidget(row, 3, role)
         self.table.item(row, 0).setData(TRANSPORT, None if new else camera.transport)
-        self._shown[row] = camera.shown
+        self._shown[row] = camera.shown, camera.show_data
 
     def _transport(self, row):
         """S13 U6: srt:// is known from the link; else what the profile holds; a new camera: the video settings'."""
@@ -152,6 +173,12 @@ class CameraListEditor(QWidget):
                 self.table.item(row, 0).setData(TRANSPORT, transport)
                 self._loaded = tuple(r[:4] + (transport,) if r[0] == name else r for r in self._loaded)
                 return
+
+    def set_show_data(self, name, on):
+        """S15 V4: the check mark of the camera's menu; saving the list must not take it back."""
+        for row in range(self.table.rowCount()):
+            if self._cell(row, 0) == name and row in self._shown:
+                self._shown[row] = self._shown[row][0], on
 
     def _render_row(self, row):
         show = self.show_button.isChecked()
@@ -207,7 +234,7 @@ class CameraListEditor(QWidget):
                     raise ValueError('камера «{}»: URL має починатися з rtsp://, rtsps:// або srt://'.format(name))
             names.add(name)
             cameras.append(Camera(name, hd, self.table.cellWidget(row, 3).currentData(), sd,
-                                  self._transport(row), self._shown.get(row, 'sd')))
+                                  self._transport(row), *self._shown.get(row, ('sd', None))))
         if cameras and not any(c.role == 'main' for c in cameras):
             raise ValueError('позначте одну камеру як основну')
         return tuple(cameras)

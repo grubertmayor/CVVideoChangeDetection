@@ -28,6 +28,10 @@ Ukrainian.
   analysis stride.
 - `object_memory.py`, `brightness.py`: a confirmed object keeps its id and box over gaps (both trackers); camera exposure
   steps are evened out before the model, `exposure_guard.py` stays behind it.
+- `shadow_filter.py`: blobs that are only sun or shadow are dropped before the tracker (own picture of the empty scene).
+- `mask_cleaner.py`: before the blobs are built, trails, soft shade, smooth shadows and the old place of somebody who left
+  leave the mask, against that same picture. `camera_turned.py`: a turned camera makes the detector learn the scene anew.
+- `sample_recorder.py`: «Записати приклад», the frames the detector got, into `logs/samples/` (git-ignored).
 - `alarm.py`, `event_snapshots.py`: alarm sound backends, per-track event screenshots.
 - `rtsp_secrets.py`, `video_stats.py`, `video_advice.py`: camera password handling, stream statistics, link advice.
 - `mkl_compat.py`: import it before numpy in every entry point.
@@ -35,9 +39,11 @@ Ukrainian.
 - `robot/`: Qt-free robot core: MAVLink link, autodetect, profiles, teleop (runs as a separate process because pybgs
   holds the GIL), readiness, run lock, journal, privacy masking, camera list.
 - `ui/`: window tabs Керування / Робот / Детектор / Налаштування / Журнал, `camera_layout.py` (camera tiles and layouts),
-  `driving_mode.py`, the tool runner, `coverage.py` (every console
+  `video_plate.py` (delay, loss and bitrate on the picture), `driving_mode.py`, `video_check.py` («Перевірка відео» by the profile's cameras), the tool runner, `coverage.py` (every console
   tool is reachable from the window; a test keeps it at 100 %).
-- `tools/`: console programs (detector evaluation, `track_bench.py` + `track_scenes.py` the tracker test bench, robot setup, video checks). `tools/sim/` holds simulators and benches
+- `tools/`: console programs (detector evaluation, `track_bench.py` + `track_scenes.py` the tracker test bench, `track_real.py` + `missed.py` the same on real clips with an
+  honest count of missed objects, `obvious_bench.py` + `obvious_scenes.py` hands and light changes, `session_bench.py` + `session_scenes.py`
+  clips cut from the user's own pictures (local only, skipped where they are missing), robot setup, video checks). `tools/sim/` holds simulators and benches
   (fake robot, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
   the Starlink link model, `tcp_model.py` TCP with congestion control over it, `link_bench.py` video + control);
   `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
@@ -150,7 +156,23 @@ Detector:
   frame counts (S13 T1, T2). The old statistic keys and `tracker_identity_reuse_frames` load and do nothing.
 - A confirmed object is remembered by `object_memory.py`: a lost box comes back with the same id without a new alert
   (`tracker_box_memory_s`, 3 s). In doubt whether it is the same object, it is a new one with its own alert (S13 T5).
-- «Simple» stays the default tracker: OC-SORT was not better on real clips (S13 T8).
+- «Simple» stays the default tracker; OC-SORT was brought level with it in S14 O, the user decides.
+- A large new object (`large_object_min_pct`, 4 % of the frame, three frames in a row) alerts at once, without the proof
+  of motion; not during the warm-up, a second after it, or on a brightness jump (S14 H). A large one that appears
+  where a lost object was remembered and stands still is a new object with its own alert.
+- Blobs that are only sun or shadow are dropped before the tracker (`shadow_filter_enabled`, on); in doubt the blob
+  stays, so swaying shade of leaves still alerts at times; an object that has alerted is never judged, a person with
+  their shadow is one object (S14 S).
+- The mask is cleaned against the empty scene before the blobs are built (`clean_mask_enabled`, on; S15 D1). In doubt a part
+  stays an object: looser limits lost hands before a plain wall. In a dark scene a brighter part stays, it may be
+  headlights. What was cut as shade is not learned as the scene.
+- Most of the picture on another place for 1 s, in all four quarters, and standing still: «Камеру зрушено, вчу фон заново».
+  An object close to the lens never does that (S15 D4).
+- A missed object is counted without boxes larger than half the picture (S15 D5).
+- «Записати приклад» keeps at most 60 MB in memory and writes to the disk only after the button; the pictures stay on this
+  PC, `sample.json` holds no address and no password (S15 R).
+- OC-SORT ties a blob by overlap (or by the share of the smaller box) first and by the distance of the centres last, and
+  then only to a box of a similar size (S14 O).
 - `blob_merge_distance` default 16; `min_area_px` is in PROCESSING pixels (no source scaling; default 80). Old saved
   `min_area` (source pixels) is converted once on load.
 - The detector works on the stream that is shown; it never opens its own stream. «Камера для детекції» moves it at once,
@@ -158,7 +180,11 @@ Detector:
 - Cameras belong to profiles, including the connectionless «без робота» profile. «Застосувати» in Налаштування -> Відео
   keeps each camera's identity, URLs, role and credentials and sets backend, transport and values for every camera (one
   reconnect each); `srt://` cameras keep SRT. A right-click changes one camera; the last action wins (S13 U6).
-- A camera window is only the picture, in the shape of its video; labels and alerts lie over it (S13 U1, U2).
+- A camera window is only the picture, in the shape of its video; labels and alerts lie over it (S13 U1, U2). In the
+  «власна» layout the user sets width and height freely and the picture fills the window; the order of overlapping
+  windows changes only by «На передній план» / «На задній план», never by touching (S14 C1, C2).
+- «Перевірка відео» takes cameras, backend and transport from the open profile and Налаштування -> Відео; an address is
+  typed only with «Інша адреса» (S14 C3).
 - «Режим їзди» is the same window with everything else hidden: entering and leaving never touches video, detection or
   control, and STOP works in it (S13 U4).
 - Algorithm and processing size belong to the Детектор tab and act at once on the open video (S13 U7). Parameters that do

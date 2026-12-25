@@ -43,6 +43,7 @@ METRIC_DROPS = 'скинуто'
 METRIC_CORRUPTED = 'биті'
 METRIC_STAGES = 'етапи'
 METRIC_BOX_GAPS = 'бокс зникав'
+METRIC_SHADOWS = 'відкинуто тіней'
 METRIC_MIN_MOVE = 'мін. рух'
 BOX_GAPS = '{} ({:.0f} с)'
 

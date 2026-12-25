@@ -4,7 +4,7 @@ import importlib.util
 import os
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -222,6 +222,7 @@ class KeyframeGateTests(WatchdogTestCase):
         capture = gst_capture.GstRtspCapture.__new__(gst_capture.GstRtspCapture)
         capture._Gst = self.Gst
         capture._gates = []
+        capture._link = Mock()                   # S15 V2: it counts the bytes that pass the gate
         parse = self.Gst.ElementFactory.make('h264parse', None)
         capture._gate_keyframes(parse)
         self.assertEqual(len(capture._gates), 1)

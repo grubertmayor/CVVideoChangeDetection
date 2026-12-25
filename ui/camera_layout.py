@@ -1,10 +1,12 @@
-"""S13 U1-U3, U5: the camera area of Керування. A tile is only the picture: it has the shape of its video, its name and
-state are a small label over a corner.
+"""S13 U1-U3, U5, S14 C1, C2: the camera area of Керування. A tile is only the picture: it has the shape of its video, its
+name and state are a small label over a corner.
 
 Layouts: 'main_side' (main camera as big as possible, the others in a strip at the side), 'grid' (equal cells, the number
 of columns that shows the most picture), 'windows' (the main camera here, each other one in a window of its own),
 'custom' (hold the left button on a picture to move it, drag an edge or a corner to resize it; places and order are saved
-per robot as fractions of the area). Right-click on any camera opens its menu. While ROI zones are edited the mouse
+per robot as fractions of the area). Only in 'custom' a camera may have any shape: the picture is stretched over its whole
+window, Shift keeps the proportions, edges snap to the area and to other cameras. Which camera lies on which changes only
+with «На передній план» / «На задній план». Right-click on any camera opens its menu. While ROI zones are edited the mouse
 belongs to the zones. Double-click stays for ROI (on the detector camera's canvas).
 """
 import math
@@ -14,11 +16,14 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFrame, QLabel, QMenu, QVBoxLayout, QWidget
 
 from robot.cameras import Layout
+from ui.video_plate import MENU_TEXT
 
 GAP = 6
 STRIP_SHARE = 0.2           # main_side: at least this share of the width for the other cameras
 EDGE = 9                    # px: a press this close to an edge of the picture resizes it (custom)
-MIN_WIDTH = 120
+MIN_WIDTH, MIN_HEIGHT = 120, 68
+DRAG_START = 4              # px: less than this is a click, it moves nothing
+SNAP = 8                    # px: an edge this close to the area's or another camera's edge goes onto it (custom)
 DEFAULT_ASPECT = 16.0 / 9.0
 SHAPE_CHECK_MS = 100
 NEW_SHARE = 0.28            # custom: the width of a camera that has no place yet
@@ -46,6 +51,12 @@ def reshape(rect, aspect, width, height):
     left = min(max(0.0, x + (w - new_w) / 2.0), width - new_w)
     top = min(max(0.0, y + (h - new_h) / 2.0), height - new_h)
     return left, top, new_w, new_h
+
+
+def snapped(edges, lines):
+    """How far one of the ``edges`` has to move to lie on its nearest line, 0 when none is near."""
+    near = min((line - edge for edge in edges for line in lines), key=abs, default=0)
+    return near if abs(near) <= SNAP else 0
 
 
 def _rounded(rects):
@@ -115,10 +126,18 @@ def from_fractions(fractions, width, height):
     return (x * width, y * height, w * width, h * height)
 
 
+def add_order_actions(menu, bring):
+    """The two commands of S14 C2, the same for a camera's own menu and for the camera list."""
+    actions = [menu.addAction('На передній план'), menu.addAction('На задній план')]
+    for action, front in zip(actions, (True, False)):
+        action.triggered.connect(lambda _checked=False, front=front: bring(front))
+    return actions
+
+
 class CameraTile(QFrame):
     """One camera: its canvas on the whole tile, labels over the picture."""
     menuRequested = Signal(str, QPoint)
-    edited = Signal(str)                     # moved / resized / brought to the front by hand
+    edited = Signal(str)                     # moved / resized by hand
 
     def __init__(self, name, canvas, parent=None):
         super().__init__(parent)
@@ -156,6 +175,7 @@ class CameraTile(QFrame):
         """Give the canvas back, unless it already lives elsewhere."""
         if self.canvas is not None:
             self.canvas.removeEventFilter(self)
+            self.set_stretched(False)            # elsewhere it shows the video's own shape
             if self.canvas.parentWidget() is self:
                 self.layout().removeWidget(self.canvas)
                 self.canvas.setParent(None)
@@ -172,6 +192,12 @@ class CameraTile(QFrame):
     def picture_shape(self):
         shape = getattr(self.canvas, 'picture_shape', None)
         return shape() if shape is not None else None
+
+    def set_stretched(self, on):
+        """The picture fills the tile whatever its shape (custom layout)."""
+        change = getattr(self.canvas, 'set_stretched', None)
+        if change is not None:
+            change(on)
 
     def editing_zones(self):
         return bool(getattr(self.canvas, 'draw_mode', False))
@@ -237,13 +263,13 @@ class CameraTile(QFrame):
         if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
             self._drag = (self._edge(event.position().toPoint()) or 'move', event.globalPosition().toPoint(),
                           QRect(self.geometry()))
-            self.raise_()
             return True
         if kind == QEvent.Type.MouseMove:
             if self._drag is None:
                 self._cursor(self._edge(event.position().toPoint()))
                 return False
-            self._dragged(event.globalPosition().toPoint())
+            self._dragged(event.globalPosition().toPoint(),
+                          bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
             return True
         if kind == QEvent.Type.MouseButtonRelease and self._drag is not None:
             self._drag = None
@@ -269,27 +295,61 @@ class CameraTile(QFrame):
         if self.canvas.cursor().shape() != shape:
             self.canvas.setCursor(shape)
 
-    def _dragged(self, position):
+    def _lines(self):
+        """(x, y) of the edges another edge may snap to: the area's and those of the other cameras."""
+        area = self.parentWidget()
+        others = [t.geometry() for t in area.findChildren(CameraTile, options=Qt.FindChildOption.FindDirectChildrenOnly)
+                  if t is not self and t.isVisible()]
+        return ([0, area.width()] + [x for g in others for x in (g.x(), g.x() + g.width())],
+                [0, area.height()] + [y for g in others for y in (g.y(), g.y() + g.height())])
+
+    def _dragged(self, position, keep_shape=False):
         mode, start, old = self._drag
         delta = position - start
-        area = self.parentWidget().rect()
-        if mode == 'move':
-            self.move(min(max(0, old.x() + delta.x()), max(0, area.width() - old.width())),
-                      min(max(0, old.y() + delta.y()), max(0, area.height() - old.height())))
+        if self.geometry() == old and delta.manhattanLength() < DRAG_START:
             return
-        # the shape stays: the edge under the mouse gives the size, the opposite one stays where it is
+        area = self.parentWidget().rect()
+        xs, ys = self._lines()
+        if mode == 'move':
+            x, y = old.x() + delta.x(), old.y() + delta.y()
+            x += snapped((x, x + old.width()), xs)
+            y += snapped((y, y + old.height()), ys)
+            self.move(min(max(0, x), max(0, area.width() - old.width())),
+                      min(max(0, y), max(0, area.height() - old.height())))
+            return
+        left, top, right, bottom = old.x(), old.y(), old.x() + old.width(), old.y() + old.height()
+        if keep_shape:
+            return self.setGeometry(*self._same_shape(mode, delta, old, area))
+        if 'l' in mode:
+            left = max(0, min(left + delta.x(), right - MIN_WIDTH))
+            left += snapped((left,), [x for x in xs if x <= right - MIN_WIDTH])
+        if 'r' in mode:
+            right = min(area.width(), max(right + delta.x(), left + MIN_WIDTH))
+            right += snapped((right,), [x for x in xs if x >= left + MIN_WIDTH])
+        if 't' in mode:
+            top = max(0, min(top + delta.y(), bottom - MIN_HEIGHT))
+            top += snapped((top,), [y for y in ys if y <= bottom - MIN_HEIGHT])
+        if 'b' in mode:
+            bottom = min(area.height(), max(bottom + delta.y(), top + MIN_HEIGHT))
+            bottom += snapped((bottom,), [y for y in ys if y >= top + MIN_HEIGHT])
+        self.setGeometry(left, top, right - left, bottom - top)
+
+    @staticmethod
+    def _same_shape(mode, delta, old, area):
+        """Shift: the edge under the mouse gives the size, the opposite one stays, the proportions stay."""
+        shape = old.width() / max(1, old.height())
         wide = old.width() + (delta.x() if 'r' in mode else -delta.x() if 'l' in mode else 0)
         high = old.height() + (delta.y() if 'b' in mode else -delta.y() if 't' in mode else 0)
         if not {'l', 'r'} & set(mode):
-            wide = high * self.aspect
+            wide = high * shape
         elif {'t', 'b'} & set(mode):
-            wide = max(wide, high * self.aspect)
+            wide = max(wide, high * shape)
         right, bottom = old.x() + old.width(), old.y() + old.height()
         room_w = right if 'l' in mode else area.width() - old.x()
         room_h = bottom if 't' in mode else area.height() - old.y()
-        wide = max(min(MIN_WIDTH, room_w), min(wide, room_w, room_h * self.aspect))
-        size = round(wide), round(wide / self.aspect)
-        self.setGeometry(right - size[0] if 'l' in mode else old.x(), bottom - size[1] if 't' in mode else old.y(), *size)
+        wide = max(min(MIN_WIDTH, room_w), min(wide, room_w, room_h * shape))
+        size = round(wide), round(wide / shape)
+        return right - size[0] if 'l' in mode else old.x(), bottom - size[1] if 't' in mode else old.y(), *size
 
 
 class CameraWindow(QWidget):
@@ -361,6 +421,7 @@ class CameraArea(QWidget):
     toggleStream = Signal(str)
     changeTransport = Signal(str, str)
     checkStream = Signal(str)
+    showData = Signal(str, bool)             # S15 V4: the plate with ms, loss, kbit/s on this camera
     reconnect = Signal(str)
     layoutEdited = Signal()
     windowPlaced = Signal(str, tuple)        # 'windows': camera name, (x, y, w, h) on the screen
@@ -371,13 +432,15 @@ class CameraArea(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.tiles = {}                      # name -> CameraTile, in camera order
         self.transport_for = None            # read on menu open, including unsaved session cameras
+        self.data_shown_for = None           # name -> (on, tooltip) or None: no such entry (a camera of no profile)
         self.windows = {}                    # 'windows' preset: name -> its top-level window
         self.window_places = {}              # name -> (x, y, w, h), where the user left it
         self._closed_windows = set()
         self.layout_ = Layout()
         self.main = ''
-        self.reference = None                # driving mode: custom places are those of this size, scaled as a whole
+        self.reference = None                # driving mode: the size of the area before it; nothing is moved by hand
         self._custom = {}                    # name -> fractions, back to front
+        self._guessed = set()                # cameras the program has placed: again when their real shape is known
         self._message = QLabel(self)
         self._message.setObjectName('cameraAreaMessage')
         self._message.setStyleSheet(TAG_STYLE)
@@ -418,9 +481,11 @@ class CameraArea(QWidget):
 
     def set_layout(self, layout):
         self.layout_ = layout
-        self._custom = dict(layout.rects)
+        self._custom, self._guessed = dict(layout.rects), set()
         self._closed_windows.clear()
         self.relayout()
+        if any(self.tiles[n].picture_shape() for n in self._guessed if n in self.tiles):
+            self.layoutEdited.emit()             # a new camera has got a place in front: it keeps it from now on
 
     def on_screen(self):
         """The arrangement as it is seen now, as a custom layout, back to front."""
@@ -445,7 +510,7 @@ class CameraArea(QWidget):
         return self.on_screen() if self.layout_.preset == 'custom' and self.reference is None else self.layout_
 
     def check_shapes(self, place=True):
-        """Another picture shape (the first frame, HD <-> SD): the tile takes it."""
+        """Another picture shape (the first frame, HD <-> SD): the tile takes it, except in the custom layout."""
         changed = set()
         for tile in self.tiles.values():
             shape = tile.picture_shape()
@@ -456,19 +521,19 @@ class CameraArea(QWidget):
             self.relayout()
             for name in changed & set(self.windows):
                 self.windows[name].take_shape()
+            if changed & self._guessed:
+                self.layoutEdited.emit()
 
     def _custom_rects(self, width, height):
-        base_w, base_h = self.reference or (width, height)
-        rects = {name: reshape(from_fractions(self._custom[name], base_w, base_h), self.tiles[name].aspect, base_w, base_h)
-                 for name in self._custom if name in self.tiles}
+        """Exactly the saved places, whatever the shape of the video; a camera without one gets a free one in front."""
+        rects = {name: from_fractions(self._custom[name], width, height) for name in self._custom
+                 if name in self.tiles and name not in self._guessed}
         for name in self.tiles:
-            if name not in rects:
-                rects[name] = free_place(list(rects.values()), self.tiles[name].aspect, base_w, base_h)
-                self._custom[name] = to_fractions(rects[name], base_w, base_h)
-        scale = min(width / base_w, height / base_h)
-        left, top = (width - base_w * scale) / 2.0, (height - base_h * scale) / 2.0
-        return _rounded({name: (left + x * scale, top + y * scale, w * scale, h * scale)
-                         for name, (x, y, w, h) in rects.items()})
+            if name not in rects:                # until it is moved by hand it follows the shape of its video
+                rects[name] = free_place(list(rects.values()), self.tiles[name].aspect, width, height)
+                self._custom[name] = to_fractions(rects[name], width, height)
+                self._guessed.add(name)
+        return _rounded(rects)
 
     def relayout(self):
         width, height = self.width(), self.height()
@@ -483,6 +548,7 @@ class CameraArea(QWidget):
             aspects={name: tile.aspect for name, tile in self.tiles.items()})
         for name, tile in self.tiles.items():
             tile.editable = custom and self.reference is None
+            tile.set_stretched(custom)
             if not tile.editable and tile.canvas is not None and not tile.editing_zones():
                 tile.canvas.unsetCursor()
             if name in rects:
@@ -554,11 +620,37 @@ class CameraArea(QWidget):
         self.show_windows()
 
     def _tile_edited(self, name):
-        tile = self.tiles[name]
-        self._custom.pop(name, None)             # the camera touched last is in front
-        self._custom[name] = to_fractions((tile.x(), tile.y(), tile.width(), tile.height()),
-                                          max(1, self.width()), max(1, self.height()))
+        tile = self.tiles[name]                  # its place among the others stays (S14 C2)
+        self._place_custom(name, (tile.x(), tile.y(), tile.width(), tile.height()))
+
+    def _place_custom(self, name, rect):
+        self._custom[name] = to_fractions(rect, max(1, self.width()), max(1, self.height()))
+        self._guessed.discard(name)
+        self.relayout()
         self.layoutEdited.emit()
+
+    def can_arrange(self, name):
+        """The order and the free size belong to the custom layout, and not to the driving mode."""
+        return self.layout_.preset == 'custom' and self.reference is None and name in self.tiles
+
+    def bring(self, name, front):
+        """«На передній план» / «На задній план»: the only thing that changes which camera lies on which."""
+        if not self.can_arrange(name):
+            return
+        rect = self._custom.pop(name)
+        self._custom = {**self._custom, name: rect} if front else {name: rect, **self._custom}
+        self.relayout()
+        self.layoutEdited.emit()
+
+    def fill_area(self, name):
+        if self.can_arrange(name):
+            self._place_custom(name, (0, 0, self.width(), self.height()))
+
+    def restore_shape(self, name):
+        if self.can_arrange(name):
+            tile = self.tiles[name]
+            self._place_custom(name, reshape((tile.x(), tile.y(), tile.width(), tile.height()), tile.aspect,
+                                             self.width(), self.height()))
 
     # -- a short word to the operator ------------------------------------------------------------------------
     def show_message(self, text):
@@ -589,10 +681,24 @@ class CameraArea(QWidget):
             action = menu.addAction('Перейти на {} (лише ця камера)'.format(target.upper()))
             action.setObjectName('changeTransport')
             action.triggered.connect(lambda: self.changeTransport.emit(name, target))
+        shown = self.data_shown_for(name) if self.data_shown_for else None
+        if shown is not None:
+            menu.setToolTipsVisible(True)
+            data = menu.addAction(MENU_TEXT)
+            data.setObjectName('showVideoData')
+            data.setCheckable(True)
+            data.setChecked(shown[0])
+            data.setToolTip(shown[1])
+            data.triggered.connect(lambda on: self.showData.emit(name, on))
         check = menu.addAction('Перевірити потік…')
         check.triggered.connect(lambda: self.checkStream.emit(name))
         again = menu.addAction('Перепідключити')
         again.triggered.connect(lambda: self.reconnect.emit(name))
+        if self.can_arrange(name):
+            menu.addSeparator()
+            add_order_actions(menu, lambda front: self.bring(name, front))
+            menu.addAction('На все полотно').triggered.connect(lambda: self.fill_area(name))
+            menu.addAction('Повернути форму відео').triggered.connect(lambda: self.restore_shape(name))
         if self._closed_windows & set(self.windows):
             back = menu.addAction('Показати вікна камер')
             back.triggered.connect(self.show_windows)

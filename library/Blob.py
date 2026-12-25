@@ -37,6 +37,7 @@ def _make_blob(area, x0, x1, y0, y1, fill):
     blob.area = area
     blob.fill = fill
     blob.id = 0
+    blob.light = None
     return blob
 
 
@@ -142,7 +143,7 @@ def extract_blobs(mask, min_distance=8, min_area=None, contours=None):
 class Blob:
     __slots__ = (
         'contours', 'minX', 'minY', 'maxX', 'maxY',
-        'width', 'height', 'area', 'fill', 'id',
+        'width', 'height', 'area', 'fill', 'id', 'light',
     )
 
     @classmethod
@@ -161,6 +162,7 @@ class Blob:
         blob.area = area
         blob.fill = fill
         blob.id = 0
+        blob.light = None
         return blob
 
     def __init__(self, contours):
@@ -179,6 +181,7 @@ class Blob:
         box_area = self.width * self.height
         self.fill = self.area / float(box_area) if box_area > 0 else 0.0
         self.id = 0
+        self.light = None         # share that is only sun or shadow (shadow_filter), None: not known
 
     def drawRect(self, image, color=(100, 255, 100), thickness=1):
         return image.rect(

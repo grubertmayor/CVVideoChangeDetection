@@ -3,10 +3,14 @@
     python -m tools.track_bench                                   # SuBSENSE and GSOC x Simple and OC-SORT, all frames
     python -m tools.track_bench --lost all,lost3of8,pause1s,half  # also with frames missing, as on a weak link
     python -m tools.track_bench --out .bench/track_after.json     # table on the screen, numbers in the file
+    python -m tools.track_bench --real                            # real videos instead of scenes: see tools.track_real
 
 The scenes come from tools.track_scenes and run through the same processors as the app. What the background model found
 (blobs per frame) is kept in ``--cache``: another tracker setting on the same scenes needs seconds, not minutes.
 ``--full`` runs the whole processor on every frame instead (brightness changes: the model itself is under test).
+
+«пропущено» counts the objects the alarm never went off on: no box of an alerted identity ever covered them (tools.missed).
+«без власної тривоги» also counts a person who walked beside another one inside the same alerted box.
 """
 
 import mkl_compat  # noqa: F401  (must precede numpy import)
@@ -29,7 +33,7 @@ import cv2
 import numpy as np
 
 import frame_processor
-from tools import eval_events, track_scenes
+from tools import eval_events, missed, track_scenes
 
 ROOT = Path(__file__).resolve().parents[1]
 ALGORITHMS, TRACKERS = ('subsense', 'gsoc'), ('simple', 'ocsort')
@@ -68,17 +72,23 @@ def _process(processor, frame, index, stamp):
     return processor.process_frame(frame, frame_idx=index)          # before S13 T1
 
 
+def keep_blobs(processor, sink):
+    """Every analysed frame's blobs go to ``sink`` instead of the tracker, each with its share of mere light: what the
+    shadow filter drops also depends on the objects known by then, so that is decided in the replay."""
+    def keep(_frame, _index, *_rest, **_named):
+        sink.append([(b.minX, b.minY, b.maxX, b.maxY, float(getattr(b, 'area', 0)), float(getattr(b, 'fill', 1)),
+                      getattr(b, 'light', None)) for b in processor.blobs])
+        return False, False, 0, [], []
+    processor._update_tracking = keep
+    processor._without_light = list
+
+
 def model_blobs(frames, algorithm, fps, extra=None):
     """[None (warm-up) or [(x1, y1, x2, y2, area, fill), ...]] per frame: everything before the tracker."""
     eval_events.configure_determinism(True)
     processor = eval_events.create_processor(algorithm, 'simple', settings_for(algorithm, 'simple', fps, extra))
     found = []
-
-    def keep(_frame, _index, *_rest, **_named):
-        found.append([(b.minX, b.minY, b.maxX, b.maxY, float(getattr(b, 'area', 0)), float(getattr(b, 'fill', 1)))
-                      for b in processor.blobs])
-        return False, False, 0, [], []
-    processor._update_tracking = keep
+    keep_blobs(processor, found)
     out = []
     for index, frame in enumerate(frames):
         found.clear()
@@ -96,10 +106,17 @@ class Replay(frame_processor.BaseProcessor):
         self.update_settings(settings)
         self._picture = np.zeros((size[1], size[0], 3), np.uint8)
         self._timed = 'timestamp' in inspect.signature(self._update_tracking).parameters
+        self._fed = False
 
     def feed(self, blobs, index, stamp):
-        self.blobs[:] = [SimpleNamespace(minX=b[0], minY=b[1], maxX=b[2], maxY=b[3], area=b[4], fill=b[5], id=i)
-                         for i, b in enumerate(blobs)]
+        if not self._fed:                                # blobs begin where the warm-up ended
+            self._fed, self._quiet_since = True, stamp + getattr(frame_processor, 'LARGE_AFTER_WARMUP_S', 0.0)
+        self.blobs[:] = [SimpleNamespace(minX=b[0], minY=b[1], maxX=b[2], maxY=b[3], area=b[4], fill=b[5], id=i,
+                                         light=b[6] if len(b) > 6 else None) for i, b in enumerate(blobs)]
+        if getattr(self, '_shadow_setting', dict().get)('shadow_filter_enabled'):
+            for known in self._known_blobs():
+                self.blobs[known].light = None
+            self.blobs[:] = self._without_light(self.blobs)
         timer = frame_processor.StageTimer()
         more = {'timestamp': stamp} if self._timed else {}
         _, _, _, boxes, new = self._update_tracking(self._picture, index, timer, **more)
@@ -135,8 +152,7 @@ def full(frames, picks, algorithm, tracker, fps, source_fps, extra=None):
 
 def _on(box, truth, margin=0.35):
     """The box belongs to the object: centres near each other for the object's size, or a real overlap."""
-    x1, y1, x2, y2 = (v / 2.0 for v in truth[1:5])                  # 640 -> 320 px
-    x1, x2, y1, y2 = max(x1, 0), min(x2, 320), max(y1, 0), min(y2, 240)
+    x1, y1, x2, y2 = _clipped(truth)
     size = max(x2 - x1, y2 - y1, 6.0)
     dx = abs((box[0] + box[2]) / 2 - (x1 + x2) / 2)
     dy = abs((box[1] + box[3]) / 2 - (y1 + y2) / 2)
@@ -146,19 +162,30 @@ def _on(box, truth, margin=0.35):
     return cross >= 0.3 * min((box[2] - box[0]) * (box[3] - box[1]), (x2 - x1) * (y2 - y1))
 
 
+def _clipped(truth):
+    """A truth box in processing pixels, only what is inside the picture."""
+    x1, y1, x2, y2 = (v / 2.0 for v in truth[1:5])
+    return max(x1, 0), max(y1, 0), min(x2, 320), min(y2, 240)
+
+
 def score(steps, truth, info):
     """What the user sees: when the alert came, how many, false ones, how much of the time the object had a box."""
     fps = info['fps']
     rows = []
     false = 0
-    alerted = {}
+    alerted, covered, called, picture = {}, set(), set(), (320, 240)
     for index, boxes, ids, new in steps:
+        called.update(new)
+        covered.update(t[0] for t in truth[index] for number, box in zip(ids, boxes)
+                       if number in called and missed.covers(box, _clipped(t), picture))
         for number, box in zip(ids, boxes):
             if number not in new:
                 continue
             hit = [t[0] for t in truth[index] if _on(box, t)]
             if hit:
                 alerted.setdefault(hit[0], []).append((index, number))
+                if not missed.too_large(box, picture):
+                    covered.add(hit[0])
             else:
                 false += 1
     for number in range(info['objects']):
@@ -179,9 +206,9 @@ def score(steps, truth, info):
             doubles += len(on) > 1
             ids_seen.update(on)
         rows.append({'object': number, 'delay_s': None if first is None else round((first - seen[0]) / fps, 3),
-                     'alerts': len(alerts), 'ids': len(ids_seen), 'doubles': doubles,
+                     'shown': number in covered, 'alerts': len(alerts), 'ids': len(ids_seen), 'doubles': doubles,
                      'box_share': round(with_box / steps_after, 3) if steps_after else None})
-    return {'scene': info['name'], 'seed': info['seed'], 'objects': rows, 'false': false,
+    return {'scene': info['name'], 'seed': info['seed'], 'night': bool(info.get('night')), 'objects': rows, 'false': false,
             'seconds': round(len(truth) / fps, 2)}
 
 
@@ -265,7 +292,11 @@ def tables(rows):
         for name in dict.fromkeys(r['scene'] for r in mine if r['objects']):
             cells = [_cell([r for r in mine if r['scene'] == name and (r['algorithm'], r['tracker']) == c]) for c in combos]
             lines.append('| {} | {} |'.format(name, ' | '.join(cells)))
-        for title, value in (('missed objects', lambda rs: sum(o['delay_s'] is None for r in rs for o in r['objects'])),
+        events = missed.totals([(r['night'], o['shown'], o['delay_s'] is not None) for r in mine for o in r['objects']
+                                if (r['algorithm'], r['tracker']) == combos[0]])
+        lines.append('| **подій: день {}, ніч {}** |{}'.format(events['day'][0], events['night'][0], ' |' * len(combos)))
+        for title, value in ((missed.MISSED, lambda rs: sum(not o['shown'] for r in rs for o in r['objects'])),
+                             (missed.NO_OWN, lambda rs: sum(o['delay_s'] is None for r in rs for o in r['objects'])),
                              ('extra alerts for one object', lambda rs: sum(max(0, o['alerts'] - 1) for r in rs for o in r['objects'])),
                              ('extra ids for one object', lambda rs: sum(max(0, o['ids'] - 1) for r in rs for o in r['objects'])),
                              ('frames with two boxes on one object', lambda rs: sum(o['doubles'] for r in rs for o in r['objects'])),
@@ -284,6 +315,59 @@ def _share(rows, how):
     return round(how(values), 3) if values else '-'
 
 
+def pooled(call, tasks, workers):
+    """``call`` over all tasks, each process with its own app data folder; results in the order of the tasks."""
+    with tempfile.TemporaryDirectory(prefix='track_bench_', ignore_cleanup_errors=True) as folder:
+        with ProcessPoolExecutor(max(1, workers), initializer=_own_folder, initargs=(folder,)) as pool:
+            return [row for rows in pool.map(call, tasks) for row in rows]
+
+
+def play_sample(folder, extra=None):
+    """The text of ``--sample``: the alerts and the boxes now, beside those that were recorded (S15 R)."""
+    import sample_recorder
+
+    sample, frames = sample_recorder.load(folder)
+    settings = dict(eval_events.BASE_SETTINGS, **sample['settings'])
+    settings.update(extra or {})
+    processor = eval_events.create_processor(sample['algorithm'], settings.get('tracker_type', 'simple'), settings)
+    if sample.get('zones'):
+        processor.set_roi_zones([tuple(zone) for zone in sample['zones']])
+    lines, alerts, start = [], [], None
+    lines += ['{} · {} · {}x{}'.format(sample['algorithm'], settings.get('tracker_type', 'simple'), *sample['size']),
+              '| t, s | boxes now | boxes then |', '|---|---|---|']
+    before = None
+    for index, (picture, record) in enumerate(frames):
+        start = record['t'] if start is None else start
+        result = _process(processor, picture, index, record['t'])
+        at = round(record['t'] - start, 2)
+        now = [[int(n)] + [int(v) for v in box] for n, box in zip(result.get('confirmed_ids') or (), result['confirmed_boxes'])]
+        alerts += [(at, number, 'now') for number in result['new_tracks']] + [(at, number, 'then') for number in record['new']]
+        shown = 'learning' if result.get('calibrating') else _boxes_text(now), _boxes_text(record['boxes'])
+        if (len(now), len(record['boxes']), shown[0] == 'learning') != before:       # a line when the number of boxes changes
+            lines.append('| {:.2f} | {} | {} |'.format(at, *shown))
+        before = len(now), len(record['boxes']), shown[0] == 'learning'
+    for when, title in (('now', 'alerts now'), ('then', 'alerts then')):
+        lines.append('{}: {}'.format(title, ', '.join('{:.2f} s id {}'.format(at, n) for at, n, w in alerts if w == when) or 'none'))
+    return '\n'.join(lines)
+
+
+def _boxes_text(boxes):
+    return ' '.join('#{}({},{},{},{})'.format(*box) for box in boxes) or '-'
+
+
+def _main_real(args, extra, begin):
+    from tools import track_real
+
+    tasks = track_real.tasks([n for n in args.clips.split(',') if n], args.algorithms.split(','), args.trackers.split(','),
+                             args.cache, extra, args.tracks)
+    rows = pooled(track_real.run_one, tasks, args.workers)
+    if args.out:
+        Path(args.out).write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding='utf-8')
+    print(track_real.table(rows))
+    print('\n{} runs, {:.0f} s'.format(len(rows), time.perf_counter() - begin))
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('--scenes', default=','.join(track_scenes.POSITIVE + track_scenes.NEGATIVE + track_scenes.SPECIAL))
@@ -296,11 +380,22 @@ def main(argv=None):
     p.add_argument('--set', action='append', default=[], metavar='KEY=VALUE')
     p.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 2) - 1))
     p.add_argument('--out', default=None)
+    p.add_argument('--real', action='store_true', help='CDnet videos instead of the scenes (tools.track_real)')
+    p.add_argument('--clips', default='', help='--real: only clips whose name starts with one of these')
+    p.add_argument('--sample', default=None, metavar='FOLDER', help='play a folder of «Записати приклад»: alerts and boxes')
+    p.add_argument('--tracks', action='store_true', help='--real: only the trackers, on stored blobs')
     args = p.parse_args(argv)
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(errors='replace')
     extra = {k: eval_events._parse_override(v) for k, v in (item.split('=', 1) for item in args.set)}
     begin = time.perf_counter()
+    if args.sample:
+        with tempfile.TemporaryDirectory(prefix='track_bench_', ignore_cleanup_errors=True) as folder:
+            _own_folder(folder)
+            print(play_sample(args.sample, extra))
+        return 0
+    if args.real:
+        return _main_real(args, extra, begin)
     rows = run([s for s in args.scenes.split(',') if s], [int(s) for s in args.seeds.split(',')],
                args.algorithms.split(','), args.trackers.split(','), args.lost.split(','), args.cache, args.full,
                extra, args.workers)

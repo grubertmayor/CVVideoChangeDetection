@@ -32,7 +32,7 @@ IMAGE_EXTS = ('.jpg', '.jpeg', '.png')
 GALLERY_SIZE = 24
 STAGE_NAMES = {'corrupt': 'фільтр битих кадрів', 'stabilize': 'стабілізація', 'light': 'захист від змін світла',
                'blur': 'розмиття', 'apply': 'модель фону', 'morph': 'морфологія', 'blobs': 'блоби',
-               'filter': 'фільтр блобів', 'track': 'трекер', 'mask': 'маска'}
+               'filter': 'фільтр блобів', 'clean': 'очищення маски', 'shadow': 'захист від тіні', 'track': 'трекер', 'mask': 'маска'}
 MIN_MOVE_TEXT = ('«мін. рух» — найповільніший рух, який детектор ще підтвердить як новий рухомий об’єкт (з '
                  'налаштувань трекера: зміщення за вікно спостереження). Повільніший рух вважається тлом і тривоги не '
                  'дає.')
@@ -202,6 +202,39 @@ class EventsGallery(QWidget):
 
     def shutdown(self):
         self.timer.stop()
+
+
+class SampleBox(QWidget):
+    """S15 R: «Записати приклад»: what the detector saw, for a repeat."""
+    TIP = ('[NEW] Коли детектор помилився, натисніть одразу. Збережуться останні 20 с і наступні 10 с саме тих кадрів, '
+           'які отримує детектор, без рамок, а окремо — рамки, час і налаштування. Картинки лишаються на цьому ПК '
+           '(тека logs/samples), програма нікуди їх не надсилає. До натискання на диск нічого не пишеться. Цю дію можна '
+           'прив’язати до клавіші: Робот → Функції і кнопки → «Дії програми».')
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.button = QPushButton('Записати приклад [NEW]')
+        self.button.setObjectName('detector:saveSample')
+        self.button.setToolTip(self.TIP)
+        self.open_folder = QPushButton('Відкрити теку прикладів')
+        self.open_folder.setObjectName('detector:openSamples')
+        self.open_folder.setToolTip('Відкрити теку logs/samples із записаними прикладами.')
+        self.state = QLabel('')
+        self.state.setObjectName('sampleState')
+        self.state.setWordWrap(True)
+        layout.addWidget(self.button)
+        layout.addWidget(self.open_folder)
+        layout.addWidget(self.state, 1)
+
+    def recording(self):
+        self.button.setEnabled(False)
+        self.state.setText('Записую ще 10 с…')
+
+    def done(self, text):
+        self.button.setEnabled(True)
+        self.state.setText(text[:1].upper() + text[1:])
 
 
 class DetectorCameraChoice(QWidget):

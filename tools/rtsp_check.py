@@ -15,8 +15,12 @@ the app's saved ones, read-only. Exit codes: 0 frames received, 1 opened but no 
 """
 
 import argparse
+import contextlib
+import json
 import os
+import signal
 import sys
+import threading
 import time
 
 import mkl_compat  # noqa: F401  (must precede numpy import)
@@ -24,6 +28,44 @@ import cv2
 import numpy as np
 
 ENV_URL = 'FRAMEGUARD_RTSP_URL'
+WRITE_EVERY_S = 1.0             # S15 V1: how often the numbers so far go to the JSON (a killed run leaves them)
+
+
+@contextlib.contextmanager
+def ctrl_c_stops(stop):
+    """The first Ctrl+C (the window's «Зупинити») ends the measurement: the summary and the JSON still come. The second
+    one ends the program as usual."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(_signal, _frame):
+        if stop.is_set():
+            raise KeyboardInterrupt
+        stop.set()
+    before = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before if before is not None else signal.default_int_handler)
+
+
+def write_json(path, text, tries=20):
+    """Replace the file at once: a reader sees the old numbers or the new ones, never half of them."""
+    if not path:
+        return
+    temporary = '{}.{}.tmp'.format(path, os.getpid())
+    with open(temporary, 'w', encoding='utf-8') as handle:
+        handle.write(text)
+    for left in reversed(range(tries)):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:           # Windows: somebody reads the old file this moment
+            if not left:
+                os.remove(temporary)
+                raise
+            time.sleep(0.02)
 
 
 def build_parser():
@@ -36,6 +78,9 @@ def build_parser():
     parser.add_argument('--seconds', type=_positive, default=10.0, help='how long to read frames (default 10)')
     parser.add_argument('--open-timeout', type=_positive, default=None,
                         help='open timeout in s (default: the saved app setting rtsp_open_timeout_s)')
+    parser.add_argument('--set', action='append', default=[], metavar='KEY=VALUE',
+                        help='change one app setting for this check (repeatable)')
+    parser.add_argument('--json', default=None, help='write the numbers to this JSON file')
     parser.add_argument('--show', action='store_true', help='show the frames in a window (Esc stops)')
     return parser
 
@@ -69,8 +114,9 @@ def _percentile(values, q):
 
 
 def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=None, show=False,
-          out=print, worker_factory=None, clock=time.perf_counter, settings=None):
-    """Run the check; returns (exit code, report dict). ``out`` gets masked lines only."""
+          out=print, worker_factory=None, clock=time.perf_counter, settings=None, stop=None, write=None):
+    """Run the check; returns (exit code, report dict). ``out`` gets masked lines only. ``stop``: an Event that ends it
+    early with what it has; ``write``(report) gets the numbers so far every WRITE_EVERY_S."""
     import app
     from rtsp_secrets import mask_rtsp_text, mask_rtsp_url
 
@@ -84,13 +130,14 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
     worker = factory('rtsp', url, None, settings, rtsp_transport=transport)
     worker.statusChanged.connect(lambda message: say('status: {}'.format(message)))
     say('URL: {} · transport {} · backend {}'.format(mask_rtsp_url(url), transport.upper(), backend))
-    report = {'opened': False, 'frames': 0, 'corrupted': 0}
+    report = {'opened': False, 'frames': 0, 'corrupted': 0, 'ended_early': False, 'seconds': float(seconds)}
+    stop, write = stop or threading.Event(), write or (lambda _report: None)
     started = clock()
     try:
         capture = worker._open_rtsp_capture(report=True)
     except RuntimeError as error:          # the app's message: already masked, with the hint
         say('OPEN FAILED: {}'.format(error))
-        report['error'] = str(error)
+        report.update(error=str(error), open_failed=not stop.is_set(), stopped=stop.is_set())
         return 2, report
     report['opened'] = True
     report['open_s'] = clock() - started
@@ -98,10 +145,15 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
     read_ms, lag_ms = [], []
     first_pts = first_wall = None
     shape = None
-    deadline = clock() + max(0.0, float(seconds))
+    reading_since = written_at = clock()
+    deadline = reading_since + max(0.0, float(seconds))
     try:
-        while clock() < deadline:
+        while clock() < deadline and not stop.is_set():
             before = clock()
+            if before - written_at >= WRITE_EVERY_S or not report['frames']:
+                written_at = before
+                watched = max(1e-9, before - reading_since)
+                write(dict(report, watched_s=watched, measured_fps=report['frames'] / watched))
             # grab + retrieve like the app's reader (the GStreamer capture has no read())
             try:
                 ok = capture.grab()
@@ -113,6 +165,7 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
             now = clock()
             if not ok or frame is None:
                 say('read failed after {} frames'.format(report['frames']))
+                report['ended_early'] = True
                 break
             read_ms.append((now - before) * 1000.0)
             if report['frames'] == 0:
@@ -140,12 +193,13 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
             cv2.destroyAllWindows()
     elapsed = max(1e-9, clock() - (started + report['open_s']))
     report['measured_fps'] = report['frames'] / elapsed
+    report['watched_s'] = elapsed
+    report['stopped'] = stop.is_set()
     if shape is not None:
         report['resolution'] = '{}x{}'.format(shape[1], shape[0])
         say('resolution {} · stream FPS {:.1f} · measured FPS {:.1f}'.format(
             report['resolution'], report['stream_fps'], report['measured_fps']))
-        say('frames {} · corrupted {} · first frame after {:.2f} s'.format(
-            report['frames'], report['corrupted'], report['first_frame_s']))
+        say('frames {} · first frame after {:.2f} s'.format(report['frames'], report['first_frame_s']))
         say('read() wait p50 {:.1f} ms · p95 {:.1f} ms'.format(_percentile(read_ms, 50), _percentile(read_ms, 95)))
         if lag_ms:
             report['lag_growth_ms'] = lag_ms[-1]
@@ -154,6 +208,9 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
         else:
             say('capture latency estimate: n/a (the backend gives no stream timestamps)')
         return 0, report
+    if report['stopped']:
+        say('stopped after {:.1f} s, no frame yet'.format(elapsed))
+        return 1, report
     say('opened, but no frame arrived. ' + app.rtsp_connection_error(transport, 'no frame', url))
     return 1, report
 
@@ -176,8 +233,18 @@ def main(argv=None):
         return 3
     from PySide6.QtCore import QCoreApplication
     _qt = QCoreApplication.instance() or QCoreApplication([])   # noqa: F841  (the worker is a QObject)
-    code, _report = check(url, args.transport, args.backend, args.seconds, args.open_timeout, args.show,
-                          settings=saved_settings())
+    settings = saved_settings()
+    if args.set:
+        from tools.video_link_check import apply_overrides
+        settings = apply_overrides(settings, args.set, args.backend, args.transport)
+
+    def write(report):                     # S14 C3: the numbers for the table of the window (no address in them)
+        write_json(args.json, json.dumps(report, ensure_ascii=False, indent=1))
+    stop = threading.Event()
+    with ctrl_c_stops(stop):
+        code, report = check(url, args.transport, args.backend, args.seconds, args.open_timeout, args.show,
+                             settings=settings, stop=stop, write=write)
+        write(dict(report, finished=True))
     return code
 
 

@@ -140,6 +140,7 @@ def capture_masks(processor, frames):
         timer.lap('blobs')
 
     processor._extract_blobs = capture
+    processor._clean_mask = lambda _frame, mask, _timer: mask             # the mask as the model and the morphology leave it
     for number, frame in enumerate(frames, start=1):
         captured.clear()
         result = processor.process_frame(frame, use_artifact_filter=False, frame_idx=number)

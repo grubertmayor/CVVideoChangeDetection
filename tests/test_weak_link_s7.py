@@ -18,15 +18,6 @@ SUB = 'rtsp://cam.example/sub'
 
 
 class HudTextTest(WatchdogTestCase):
-    def test_every_state_reads_for_the_operator(self):
-        self.assertEqual(app.video_hud_text('ok', 120.4, 310.0, False), 'відео: OK · відставання 120 мс · 310 кбіт/с')
-        self.assertEqual(app.video_hud_text('loss', 900, None, 'SD'),
-                         'відео: втрата пакетів · відставання 900 мс · SD')
-        self.assertIn('наздоганяю', app.video_hud_text('catchup', 700, None, False))
-        self.assertIn('немає сигналу', app.video_hud_text('no_signal', None, None, False))
-        self.assertIn('перепідключення · спроба 2', app.video_hud_text('reconnect', None, None, False, attempt=2))
-        self.assertNotIn('відставання', app.video_hud_text('reconnect', 500, None, False, attempt=1))
-
     def test_the_worker_reports_reconnecting_first(self):
         worker = app.CaptureWorker('rtsp', MAIN, None, dict(app.DEFAULT_SETTINGS))
         state = Mock()
@@ -36,17 +27,14 @@ class HudTextTest(WatchdogTestCase):
         worker._reconnect_attempt = 3
         self.assertEqual(worker.hud_state(), ('reconnect', 3))
 
-    def test_kbps_comes_from_the_capture_packets(self):
+    def test_the_link_numbers_come_from_the_capture(self):
         worker = app.CaptureWorker('rtsp', MAIN, None, dict(app.DEFAULT_SETTINGS))
         capture = Mock()
-        capture.packets.snapshot.return_value = {'bitrate_kbps': 287.6}
+        capture.link_numbers.return_value = {'kind': 'tcp', 'loss': None, 'kbps': 287.6}
         worker._capture = capture
-        capture.packet_age_s.return_value = 0.1
-        self.assertAlmostEqual(worker.video_kbps(), 287.6)
-        capture.packet_age_s.return_value = 5.0           # packets stopped: no old rate
-        self.assertIsNone(worker.video_kbps())
+        self.assertAlmostEqual(worker.link_numbers()['kbps'], 287.6)
         worker._capture = object()                       # OpenCV: no packet counts
-        self.assertIsNone(worker.video_kbps())
+        self.assertIsNone(worker.link_numbers())
 
 
 class NativeSizeTest(WatchdogTestCase):
@@ -148,19 +136,19 @@ class WindowHudTest(FormTest):
         worker = Mock()
         worker.hud_state.return_value = ('loss', 'втрата пакетів · чекаю ключовий кадр')
         worker.take_metrics.return_value = {'stream_lag_ms': 800.0}
-        worker.video_kbps.return_value = 250.0
+        worker.link_numbers.return_value = {'kind': 'udp', 'loss': 0.03, 'kbps': 250.0}
         worker.video_state_text.return_value = ''
         window.worker, window.worker_source_type, window._last_new_frame_at = worker, 'rtsp', 100.0
         self.addCleanup(setattr, window, 'worker', None)
         window._update_stale_indicator(100.5)
-        self.assertEqual(window.canvas.hud_text, 'відео: втрата пакетів · 250 кбіт/с')   # frames held: no lag
+        self.assertEqual(window.canvas.hud_text, '800 мс · втрати 3 % · 250 кбіт/с')       # S15 V4: the figure says it
         worker.hud_state.return_value = ('ok', '')
         window._update_stale_indicator(100.5)
-        self.assertEqual(window.canvas.hud_text, 'відео: OK · відставання 800 мс · 250 кбіт/с')
+        self.assertEqual(window.canvas.hud_text, '800 мс · втрати 3 % · 250 кбіт/с')
         worker.hud_state.return_value = ('ok', '')
         window._update_stale_indicator(104.0)                       # no frame for 4 s > the 2 s stall
         self.assertTrue(window.canvas.hud_text.startswith('відео: немає сигналу'))
-        self.assertNotIn('відставання', window.canvas.hud_text)    # an old lag would mislead
+        self.assertNotIn('мс', window.canvas.hud_text)             # an old lag would mislead
         window.worker_source_type = 'video'
         window._update_stale_indicator(104.0)
         self.assertEqual(window.canvas.hud_text, '')
@@ -188,7 +176,7 @@ class ReviewFixesTest(FormTest):
         window = self.make_window()
         canvas = window.canvas
         canvas.resize(640, 480)
-        canvas.set_hud_text('відео: OK · відставання 10 мс')
+        canvas.set_hud_text('10 мс · 480 кбіт/с')
         target = canvas.rect()
         picture = QImage(640, 480, QImage.Format.Format_ARGB32)
         picture.fill(0)

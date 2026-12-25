@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 import app  # noqa: E402
 from tests import WatchdogTestCase  # noqa: E402
 from tests.test_reconnect import LiveRun, ScriptedCapture  # noqa: E402
+from ui import video_plate  # noqa: E402
 
 HD = 'rtsp://cam.example/hd'
 SD = 'rtsp://cam.example/sd'
@@ -129,7 +130,7 @@ class SwitchTests(WatchdogTestCase):
         worker = app.CaptureWorker('rtsp', HD, None, dict(app.DEFAULT_SETTINGS))
         worker._switching_to = 'sd'
         self.assertEqual(worker.hud_state(), ('switch', 'SD'))
-        self.assertEqual(app.video_hud_text('switch', None, None, '', attempt='SD'), 'відео: перемикаю на SD')
+        self.assertEqual(video_plate.plate_text('switch', None, None, '', attempt='SD'), 'відео: перемикаю на SD')
 
     def test_a_frame_smaller_than_the_processing_size_is_not_upscaled_and_warns_once(self):
         small = SizedCapture(320, 180)

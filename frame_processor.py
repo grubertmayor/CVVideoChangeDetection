@@ -31,6 +31,11 @@ from exposure_guard import (
     cell_means,
 )
 from roi import RoiMaskCache, normalize_rects
+from camera_turned import CameraTurned
+from mask_cleaner import DEFAULTS as CLEAN_DEFAULTS
+from mask_cleaner import MaskCleaner
+from shadow_filter import DEFAULTS as SHADOW_DEFAULTS
+from shadow_filter import ShadowFilter
 
 _LOGGER = logging.getLogger(__name__)
 _LOG_INTERVAL_S = 30.0
@@ -46,6 +51,12 @@ def _log_rate_limited(key, message, *args):
         _last_logged[key] = now
     _LOGGER.warning(message, *args)
 
+
+# S14 H: the picture may differ from the model everywhere, a large blob means nothing then
+LARGE_AFTER_WARMUP_S = 1.0       # what stood there while the model learned uncovers its background when it leaves
+LARGE_GAIN_STEP = 0.05           # the camera's exposure changed by this share from one frame to the next
+
+KNOWN_OBJECT_SHARE = 0.3         # the blob of an alerted object covers at least this share of its box (S14 S)
 
 # SuBSENSE model errors closer together than this are one burst: one status message.
 MODEL_ERROR_BURST_S = 5.0
@@ -145,6 +156,7 @@ DEFAULT_OCSORT_SETTINGS = {
     'ocsort_max_age': 15,  # legacy alias; tracker_max_age is authoritative
     'ocsort_min_hits': 3,
     'ocsort_iou_threshold': 0.3,
+    'ocsort_ioumin_threshold': 0.2,
     'ocsort_delta_t': 3,
     'ocsort_asso_func': 'iou',
     'ocsort_inertia': 0.2,
@@ -247,6 +259,7 @@ def motion_confirmer_from_settings(
         fps=fps if fps is not None else settings.get('_capture_fps', REFERENCE_FPS),
         frame_size=frame_size,
         thresholds={key: settings.get(key) for key in MOTION_DEFAULTS},
+        large_min_pct=settings.get('large_object_min_pct'),
     )
 
 
@@ -391,9 +404,7 @@ class SimpleTracker:
         for track in self.tracks:
             if track['confirmed'] or track['missed']:
                 continue
-            if len(track['times']) < self.motion_confirmer.required_observations:
-                continue
-            track['metrics'] = self.motion_confirmer.metrics(track['positions'], track['times'])
+            track['metrics'] = self.motion_confirmer.judge(track['positions'], track['times'], track['born'])
             if track['metrics']['confirmed']:
                 track['confirmed'] = True
                 self._newly_confirmed_ids.append(track['id'])
@@ -491,6 +502,7 @@ class OCSortTracker:
                 center_gate_bodies=self.settings.get(
                     'ocsort_center_gate_bodies', 0.0
                 ),
+                ioumin_threshold=self.settings.get('ocsort_ioumin_threshold', 0.2),
             )
         except Exception as error:
             self._log_error('initialization', error)
@@ -510,7 +522,7 @@ class OCSortTracker:
             return
         try:
             for key in (
-                'min_hits', 'iou_threshold', 'delta_t', 'inertia', 'center_gate_bodies',
+                'min_hits', 'iou_threshold', 'ioumin_threshold', 'delta_t', 'inertia', 'center_gate_bodies',
             ):
                 setting = 'ocsort_' + key
                 if setting in settings:
@@ -688,6 +700,9 @@ class BaseProcessor:
         self._keep_objects = False       # this warm-up comes from an exposure change: the scene is the same
         self.box_gaps = []               # (id, seconds, reason) of boxes that came back on this frame (S13 T7)
         self._light_error_at = float('-inf')
+        self._gain_seen = 1.0            # brightness gain of the last frame
+        self._quiet_since = float('-inf')   # large new objects count only from here on (S14 H)
+        self._jump = (float('inf'), float('-inf'))      # the last jump of the brightness, first and last moment
         self.light_ms = 0.0              # compensation + exposure guard on the last frame, for the stage table
         self.box_lost = []               # the same for boxes that never came back
         self._mask = None
@@ -701,6 +716,14 @@ class BaseProcessor:
         self.scene_resets = 0
         self.exposure_guard = ExposureGuard(settings)
         self.brightness = BrightnessCompensation()
+        self._light_meter = BrightnessCompensation()    # finds the jumps while the compensation is switched off
+        self._light = ShadowFilter()
+        self._light_seen_at = None       # clock time of the last frame the empty scene was learned from
+        self.light_counts = {'dropped': 0, 'doubt': 0}
+        self._cleaner = MaskCleaner()
+        self._turned = CameraTurned()
+        self.camera_turned = False       # on this frame; the background is learned anew
+        self.clean_counts = {}           # parts of the mask removed by each step of mask_cleaner
         # WARMUP_REASON_EXPOSURE while a guard-triggered warm-up runs.
         self.warmup_reason = None
 
@@ -776,6 +799,10 @@ class BaseProcessor:
             self.warmup_target = max(0, int(frames))
         self.warmup_count = 0
         self.warmup_active = self.warmup_target > 0
+        self._quiet_since = self.clock.now + LARGE_AFTER_WARMUP_S
+        self._light.reset()
+        self._cleaner.reset()
+        self._turned.reset()
         self.calibration_active = self.warmup_active
         self.calibration_count = 0
         self.calibration_target = self.warmup_target
@@ -808,9 +835,17 @@ class BaseProcessor:
             'brightness_compensation_enabled', PARAM_SPECS['brightness_compensation_enabled'].default))
         if not self.detection_enabled and not self.warmup_active and not self.calibration_active:
             self.brightness.reset()
+            self._light_meter.reset()
             return bgr_frame
         ignored = self.brightness_mask_cache.get(self.roi_zones, *BRIGHTNESS_SIZE) if self.roi_zones else None
+        if self.brightness.enabled or not self._large_rule_on():
+            self._light_meter.reset()
+        else:
+            self._light_meter.measure(bgr_frame, ignored)     # the large-object rule waits on a jump in any case
         return self.brightness.apply(bgr_frame, ignored)
+
+    def _large_rule_on(self):
+        return float(self.settings.get('large_object_min_pct', PARAM_SPECS['large_object_min_pct'].default)) > 0
 
     def _learned_light(self, bgr_frame):
         """The frame for the model: at the learned brightness, or as it is when the guard has just started a new model
@@ -829,6 +864,12 @@ class BaseProcessor:
         if self.scene_resets != resets and steady is not bgr_frame:
             self.exposure_guard.forget_level()                # it has seen the scaled frame
             steady = self._steady_light(bgr_frame)
+        gain, before = (self.brightness if self.brightness.enabled else self._light_meter).gain, self._gain_seen
+        self._gain_seen = gain
+        if abs(gain / before - 1.0) > LARGE_GAIN_STEP:
+            now, period = self.clock.now, 1.5 / float(self.settings.get('_capture_fps') or REFERENCE_FPS)
+            self._quiet_since = max(self._quiet_since, now)
+            self._jump = (self._jump[0] if now <= self._jump[1] else now, now + period)     # a ramp is one jump
         # both switched off: no work at all (S13 U8)
         self.light_ms = (time.perf_counter() - started) * 1000.0 if self.brightness.enabled or self.exposure_guard.enabled else 0.0
         return steady
@@ -865,6 +906,7 @@ class BaseProcessor:
 
     def _relearn_background(self, warmup_frames=None):
         self.brightness.reset()
+        self._light_meter.reset()
         reset_model = getattr(self, '_reset_model', None)
         if reset_model is not None:
             reset_model()  # recreates the model and restarts warm-up
@@ -875,11 +917,15 @@ class BaseProcessor:
             self.warmup_target = max(0, int(warmup_frames))
             self.calibration_target = self.warmup_target
 
-    def _consume_warmup_frame(self):
+    def _consume_warmup_frame(self, bgr_frame):
         if not self.warmup_active:
             return False
+        if self._scene_needed():
+            self._light.learn(bgr_frame)
+            self._light_seen_at = self.clock.now
         self.warmup_count += 1
         self.calibration_count = self.warmup_count
+        self._quiet_since = self.clock.now + LARGE_AFTER_WARMUP_S
         if self.warmup_count >= self.warmup_target:
             self.warmup_active = False
             self.calibration_active = False
@@ -939,6 +985,28 @@ class BaseProcessor:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
         return mask
 
+    def _scene_needed(self):
+        """The picture of the empty scene serves the mask cleaner and the shadow filter."""
+        return self._shadow_setting('shadow_filter_enabled') or self._shadow_setting('clean_mask_enabled')
+
+    def _clean_mask(self, bgr_frame, mask, timer):
+        """The mask without old places, soft shade and mere light (S15 D1)."""
+        self.clean_counts = {}
+        if not self._shadow_setting('clean_mask_enabled'):
+            timer.timings['clean'] = 0.0
+            return mask
+        if self._light.background is not None:
+            small = self._light.fit(bgr_frame)
+            if small.shape == self._light.background.shape and self._turned.look(small, self._light.background, self.clock.now):
+                self.camera_turned = self.reset_for_scene_change()
+                timer.lap('clean')
+                return np.zeros_like(mask)
+            seconds = 0.0 if self._light_seen_at is None else max(0.0, self.clock.now - self._light_seen_at)
+            mask, self.clean_counts = self._cleaner.clean_any_size(
+                bgr_frame, mask, self._light, {key: self._shadow_setting(key) for key in CLEAN_DEFAULTS}, seconds)
+        timer.lap('clean')
+        return mask
+
     def _extract_blobs(self, mask, timer):
         self._mask = mask
         self.blobs[:] = extract_blobs(
@@ -959,9 +1027,73 @@ class BaseProcessor:
             self.settings.get('fill_ratio', 0.0),
         )
         timer.lap('filter')
+        self._drop_light(bgr_frame, timer)
         self.data.nblobs = len(self.blobs)
         for index, blob in enumerate(self.blobs):
             blob.id = index
+
+    def _shadow_setting(self, key):
+        return self.settings.get(key, SHADOW_DEFAULTS[key] if key in SHADOW_DEFAULTS else CLEAN_DEFAULTS[key])
+
+    def _drop_light(self, bgr_frame, timer):
+        """Blobs that are only sun or shadow never reach the tracker (S14 S); the empty scene is learned around the rest."""
+        self.light_counts = {'dropped': 0, 'doubt': 0}
+        if not self._scene_needed():
+            self._light.reset()                                  # switched on later it starts with a fresh picture
+            timer.timings['shadow'] = 0.0
+            return
+        if self._mask is None:                                   # no mask kept (tools/opt records it itself): nothing to judge
+            timer.lap('shadow')
+            return
+        if self._shadow_setting('shadow_filter_enabled'):
+            self._judge_light(bgr_frame)
+            self.blobs[:] = self._without_light(self.blobs)
+        seconds = 0.0 if self._light_seen_at is None else self.clock.now - self._light_seen_at
+        self._light_seen_at = self.clock.now
+        shade = self._cleaner.shade if self._shadow_setting('clean_mask_enabled') else None
+        self._light.follow(bgr_frame, self._mask if shade is None else cv2.bitwise_or(self._mask, shade), seconds)
+        timer.lap('shadow')
+
+    def _judge_light(self, bgr_frame):
+        """``light`` of every blob: its share of mere light, None when it cannot be told (it stays) or is a known object."""
+        known = self._known_blobs()
+        unknown = [blob for index, blob in enumerate(self.blobs) if index not in known]
+        for index in known:
+            self.blobs[index].light = None
+        shares = self._light.light_shares(
+            bgr_frame, self._mask, [(blob.minX, blob.minY, blob.maxX, blob.maxY) for blob in unknown],
+            float(self._shadow_setting('shadow_correlation')), float(self._shadow_setting('shadow_color_limit')),
+            solid_px=int(self.settings['min_area_px']))
+        for blob, share in zip(unknown, shares):
+            blob.light = share
+            self.light_counts['doubt'] += share is None          # no texture to compare
+
+    def _without_light(self, blobs):
+        limit = float(self._shadow_setting('shadow_share'))
+        kept = [blob for blob in blobs if blob.light is None or blob.light < limit]
+        self.light_counts['dropped'] += len(blobs) - len(kept)
+        return kept
+
+    def _known_blobs(self):
+        """Indices of the blobs that are the objects which have already alerted, one blob for each: never taken for light.
+        Other blobs near them get no such right, else one false alert would let every shadow around it pass."""
+        boxes = list(self.confirmed_tracks.values())
+        if self._memory is not None:
+            boxes += self._memory.lost.values()
+        known = set()
+        for box in boxes:
+            best, area = None, max((box[2] - box[0]) * (box[3] - box[1]), 1e-9)
+            for index, blob in enumerate(self.blobs):
+                w = min(box[2], blob.maxX) - max(box[0], blob.minX)
+                h = min(box[3], blob.maxY) - max(box[1], blob.minY)
+                if w <= 0 or h <= 0 or w * h < KNOWN_OBJECT_SHARE * area:
+                    continue
+                iou = w * h / (area + (blob.maxX - blob.minX) * (blob.maxY - blob.minY) - w * h)
+                if best is None or iou > best[0]:
+                    best = iou, index
+            if best is not None:
+                known.add(best[1])
+        return known
 
     def _attach_blob_diagnostics(self, bgr_frame):
         """Add source-mask metrics to newly confirmed alert details."""
@@ -1077,6 +1209,9 @@ class BaseProcessor:
         detected = bool(self.blobs)
         self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
         boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
+        confirmer = getattr(self.tracker, 'motion_confirmer', None)
+        if isinstance(confirmer, MotionConfirmer):               # a settings change makes a new one
+            confirmer.quiet_since, confirmer.jump = self._quiet_since, self._jump
         self.tracker.update(boxes, frame_idx, now)
         elapsed = 0.0 if self._tracked_at is None else now - self._tracked_at
         self._tracked_at = now
@@ -1233,6 +1368,9 @@ class BaseProcessor:
         confirmed_boxes=None,
         new_tracks=None,
     ):
+        light, self.light_counts = self.light_counts, {'dropped': 0, 'doubt': 0}     # of this frame only
+        cleaned, self.clean_counts = self.clean_counts, {}
+        turned, self.camera_turned = self.camera_turned, False
         result = {
             'frame': output,
             'detection_enabled': self.detection_enabled,
@@ -1250,6 +1388,9 @@ class BaseProcessor:
             'track_boxes': self._track_boxes_for(confirmed_boxes),
             'alert_generation': getattr(self, 'alert_generation', 0),
             'new_tracks': list(new_tracks or []),
+            'light': light,
+            'cleaned': cleaned,
+            'camera_turned': turned,
             'box_gaps': list(self.box_gaps),
             'box_lost': list(self.box_lost),
             'active_ids': list(self.active_ids),
@@ -1360,7 +1501,7 @@ class MOG2FrameProcessor(BaseProcessor):
                     'timings': {},
                 }
             timer.lap('apply')
-            if self._consume_warmup_frame():
+            if self._consume_warmup_frame(bgr_frame):
                 return self._build_result(
                     bgr_frame,
                     False,
@@ -1379,7 +1520,7 @@ class MOG2FrameProcessor(BaseProcessor):
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
-            foreground = self._apply_roi_to_mask(foreground)
+            foreground = self._clean_mask(bgr_frame, self._apply_roi_to_mask(foreground), timer)
             self._extract_blobs(foreground, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
@@ -1496,7 +1637,7 @@ class GSOCFrameProcessor(BaseProcessor):
                     'timings': {},
                 }
             timer.lap('apply')
-            if self._consume_warmup_frame():
+            if self._consume_warmup_frame(bgr_frame):
                 return self._build_result(
                     bgr_frame,
                     False,
@@ -1513,7 +1654,7 @@ class GSOCFrameProcessor(BaseProcessor):
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
-            foreground = self._apply_roi_to_mask(foreground)
+            foreground = self._clean_mask(bgr_frame, self._apply_roi_to_mask(foreground), timer)
             self._extract_blobs(foreground, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
@@ -1633,7 +1774,7 @@ class SubsenseFrameProcessor(BaseProcessor):
                     if new_burst else None)
                 return result
             timer.lap('apply')
-            if self._consume_warmup_frame():
+            if self._consume_warmup_frame(bgr_frame):
                 return self._build_result(
                     bgr_frame,
                     False,
@@ -1664,7 +1805,7 @@ class SubsenseFrameProcessor(BaseProcessor):
                         foreground_mask, cv2.MORPH_CLOSE, close_kernel
                     )
             timer.lap('morph')
-            foreground_mask = self._apply_roi_to_mask(foreground_mask)
+            foreground_mask = self._clean_mask(bgr_frame, self._apply_roi_to_mask(foreground_mask), timer)
             self._extract_blobs(foreground_mask, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(

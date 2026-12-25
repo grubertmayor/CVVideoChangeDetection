@@ -41,6 +41,7 @@ FIXED = (
     ('record.ride', G_RECORD, 'запис поїздки старт / стоп'),
     ('record.video', G_RECORD, 'запис відео старт / стоп'),
     ('record.screenshot', G_RECORD, 'знімок основної камери'),
+    ('record.sample', G_RECORD, 'записати приклад для розбору (що бачив детектор)'),
     ('robot.stop', G_ROBOT, 'СТОП'),
     ('robot.readiness', G_ROBOT, 'готовність'),
     ('robot.reverse', G_ROBOT, 'реверс увімк / вимк'),
@@ -208,6 +209,8 @@ class ActionCatalog(QObject):
             muted = not bool(w.settings_values.get('alarm_muted', False))
             w._setting_changed('alarm_muted', muted)
             return True, 'звук тривоги {}'.format('вимк' if muted else 'увімк')
+        if action == 'record.sample':
+            return w._save_sample()
         if action == 'record.ride':
             button = page.record_ride_button
             if not button.isEnabled():

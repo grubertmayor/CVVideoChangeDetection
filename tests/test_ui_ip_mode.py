@@ -195,6 +195,7 @@ class IpModeTests(WatchdogTestCase):
         self.choose('rtsp', '')
         worker = Mock()
         worker.isRunning.return_value = True
+        worker.link_numbers.return_value = None
         worker.take_metrics.return_value = {'stream_lag_ms': 40.0}
         self.window.worker = worker
         self.window.worker_source_type = 'rtsp'

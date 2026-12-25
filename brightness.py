@@ -33,10 +33,15 @@ class BrightnessCompensation:
         if not self.enabled:
             self.reset()                      # switched on later it must not go back to an old brightness
             return frame
+        self.measure(frame, ignored)
+        return frame if self.gain == 1.0 else cv2.convertScaleAbs(frame, alpha=self.gain)
+
+    def measure(self, frame, ignored=None):
+        """Only ``gain``, the frame stays as it is."""
         current = cv2.cvtColor(cv2.resize(frame, SIZE, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
         if self._reference is None:
             self._reference, self.gain = current, 1.0
-            return frame
+            return
         reference = self._reference
         usable = (current >= DARK) & (current <= BRIGHT) & (reference >= DARK) & (reference <= BRIGHT)
         total = usable.size
@@ -47,4 +52,3 @@ class BrightnessCompensation:
         if np.count_nonzero(usable) >= MIN_USABLE * total:
             self.gain = float(np.clip(np.median(reference[usable] / current[usable]), *LIMITS))
         reference += FOLLOW * (current * self.gain - reference) + DRIFT * (current - reference)
-        return frame if self.gain == 1.0 else cv2.convertScaleAbs(frame, alpha=self.gain)

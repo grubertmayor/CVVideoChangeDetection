@@ -154,6 +154,32 @@ class AnotherObjectTests(MemoryCase):
         self.assertLessEqual(sum(shown) / FPS, 2.6)
         self.assertEqual(self.alerts, [1])
 
+    def large(self, raw, box):
+        """One frame of a track that its size has confirmed; the tracker never judges it again."""
+        self.now += 1.0 / FPS
+        self.memory.update([raw.state(self.now, box, len(raw.times) >= 2, reason='large')], self.now, FPS)
+        self.alerts += [d['id'] for d in self.memory.alert_details if d['new'] and d['confirmed']]
+
+    def test_a_large_second_object_that_goes_the_other_way_alerts(self):
+        x = 0
+        first, second = Raw(1), Raw(2)
+        for i in range(20):
+            x = 60 + 4 * i
+            self.large(first, person(x, w=60, h=50))
+        self.nothing(8)
+        for i in range(30):
+            self.large(second, person(x - 5 * i, w=62, h=50))
+        self.assertEqual(len(self.alerts), 2)
+
+    def test_a_large_object_that_enters_there_and_stops_alerts(self):
+        first, second = Raw(1), Raw(2)
+        for i in range(20):
+            self.large(first, person(160 + (i % 2), w=60, h=50))
+        self.nothing(8)
+        for _ in range(int(4 * FPS)):
+            self.large(second, person(168, w=62, h=50))
+        self.assertEqual(len(self.alerts), 2)
+
     def test_two_objects_that_cross_keep_two_ids(self):
         a, b = Raw(1), Raw(2)
         for i in range(40):
