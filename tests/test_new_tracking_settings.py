@@ -20,6 +20,7 @@ CURRENT_NEW_SETTINGS = {
     'tracker_max_age': 5,
     'tracker_box_memory_s': 3.0,
     'ocsort_center_gate_bodies': 2.5,
+    'ocsort_ioumin_threshold': 0.2,
 }
 NEUTRALIZED_KEYS = (
     'tracker_motion_window',
@@ -48,6 +49,7 @@ OCSORT_KEYS = frozenset({
     'ocsort_asso_func',
     'ocsort_inertia',
     'ocsort_center_gate_bodies',
+    'ocsort_ioumin_threshold',
 })
 
 

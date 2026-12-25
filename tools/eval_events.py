@@ -141,6 +141,7 @@ for _key in (
     'tracker_max_age',
     'alert_dedup_iou',
     'ocsort_center_gate_bodies',
+    'ocsort_ioumin_threshold',
     'blob_merge_distance',
 ):
     if _key in PARAM_SPECS:

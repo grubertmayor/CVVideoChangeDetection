@@ -153,6 +153,7 @@ DEFAULT_OCSORT_SETTINGS = {
     'ocsort_max_age': 15,  # legacy alias; tracker_max_age is authoritative
     'ocsort_min_hits': 3,
     'ocsort_iou_threshold': 0.3,
+    'ocsort_ioumin_threshold': 0.2,
     'ocsort_delta_t': 3,
     'ocsort_asso_func': 'iou',
     'ocsort_inertia': 0.2,
@@ -498,6 +499,7 @@ class OCSortTracker:
                 center_gate_bodies=self.settings.get(
                     'ocsort_center_gate_bodies', 0.0
                 ),
+                ioumin_threshold=self.settings.get('ocsort_ioumin_threshold', 0.2),
             )
         except Exception as error:
             self._log_error('initialization', error)
@@ -517,7 +519,7 @@ class OCSortTracker:
             return
         try:
             for key in (
-                'min_hits', 'iou_threshold', 'delta_t', 'inertia', 'center_gate_bodies',
+                'min_hits', 'iou_threshold', 'ioumin_threshold', 'delta_t', 'inertia', 'center_gate_bodies',
             ):
                 setting = 'ocsort_' + key
                 if setting in settings:

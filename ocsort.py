@@ -265,82 +265,37 @@ def speed_direction_batch(dets, tracks):
     return dy, dx
 
 
-def _filter_matches(matched_indices, iou_matrix, iou_threshold, num_dets, num_trks):
-    if matched_indices.shape[0] > 0:
-        unmatched_dets = np.setdiff1d(np.arange(num_dets), matched_indices[:, 0])
-        unmatched_trks = np.setdiff1d(np.arange(num_trks), matched_indices[:, 1])
-        iou_vals = iou_matrix[matched_indices[:, 0], matched_indices[:, 1]]
-        low_iou_mask = iou_vals < iou_threshold
-        unmatched_dets = np.concatenate([unmatched_dets, matched_indices[low_iou_mask, 0]])
-        unmatched_trks = np.concatenate([unmatched_trks, matched_indices[low_iou_mask, 1]])
-        matches = matched_indices[~low_iou_mask]
-    else:
-        unmatched_dets = np.arange(num_dets)
-        unmatched_trks = np.arange(num_trks)
-        matches = np.empty((0, 2), dtype=int)
-    return matches, unmatched_dets.astype(int), unmatched_trks.astype(int)
+def smaller_share_batch(bboxes1, bboxes2):
+    """Intersection as a share of the smaller box: 1 when one lies inside the other, whatever their sizes."""
+    first, second = np.expand_dims(bboxes1, 1), np.expand_dims(bboxes2, 0)
+    w = np.minimum(first[..., 2], second[..., 2]) - np.maximum(first[..., 0], second[..., 0])
+    h = np.minimum(first[..., 3], second[..., 3]) - np.maximum(first[..., 1], second[..., 1])
+    return np.maximum(w, 0.0) * np.maximum(h, 0.0) / np.maximum(np.minimum(_areas(first), _areas(second)), 1e-9)
 
 
-def associate(
-    detections,
-    trackers,
-    iou_threshold,
-    velocities,
-    previous_obs,
-    vdc_weight,
-    center_gate_bodies=0.0,
-    gates=None,
-):
-    if len(trackers) == 0:
-        return np.empty((0, 2), dtype=int), np.arange(len(detections)), np.empty((0, 5), dtype=int)
+def size_ratio_batch(bboxes1, bboxes2):
+    """Area of the smaller box / area of the larger one."""
+    first, second = _areas(np.expand_dims(bboxes1, 1)), _areas(np.expand_dims(bboxes2, 0))
+    return np.minimum(first, second) / np.maximum(np.maximum(first, second), 1e-9)
 
+
+def _areas(boxes):
+    return np.maximum(boxes[..., 2] - boxes[..., 0], 0.0) * np.maximum(boxes[..., 3] - boxes[..., 1], 0.0)
+
+
+def direction_scores(detections, velocities, previous_obs):
+    """How well each step keeps the track's direction, -0.5..0.5; 0 while the track has none."""
     Y, X = speed_direction_batch(detections, previous_obs)
-    inertia_Y, inertia_X = velocities[:, 0], velocities[:, 1]
-    inertia_Y = inertia_Y[:, np.newaxis]
-    inertia_X = inertia_X[:, np.newaxis]
-    diff_angle_cos = inertia_X * X + inertia_Y * Y
-    diff_angle_cos = np.clip(diff_angle_cos, a_min=-1, a_max=1)
-    diff_angle = np.arccos(diff_angle_cos)
-    diff_angle = (np.pi / 2.0 - np.abs(diff_angle)) / np.pi
+    angle = np.arccos(np.clip(velocities[:, 1:] * X + velocities[:, :1] * Y, -1, 1))
+    known = np.any(velocities != 0, axis=1)[:, np.newaxis]
+    return (known * (np.pi / 2.0 - np.abs(angle)) / np.pi).T
 
-    valid_mask = np.any(velocities != 0, axis=1).astype(np.float64)      # no direction before the second sight
 
-    iou_matrix = iou_batch(detections, trackers)
-    if center_gate_bodies > 0:
-        # Centre-distance fallback for fast or narrow objects: IoU can be zero
-        # even when the detection is only a fraction of a body length away from
-        # its predicted track.  Keep the IoU score where it already qualifies,
-        # and give qualifying fallback pairs a score between the IoU threshold
-        # and 1.0 so the existing Hungarian matcher and filter stay unchanged.
-        distances = normalized_center_distance(detections, trackers)
-        gate = np.full(len(trackers), float(center_gate_bodies)) if gates is None else np.asarray(gates, dtype=np.float64)
-        gate = gate[np.newaxis, :]
-        fallback = (distances <= gate) & (iou_matrix < iou_threshold)
-        fallback_scores = (
-            iou_threshold
-            + (1.0 - iou_threshold)
-            * (1.0 - distances / np.maximum(gate, 1e-6))
-        )
-        iou_matrix = np.where(
-            fallback,
-            np.maximum(iou_matrix, fallback_scores),
-            iou_matrix,
-        )
-    valid_mask = valid_mask[:, np.newaxis]
-
-    angle_diff_cost = (valid_mask * diff_angle) * vdc_weight
-    angle_diff_cost = angle_diff_cost.T
-
-    if min(iou_matrix.shape) > 0:
-        a = (iou_matrix > iou_threshold).astype(np.int32)
-        if a.sum(1).max() == 1 and a.sum(0).max() == 1:
-            matched_indices = np.stack(np.where(a), axis=1)
-        else:
-            matched_indices = linear_assignment(-(iou_matrix + angle_diff_cost))
-    else:
-        matched_indices = np.empty(shape=(0, 2))
-
-    return _filter_matches(matched_indices, iou_matrix, iou_threshold, len(detections), len(trackers))
+def best_pairs(score, allowed):
+    """[(row, column)] of the allowed pairs with the best sum of scores, every row and column once."""
+    if not allowed.any():
+        return []
+    return [(int(i), int(j)) for i, j in linear_assignment(np.where(allowed, -(1.0 + score), 0.0)) if allowed[i, j]]
 
 
 class KalmanFilterNew:
@@ -478,6 +433,7 @@ class OCSort:
         max_age: analysed frames a track is kept without a blob
         min_hits: observations a track needs before it can be confirmed
         iou_threshold: overlap needed for an association
+        ioumin_threshold: or this share of the smaller box, 0 switches it off
         delta_t: frame periods over which the direction of motion is taken
         asso_func: overlap measure of the second round ('iou', 'giou', 'ciou', 'diou', 'ct_dist')
         inertia: weight of keeping the direction
@@ -486,14 +442,16 @@ class OCSort:
 
     BLIND_S = 3.0                 # unseen for longer in real time: the object memory looks for it, not this track
     GATE_PERIODS = 3.0            # the centre gate grows with the time since the last sight, up to this many frames
+    GATE_SIZE_RATIO = 0.125       # the centre gate ties only boxes whose areas are this similar
     FIRST_GATE_BODIES = 2.5       # one sight only: no speed yet, so a fast object needs the wide gate
 
     def __init__(self, max_age=30, min_hits=3, iou_threshold=0.3, delta_t=3, asso_func="iou", inertia=0.2,
-                 motion_confirmer=None, center_gate_bodies=0.0):
+                 motion_confirmer=None, center_gate_bodies=0.0, ioumin_threshold=0.2):
         self.max_age = max_age
         self.min_hits = min_hits
         self.motion_confirmer = motion_confirmer or MotionConfirmer(min_hits=min_hits)
         self.iou_threshold = iou_threshold
+        self.ioumin_threshold = float(ioumin_threshold)
         self.trackers = []
         self.frame_count = 0
         self.delta_t = delta_t
@@ -510,6 +468,37 @@ class OCSort:
         return np.array([
             max(self.center_gate_bodies, self.FIRST_GATE_BODIES if track.hits == 1 else 0.0)
             * min(max((now - track.times[-1]) * fps, 1.0), self.GATE_PERIODS) for track in tracks])
+
+    def _associate(self, dets, trks, now):
+        """[(blob, track)] of this frame. Overlap comes first, with the predicted box and then with the last real sight;
+        only what is left may be tied by the distance of the centres, and only to a blob of a similar size: a blob near an
+        object is not yet that object (S14 O)."""
+        if not len(dets) or not len(trks):
+            return []
+        last = np.array([track.last_observation for track in self.trackers])
+        direction = self.inertia * direction_scores(
+            dets, np.array([t.velocity if t.velocity is not None else (0.0, 0.0) for t in self.trackers], dtype=np.float64),
+            np.array([t.earlier_box(now) for t in self.trackers]))
+        gates = self._gates(self.trackers, now)[np.newaxis, :]
+        steps = [self._overlap(dets, trks, iou_batch), self._overlap(dets, last, self.asso_func)]
+        if self.center_gate_bodies > 0:
+            alike = size_ratio_batch(dets, last) >= self.GATE_SIZE_RATIO
+            for boxes in (trks, last):
+                distance = normalized_center_distance(dets, boxes)
+                steps.append((1.0 - distance / gates, (distance <= gates) & alike))
+        found, free = [], np.ones((len(dets), len(trks)), dtype=bool)
+        for score, allowed in steps:
+            for d, t in best_pairs(score + direction, allowed & free):
+                found.append((d, t))
+                free[d, :] = free[:, t] = False
+        return found
+
+    def _overlap(self, dets, boxes, measure):
+        """(score, allowed). The blob splits, merges and grows all the time: what lies inside the other box counts too,
+        and among several such pairs the larger piece wins."""
+        overlap, share = np.asarray(measure(dets, boxes)), smaller_share_batch(dets, boxes)
+        inside = (share >= self.ioumin_threshold) if self.ioumin_threshold > 0 else np.zeros_like(share, dtype=bool)
+        return overlap + share, (overlap > self.iou_threshold) | inside
 
     def update(self, dets, now=None):
         """``dets``: [[x1, y1, x2, y2], ...] of this frame, ``now`` its time in seconds. Returns
@@ -531,42 +520,16 @@ class OCSort:
         alive = [i for i, box in enumerate(predicted) if np.all(np.isfinite(box))]
         self.trackers = [self.trackers[i] for i in alive]
         trks = np.array([predicted[i] for i in alive]).reshape(-1, 4)
-        gates = self._gates(self.trackers, now)
-
-        # first round: predicted boxes, overlap or centre distance, plus keeping the direction
-        if len(dets) and len(trks):
-            matched, unmatched_dets, unmatched_trks = associate(
-                dets, trks, self.iou_threshold,
-                np.array([t.velocity if t.velocity is not None else (0.0, 0.0) for t in self.trackers]),
-                np.array([t.earlier_box(now) for t in self.trackers]),
-                self.inertia, self.center_gate_bodies, gates)
-        else:
-            matched, unmatched_dets, unmatched_trks = [], np.arange(len(dets)), np.arange(len(trks))
-        for d, t in matched:
+        unmatched_dets, unmatched_trks = set(range(len(dets))), set(range(len(trks)))
+        for d, t in self._associate(dets, trks, now):
             self.trackers[t].update(dets[d], now)
-
-        # second round (OCR): what is left, against the last real sight instead of the prediction
-        if len(unmatched_dets) and len(unmatched_trks):
-            left = dets[unmatched_dets]
-            last = np.array([self.trackers[t].last_observation for t in unmatched_trks])
-            score = np.array(self.asso_func(left, last))
-            near = normalized_center_distance(left, last) <= gates[unmatched_trks][np.newaxis, :]
-            score = np.where(near, np.maximum(score, self.iou_threshold + 1e-3), score)
-            if score.max() > self.iou_threshold:
-                done_dets, done_trks = [], []
-                for i, j in linear_assignment(-score):
-                    if score[i, j] < self.iou_threshold:
-                        continue
-                    self.trackers[unmatched_trks[j]].update(dets[unmatched_dets[i]], now)
-                    done_dets.append(unmatched_dets[i])
-                    done_trks.append(unmatched_trks[j])
-                unmatched_dets = np.setdiff1d(unmatched_dets, done_dets)
-                unmatched_trks = np.setdiff1d(unmatched_trks, done_trks)
+            unmatched_dets.discard(d)
+            unmatched_trks.discard(t)
         for t in unmatched_trks:
             self.trackers[t].update(None, now)
 
         confirmer = self.motion_confirmer
-        for d in unmatched_dets:
+        for d in sorted(unmatched_dets):
             self.trackers.append(KalmanBoxTracker(dets[d], delta_t=self.delta_t, now=now, fps=fps,
                                                   history_s=confirmer.history_s))
         for track in self.trackers:

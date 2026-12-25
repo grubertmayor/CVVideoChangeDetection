@@ -1466,6 +1466,17 @@ _SPECS = (
         tracker_reason='Parameter belongs to the OC-SORT implementation.',
     ),
     _spec(
+        'ocsort_ioumin_threshold', 'OC-SORT: частка меншого боксу', 'float', 0.2, 0.0, 1.0, 0.05, '',
+        'Пляма належить треку також тоді, коли щонайменше ця частка меншого з двох боксів лежить у більшому: пляма '
+        'весь час ділиться, зливається й росте, і звичайний IoU тоді малий. 0 вимикає.',
+        'Більша частка: менше переплутувань, але після поділу чи злиття плями об’єкт частіше отримує новий id.',
+        'Менша частка: трек краще тримається за частини об’єкта, вищий ризик узяти сусідній об’єкт.',
+        PIPELINE_ORDER[11], group='Advanced', impact='accuracy', new=True, guessed=True,
+        subsection='OC-SORT', algorithm='ocsort',
+        tracker_class=TRACKER_OCSORT,
+        tracker_reason='Association rule of the OC-SORT implementation.',
+    ),
+    _spec(
         'ocsort_center_gate_bodies', 'OC-SORT: центр-гейт (тіла)', 'float', 2.5, 0.0, 10.0, 0.1, 'довжин тіла',
         'Запасний гейт асоціації: допустима відстань між центрами детекції та треку '
         'у довжинах тіла, якщо IoU нижчий за поріг. 0 вимикає запасний гейт.',

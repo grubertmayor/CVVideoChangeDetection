@@ -6011,6 +6011,10 @@ class MainWindow(QMainWindow):
             'ocsort_iou_threshold': (
                 'IoU threshold for first-round association.'
             ),
+            'ocsort_ioumin_threshold': (
+                'Share of the smaller box inside the other one that also ties a detection to a track.\n'
+                '0 switches it off.'
+            ),
             'ocsort_center_gate_bodies': (
                 'Fallback association gate measured in body lengths. Detections '
                 'within this distance of a predicted track can be matched even '

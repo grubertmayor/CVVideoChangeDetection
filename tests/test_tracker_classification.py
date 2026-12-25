@@ -48,6 +48,7 @@ OCSORT_KEYS = frozenset({
     'ocsort_min_hits',
     'ocsort_iou_threshold',
     'ocsort_center_gate_bodies',
+    'ocsort_ioumin_threshold',
     'ocsort_delta_t',
     'ocsort_asso_func',
     'ocsort_inertia',

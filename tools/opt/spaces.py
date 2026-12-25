@@ -134,6 +134,7 @@ INNER_TRACKER = {
         'ocsort_det_thresh': _float(0.3, 0.95, 0.05),
         'ocsort_min_hits': _int(1, 6),
         'ocsort_iou_threshold': _float(0.1, 0.6, 0.05),
+        'ocsort_ioumin_threshold': _float(0.0, 0.5, 0.05),
         'ocsort_center_gate_bodies': _float(0.5, 5.0, 0.25),
         'ocsort_delta_t': _int(1, 6),
         'ocsort_asso_func': _choice('iou', 'giou', 'ciou', 'diou', 'ct_dist'),
