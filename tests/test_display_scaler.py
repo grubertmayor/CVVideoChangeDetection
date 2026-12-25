@@ -233,7 +233,7 @@ class ScalerLifecycleTests(WatchdogTestCase):
                 window.canvas.resize(800, 450)
                 QApplication.sendEvent(window.canvas, QResizeEvent(QSize(800, 450), old))
                 ratio = window.canvas.devicePixelRatioF()
-                self.assertEqual(scaler._target, (round(800 * ratio), round(450 * ratio)))
+                self.assertEqual(scaler._target, (round(800 * ratio), round(450 * ratio), False))   # not stretched
                 window._worker_finished()
                 self.assertIsNone(window._display_scaler)
                 self.assertFalse(scaler.is_alive())
