@@ -9,7 +9,7 @@ After a restart: read `AGENTS.md`, the task and this file, check `git log` and `
 | T | feature/s13-t-trackers | in work |
 | U | feature/s13-u-interface | not started |
 
-All three stages are merged into master.
+Stages A, T and U are merged into master.
 
 ## Stage A
 
@@ -93,7 +93,7 @@ Two reviews of T: 18 findings; fixed those that change behaviour or numbers (77a
 
 ## Stage U (branch feature/s13-u-interface)
 
-Commit 0fed82d (with the fixes of two reviews, 24 findings). Stage T was merged as bea1be3.
+Commits: 0fed82d (with the fixes of two reviews, 24 findings), a28e02e, cbfa2e2, 45e7d9e, 447d155. Stage T was merged as bea1be3.
 
 | Item | State | What |
 |---|---|---|
@@ -108,26 +108,34 @@ Commit 0fed82d (with the fixes of two reviews, 24 findings). Stage T was merged 
 | U9 docs and full suite | done | docs done; full suite: see below |
 
 Screenshots (git-ignored, `screenshots/s13/`): `u1_one_camera_with_alert`, `u3_main_side_{1,2,3,4,6}cam_{size}`,
-`u3_grid_{1,2,3,4,6}cam_{size}` with sizes 1100x720, 1500x920, 2560x1440, `u3_custom_3cam`, `u4_driving_mode`,
+`u3_grid_{1,2,3,4,6}cam_{size}` with sizes 1100x720, 1500x920, 2560x1440, `u3_windows_{2,3,4,6}cam` (the own windows are
+pasted at the right), `u3_custom_3cam`, `u4_driving_mode`,
 `u4_driving_mode_alert` (all `.png`). They are offscreen pictures with coloured frames instead of video.
 
 Not checked: a real display (full screen on several monitors, dragging windows), a real camera, the radio button.
 
 ### Full suite
 
-One full run on 0fed82d, three processes in parallel, 1212 s: 2414 tests, 34 failures and 4 errors (subtests counted) in 33
-tests, 1 skipped. It was not repeated after the fixes; every test that failed was run again.
+Run 1, on 0fed82d, three processes in parallel, 1212 s: 2414 tests, 34 failures and 4 errors (subtests counted) in 33 tests,
+1 skipped.
 
 | Tests | Cause | Now |
 |---|---|---|
-| 15 | pass when they run alone (robot simulators, link, reconnect, alarm device, debounce); cause not studied further | pass |
-| 9 | stage T: 8 old expectations and one defect (an OpenCV error in the brightness compensation was not handled) | fixed |
-| 5 | stage U: 4 old expectations and one defect (the robot HUD was deleted together with a camera tile) | fixed |
+| 9 | stage T: 8 old expectations and one defect: an OpenCV error in the brightness compensation was not handled | fixed |
+| 5 | stage U: 2 old expectations and two defects: the robot HUD died with a camera tile; the blur row stayed on screen for SuBSENSE in a new window and its field was disabled while MOG2 ran | fixed |
+| 15 | pass alone: ports, timing and load of three parallel processes | see run 2 |
 | 2 | `test_journal`, `test_run_files`: they expect no `FRAMEGUARD_RUNS_DIR`, the run had it set | pass without it |
-| 2 | `test_udp_s11`, `test_udp_detect_s11`: the name of the program that holds a port is not found | still fail, also on 99740ff |
+| 2 | `test_udp_s11`, `test_udp_detect_s11`: the run had `PYTHONUTF8=1`, the output of `tasklist` could not be read | pass without it |
+
+Run 2, on 45e7d9e, one process, 2957 s: 2416 tests, 2 failures, 1 skipped. The failures are `test_journal` and
+`test_run_files` of the table (`FRAMEGUARD_RUNS_DIR` was set); without it both pass. After run 2 only 447d155 changed code: the
+camera window modules were run again, 83 tests, OK. In both runs the process ended with code 127 after the summary; not studied.
+
+`test_link_dead.test_tcp_shows_lost_while_reconnecting` is unstable (1 of 5 runs alone, 3 connects instead of 2); `robot/` and the
+test have not changed in S13.
 
 The 9 tests of stage T were red on master from bea1be3 until the merge of stage U: they were not in the targeted runs of T.
-Fixes: a28e02e (code), cbfa2e2 (tests). Last run of the tests above and the window tests: NOT green, see the report.
+The message of cbfa2e2 is wrong where it says that every changed module passed: two blur tests failed until 45e7d9e.
 
 ## Рішення, які я прийняв сам
 
