@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
+from motion_confirmer import body_size
 from tests import WatchdogTestCase
 from tests.tracking_helpers import ByHits, Raw, by_hits
 
@@ -220,6 +221,46 @@ class ProcessorTests(WatchdogTestCase):
                     self.feed(processor, person(105 - 3 * i))
                 self.assertEqual(len(set(self.alerts)), 2)
 
+    def test_the_next_one_on_the_same_path_at_the_same_speed_alerts(self):
+        body = body_size(person(0))
+        step = 0.8 * body / FPS
+        for kind in TRACKERS:
+            with self.subTest(tracker=kind):
+                processor = self.processor(kind)
+                for i in range(16):
+                    self.feed(processor, person(60 + step * i))
+                for _ in range(int(0.8 * FPS)):
+                    self.feed(processor)
+                for i in range(30):                                # comes out where the first went, and follows it
+                    self.feed(processor, person(60 + step * (16 + i)))
+                self.assertEqual(len(set(self.alerts)), 2)
+
+    def test_after_a_long_outage_nothing_is_the_old_object(self):
+        for kind in TRACKERS:
+            with self.subTest(tracker=kind):
+                processor = self.processor(kind)
+                for i in range(16):
+                    self.feed(processor, person(60 + 2 * i))
+                for _ in range(16):
+                    self.feed(processor, person(92))
+                self.feed(processor, person(92), step=300.0)
+                for i in range(24):
+                    self.feed(processor, person(92 + 2 * i))
+                self.assertEqual(len(set(self.alerts)), 2)
+
+    def test_an_object_that_never_came_back_is_reported_once(self):
+        for kind in TRACKERS:
+            with self.subTest(tracker=kind):
+                processor = self.processor(kind)
+                for i in range(16):
+                    self.feed(processor, person(60 + 2 * i))
+                processor._mask = np.zeros((180, 320), np.uint8)
+                ended = []
+                for _ in range(int(5 * FPS)):
+                    self.feed(processor)
+                    ended += processor.box_lost
+                self.assertEqual([gap[2] for gap in ended], ['mask'])
+
     def test_why_the_box_was_away(self):
         for kind in TRACKERS:
             with self.subTest(tracker=kind):
@@ -250,6 +291,24 @@ class ClockTests(WatchdogTestCase):
         self.assertAlmostEqual(clock.tick(20.2, 10.0), 0.9)
         self.assertAlmostEqual(clock.tick(20.2, 10.0), 1.0)          # the same stamp twice
         self.assertAlmostEqual(clock.tick(None, 10.0), 1.1)
+
+
+class RealProofTests(WatchdogTestCase):
+    """The same seam with the real motion proof: a blob that stands still is never an object of its own."""
+
+    processor, feed = ProcessorTests.processor, ProcessorTests.feed
+
+    def test_a_blob_older_than_the_track_history_is_not_the_lost_object(self):
+        for kind in TRACKERS:
+            with self.subTest(tracker=kind):
+                processor = self.processor(kind)
+                step = 25.0 / FPS                                       # px per frame, 25 px/s
+                for i in range(int(3 * FPS)):
+                    self.feed(processor, person(20 + step * i), person(20 + 25 * 5.1))
+                self.assertEqual(len(self.alerts), 1)
+                for _ in range(int(2.8 * FPS)):                         # its way leads to the blob that was always there
+                    self.feed(processor, person(20 + 25 * 5.1))
+                    self.assertEqual(processor._object_memory().confirmed_tracks, {})
 
 
 if __name__ == '__main__':

@@ -178,7 +178,7 @@
  "tracker_min_size_growth": 1.5,
  "tracker_size_growth_cv": 0.8,
  "tracker_stillness_bodies": 0.2,
- "tracker_max_step_bodies": 0.6,
+ "tracker_max_step_bodies": 0.45,
  "tracker_gating_factor": 2.0,
  "tracker_max_age": 5,
  "tracker_identity_reuse_frames": 15,

@@ -14,7 +14,8 @@ The rules, in the order they are applied to one frame:
    loss, or have been a part of the object, or fill its place at nearly its size, or have swallowed it (legs that grew to
    the whole body): a leaf that was there all the time is not it. An object whose way leads out of the picture has ended.
 3. The taken blob is still checked as any other. When it proves its own motion and its speed differs from the object's (the
-   next car, a person in the place of a false alarm), it is another object: new id, own alarm. In doubt it is another one:
+   next car, a person in the place of a false alarm), or its way walked back does not meet the object where that was lost
+   (somebody who follows on the same path), it is another object: new id, own alarm. In doubt it is another one:
    a second alarm is better than none.
 4. A taken blob that stays where it is for ``STILL_S`` seconds without a proof is uncovered background or noise: the
    object ends, and that blob needs its own proof.
@@ -39,6 +40,7 @@ LONG_GAP_S = 0.5                      # after a longer gap the size has to agree
 LONG_SIZE_RATIO = 2.0
 OTHER_WAY = 0.4                       # another object: the speeds differ by this share of the faster one ...
 OTHER_WAY_BODIES_S = 0.3              # ... and by this many bodies per second
+OTHER_START_BODIES = 0.5              # ... or, walked back to the moment of the loss, it was this far from the object then
 
 
 def _ratio(first, second):
@@ -96,7 +98,7 @@ class ObjectMemory:
         self._numbers = {}            # raw id -> the id it gets if it is confirmed (event pictures look back by it)
         self._now = None
         self.confirmed_tracks, self.observed_tracks = {}, {}
-        self.active_ids, self.alert_details, self.lost, self.returned = [], [], {}, []
+        self.active_ids, self.alert_details, self.lost, self.returned, self.ended = [], [], {}, [], []
 
     def forget_tracks(self):
         """The raw tracker starts over (its ids too); the objects stay and are looked for."""
@@ -112,7 +114,10 @@ class ObjectMemory:
         self._now = now
         # seconds in which nothing was analysed (a link pause, a warm-up) do not age an object
         aged = min(elapsed, 2.0 / max(fps, 1e-6))
-        self.alert_details, self.returned = [], []
+        self.alert_details, self.returned, self.ended = [], [], []
+        # before anything is matched: after a long outage a blob in the old place is not the old object
+        for number in [n for n, item in self.objects.items() if now - item['seen'] > BLIND_LIMIT_S]:
+            del self.objects[number]
         states = {int(s['id']): s for s in states}
         seen = {i: s for i, s in states.items() if not s['coasting'] and s['box'] is not None}
         self._forget_ended_tracks(states)
@@ -184,7 +189,7 @@ class ObjectMemory:
             if item['shown'] is not None:
                 continue
             for raw, state in free.items():
-                old = state['times'][0] < item['seen'] - 1e-6 and self._since.get(raw, -1.0) < item['seen']
+                old = state.get('born', state['times'][0]) < item['seen'] - 1e-6 and self._since.get(raw, -1.0) < item['seen']
                 if old and self._parts.get(raw) != item['id']:
                     place = _moved(item['full'], item['velocity'], min(now - item['seen'], 0.5))
                     fills = _overlap(state['box'], place) >= 0.6 and _ratio(place, state['box']) <= SAME_RATIO
@@ -257,10 +262,13 @@ class ObjectMemory:
             self._detail(None, raw, state, frame, 'candidate', False, False, {})
 
     def _other_way(self, item, state):
-        old, new = item['before'][0], state['velocity']
+        old, seen, _box, full = item['before']
+        new, body = state['velocity'], max(body_size(item['full']), 1.0)
+        first = state['times'][0]
+        if first > seen and _distance(_moved(state['boxes'][0], new, seen - first), full) > OTHER_START_BODIES * body:
+            return True
         apart = math.hypot(old[0] - new[0], old[1] - new[1])
-        return apart > max(OTHER_WAY * max(math.hypot(*old), math.hypot(*new)),
-                           OTHER_WAY_BODIES_S * max(body_size(item['full']), 1.0))
+        return apart > max(OTHER_WAY * max(math.hypot(*old), math.hypot(*new)), OTHER_WAY_BODIES_S * body)
 
     def _give_back(self, item, raw, now):
         """The blob was not the object: it is lost again, from where it was before."""
@@ -332,7 +340,10 @@ class ObjectMemory:
                 self.confirmed_tracks[number] = _union([item['shown']] + pieces.get(number, []))
                 continue
             item['aged'] += aged
-            if item['aged'] > self.memory_s or now - item['seen'] > BLIND_LIMIT_S or self._left(item, now):
+            left = self._left(item, now)
+            if item['aged'] > self.memory_s or left:
+                if item['why'] and not left:
+                    self.ended.append((number, now - item['seen'], dict(item['why'])))
                 del self.objects[number]
                 continue
             self.lost[number] = _moved(item['full'], item['velocity'], now - item['seen'])

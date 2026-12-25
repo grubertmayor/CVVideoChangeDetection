@@ -12,6 +12,7 @@ The scenes come from tools.track_scenes and run through the same processors as t
 import mkl_compat  # noqa: F401  (must precede numpy import)
 
 import argparse
+import hashlib
 import inspect
 import json
 import os
@@ -187,7 +188,8 @@ def score(steps, truth, info):
 def run_scene(task):
     """One scene, one algorithm, one way of losing frames; every tracker."""
     name, seed, algorithm, lost, trackers, cache, whole, extra = task
-    path = Path(cache) / 'blobs_{}_{}_{}_{}.pkl'.format(name, seed, algorithm, lost)
+    made = hashlib.sha1(repr(sorted(settings_for(algorithm, 'simple', 25.0, extra).items(), key=str)).encode()).hexdigest()[:10]
+    path = Path(cache) / 'blobs_{}_{}_{}_{}_{}.pkl'.format(name, seed, algorithm, lost, made)
     frames = None
     if path.exists() and not whole:
         picks, blobs, truth, info = pickle.loads(path.read_bytes())

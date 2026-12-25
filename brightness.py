@@ -31,6 +31,7 @@ class BrightnessCompensation:
     def apply(self, frame, ignored=None):
         """``frame`` (BGR, uint8) at the reference brightness; ``ignored``: SIZE mask, non-zero inside ignore zones."""
         if not self.enabled:
+            self.reset()                      # switched on later it must not go back to an old brightness
             return frame
         current = cv2.cvtColor(cv2.resize(frame, SIZE, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
         if self._reference is None:

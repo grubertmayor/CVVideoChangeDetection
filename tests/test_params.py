@@ -187,10 +187,11 @@ class ParamRegistryTests(WatchdogTestCase):
         self.assertTrue(sections.issubset(set(PIPELINE_ORDER)))
 
     def test_new_flag_matches_origin_master_fixture(self):
-        expected_new = set(DEFAULT_SETTINGS) - ORIGIN_MASTER_KEYS
+        retired = {key for key, spec in PARAM_SPECS.items() if not spec.ui}      # still load, do nothing (S13 T2)
+        expected_new = set(DEFAULT_SETTINGS) - ORIGIN_MASTER_KEYS - retired
         actual_new = {
             key for key, spec in PARAM_SPECS.items() if spec.new
-        }
+        } - retired
         self.assertEqual(actual_new, expected_new)
         for key, spec in PARAM_SPECS.items():
             with self.subTest(key=key):

@@ -372,9 +372,9 @@ class KalmanFilterNew:
         rest = self._I - gain @ self.H
         self.P = rest @ self.P @ rest.T + gain @ self.R @ gain.T
 
-    def freeze(self):
-        """Keep the state of the last real sight: everything predicted from here on is a guess."""
-        self._frozen = (self.x.copy(), self.P.copy())
+    def freeze(self, state):
+        """Keep the state of the last real sight: everything predicted after it is a guess."""
+        self._frozen = state
 
     def unfreeze(self, steps, path):
         """ORU: the object is found again. Go back to its last real sight and walk the straight way to the new one
@@ -413,6 +413,7 @@ class KalmanBoxTracker:
         self.confirmed = False
         self.metrics = {}
         self.last_observation = box
+        self.born = now
         self.times, self.boxes = collections.deque([now]), collections.deque([tuple(box)])
         self.velocity = None             # unit direction (dy, dx) over the last delta_t frames
         self._predicted_at = now
@@ -428,7 +429,7 @@ class KalmanBoxTracker:
     def update(self, bbox, now):
         if bbox is None:
             if self.missed == 0:
-                self.kf.freeze()
+                self.kf.freeze(self._last_state)
             self.missed += 1
             return
         box = np.asarray(bbox, dtype=np.float64)[:4]
@@ -437,7 +438,7 @@ class KalmanBoxTracker:
         rebuilt = False
         if gap > 1.5:
             if self.missed == 0:                                # frames were lost, not the object
-                self.kf._frozen = self._last_state
+                self.kf.freeze(self._last_state)
             count = int(min(max(2, round(gap)), self.ORU_STEPS))
             shares = [(i + 1) / count for i in range(count)]
             path = [convert_bbox_to_z(self.last_observation + share * (box - self.last_observation)) for share in shares]
@@ -525,6 +526,7 @@ class OCSort:
         dets = np.asarray(dets, dtype=np.float64)
         dets = dets[:, :4] if dets.size else np.empty((0, 4))
 
+        self.trackers = [t for t in self.trackers if now - t.times[-1] <= self.BLIND_S]
         predicted = [track.predict(now)[0] for track in self.trackers]
         alive = [i for i, box in enumerate(predicted) if np.all(np.isfinite(box))]
         self.trackers = [self.trackers[i] for i in alive]
@@ -572,7 +574,7 @@ class OCSort:
                 continue
             track.metrics = confirmer.metrics(track.boxes, track.times)
             track.confirmed = track.metrics['confirmed']
-        self.trackers = [t for t in self.trackers if t.missed < self.max_age and now - t.times[-1] <= self.BLIND_S]
+        self.trackers = [t for t in self.trackers if t.missed < self.max_age]
         rows = [np.append(t.last_observation, t.id + 1) for t in self.trackers if t.confirmed]
         return np.array(rows) if rows else np.empty((0, 5))
 

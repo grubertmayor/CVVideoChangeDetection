@@ -426,9 +426,10 @@ BOX_GAP_REASONS = {
 }
 
 
-def box_gap_text(number, seconds, reason):
+def box_gap_text(number, seconds, reason, back=True):
     """S13 T7: «Об’єкт #5: бокс зник на 2,1 с · причина: зміна яскравості»."""
-    return 'Об’єкт #{}: бокс зник на {} с · причина: {}'.format(
+    return ('Об’єкт #{}: бокс зник на {} с · причина: {}' if back else
+            'Об’єкт #{}: бокс зник і за {} с не повернувся · причина: {}').format(
         number, '{:.1f}'.format(seconds).replace('.', ','), BOX_GAP_REASONS.get(reason, reason))
 
 
@@ -437,7 +438,7 @@ def box_gap_totals(gaps):
     if not gaps:
         return 'Бокси об’єктів не зникали.'
     rows = sorted(gaps.items(), key=lambda item: -item[1][1])
-    return 'Скільки разів бокс об’єкта зникав і повертався:\n' + '\n'.join(
+    return 'Скільки разів бокс об’єкта зникав:\n' + '\n'.join(
         '{}: {} ({} с)'.format(BOX_GAP_REASONS.get(reason, reason), count, '{:.1f}'.format(total).replace('.', ','))
         for reason, (count, total) in rows)
 
@@ -1479,7 +1480,8 @@ class CaptureWorker(QThread):
 
     def _note_box_gaps(self, result):
         """S13 T7: totals of the lost boxes in the metrics, one journal line at most every BOX_GAP_LINE_S."""
-        gaps = result.get('box_gaps') or ()
+        lost = list(result.get('box_lost') or ())
+        gaps = lost + list(result.get('box_gaps') or ())
         if not gaps:
             return
         with self._metrics_lock:
@@ -1493,7 +1495,7 @@ class CaptureWorker(QThread):
             self._box_gaps_unsaid += len(gaps)
             return
         unsaid, self._box_gaps_unsaid, self._box_gap_line_at = self._box_gaps_unsaid + len(gaps) - 1, 0, now
-        self.boxGapEnded.emit(box_gap_text(*gaps[-1]) + (' (і ще {})'.format(unsaid) if unsaid else ''))
+        self.boxGapEnded.emit(box_gap_text(*gaps[-1], back=len(gaps) > len(lost)) + (' (і ще {})'.format(unsaid) if unsaid else ''))
 
     def _settings_snapshot(self):
         """The settings with the video values of this camera's backend + transport pair (S12 P1, video_pairs)."""
@@ -2062,7 +2064,7 @@ class CaptureWorker(QThread):
                         self._reconnect_attempt = None        # a switch is not a reconnect: the HUD clears
                     if reader is None:
                         break
-                    # the same reset as after a reconnect: tracks of the old stream, a running lag hold
+                    # as after a reconnect: raw tracks start over, the objects are looked for
                     processor.video_resumed()
                     lag_over_since = None
                     recover_from = None
@@ -2111,7 +2113,7 @@ class CaptureWorker(QThread):
                         )
                         signal_lost = True
                     # Keep the previous tracker state (and banner ids) while the
-                    # signal is down. State is cleared only on reconnect.
+                    # signal is down. The objects survive the reconnect too.
                     if read_error is not None and not is_rtsp:
                         raise RuntimeError(
                             'Не вдалося прочитати кадр із веб-камери {}: {}'.format(
@@ -2122,8 +2124,8 @@ class CaptureWorker(QThread):
                     if is_rtsp:
                         if stalled:
                             # watchdog: reopen in the background; the tracker state
-                            # stays while the signal is down and is cleared once the
-                            # new connection is open
+                            # stays while the signal is down; objects are looked for
+                            # again once the new connection is open
                             recover_from = last_good_frame_time
                             on_tcp = (self._active_rtsp_transport or self.rtsp_transport) == 'tcp'
                             self._empty_tcp_sessions = (self._empty_tcp_sessions + 1

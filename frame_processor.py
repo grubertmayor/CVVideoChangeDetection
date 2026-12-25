@@ -322,7 +322,7 @@ class SimpleTracker:
 
     def _new_track(self, box, now):
         track = {'id': self.next_id, 'box': tuple(box), 'times': deque(), 'positions': deque(), 'missed': 0,
-                 'confirmed': False, 'metrics': {}, 'velocity': (0.0, 0.0)}
+                 'confirmed': False, 'metrics': {}, 'velocity': (0.0, 0.0), 'born': now}
         self.next_id += 1
         self._record_hit(track, box, now)
         return track
@@ -375,6 +375,7 @@ class SimpleTracker:
         if self._now is not None and now <= self._now:
             now = self._now + 1.0 / self.motion_confirmer.fps
         self._now = now
+        self.tracks = [track for track in self.tracks if now - track['times'][-1] <= self.BLIND_S]
         matched_tracks, matched_boxes = set(), set()
         for _score, t, b in self._candidates(boxes, now):
             if t not in matched_tracks and b not in matched_boxes:
@@ -384,8 +385,7 @@ class SimpleTracker:
         for index, track in enumerate(self.tracks):
             if index not in matched_tracks:
                 track['missed'] += 1              # analysed frames: a pause without frames does not age a track
-        self.tracks = [track for track in self.tracks
-                       if track['missed'] < self.max_age and now - track['times'][-1] <= self.BLIND_S]
+        self.tracks = [track for track in self.tracks if track['missed'] < self.max_age]
         self.tracks.extend(self._new_track(box, now) for index, box in enumerate(boxes) if index not in matched_boxes)
         self._newly_confirmed_ids = []
         for track in self.tracks:
@@ -422,7 +422,7 @@ class SimpleTracker:
         """Every track, candidates too, for the object memory."""
         return [{'id': track['id'], 'box': tuple(track['box']), 'times': tuple(track['times']),
                  'boxes': tuple(track['positions']), 'velocity': track['velocity'], 'confirmed': track['confirmed'],
-                 'metrics': track['metrics'], 'coasting': track['missed'] > 0} for track in self.tracks]
+                 'metrics': track['metrics'], 'coasting': track['missed'] > 0, 'born': track['born']} for track in self.tracks]
 
     def update_settings(self, settings):
         self.iou_threshold = settings.get('tracker_iou_threshold', 0.3)
@@ -638,28 +638,9 @@ class OCSortTracker:
             return []
         return [{'id': track.id + 1, 'box': tuple(float(v) for v in track.last_observation[:4]),
                  'times': tuple(track.times), 'boxes': tuple(track.boxes), 'velocity': track.speed(),
-                 'confirmed': bool(track.confirmed), 'metrics': track.metrics, 'coasting': track.missed > 0}
+                 'confirmed': bool(track.confirmed), 'metrics': track.metrics, 'coasting': track.missed > 0,
+                 'born': track.born}
                 for track in self.tracker.trackers]
-
-
-def _legacy_aware_value(settings, new_key, legacy_key, new_default, legacy_default):
-    """Resolve a newly exposed key without breaking older saved settings.
-
-    Older settings may customize ``legacy_key`` while never having seen
-    ``new_key``.  Keep that customization effective until the new key is set
-    to a non-default value.
-    """
-    new_value = settings.get(new_key)
-    legacy_value = settings.get(legacy_key)
-    if new_value is None:
-        return legacy_value if legacy_value is not None else new_default
-    if (
-        legacy_value is not None
-        and legacy_value != legacy_default
-        and new_value == new_default
-    ):
-        return legacy_value
-    return new_value
 
 
 def create_tracker(settings):
@@ -706,6 +687,7 @@ class BaseProcessor:
         self._blind_reason = None        # why frames did not reach the tracker: the model relearned
         self._keep_objects = False       # this warm-up comes from an exposure change: the scene is the same
         self.box_gaps = []               # (id, seconds, reason) of boxes that came back on this frame (S13 T7)
+        self.box_lost = []               # the same for boxes that never came back
         self._mask = None
         self.confirmed_tracks = {}
         self.alert_details = []
@@ -713,6 +695,7 @@ class BaseProcessor:
         self.data = DynamicData().noVisual()
         self.roi_zones = []
         self.roi_mask_cache = RoiMaskCache()
+        self.brightness_mask_cache = RoiMaskCache()     # another size: one cache would rebuild both on every frame
         self.scene_resets = 0
         self.exposure_guard = ExposureGuard(settings)
         self.brightness = BrightnessCompensation()
@@ -824,8 +807,19 @@ class BaseProcessor:
         if not self.detection_enabled and not self.warmup_active and not self.calibration_active:
             self.brightness.reset()
             return bgr_frame
-        ignored = self.roi_mask_cache.get(self.roi_zones, *BRIGHTNESS_SIZE) if self.roi_zones else None
+        ignored = self.brightness_mask_cache.get(self.roi_zones, *BRIGHTNESS_SIZE) if self.roi_zones else None
         return self.brightness.apply(bgr_frame, ignored)
+
+    def _learned_light(self, bgr_frame):
+        """The frame for the model: at the learned brightness, or as it is when the guard has just started a new model
+        (its first frame must have the brightness of all the later ones)."""
+        steady = self._steady_light(bgr_frame)
+        resets = self.scene_resets
+        self._guard_exposure(steady)
+        if self.scene_resets == resets or steady is bgr_frame:
+            return steady
+        self.exposure_guard.forget_level()                    # it has seen the scaled frame
+        return self._steady_light(bgr_frame)
 
     def _guard_exposure(self, bgr_frame):
         """Feed the exposure guard; relearn the background on a jump."""
@@ -896,6 +890,7 @@ class BaseProcessor:
         self.confirmed_tracks = {}
         self.alert_details = []
         self.box_gaps = []
+        self.box_lost = []
         self.blobs.clear()
         self.data.nblobs = 0
         if keep_objects:
@@ -1075,6 +1070,7 @@ class BaseProcessor:
         self._tracked_at = now
         blind_reason, self._blind_reason = self._blind_reason or 'frames', None
         self.box_gaps = []
+        self.box_lost = []
 
         tracking_frame = self._tracking_frame_index(frame_idx)
         states = self._native_track_states()
@@ -1107,6 +1103,7 @@ class BaseProcessor:
                 memory.why_lost(number, self._why_no_box(box), min(elapsed, 1.0 / fps))
             self.box_gaps = [(number, seconds, max(why, key=why.get) if why else 'frames')
                              for number, seconds, why in memory.returned]
+            self.box_lost = [(number, seconds, max(why, key=why.get)) for number, seconds, why in memory.ended]
             self.confirmed_tracks = dict(memory.confirmed_tracks)
             observed = dict(memory.observed_tracks)
             active_ids = memory.active_ids
@@ -1242,6 +1239,7 @@ class BaseProcessor:
             'alert_generation': getattr(self, 'alert_generation', 0),
             'new_tracks': list(new_tracks or []),
             'box_gaps': list(self.box_gaps),
+            'box_lost': list(self.box_lost),
             'active_ids': list(self.active_ids),
             'warmup_reason': (
                 self.warmup_reason
@@ -1308,8 +1306,7 @@ class MOG2FrameProcessor(BaseProcessor):
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None, timestamp=None):
         self._validate_frame(bgr_frame)
         self._tick(timestamp, frame_idx)
-        bgr_frame = self._steady_light(bgr_frame)
-        self._guard_exposure(bgr_frame)
+        bgr_frame = self._learned_light(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
@@ -1445,8 +1442,7 @@ class GSOCFrameProcessor(BaseProcessor):
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None, timestamp=None):
         self._validate_frame(bgr_frame)
         self._tick(timestamp, frame_idx)
-        bgr_frame = self._steady_light(bgr_frame)
-        self._guard_exposure(bgr_frame)
+        bgr_frame = self._learned_light(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
@@ -1587,8 +1583,7 @@ class SubsenseFrameProcessor(BaseProcessor):
     def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None, timestamp=None):
         self._validate_frame(bgr_frame)
         self._tick(timestamp, frame_idx)
-        bgr_frame = self._steady_light(bgr_frame)
-        self._guard_exposure(bgr_frame)
+        bgr_frame = self._learned_light(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
         output = bgr_frame
         new_alert = False

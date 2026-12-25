@@ -4,6 +4,7 @@ import unittest
 
 from tests import WatchdogTestCase
 
+import cv2
 import numpy as np
 
 from app import DEFAULT_SETTINGS
@@ -272,6 +273,44 @@ def _restarts_per_window(states, window):
         sum(1 for start in starts if offset <= start < offset + window)
         for offset in range(0, len(states), window)
     ]
+
+
+class LightTheGainCannotRepairTests(WatchdogTestCase):
+    def test_the_new_model_never_sees_the_scaled_frame(self):
+        from frame_processor import MOG2FrameProcessor
+        rng = np.random.default_rng(1)
+        scene = rng.integers(60, 100, (180, 320, 3)).astype(np.uint8)
+        processor = MOG2FrameProcessor(dict(DEFAULT_SETTINGS, warmup_frames=5, exposure_guard_enabled=True,
+                                            brightness_compensation_enabled=True, _capture_fps=15.0))
+        processor.start_detection()
+        seen, inner = [], processor._apply_roi_to_input
+
+        def spy(frame):
+            seen.append(float(frame.mean()))
+            return inner(frame)
+
+        processor._apply_roi_to_input = spy
+        for index in range(60):
+            processor.process_frame(scene, timestamp=index / 15.0)
+        resets, bright = processor.scene_resets, cv2.convertScaleAbs(scene, alpha=2.6)
+        first = []                                             # what the new model starts from
+        for index in range(60, 80):
+            processor.process_frame(bright, timestamp=index / 15.0)
+            if processor.scene_resets > resets and not first:
+                first.append(seen[-1])
+        self.assertEqual(processor.scene_resets, resets + 1)
+        self.assertEqual(len(first), 1)
+        self.assertAlmostEqual(first[0], float(bright.mean()), delta=2.0)
+        self.assertAlmostEqual(seen[-1], float(bright.mean()), delta=2.0)
+
+    def test_switched_off_forgets_the_old_brightness(self):
+        from brightness import BrightnessCompensation
+        light = BrightnessCompensation()
+        light.apply(np.full((48, 64, 3), 60, np.uint8))
+        light.enabled = False
+        light.apply(np.full((48, 64, 3), 110, np.uint8))
+        light.enabled = True
+        self.assertEqual(float(light.apply(np.full((48, 64, 3), 110, np.uint8)).mean()), 110.0)
 
 
 if __name__ == '__main__':

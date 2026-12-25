@@ -4,7 +4,8 @@ Both trackers ask the same question: do the observed boxes of this track show mo
 shaking camera do not show? Everything is in seconds, so lost frames, a link pause or another frame rate do not change it.
 
 Several windows are tried at once. A fast object is proven in a short one, a slow one in a long one: the longer the window,
-the smaller the needed shift and the stricter the statistics. In a window the centre must
+the smaller the needed shift. The statistics are strict in every window (measured on real clips: a stricter 2 s window lost
+slow people and removed no false alarm). In a window the centre must
 
 * go at least ``shift`` body lengths from the first to the last observation;
 * have a least-squares speed at least ``t`` times its standard error (noise never below ``sigma_floor_px`` at 320 px);
@@ -242,13 +243,3 @@ class MotionConfirmer:
                 return None
         return dict(self._reject('growth' if slope > 0 else 'shrink'), confirmed=True, points=n, window=window, body=body,
                     t_stat=strength, growth=slope * span, conditions={'growth': True})
-
-    def explain(self, boxes, times=None):
-        """One line for diagnostics."""
-        m = self.metrics(boxes, times)
-        if m['reason'] in ('growth', 'shrink'):
-            return '{}: size x{:.2f} in {:g} s, t={:.1f}'.format(m['reason'], math.exp(m['growth']), m['window'], m['t_stat'])
-        failed = [name for name, ok in m['conditions'].items() if not ok]
-        return '{}: window {:g} s, net/body={:.2f}, t={:.1f}, straightness={:.2f}, max_step={:.2f}{}'.format(
-            m['reason'], m['window'], m['net_body'], m['t_stat'], m['straightness'], m['max_step'],
-            '; failed: ' + ', '.join(failed) if failed else '')

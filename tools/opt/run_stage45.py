@@ -109,9 +109,9 @@ DEFAULT_RATES = {'replay': 0.0025, 'full_subsense': 0.012, 'full_gsoc': 0.008}  
 # Stage 4 axes: 3 values around the current ones [ПРИПУЩЕННЯ].  Window pairs are in 25-FPS
 # frames (scaled to the clip FPS): (4, 16) confirms within 3..10 frames at 15 FPS.
 CONFIRM_AXES = {
-    'tracker_min_displacement_bodies': (0.15, 0.25, 0.4),
-    'tracker_t_stat_min': (3.0, 5.0, 7.0),
-    'tracker_stat_window': ((4, 16), (4, 24), (6, 32)),
+    'tracker_shift_w100': (0.2, 0.28, 0.4),       # S13 T2: windows in seconds; the old keys do nothing any more
+    'tracker_t_w100': (10.0, 14.0, 18.0),
+    'tracker_straight_w100': (0.86, 0.92, 0.96),
     'tracker_max_age': (10, 15, 25),
 }
 ALERT_AXES = {'alert_cooldown_s': (0.0, 0.1, 0.5), 'alert_dedup_iou': (0.2, 0.3, 0.5)}
