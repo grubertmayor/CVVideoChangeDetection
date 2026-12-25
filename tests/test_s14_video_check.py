@@ -44,6 +44,16 @@ class SummaryRowTests(WatchdogTestCase):
         self.assertEqual(row[1:3], ('так', '12,0'))
         self.assertIn('менше кадрів', row[5])
 
+    def test_a_broken_or_damaged_stream_is_not_good(self):
+        quick = {'opened': True, 'frames': 50, 'measured_fps': 25.0, 'stream_fps': 25.0, 'watched_s': 2.0}
+        full = {**GOOD, 'reopens': 0}
+        cases = ((dict(quick, ended_early=True), 'обірвався'), (dict(quick, corrupted=25), 'биті кадри'),
+                 (dict(full, reopens=2), 'перепідключ'), (dict(full, frames={**GOOD['frames'], 'smeared': 9}), 'биті кадри'))
+        for result, words in cases:
+            with self.subTest(words):
+                self.assertIn(words, video_check.row_of('front', result, 0)[5])
+        self.assertEqual(video_check.row_of('front', dict(quick, corrupted=0, ended_early=False), 0)[5], 'добре')
+
 
 class PageTests(InterfaceCase):
     def setUp(self):
@@ -122,6 +132,17 @@ class PageTests(InterfaceCase):
         args = video_link_check.build_parser().parse_args(argv)
         settings = video_link_check.apply_overrides(app.DEFAULT_SETTINGS, args.set, args.backend, args.transport)
         self.assertEqual(video_pairs.values(settings, 'pyav', 'udp')['rtsp_udp_max_delay_ms'], 250)
+
+    def test_the_other_applied_values_too_not_those_of_the_last_saved_profile(self):
+        page = self.page_with((Camera('front', hd_url='rtsp://127.0.0.1:9000/1', transport='tcp'),), 'gstreamer')
+        self.window._applied_video = dict(self.window._applied_video, rtsp_open_timeout_s=17.0, gst_decoder='software')
+        page.forms['video_link_check'].run()
+        with patch.object(app.QProcess, 'start') as start:
+            self.window._camera_menu_check('front')
+        for argv in (self.runs[-1][1], start.call_args.args[1]):
+            self.assertIn('rtsp_open_timeout_s=17.0', argv)
+            self.assertIn('gst_decoder=software', argv)
+            self.assertFalse([word for word in argv if word.startswith(('capture_backend=', 'video_pairs=', 'pair:'))])
 
     def test_one_after_another_and_a_table_at_the_end(self):
         page = self.page_with(cameras(2))

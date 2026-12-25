@@ -200,6 +200,25 @@ class OrderTests(LayoutCase):
         self.settle()
         self.assertEqual(self.order(), ['cam1', 'cam2', 'cam3'])
 
+    def test_a_new_camera_takes_the_shape_of_its_video_until_it_is_moved(self):
+        self.place(3, 'custom', BIG_AND_SMALL)
+        self.open()                                                  # no frame yet: its shape is only a guess
+        self.settle()
+        self.area = self.window.ip_page.cameras_view
+        tile = self.area.tiles['cam3']
+        with patch.object(tile, 'picture_shape', lambda: 4 / 3):
+            self.area.check_shapes()
+            self.settle()
+            _x, _y, w, h = self.rects()['cam3']
+            self.assertAlmostEqual(w / h, 4 / 3, delta=0.03)
+            self.assertEqual(self.order(), ['cam1', 'cam2', 'cam3'])
+            tile.setGeometry(10, 20, 400, 100)
+            self.area._tile_edited('cam3')
+        with patch.object(tile, 'picture_shape', lambda: 16 / 9):
+            self.area.check_shapes()
+            self.settle()
+        self.assertEqual(self.rects()['cam3'], (10, 20, 400, 100))
+
     def test_a_camera_hidden_under_a_big_one_comes_up_from_the_camera_list(self):
         self.custom((('cam2', (0.6, 0.55, 0.3, 0.3)), ('cam1', (0.0, 0.0, 1.0, 1.0))))
         self.assertEqual(self.order(), ['cam2', 'cam1'])

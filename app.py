@@ -138,7 +138,7 @@ from ui.recording import VideoRecordControl
 from ui.settings_pages import FilesPage, PrivacyPage, ServicePage
 from ui.detector_panels import DetectorCameraChoice, EventsGallery, StageTable
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
-from ui.video_check import Source as VideoCheckSource, VideoCheckPage, pair_words
+from ui.video_check import Source as VideoCheckSource, VideoCheckPage, setting_words
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
@@ -4615,13 +4615,13 @@ class MainWindow(QMainWindow):
         camera = self.cameras.setup.get(name) or self._form_camera()
         video = self._check_options()                       # S14 C3: as in Налаштування → Відео
         backend = video.get('capture_backend') or 'pyav'
-        options = ['--backend', backend]
+        options = ['--backend', backend] + setting_words(video, backend, camera.transport)
         if camera.transport == 'srt' and self.cameras.profile and self.cameras.setup.get(name):
             target = '{}/{}'.format(self.cameras.profile, name)
         else:
             target = self.cameras.secrets.full_url(camera.url)
             if camera.transport in ('tcp', 'udp'):
-                options += pair_words(video, backend, camera.transport) + ['--transport', camera.transport]
+                options += ['--transport', camera.transport]
         if not target:
             return
         process = QProcess(self)

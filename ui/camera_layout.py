@@ -437,6 +437,7 @@ class CameraArea(QWidget):
         self.main = ''
         self.reference = None                # driving mode: the size of the area before it; nothing is moved by hand
         self._custom = {}                    # name -> fractions, back to front
+        self._guessed = set()                # cameras the program has placed: again when their real shape is known
         self._message = QLabel(self)
         self._message.setObjectName('cameraAreaMessage')
         self._message.setStyleSheet(TAG_STYLE)
@@ -477,12 +478,11 @@ class CameraArea(QWidget):
 
     def set_layout(self, layout):
         self.layout_ = layout
-        self._custom = dict(layout.rects)
+        self._custom, self._guessed = dict(layout.rects), set()
         self._closed_windows.clear()
-        known = set(self._custom)
         self.relayout()
-        if set(self._custom) - known:            # a new camera has got a place in front: it keeps it from now on
-            self.layoutEdited.emit()
+        if any(self.tiles[n].picture_shape() for n in self._guessed if n in self.tiles):
+            self.layoutEdited.emit()             # a new camera has got a place in front: it keeps it from now on
 
     def on_screen(self):
         """The arrangement as it is seen now, as a custom layout, back to front."""
@@ -518,14 +518,18 @@ class CameraArea(QWidget):
             self.relayout()
             for name in changed & set(self.windows):
                 self.windows[name].take_shape()
+            if changed & self._guessed:
+                self.layoutEdited.emit()
 
     def _custom_rects(self, width, height):
         """Exactly the saved places, whatever the shape of the video; a camera without one gets a free one in front."""
-        rects = {name: from_fractions(self._custom[name], width, height) for name in self._custom if name in self.tiles}
+        rects = {name: from_fractions(self._custom[name], width, height) for name in self._custom
+                 if name in self.tiles and name not in self._guessed}
         for name in self.tiles:
-            if name not in rects:
+            if name not in rects:                # until it is moved by hand it follows the shape of its video
                 rects[name] = free_place(list(rects.values()), self.tiles[name].aspect, width, height)
                 self._custom[name] = to_fractions(rects[name], width, height)
+                self._guessed.add(name)
         return _rounded(rects)
 
     def relayout(self):
@@ -618,6 +622,7 @@ class CameraArea(QWidget):
 
     def _place_custom(self, name, rect):
         self._custom[name] = to_fractions(rect, max(1, self.width()), max(1, self.height()))
+        self._guessed.discard(name)
         self.relayout()
         self.layoutEdited.emit()
 

@@ -74,6 +74,8 @@ class RtspCheckTests(WatchdogTestCase):
         self.assertEqual(report['resolution'], '96x72')
         self.assertEqual(report['stream_fps'], 15.0)
         self.assertIn('first_frame_s', report)
+        self.assertTrue(report['ended_early'])                      # 6 frames came, 5 s were asked for
+        self.assertLess(report['watched_s'], 5)
         self.assertIn('corrupted', report)
         self.assertTrue(capture.released)
         joined = '\n'.join(lines)

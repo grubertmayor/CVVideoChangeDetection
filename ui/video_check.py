@@ -32,6 +32,7 @@ from robot.secret_arg import by_env
 from ui.settings_pages import CHECK_TOOLS, SECRET_ENV, ToolDialog, ToolForm, _hint
 from ui.tool_runner import parser_of
 import video_pairs
+from params import PARAM_SPECS, PIPELINE_ORDER
 from video_pairs import BACKEND_NAMES
 
 log = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ STREAMS = (('hd', 'HD (основний потік)'), ('sd', 'SD (менший 
 COLUMNS = ('Камера', 'Відкрилась', 'Кадр/с', 'Затримка', 'Втрати пакетів', 'Висновок')
 WITH_VIDEO = ('video_link_check', 'rtsp_check')          # tools that read the stream: they take backend and transport
 FROM_SETTINGS = ('backend', 'transport', 'name', 'json', 'show_addresses', 'weak_link')      # never asked in the form
+NOT_VALUES = {'capture_backend', 'rtsp_transport', 'rtsp_url', 'rtsp_sub_url', 'weak_link_mode'}    # words of their own or an address
 MISSING = '—'
 SHOWN_WARNING = ('Відео зараз показується: друга сесія перевірки додатково навантажує канал, тож результат може бути '
                  'гіршим, ніж без неї.')
@@ -77,10 +79,13 @@ def _choices(tool, dest):
     return next((a.choices for a in parser_of(tool)._actions if a.dest == dest), None) or ()
 
 
-def pair_words(options, backend, transport):
-    """The values of this backend and transport as the tools' words: another profile may be the last saved one."""
-    return [word for key, value in sorted(video_pairs.values(options, backend, transport).items())
-            for word in ('--set', '{}={}'.format(key, value))]
+def setting_words(options, backend, transport):
+    """The applied video values as the tools' words, those of this backend and transport over the common ones: the tools
+    would read the last saved profile, and that may be another one."""
+    values = {key: value for key, value in options.items() if key in PARAM_SPECS and value not in ('', None)
+              and PARAM_SPECS[key].section == PIPELINE_ORDER[0] and key not in NOT_VALUES and key not in video_pairs.PAIR_KEYS}
+    values.update(video_pairs.values(options, backend, transport))
+    return [word for key, value in sorted(values.items()) for word in ('--set', '{}={}'.format(key, value))]
 
 
 def camera_argv(tool, camera, url, source, variable):
@@ -88,11 +93,11 @@ def camera_argv(tool, camera, url, source, variable):
     target, env = by_env(url, variable)
     argv = [target]
     if tool in WITH_VIDEO:
-        argv += ['--backend', source.backend]
+        argv += ['--backend', source.backend] + setting_words(source.options, source.backend, camera.transport)
         if tool == 'video_link_check':
             argv += ['--name', camera.name]
         if not is_srt(camera) and camera.transport in ('tcp', 'udp'):
-            argv += pair_words(source.options, source.backend, camera.transport) + ['--transport', camera.transport]
+            argv += ['--transport', camera.transport]
     return argv, env
 
 
@@ -106,19 +111,26 @@ def row_of(name, result, code):
     result = result or {}
     if 'opened' in result:                                   # rtsp_check
         frames, shown, sent = result.get('frames', 0), result.get('measured_fps'), result.get('stream_fps')
-        delay, lost, frozen, tcp = None, None, 0.0, False
+        delay, lost, frozen, tcp, damaged = None, None, 0.0, False, result.get('corrupted')
     else:                                                    # video_link_check
         part, packets = result.get('frames') or {}, result.get('packets') or {}
         frames, shown, sent = part.get('frames', 0), part.get('fps_shown'), packets.get('fps_in')
         delay = part.get('delay_p50_ms') if part.get('coded') else packets.get('delay_estimate_ms')
         lost = (result.get('logs') or {}).get('rtp_missed')
         frozen, tcp = part.get('frozen_s') or 0.0, 'prefer_tcp' in (result.get('warnings') or ())
+        damaged = part.get('smeared')
     if not frames:
         opened = bool(result.get('opened'))
         return (name, 'так' if opened else 'ні', MISSING, MISSING, MISSING,
                 'відкрилась, але жодного кадру не прийшло' if opened else
                 'не працює: немає зв’язку, адреса чи пароль неправильні або інший транспорт (подробиці вище)')
     problems = []
+    if result.get('ended_early'):
+        problems.append('потік обірвався через {} с'.format(_number(result.get('watched_s'))))
+    if result.get('reopens'):
+        problems.append('відео переривалося (перепідключень {})'.format(result['reopens']))
+    if damaged:
+        problems.append('є биті кадри ({} із {})'.format(damaged, frames))
     if frozen >= 1.0:
         problems.append('є завмирання ({} с)'.format(_number(frozen)))
     if shown and sent and shown < 0.8 * sent:
@@ -250,8 +262,8 @@ class CameraToolForm(ToolForm):
             argv, env = self.command()
             if self.tool in WITH_VIDEO:
                 argv += ['--backend', page.source.backend]
+                argv += setting_words(page.source.options, page.source.backend, page.source.transport)
                 if not any(str(v).lower().startswith('srt://') for v in env.values()):
-                    argv += pair_words(page.source.options, page.source.backend, page.source.transport)
                     argv += ['--transport', page.source.transport]
             jobs = [('інша адреса', argv, env)]
         else:

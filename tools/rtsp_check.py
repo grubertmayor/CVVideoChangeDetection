@@ -88,7 +88,7 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
     worker = factory('rtsp', url, None, settings, rtsp_transport=transport)
     worker.statusChanged.connect(lambda message: say('status: {}'.format(message)))
     say('URL: {} · transport {} · backend {}'.format(mask_rtsp_url(url), transport.upper(), backend))
-    report = {'opened': False, 'frames': 0, 'corrupted': 0}
+    report = {'opened': False, 'frames': 0, 'corrupted': 0, 'ended_early': False}
     started = clock()
     try:
         capture = worker._open_rtsp_capture(report=True)
@@ -117,6 +117,7 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
             now = clock()
             if not ok or frame is None:
                 say('read failed after {} frames'.format(report['frames']))
+                report['ended_early'] = True
                 break
             read_ms.append((now - before) * 1000.0)
             if report['frames'] == 0:
@@ -144,6 +145,7 @@ def check(url, transport='tcp', backend='ffmpeg', seconds=10.0, open_timeout=Non
             cv2.destroyAllWindows()
     elapsed = max(1e-9, clock() - (started + report['open_s']))
     report['measured_fps'] = report['frames'] / elapsed
+    report['watched_s'] = elapsed
     if shape is not None:
         report['resolution'] = '{}x{}'.format(shape[1], shape[0])
         say('resolution {} · stream FPS {:.1f} · measured FPS {:.1f}'.format(
