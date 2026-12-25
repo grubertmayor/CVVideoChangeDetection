@@ -264,3 +264,8 @@ Numbers and open limits: `docs/s13_progress.md`.
 
 Details: `docs/s13_progress.md`.
 - U1-U9 0fed82d; fixes after the full run a28e02e, 45e7d9e, 447d155, tests cbfa2e2.
+
+## S14: shadows, large new objects, OC-SORT, free layout, video check (branch feature/s14)
+
+Numbers and open limits: `docs/s14_progress.md`.
+- M 89d96a0, H 5d8c797, S f3a188a, O 45c5e6f, C1 + C2 9703afa, C3 f9839c8; review fixes 9e181c8, ed855a5, c4e0fed.
