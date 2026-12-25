@@ -212,7 +212,7 @@ class PipelineTests(WatchdogTestCase):
 
     def test_switched_off_it_does_nothing_and_takes_no_time(self):
         frames, _ = obvious_scenes.light('patch', 0.5, 0, seconds=2.0)
-        processor, results = self.run_clip('gsoc', frames, shadow_filter_enabled=False)
+        processor, results = self.run_clip('gsoc', frames, shadow_filter_enabled=False, clean_mask_enabled=False)
         self.assertIsNone(processor._light.background)
         self.assertEqual({r['timings']['shadow'] for r in results if 'shadow' in (r['timings'] or {})}, {0.0})
         self.assertEqual(sum(r['light']['dropped'] + r['light']['doubt'] for r in results), 0)

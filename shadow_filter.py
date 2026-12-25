@@ -94,6 +94,12 @@ class ShadowFilter:
         self._learned = 0
         self._unseen = None                      # places never seen empty: nothing can be said about them
 
+    @property
+    def unseen(self):
+        return self._unseen
+
+    fit = staticmethod(_fit)
+
     def learn(self, frame):
         """One warm-up frame: the picture is their mean."""
         frame = _fit(frame)

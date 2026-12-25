@@ -1014,6 +1014,49 @@ _SPECS = (
         'лише зміна яскравості без зміни кольору; більше хибних тривог від синюватих тіней',
         PIPELINE_ORDER[9], group='Advanced', impact='accuracy', new=True, guessed=True,
     ),
+    # S15 D1: the mask is cleaned before the blobs are built (mask_cleaner)
+    _spec(
+        'clean_mask_enabled', 'Прибирати сліди й порожні бокси', 'bool', True, 0, 1, 1, '',
+        'Перед пошуком об’єктів детектор порівнює знайдені місця з картинкою порожньої сцени й прибирає зайве: місця, які вже виглядають як порожні; м’яку тінь і відблиск біля людини; тінь на гладкому столі; місце, де хтось стояв під час вивчення фону. Рамка охоплює лише сам об’єкт. Якщо є сумнів, місце лишається об’єктом',
+        'увімкнено: рамка не тягнеться слідом і не з’являється на порожньому місці; коштує кілька мілісекунд на кадр',
+        'вимкнено: маска лишається такою, як її дав алгоритм фону; етап займає 0 мс',
+        PIPELINE_ORDER[9], group='Basic', impact='accuracy', new=True,
+    ),
+    _spec(
+        'clean_same_level', 'Очищення: «як порожня сцена»', 'float', 9.0, 0.0, 40.0, 1.0, 'рівнів',
+        'Якщо місце відрізняється від порожньої сцени менше ніж на стільки рівнів яскравості (з 255, середнє по 5×5 пікселях), об’єкта там немає',
+        'прибирається більше порожніх рамок, але зникне й об’єкт, майже невидимий на своєму тлі',
+        'лишаються слабші відмінності, більше порожніх рамок; 0 вимикає цей крок',
+        PIPELINE_ORDER[9], group='Advanced', impact='accuracy', new=True, guessed=True,
+    ),
+    _spec(
+        'clean_soft_pct', 'Очищення: м’яка тінь біля об’єкта', 'float', 50.0, 0.0, 80.0, 5.0, '%',
+        'М’яка тінь або відблиск без різкого краю відрізається від об’єкта, якщо місце стало темнішим не більше ніж на стільки відсотків',
+        'відрізаються й глибші тіні; рамка вужча',
+        'відрізаються лише слабкі тіні; рамка ширша за людину; 0 вимикає цей крок',
+        PIPELINE_ORDER[9], group='Advanced', impact='accuracy', new=True, guessed=True,
+    ),
+    _spec(
+        'clean_edge_limit', 'Очищення: різкість краю тіні', 'float', 0.07, 0.0, 0.2, 0.01, '',
+        'Наскільки швидко може змінюватися яскравість від пікселя до пікселя (частка на піксель), щоб пляма ще вважалася тінню. У справжнього об’єкта край різкий',
+        'прибираються й тіні з різкішим краєм, але зростає ризик пропустити розмитий об’єкт',
+        'прибираються лише дуже м’які тіні; 0 вимикає цей крок',
+        PIPELINE_ORDER[9], group='Advanced', impact='accuracy', new=True, guessed=True,
+    ),
+    _spec(
+        'clean_spread_limit', 'Очищення: рівномірність тіні', 'float', 0.22, 0.05, 1.0, 0.01, '',
+        'Наскільки різним може бути затемнення всередині однієї плями, щоб вона ще вважалася тінню. Об’єкт змінює яскравість нерівномірно',
+        'тінню вважаються і строкаті плями: більший ризик пропуску. З 0,33 губилася рука на рівній стіні',
+        'тінню вважаються лише рівномірні плями; більше хибних тривог',
+        PIPELINE_ORDER[9], group='Advanced', impact='accuracy', new=True, guessed=True,
+    ),
+    _spec(
+        'clean_uncovered_ratio', 'Очищення: місце, звідки пішли', 'float', 1.6, 1.1, 10.0, 0.1, 'разів',
+        'Якщо контур нерухомої плями в картинці порожньої сцени у стільки разів чіткіший, ніж зараз, то об’єкт стояв там під час вивчення фону й уже пішов. Рамка зникає, а це місце вивчається заново',
+        'потрібна більша різниця: стара рамка може лишатися довше',
+        'старе місце прибирається швидше, але можна сплутати з ним нерухомий об’єкт',
+        PIPELINE_ORDER[9], group='Advanced', impact='accuracy', new=True, guessed=True,
+    ),
     # 11. Придушення хибних тривог
     # 12. Трекінг
     _spec(
@@ -1908,7 +1951,7 @@ BASIC_PARAMS = frozenset({
     'preprocessing_blur_size', 'warmup_frames', 'gsoc_replace_rate', 'gsoc_hits_threshold',
     'subsense_min_color_dist_threshold', 'subsense_color_input', 'mog2_var_threshold', 'mog2_history',
     'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',
-    'shadow_filter_enabled', 'large_object_min_pct', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
+    'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
 })
 for _key, _spec_of in list(PARAM_SPECS.items()):
     if _spec_of.ui:

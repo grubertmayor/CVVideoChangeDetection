@@ -137,6 +137,12 @@ for _key in (
     'shadow_share',
     'shadow_correlation',
     'shadow_color_limit',
+    'clean_mask_enabled',
+    'clean_same_level',
+    'clean_soft_pct',
+    'clean_edge_limit',
+    'clean_spread_limit',
+    'clean_uncovered_ratio',
     'brightness_compensation_enabled',
     'tracker_max_age',
     'alert_dedup_iou',
@@ -166,6 +172,7 @@ STAGE_ORDER = (
     'apply',
     'thresh',
     'morph',
+    'clean',
     'blobs',
     'filter',
     'shadow',
@@ -208,6 +215,7 @@ class ClipResult:
     rejected_frames: list = field(default_factory=list)
     night: bool = False
     shown: list = field(default_factory=list)        # (frame, id, box) of every box of an alerted identity
+    picture: tuple = None                            # (width, height) of the frames the boxes belong to
     scored: dict = None                              # with boxes per frame: objects, false alarms, repeated alerts
 
     @property
@@ -618,7 +626,7 @@ def evaluate_clip(
     timings = {}
     frame_count = 0
     rejected_frames = []
-    shown = missed.ShownBoxes()
+    shown, picture = missed.ShownBoxes(), None
     skipped = 0
     for frame_number, frame in enumerate(frames, start=1):
         if max_frames is not None and frame_count >= max_frames:
@@ -636,6 +644,7 @@ def evaluate_clip(
             rejected_frames.append(frame_number)
             frame_count += 1
             continue
+        picture = processing_frame.shape[1], processing_frame.shape[0]
         result = processor.process_frame(
             processing_frame,
             use_artifact_filter=artifact_filter,
@@ -682,6 +691,7 @@ def evaluate_clip(
         rejected_frames=rejected_frames,
         night=label.night,
         shown=shown.rows,
+        picture=picture,
     )
     if label.row is not None and clips_dir is not None:
         result.scored = score_objects(label.row, clips_dir, result)
@@ -697,11 +707,11 @@ def score_objects(row, clips_dir, result):
     run = evaluate.ClipRun(row['clip'], alerts=[(frame, track, boxes.get((frame, track)))
                                                 for frame, track in result.alerts])
     found = evaluate.score_clip(row, gt, run)
-    covered = missed.covered_objects(result.shown, gt)
+    seen = missed.shown_objects(row, gt, run, result.shown, result.picture)
     events = [event for event in found['events'] if event['tier'] == 'required']
     return {'false': found['false_alarms'], 'duplicates': sum(event['duplicates'] for event in found['events']),
             'objects': [{'id': event['object_id'], 'own': event['detected'],
-                         'shown': event['detected'] or event['object_id'] in covered} for event in events]}
+                         'shown': event['object_id'] in seen} for event in events]}
 
 
 def run_combination(clips_dir, labels, algorithm, tracker, settings, args):

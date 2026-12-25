@@ -145,12 +145,12 @@ def run_tracks(row, algorithm, tracker, cache, extra=None, blob_file=None):
             boxes, ids, new, cost = processor.feed(blobs, index, index / row['fps'])
             steps.append((index, boxes, ids, new))
             costs.append(cost)
-    return steps, costs
+    return steps, costs, size
 
 
 # -- scoring
 
-def score(row, steps):
+def score(row, steps, picture=None):
     """One clip: every required object with (alert of its own, ever under an alerted box), false alarms, times."""
     from tools.opt import evaluate
 
@@ -161,13 +161,13 @@ def score(row, steps):
         run.alerts += [(index + 1, int(i), at.get(int(i))) for i in sorted(int(x) for x in new)]
         shown.add(index + 1, ids, boxes, new)
     scored = evaluate.score_clip(row, gt, run)
-    covered = missed.covered_objects(shown.rows, gt)
+    seen = missed.shown_objects(row, gt, run, shown.rows, picture)
     events = [e for e in scored['events'] if e['tier'] == 'required']
     return {'clip': row['clip'][6:-4], 'night': bool(row['night']), 'split': row['split'], 'minutes': scored['minutes'],
             'false': scored['false_alarms'], 'false_frames': scored['fa_frames'],
             'duplicates': sum(e['duplicates'] for e in scored['events']),
             'objects': [{'id': e['object_id'], 'first': e['first'], 'last': e['last'], 'kind': e['kind'],
-                         'shown': bool(e['detected'] or e['object_id'] in covered), 'own': bool(e['detected']),
+                         'shown': e['object_id'] in seen, 'own': bool(e['detected']),
                          'tta_s': None if e['tta_first_ms'] is None else round(e['tta_first_ms'] / 1000.0, 3)}
                         for e in events]}
 
@@ -178,10 +178,10 @@ def run_one(task):
     for tracker in trackers:
         if tracks or blob_folder:
             stored = Path(blob_folder) / (_name(row, algorithm) + '.pkl') if blob_folder else None
-            steps, costs = run_tracks(row, algorithm, tracker, cache, extra, stored)
+            steps, costs, size = run_tracks(row, algorithm, tracker, cache, extra, stored)
         else:
-            steps, costs, _blobs = run_masks(row, algorithm, tracker, cache, extra)
-        out.append(dict(score(row, steps), algorithm=algorithm, tracker=tracker,
+            steps, costs, (_blobs, size) = run_masks(row, algorithm, tracker, cache, extra)
+        out.append(dict(score(row, steps, size), algorithm=algorithm, tracker=tracker,
                         ms_p95=round(float(np.percentile(costs, 95)), 2) if costs else None))
     return out
 

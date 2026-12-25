@@ -1,0 +1,301 @@
+"""Clean boxes (S15 D1): what is not an object leaves the mask before the blobs are built.
+
+A background model marks more than the object: places that look like the empty scene again, soft shade around a person, the
+shadow of a hand on a glossy table, the place where somebody stood while the scene was learned. Every such part widens the
+box of the object beside it or gets a box of its own. Four steps, all against the picture of the empty scene
+(``ShadowFilter.background``):
+
+1. same       the place looks as the empty scene does: no foreground. Needs no texture, cuts trails.
+2. soft       shade, glow or a reflection beside an object that changes slowly, all channels one way: cut away where it
+              fades into the surroundings without an edge. The inside of a hand or a white shirt has edges all round.
+3. lit        a whole darker part whose brightness ratio changes slowly and that has no sharp outline is only a shadow.
+              «Sharp» is measured against the depth of the shade: a faint car in the snow has a faint but sharp outline.
+              A brighter part stays: it was the light of headlights, which runs before the car (day clips and the user's
+              room had none). ShadowFilter still judges a patch of sun.
+4. uncovered  the outline of the part is in the picture of the scene but not in the frame: an object stood there when the
+              scene was learned. Dropped, and the place is learned at once. Only a part that stands still: the blurred
+              outline of a fast hand is weaker than the texture it covers. An outline that is hard to see now (a door
+              behind it) needs half a second. Where the frame differs from the scene around the part as well, the part is a
+              piece of something larger, and that is judged as a whole: a hand as gray as the wall that covers a window
+              reaches the mask in pieces, and so does a coat that was as gray as the wall.
+
+In doubt it is an object: the limits are strict on purpose, looser ones lost hands before a plain wall (43 of 56).
+"""
+
+import functools
+import math
+
+import cv2
+import numpy as np
+
+DEFAULTS = {'clean_mask_enabled': True, 'clean_same_level': 9.0, 'clean_soft_pct': 50.0, 'clean_edge_limit': 0.07,
+            'clean_spread_limit': 0.22, 'clean_uncovered_ratio': 1.6}
+STEPS = ('same', 'soft', 'lit', 'uncovered')
+MARGIN = 9                                       # px around the foreground that the filters look at
+MIN_PART_PX = 40                                 # a smaller part says nothing about its outline
+ONE_WAY, SAME_LEVELS = 0.03, 3.0                 # log ratio, gray levels: a channel this near to 0 has not changed
+SOFT_STEP, SOFT_COLOUR, SOFT_OPEN = 0.03, 0.10, 0.3      # shade beside an object: slope, colour, share of its border that fades
+OUTLINE_SHARE = 0.85                             # the outline must be smoother still than the inside
+SHARP, NO_SLOPE = 0.16, 0.015                    # slope of the outline / depth of the shade: shadows <= 0.12, faint cars 0.2
+LIT_COLOUR = 0.35                                # log ratio, highest - lowest channel: shadows <= 0.18, headlights 0.9
+FACTORS = (0.42, 2.3)                            # brightness now / before that light can explain
+UNCOVERED_LEVELS = 1.5                           # how much weaker the outline is now, gray levels per px
+SURE_S, STILL_S, STILL_OVERLAP = 0.15, 0.5, 0.85  # how long a part stands still: clear outline, doubtful outline
+OLD_OUTLINE, OUTLINE_REACH = 0.35, 3.0           # share of the outline seen only in the scene; px to both sides of it
+OLD_LEVELS = 10.0
+AROUND_SHADE = 0.2                               # log ratio of the shade beside a place that somebody left
+SAMPLES = 1500                                   # a percentile does not need every pixel
+
+_SQUARE = {size: np.ones((size, size), np.uint8) for size in (3, 5, 9, 11)}
+
+
+def _slope(picture):
+    return cv2.magnitude(cv2.Sobel(picture, cv2.CV_32F, 1, 0, scale=0.125), cv2.Sobel(picture, cv2.CV_32F, 0, 1, scale=0.125))
+
+
+def _some(values):
+    return values[::1 + len(values) // SAMPLES]
+
+
+def _gone(labels, count, before, after):
+    """How many whole parts were in ``before`` and are not in ``after``."""
+    was, left = (np.bincount(labels[each > 0], minlength=count) for each in (before, after))
+    return int(np.count_nonzero((was[1:] > 0) & (left[1:] == 0)))
+
+
+def _sharp(light):
+    """From this slope on the outline of a place is sharp for the depth of its shade."""
+    return max(NO_SLOPE, SHARP * abs(float(np.median(_some(light)))))
+
+
+def _overlap(a, b):
+    w, h = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    return w * h / float((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - w * h)
+
+
+class _Compared:
+    """The pictures of one region: difference, brightness ratio and its slope, channels that go one way."""
+
+    def __init__(self, frame, scene):
+        exact = frame.astype(np.float32)
+        self.now, self.was = (cv2.GaussianBlur(each, (5, 5), 0) for each in (frame, cv2.convertScaleAbs(scene)))
+        channels = cv2.split(cv2.absdiff(self.now, self.was))
+        self.difference = cv2.max(cv2.max(channels[0], channels[1]), channels[2])
+        self.gray_now, self.gray_was = (cv2.GaussianBlur(cv2.cvtColor(each, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+                                        for each in (exact, scene))
+        self.light = cv2.log(cv2.divide(cv2.add(self.gray_now, 4.0), cv2.add(self.gray_was, 4.0)))
+        self.gray_change = cv2.subtract(self.gray_now, self.gray_was)
+        self.step = _slope(self.light)
+        self.smooth = cv2.blur(self.step, (7, 7))
+        self._colours()
+        self._edges = self._differs = None
+
+    def _colours(self):
+        """``one_way`` and ``colour``, found at half the size: colour has no fine detail anyway."""
+        height, width = self.now.shape[:2]
+        half = max(1, width // 2), max(1, height // 2)
+        now, was = (cv2.resize(each, half, interpolation=cv2.INTER_AREA).astype(np.float32) for each in (self.now, self.was))
+        ratio = cv2.split(cv2.log(cv2.divide(cv2.add(now, (4.0,) * 4), cv2.add(was, (4.0,) * 4))))
+        change = cv2.split(cv2.subtract(now, was))                     # a dark channel jumps in the ratio by noise alone
+        (high, up), (low, down) = ([pick(pick(each[0], each[1]), each[2]) for each in (ratio, change)]
+                                   for pick in (cv2.max, cv2.min))
+        one_way = (high < ONE_WAY) | (low > -ONE_WAY) | (up < SAME_LEVELS) | (down > -SAME_LEVELS)
+        self.one_way = cv2.resize(one_way.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST) > 0
+        self.colour = cv2.resize(cv2.subtract(high, low), (width, height), interpolation=cv2.INTER_NEAREST)
+
+    def soft(self, mask, deepest_pct):
+        """Places of ``mask`` that are darker or brighter but fade into what is around the mask without an edge."""
+        reach = -math.log(1.0 - deepest_pct / 100.0)
+        soft = ((np.abs(self.light) < reach) & (self.smooth < SOFT_STEP) & self.one_way & (self.colour < SOFT_COLOUR)
+                & (mask > 0))
+        soft = cv2.morphologyEx(soft.astype(np.uint8), cv2.MORPH_OPEN, _SQUARE[5])
+        count, labels, stats, _centres = cv2.connectedComponentsWithStats(soft)
+        out = np.zeros_like(soft)
+        for number in range(1, count):
+            x, y, w, h, area = stats[number]
+            if area < MIN_PART_PX:
+                continue
+            at = slice(max(0, y - 3), y + h + 3), slice(max(0, x - 3), x + w + 3)
+            part = (labels[at] == number).astype(np.uint8)
+            around = cv2.subtract(cv2.dilate(part, _SQUARE[5]), part) > 0
+            fades = around & (mask[at] == 0) & (self.smooth[at] < SOFT_STEP)
+            if (np.count_nonzero(fades) >= SOFT_OPEN * np.count_nonzero(around)
+                    and np.percentile(self.step[at][fades], 75) < _sharp(self.light[at][part > 0])):
+                out[at] |= part
+        return out
+
+    def edges(self):
+        if self._edges is None:
+            # the steepest channel: a hand as bright as the wall still has an outline in colour
+            self._edges = tuple(functools.reduce(cv2.max, (_slope(cv2.blur(channel, (3, 3))) for channel in cv2.split(each)))
+                                for each in (self.now, self.was))
+        return self._edges
+
+    def whole(self, part, found, at, same_level):
+        """(the larger thing that ``part`` is a piece of, where it is); ``part`` itself when the frame around it is as the
+        scene, but for the shade that an object throws there."""
+        around = (cv2.subtract(cv2.dilate(part, _SQUARE[11]), cv2.dilate(part, _SQUARE[5])) > 0) & (found[at] == 0)
+        if self._differs is None:
+            shade = (np.abs(self.light) < AROUND_SHADE) & (self.colour < SOFT_COLOUR)
+            self._differs = ((self.difference >= max(same_level, SAME_LEVELS)) & ~shade).astype(np.uint8)
+        if not around.any() or self._differs[at][around].mean() < 0.5:
+            return part, at
+        larger = self._differs.copy()
+        larger[at] |= part
+        _count, labels = cv2.connectedComponents(cv2.morphologyEx(larger, cv2.MORPH_CLOSE, _SQUARE[5]))
+        larger = (labels == np.bincount(labels[at][part > 0]).argmax()).astype(np.uint8)
+        return larger, (slice(0, larger.shape[0]), slice(0, larger.shape[1]))
+
+    def old_outline(self, part, at):
+        """(share of the outline that only the scene has, share that only the frame has)."""
+        soft = cv2.GaussianBlur(part.astype(np.float32), (0, 0), 2.0)
+        outlines, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        points = max(outlines, key=len)[:, 0, :]
+        points = points[::1 + len(points) // 200]
+        x, y = points[:, 0], points[:, 1]
+        across, down = (cv2.Sobel(soft, cv2.CV_32F, *way)[y, x] for way in ((1, 0), (0, 1)))
+        length = np.sqrt(across * across + down * down) + 1e-6
+        across, down = OUTLINE_REACH * across / length, OUTLINE_REACH * down / length
+        height, width = part.shape
+        whole = (x - across >= 0) & (y - down >= 0) & (x - across <= width - 1) & (y - down <= height - 1)
+        if np.count_nonzero(whole) < 10:
+            return 0.0, 1.0
+        places = [((x + sign * across).astype(np.float32)[None], (y + sign * down).astype(np.float32)[None]) for sign in (1, -1)]
+        now, was = (np.abs(np.subtract(*(cv2.remap(picture[at].astype(np.float32), *place, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
+                                         for place in places))).max(axis=1)[whole] for picture in (self.now, self.was))
+        return float(((was > 2 * now) & (was > OLD_LEVELS)).mean()), float(((now > 2 * was) & (now > OLD_LEVELS)).mean())
+
+
+def _only_lit(part, inside, seen, at, edge_limit, spread_limit):
+    rows, columns = (_some(each) for each in np.nonzero(inside))          # a sample of the part, the cheap questions first
+    light, levels, one_way, colour, step = (each[at][rows, columns] for each in (
+        seen.light, seen.gray_change, seen.one_way, seen.colour, seen.step))
+    if np.median(light) >= 0 or light.std() >= spread_limit or one_way.mean() <= 0.95 or np.median(colour) >= LIT_COLOUR:
+        return False
+    low, high = math.log(FACTORS[0]), math.log(FACTORS[1])
+    if ((light > low) & (light < high)).mean() <= 0.97 or max(
+            ((light < 0.02) | (levels < SAME_LEVELS)).mean(), ((light > -0.02) | (levels > -SAME_LEVELS)).mean()) <= 0.95:
+        return False
+    if np.percentile(step, 90) >= edge_limit:
+        return False
+    padded = cv2.copyMakeBorder(part, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=0)
+    ring = cv2.subtract(cv2.dilate(padded, _SQUARE[9]), cv2.erode(padded, _SQUARE[3]))[4:-4, 4:-4] > 0
+    return np.percentile(_some(seen.step[at][ring]), 75) < min(edge_limit * OUTLINE_SHARE, _sharp(light))
+
+
+class MaskCleaner:
+    """``clean`` for every frame; between frames it only remembers which parts stand still."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._still = []                         # (box, seconds in the same place) of the parts of the last frame
+        self.shade = None                        # what the last frame lost as mere light: a passing shadow is not the scene
+
+    def _stands_since(self, box, seconds):
+        return next((since + seconds for old, since in self._still if _overlap(box, old) >= STILL_OVERLAP), 0.0)
+
+    def clean(self, frame, mask, scene, settings=None, unseen=None, seconds=0.0):
+        """(mask without what is not an object, {step: parts it removed}).
+
+        ``scene``: float32 BGR picture of the empty scene, at the size of ``frame``; step 4 writes into it. ``unseen``:
+        places of the scene that were never seen empty, nothing is judged there. ``seconds`` since the last frame."""
+        limits = dict(DEFAULTS, **(settings or {}))
+        counts = dict.fromkeys(STEPS, 0)
+        x, y, w, h = cv2.boundingRect(mask)
+        self.shade = None
+        if w == 0 or scene is None or scene.shape != frame.shape:
+            self._still = []
+            return mask, counts
+        height, width = mask.shape[:2]
+        top, left_side = max(0, y - MARGIN), max(0, x - MARGIN)
+        region = slice(top, min(height, y + h + MARGIN)), slice(left_side, min(width, x + w + MARGIN))
+        frame, scene = frame[region], scene[region]
+        found = (mask[region] > 0).astype(np.uint8)
+        keep = None if unseen is None else cv2.bitwise_and(unseen[region], found)
+        seen = _Compared(frame, scene)
+        count, labels = cv2.connectedComponents(found, connectivity=8, ltype=cv2.CV_16U)
+        same = found.copy()
+        same[cv2.boxFilter(seen.difference, cv2.CV_32F, (5, 5)) < limits['clean_same_level']] = 0
+        counts['same'] = _gone(labels, count, found, same)
+        left = same.copy()
+        shade = np.zeros_like(found)
+        if limits['clean_soft_pct'] > 0:
+            shade = seen.soft(left, limits['clean_soft_pct']) * 255
+            left[shade > 0] = 0
+        left = self._trimmed(left, found, labels, count)
+        counts['soft'] = _gone(labels, count, same, left)
+        still = []
+        count, labels, stats, _centres = cv2.connectedComponentsWithStats(left)
+        for number in range(1, count):
+            x, y, w, h, area = stats[number]
+            if area < MIN_PART_PX:
+                continue
+            at = slice(max(0, y - 5), y + h + 5), slice(max(0, x - 5), x + w + 5)
+            part = (labels[at] == number).astype(np.uint8)
+            inside = part > 0
+            if _only_lit(part, inside, seen, at, limits['clean_edge_limit'], limits['clean_spread_limit']):
+                left[at][inside] = 0
+                shade[at][inside] = 255
+                counts['lit'] += 1
+                continue
+            box = left_side + x, top + y, left_side + x + w, top + y + h
+            since = self._stands_since(box, seconds)
+            due = since >= SURE_S and int(since / SURE_S) != int((since - seconds) / SURE_S)      # not on every frame
+            if due and self._uncovered(seen, part, at, since, limits['clean_uncovered_ratio']):
+                larger, place = seen.whole(part, found, at, limits['clean_same_level'])
+                if larger is not part and not self._uncovered(seen, larger, place, since, limits['clean_uncovered_ratio']):
+                    still.append((box, since))
+                    continue
+                left[at][inside] = 0
+                if keep is None or not keep[at][inside].any():
+                    scene[at][inside] = frame[at][inside]
+                counts['uncovered'] += 1
+                continue
+            still.append((box, since))
+        self._still = still
+        if shade.any():
+            self.shade = np.zeros_like(mask)
+            self.shade[region] = shade
+        if keep is not None:
+            left |= keep
+        out = np.zeros_like(mask)
+        out[region] = left * 255
+        return out, counts
+
+    @staticmethod
+    def _trimmed(left, found, labels, count):
+        """Threads that the cuts left behind go; a part nothing was cut from stays as it was, to the pixel."""
+        cut = labels[cv2.subtract(found, left) > 0]
+        if not len(cut):
+            return left
+        whole = np.ones(count, np.uint8)
+        whole[cut] = 0
+        whole[0] = 0
+        return cv2.max(cv2.morphologyEx(left, cv2.MORPH_OPEN, _SQUARE[3]), cv2.min(whole[labels], left))
+
+    @staticmethod
+    def _uncovered(seen, part, at, since, ratio):
+        border = cv2.subtract(cv2.dilate(part, _SQUARE[5]), cv2.erode(part, _SQUARE[5])) > 0
+        now, was = (float(each[at][border].mean()) for each in seen.edges())
+        if was > ratio * now and was - now > UNCOVERED_LEVELS:
+            return True
+        if since < STILL_S:
+            return False
+        old, new = seen.old_outline(part, at)
+        return old >= OLD_OUTLINE and old >= new - 0.05
+
+    def clean_any_size(self, frame, mask, light, settings=None, seconds=0.0):
+        """``clean`` with the scene of a ``ShadowFilter``, which keeps it at 320 px; a larger mask loses the same places."""
+        small = light.fit(frame)
+        if small is frame:
+            return self.clean(frame, mask, light.background, settings, light.unseen, seconds)
+        little = cv2.resize(mask, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST)
+        cleaned, counts = self.clean(small, little, light.background, settings, light.unseen, seconds)
+        kept = cv2.resize(cv2.dilate(cleaned, _SQUARE[3]), (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_NEAREST)
+        if self.shade is not None:
+            self.shade = cv2.resize(self.shade, (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_NEAREST)
+        return cv2.bitwise_and(mask, kept), counts

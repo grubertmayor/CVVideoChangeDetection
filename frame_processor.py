@@ -31,6 +31,9 @@ from exposure_guard import (
     cell_means,
 )
 from roi import RoiMaskCache, normalize_rects
+from camera_turned import CameraTurned
+from mask_cleaner import DEFAULTS as CLEAN_DEFAULTS
+from mask_cleaner import MaskCleaner
 from shadow_filter import DEFAULTS as SHADOW_DEFAULTS
 from shadow_filter import ShadowFilter
 
@@ -717,6 +720,10 @@ class BaseProcessor:
         self._light = ShadowFilter()
         self._light_seen_at = None       # clock time of the last frame the empty scene was learned from
         self.light_counts = {'dropped': 0, 'doubt': 0}
+        self._cleaner = MaskCleaner()
+        self._turned = CameraTurned()
+        self.camera_turned = False       # on this frame; the background is learned anew
+        self.clean_counts = {}           # parts of the mask removed by each step of mask_cleaner
         # WARMUP_REASON_EXPOSURE while a guard-triggered warm-up runs.
         self.warmup_reason = None
 
@@ -794,6 +801,8 @@ class BaseProcessor:
         self.warmup_active = self.warmup_target > 0
         self._quiet_since = self.clock.now + LARGE_AFTER_WARMUP_S
         self._light.reset()
+        self._cleaner.reset()
+        self._turned.reset()
         self.calibration_active = self.warmup_active
         self.calibration_count = 0
         self.calibration_target = self.warmup_target
@@ -911,7 +920,7 @@ class BaseProcessor:
     def _consume_warmup_frame(self, bgr_frame):
         if not self.warmup_active:
             return False
-        if self._shadow_setting('shadow_filter_enabled'):
+        if self._scene_needed():
             self._light.learn(bgr_frame)
             self._light_seen_at = self.clock.now
         self.warmup_count += 1
@@ -976,6 +985,28 @@ class BaseProcessor:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
         return mask
 
+    def _scene_needed(self):
+        """The picture of the empty scene serves the mask cleaner and the shadow filter."""
+        return self._shadow_setting('shadow_filter_enabled') or self._shadow_setting('clean_mask_enabled')
+
+    def _clean_mask(self, bgr_frame, mask, timer):
+        """The mask without old places, soft shade and mere light (S15 D1)."""
+        self.clean_counts = {}
+        if not self._shadow_setting('clean_mask_enabled'):
+            timer.timings['clean'] = 0.0
+            return mask
+        if self._light.background is not None:
+            small = self._light.fit(bgr_frame)
+            if small.shape == self._light.background.shape and self._turned.look(small, self._light.background, self.clock.now):
+                self.camera_turned = self.reset_for_scene_change()
+                timer.lap('clean')
+                return np.zeros_like(mask)
+            seconds = 0.0 if self._light_seen_at is None else max(0.0, self.clock.now - self._light_seen_at)
+            mask, self.clean_counts = self._cleaner.clean_any_size(
+                bgr_frame, mask, self._light, {key: self._shadow_setting(key) for key in CLEAN_DEFAULTS}, seconds)
+        timer.lap('clean')
+        return mask
+
     def _extract_blobs(self, mask, timer):
         self._mask = mask
         self.blobs[:] = extract_blobs(
@@ -1002,23 +1033,25 @@ class BaseProcessor:
             blob.id = index
 
     def _shadow_setting(self, key):
-        return self.settings.get(key, SHADOW_DEFAULTS[key])
+        return self.settings.get(key, SHADOW_DEFAULTS[key] if key in SHADOW_DEFAULTS else CLEAN_DEFAULTS[key])
 
     def _drop_light(self, bgr_frame, timer):
         """Blobs that are only sun or shadow never reach the tracker (S14 S); the empty scene is learned around the rest."""
         self.light_counts = {'dropped': 0, 'doubt': 0}
-        if not self._shadow_setting('shadow_filter_enabled'):
+        if not self._scene_needed():
             self._light.reset()                                  # switched on later it starts with a fresh picture
             timer.timings['shadow'] = 0.0
             return
         if self._mask is None:                                   # no mask kept (tools/opt records it itself): nothing to judge
             timer.lap('shadow')
             return
-        self._judge_light(bgr_frame)
-        self.blobs[:] = self._without_light(self.blobs)
+        if self._shadow_setting('shadow_filter_enabled'):
+            self._judge_light(bgr_frame)
+            self.blobs[:] = self._without_light(self.blobs)
         seconds = 0.0 if self._light_seen_at is None else self.clock.now - self._light_seen_at
         self._light_seen_at = self.clock.now
-        self._light.follow(bgr_frame, self._mask, seconds)
+        shade = self._cleaner.shade if self._shadow_setting('clean_mask_enabled') else None
+        self._light.follow(bgr_frame, self._mask if shade is None else cv2.bitwise_or(self._mask, shade), seconds)
         timer.lap('shadow')
 
     def _judge_light(self, bgr_frame):
@@ -1336,6 +1369,8 @@ class BaseProcessor:
         new_tracks=None,
     ):
         light, self.light_counts = self.light_counts, {'dropped': 0, 'doubt': 0}     # of this frame only
+        cleaned, self.clean_counts = self.clean_counts, {}
+        turned, self.camera_turned = self.camera_turned, False
         result = {
             'frame': output,
             'detection_enabled': self.detection_enabled,
@@ -1354,6 +1389,8 @@ class BaseProcessor:
             'alert_generation': getattr(self, 'alert_generation', 0),
             'new_tracks': list(new_tracks or []),
             'light': light,
+            'cleaned': cleaned,
+            'camera_turned': turned,
             'box_gaps': list(self.box_gaps),
             'box_lost': list(self.box_lost),
             'active_ids': list(self.active_ids),
@@ -1483,7 +1520,7 @@ class MOG2FrameProcessor(BaseProcessor):
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
-            foreground = self._apply_roi_to_mask(foreground)
+            foreground = self._clean_mask(bgr_frame, self._apply_roi_to_mask(foreground), timer)
             self._extract_blobs(foreground, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
@@ -1617,7 +1654,7 @@ class GSOCFrameProcessor(BaseProcessor):
                 self.settings['morph_close_size'],
             )
             timer.lap('morph')
-            foreground = self._apply_roi_to_mask(foreground)
+            foreground = self._clean_mask(bgr_frame, self._apply_roi_to_mask(foreground), timer)
             self._extract_blobs(foreground, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(
@@ -1768,7 +1805,7 @@ class SubsenseFrameProcessor(BaseProcessor):
                         foreground_mask, cv2.MORPH_CLOSE, close_kernel
                     )
             timer.lap('morph')
-            foreground_mask = self._apply_roi_to_mask(foreground_mask)
+            foreground_mask = self._clean_mask(bgr_frame, self._apply_roi_to_mask(foreground_mask), timer)
             self._extract_blobs(foreground_mask, timer)
             self._filter_blobs(bgr_frame, timer)
             detected, new_alert, _, confirmed_boxes, new_tracks = self._update_tracking(

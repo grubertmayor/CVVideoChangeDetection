@@ -464,6 +464,17 @@ def shadow_totals_text(shadows):
             '{}. Плям на гладкому тлі, де відрізнити тінь від об’єкта не можна (вважаються об’єктами): {}.').format(dropped, doubt)
 
 
+CLEANED_NAMES = {'same': 'місце вже як порожня сцена', 'soft': 'м’яка тінь біля об’єкта', 'lit': 'лише інше освітлення',
+                 'uncovered': 'старе місце, звідки пішли'}
+CAMERA_TURNED_LINE = 'Камеру зрушено, вчу фон заново'
+
+
+def cleaned_text(cleaned):
+    """How many parts of the mask each step of mask_cleaner removed (S15 D1)."""
+    return 'Очищення маски прибрало зайвих частин: ' + ', '.join(
+        '{} — {}'.format(name, (cleaned or {}).get(step, 0)) for step, name in CLEANED_NAMES.items()) + '.'
+
+
 def _frame_time(details):
     """Seconds of a live frame for the trackers (S13 T1): the stream's own time on this PC's clock when it is known (what
     waited in a queue is not late motion), else the moment of capture."""
@@ -1218,6 +1229,7 @@ class CaptureWorker(QThread):
     errorOccurred = Signal(str)
     alertRaised = Signal(str)
     boxGapEnded = Signal(str)           # S13 T7: why an object had no box, for the journal
+    cameraTurned = Signal(str)          # S15 D4: the line for the journal
     shadowsDropped = Signal(str)        # S14 S: blobs that were only sun or shadow, for the journal
 
     def __init__(
@@ -1499,6 +1511,11 @@ class CaptureWorker(QThread):
         """S14 S: how many blobs were only light, and how many could not be told; one journal line per SHADOW_LINE_S."""
         counts = result.get('light') or {}
         dropped, doubt = int(counts.get('dropped', 0)), int(counts.get('doubt', 0))
+        removed = {step: count for step, count in (result.get('cleaned') or {}).items() if count}
+        if removed:
+            with self._metrics_lock:
+                before = self._metrics.get('cleaned') or {}
+                self._metrics['cleaned'] = {step: before.get(step, 0) + removed.get(step, 0) for step in CLEANED_NAMES}
         if not dropped and not doubt:
             return
         with self._metrics_lock:
@@ -1511,6 +1528,10 @@ class CaptureWorker(QThread):
         if now - self._shadow_line_at >= SHADOW_LINE_S:
             self.shadowsDropped.emit(shadow_line_text(self._shadows_unsaid))
             self._shadow_line_at, self._shadows_unsaid = now, 0
+
+    def _note_camera_turned(self, result):
+        if result.get('camera_turned'):
+            self.cameraTurned.emit(CAMERA_TURNED_LINE)
 
     def _settings_snapshot(self):
         """The settings with the video values of this camera's backend + transport pair (S12 P1, video_pairs)."""
@@ -2380,6 +2401,7 @@ class CaptureWorker(QThread):
                 self._add_stage_times(result, processor)
                 self._note_box_gaps(result)
                 self._note_shadows(result)
+                self._note_camera_turned(result)
                 model_notice = result.get('model_error')     # once per burst of model errors
                 if model_notice:
                     self.statusChanged.emit(model_notice)
@@ -2836,6 +2858,7 @@ class CaptureWorker(QThread):
             self._add_stage_times(result, processor)
             self._note_box_gaps(result)
             self._note_shadows(result)
+            self._note_camera_turned(result)
             model_notice = result.get('model_error')     # once per burst of model errors
             if model_notice:
                 self.statusChanged.emit(model_notice)
@@ -6893,6 +6916,8 @@ class MainWindow(QMainWindow):
         )
         if hasattr(worker, 'boxGapEnded'):
             worker.boxGapEnded.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
+        if hasattr(worker, 'cameraTurned'):
+            worker.cameraTurned.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
         if hasattr(worker, 'shadowsDropped'):
             worker.shadowsDropped.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
         worker.alertRaised.connect(
@@ -7336,7 +7361,7 @@ class MainWindow(QMainWindow):
         self._set_metric_text(self.box_gaps_label, S.BOX_GAPS.format(
             sum(count for count, _s in gaps.values()), sum(s for _c, s in gaps.values())) if gaps else '0')
         shadows = metrics.get('shadows') or (0, 0)
-        self.shadows_label.setToolTip(shadow_totals_text(shadows))
+        self.shadows_label.setToolTip(shadow_totals_text(shadows) + '\n' + cleaned_text(metrics.get('cleaned')))
         self._set_metric_text(self.shadows_label, _compact_count(shadows[0]))
         timings = metrics.get('stage_timings') or {}
         shown = [

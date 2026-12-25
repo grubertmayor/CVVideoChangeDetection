@@ -78,7 +78,7 @@ class Script:
 
 
 class EvalEventsTests(WatchdogTestCase):
-    FRAMES = [np.zeros((8, 8, 3), np.uint8)] * 12
+    FRAMES = [np.zeros((8, 24, 3), np.uint8)] * 12          # wide: a box around both people is a third of it (S15 D5)
 
     def run_clip(self, script, label, **more):
         return eval_events.evaluate_clip(Script(script), self.FRAMES, label, fps=10, artifact_filter=False, **more)

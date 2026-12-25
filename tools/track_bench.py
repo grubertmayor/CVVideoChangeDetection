@@ -173,17 +173,19 @@ def score(steps, truth, info):
     fps = info['fps']
     rows = []
     false = 0
-    alerted, covered, called = {}, set(), set()
+    alerted, covered, called, picture = {}, set(), set(), (320, 240)
     for index, boxes, ids, new in steps:
         called.update(new)
         covered.update(t[0] for t in truth[index] for number, box in zip(ids, boxes)
-                       if number in called and missed.covers(box, _clipped(t)))
+                       if number in called and missed.covers(box, _clipped(t), picture))
         for number, box in zip(ids, boxes):
             if number not in new:
                 continue
             hit = [t[0] for t in truth[index] if _on(box, t)]
             if hit:
                 alerted.setdefault(hit[0], []).append((index, number))
+                if not missed.too_large(box, picture):
+                    covered.add(hit[0])
             else:
                 false += 1
     for number in range(info['objects']):
@@ -204,7 +206,7 @@ def score(steps, truth, info):
             doubles += len(on) > 1
             ids_seen.update(on)
         rows.append({'object': number, 'delay_s': None if first is None else round((first - seen[0]) / fps, 3),
-                     'shown': bool(alerts) or number in covered, 'alerts': len(alerts), 'ids': len(ids_seen), 'doubles': doubles,
+                     'shown': number in covered, 'alerts': len(alerts), 'ids': len(ids_seen), 'doubles': doubles,
                      'box_share': round(with_box / steps_after, 3) if steps_after else None})
     return {'scene': info['name'], 'seed': info['seed'], 'night': bool(info.get('night')), 'objects': rows, 'false': false,
             'seconds': round(len(truth) / fps, 2)}
