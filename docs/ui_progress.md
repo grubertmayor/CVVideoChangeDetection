@@ -254,3 +254,8 @@ Details and numbers: `docs/s12_progress.md`.
 
 Details and numbers: `docs/s13_progress.md`.
 - A1 6806172, A2-A6 0288c58, A7 6c86537, code review fixes edbe392.
+
+## S13 T: trackers (branch feature/s13-t-trackers)
+
+Numbers and open limits: `docs/s13_progress.md`.
+- T1-T8 a4f2baa, c275801; review fixes 77a8605, 5188138.

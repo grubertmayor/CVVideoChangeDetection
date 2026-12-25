@@ -26,6 +26,8 @@ Ukrainian.
   per pair, the migration of the old common values.
 - `motion_confirmer.py`, `ocsort.py`, `analysis_stride.py`: statistical motion confirmation, OC-SORT tracker, adaptive
   analysis stride.
+- `object_memory.py`, `brightness.py`: a confirmed object keeps its id and box over gaps (both trackers); camera exposure
+  steps are evened out before the model, `exposure_guard.py` stays behind it.
 - `alarm.py`, `event_snapshots.py`: alarm sound backends, per-track event screenshots.
 - `rtsp_secrets.py`, `video_stats.py`, `video_advice.py`: camera password handling, stream statistics, link advice.
 - `mkl_compat.py`: import it before numpy in every entry point.
@@ -34,7 +36,7 @@ Ukrainian.
   holds the GIL), readiness, run lock, journal, privacy masking, camera list.
 - `ui/`: window tabs Керування / Робот / Детектор / Налаштування / Журнал, the tool runner, `coverage.py` (every console
   tool is reachable from the window; a test keeps it at 100 %).
-- `tools/`: console programs (detector evaluation, robot setup, video checks). `tools/sim/` holds simulators and benches
+- `tools/`: console programs (detector evaluation, `track_bench.py` + `track_scenes.py` the tracker test bench, robot setup, video checks). `tools/sim/` holds simulators and benches
   (fake robot, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
   the Starlink link model, `tcp_model.py` TCP with congestion control over it, `link_bench.py` video + control);
   `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
@@ -143,7 +145,11 @@ Detector:
 - Alerts come from the tracker: the banner shows confirmed track ids while the tracker keeps them (`max_age` in frames);
   `alert_cooldown_s` default 0.1.
 - Sound plays until the user presses the button; a new object restarts it.
-- Motion confirmation is the statistical test in `motion_confirmer.py`.
+- Motion confirmation is the statistical test in `motion_confirmer.py`: windows of 0.4-2 s with real frame times, never
+  frame counts (S13 T1, T2). The old statistic keys and `tracker_identity_reuse_frames` load and do nothing.
+- A confirmed object is remembered by `object_memory.py`: a lost box comes back with the same id without a new alert
+  (`tracker_box_memory_s`, 3 s). In doubt whether it is the same object, it is a new one with its own alert (S13 T5).
+- «Simple» stays the default tracker: OC-SORT was not better on real clips (S13 T8).
 - `blob_merge_distance` default 16; `min_area_px` is in PROCESSING pixels (no source scaling; default 80). Old saved
   `min_area` (source pixels) is converted once on load.
 - The detector works on the stream that is shown; it never opens its own stream. «Камера для детекції» moves it at once,

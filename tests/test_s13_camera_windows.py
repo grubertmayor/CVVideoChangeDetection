@@ -26,6 +26,7 @@ SIDE = Camera('side', hd_url='rtsp://10.0.0.7/1', role='extra', transport='udp')
 class FakeWorker(QObject):
     """CaptureWorker without a thread or a network: runs until «stop»."""
     statusChanged = Signal(str)
+    boxGapEnded = Signal(str)
     errorOccurred = Signal(str)
     alertRaised = Signal(str)
     finished = Signal()
