@@ -131,8 +131,8 @@ class EvalStrideTests(WatchdogTestCase):
 
 
 def _label():
-    from types import SimpleNamespace
-    return SimpleNamespace(clip='clip.avi', first_frame=5, motion_start_frame=None, negative=False)
+    from tools.eval_events import Label
+    return Label(clip='clip.avi', first_frame=5)
 
 
 class StrideMetricUiTests(WatchdogTestCase):

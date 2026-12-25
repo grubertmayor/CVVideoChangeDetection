@@ -73,12 +73,14 @@ def _process(processor, frame, index, stamp):
 
 
 def keep_blobs(processor, sink):
-    """Every analysed frame's blobs go to ``sink`` instead of the tracker."""
+    """Every analysed frame's blobs go to ``sink`` instead of the tracker, each with its share of mere light: what the
+    shadow filter drops also depends on the objects known by then, so that is decided in the replay."""
     def keep(_frame, _index, *_rest, **_named):
-        sink.append([(b.minX, b.minY, b.maxX, b.maxY, float(getattr(b, 'area', 0)), float(getattr(b, 'fill', 1)))
-                     for b in processor.blobs])
+        sink.append([(b.minX, b.minY, b.maxX, b.maxY, float(getattr(b, 'area', 0)), float(getattr(b, 'fill', 1)),
+                      getattr(b, 'light', None)) for b in processor.blobs])
         return False, False, 0, [], []
     processor._update_tracking = keep
+    processor._without_light = list
 
 
 def model_blobs(frames, algorithm, fps, extra=None):
@@ -104,10 +106,17 @@ class Replay(frame_processor.BaseProcessor):
         self.update_settings(settings)
         self._picture = np.zeros((size[1], size[0], 3), np.uint8)
         self._timed = 'timestamp' in inspect.signature(self._update_tracking).parameters
+        self._fed = False
 
     def feed(self, blobs, index, stamp):
-        self.blobs[:] = [SimpleNamespace(minX=b[0], minY=b[1], maxX=b[2], maxY=b[3], area=b[4], fill=b[5], id=i)
-                         for i, b in enumerate(blobs)]
+        if not self._fed:                                # blobs begin where the warm-up ended
+            self._fed, self._quiet_since = True, stamp + getattr(frame_processor, 'LARGE_AFTER_WARMUP_S', 0.0)
+        self.blobs[:] = [SimpleNamespace(minX=b[0], minY=b[1], maxX=b[2], maxY=b[3], area=b[4], fill=b[5], id=i,
+                                         light=b[6] if len(b) > 6 else None) for i, b in enumerate(blobs)]
+        if getattr(self, '_shadow_setting', dict().get)('shadow_filter_enabled'):
+            for known in self._known_blobs():
+                self.blobs[known].light = None
+            self.blobs[:] = self._without_light(self.blobs)
         timer = frame_processor.StageTimer()
         more = {'timestamp': stamp} if self._timed else {}
         _, _, _, boxes, new = self._update_tracking(self._picture, index, timer, **more)

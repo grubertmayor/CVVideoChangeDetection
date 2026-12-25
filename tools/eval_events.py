@@ -133,6 +133,10 @@ for _key in (
     'tracker_max_step_bodies',
     'tracker_box_memory_s',
     'large_object_min_pct',
+    'shadow_filter_enabled',
+    'shadow_share',
+    'shadow_correlation',
+    'shadow_color_limit',
     'brightness_compensation_enabled',
     'tracker_max_age',
     'alert_dedup_iou',
@@ -163,6 +167,7 @@ STAGE_ORDER = (
     'morph',
     'blobs',
     'filter',
+    'shadow',
     'track',
     'mask',
 )

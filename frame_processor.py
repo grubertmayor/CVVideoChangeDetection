@@ -31,6 +31,8 @@ from exposure_guard import (
     cell_means,
 )
 from roi import RoiMaskCache, normalize_rects
+from shadow_filter import DEFAULTS as SHADOW_DEFAULTS
+from shadow_filter import ShadowFilter
 
 _LOGGER = logging.getLogger(__name__)
 _LOG_INTERVAL_S = 30.0
@@ -50,6 +52,8 @@ def _log_rate_limited(key, message, *args):
 # S14 H: the picture may differ from the model everywhere, a large blob means nothing then
 LARGE_AFTER_WARMUP_S = 1.0       # what stood there while the model learned uncovers its background when it leaves
 LARGE_GAIN_STEP = 0.05           # the camera's exposure changed by this share from one frame to the next
+
+KNOWN_OBJECT_SHARE = 0.3         # the blob of an alerted object covers at least this share of its box (S14 S)
 
 # SuBSENSE model errors closer together than this are one burst: one status message.
 MODEL_ERROR_BURST_S = 5.0
@@ -707,6 +711,9 @@ class BaseProcessor:
         self.scene_resets = 0
         self.exposure_guard = ExposureGuard(settings)
         self.brightness = BrightnessCompensation()
+        self._light = ShadowFilter()
+        self._light_seen_at = None       # clock time of the last frame the empty scene was learned from
+        self.light_counts = {'dropped': 0, 'doubt': 0}
         # WARMUP_REASON_EXPOSURE while a guard-triggered warm-up runs.
         self.warmup_reason = None
 
@@ -783,6 +790,7 @@ class BaseProcessor:
         self.warmup_count = 0
         self.warmup_active = self.warmup_target > 0
         self._quiet_since = self.clock.now + LARGE_AFTER_WARMUP_S
+        self._light.reset()
         self.calibration_active = self.warmup_active
         self.calibration_count = 0
         self.calibration_target = self.warmup_target
@@ -888,9 +896,12 @@ class BaseProcessor:
             self.warmup_target = max(0, int(warmup_frames))
             self.calibration_target = self.warmup_target
 
-    def _consume_warmup_frame(self):
+    def _consume_warmup_frame(self, bgr_frame):
         if not self.warmup_active:
             return False
+        if self._shadow_setting('shadow_filter_enabled'):
+            self._light.learn(bgr_frame)
+            self._light_seen_at = self.clock.now
         self.warmup_count += 1
         self.calibration_count = self.warmup_count
         self._quiet_since = self.clock.now + LARGE_AFTER_WARMUP_S
@@ -973,9 +984,68 @@ class BaseProcessor:
             self.settings.get('fill_ratio', 0.0),
         )
         timer.lap('filter')
+        self._drop_light(bgr_frame, timer)
         self.data.nblobs = len(self.blobs)
         for index, blob in enumerate(self.blobs):
             blob.id = index
+
+    def _shadow_setting(self, key):
+        return self.settings.get(key, SHADOW_DEFAULTS[key])
+
+    def _drop_light(self, bgr_frame, timer):
+        """Blobs that are only sun or shadow never reach the tracker (S14 S); the empty scene is learned around the rest."""
+        self.light_counts = {'dropped': 0, 'doubt': 0}
+        if not self._shadow_setting('shadow_filter_enabled'):
+            self._light.reset()                                  # switched on later it starts with a fresh picture
+            timer.timings['shadow'] = 0.0
+            return
+        self._judge_light(bgr_frame)
+        self.blobs[:] = self._without_light(self.blobs)
+        seconds = 0.0 if self._light_seen_at is None else self.clock.now - self._light_seen_at
+        self._light_seen_at = self.clock.now
+        self._light.follow(bgr_frame, self._mask, seconds)
+        timer.lap('shadow')
+
+    def _judge_light(self, bgr_frame):
+        """``light`` of every blob: its share of mere light, None when it cannot be told (it stays) or is a known object."""
+        known = self._known_blobs()
+        unknown = [blob for index, blob in enumerate(self.blobs) if index not in known]
+        for index in known:
+            self.blobs[index].light = None
+        shares = self._light.light_shares(
+            bgr_frame, self._mask, [(blob.minX, blob.minY, blob.maxX, blob.maxY) for blob in unknown],
+            float(self._shadow_setting('shadow_correlation')), float(self._shadow_setting('shadow_color_limit')),
+            solid_px=int(self.settings['min_area_px']))
+        for blob, share in zip(unknown, shares):
+            blob.light = share
+            self.light_counts['doubt'] += share is None          # no texture to compare
+
+    def _without_light(self, blobs):
+        limit = float(self._shadow_setting('shadow_share'))
+        kept = [blob for blob in blobs if blob.light is None or blob.light < limit]
+        self.light_counts['dropped'] += len(blobs) - len(kept)
+        return kept
+
+    def _known_blobs(self):
+        """Indices of the blobs that are the objects which have already alerted, one blob for each: never taken for light.
+        Other blobs near them get no such right, else one false alert would let every shadow around it pass."""
+        boxes = list(self.confirmed_tracks.values())
+        if self._memory is not None:
+            boxes += self._memory.lost.values()
+        known = set()
+        for box in boxes:
+            best, area = None, max((box[2] - box[0]) * (box[3] - box[1]), 1e-9)
+            for index, blob in enumerate(self.blobs):
+                w = min(box[2], blob.maxX) - max(box[0], blob.minX)
+                h = min(box[3], blob.maxY) - max(box[1], blob.minY)
+                if w <= 0 or h <= 0 or w * h < KNOWN_OBJECT_SHARE * area:
+                    continue
+                iou = w * h / (area + (blob.maxX - blob.minX) * (blob.maxY - blob.minY) - w * h)
+                if best is None or iou > best[0]:
+                    best = iou, index
+            if best is not None:
+                known.add(best[1])
+        return known
 
     def _attach_blob_diagnostics(self, bgr_frame):
         """Add source-mask metrics to newly confirmed alert details."""
@@ -1267,6 +1337,7 @@ class BaseProcessor:
             'track_boxes': self._track_boxes_for(confirmed_boxes),
             'alert_generation': getattr(self, 'alert_generation', 0),
             'new_tracks': list(new_tracks or []),
+            'light': dict(self.light_counts),
             'box_gaps': list(self.box_gaps),
             'box_lost': list(self.box_lost),
             'active_ids': list(self.active_ids),
@@ -1377,7 +1448,7 @@ class MOG2FrameProcessor(BaseProcessor):
                     'timings': {},
                 }
             timer.lap('apply')
-            if self._consume_warmup_frame():
+            if self._consume_warmup_frame(bgr_frame):
                 return self._build_result(
                     bgr_frame,
                     False,
@@ -1513,7 +1584,7 @@ class GSOCFrameProcessor(BaseProcessor):
                     'timings': {},
                 }
             timer.lap('apply')
-            if self._consume_warmup_frame():
+            if self._consume_warmup_frame(bgr_frame):
                 return self._build_result(
                     bgr_frame,
                     False,
@@ -1650,7 +1721,7 @@ class SubsenseFrameProcessor(BaseProcessor):
                     if new_burst else None)
                 return result
             timer.lap('apply')
-            if self._consume_warmup_frame():
+            if self._consume_warmup_frame(bgr_frame):
                 return self._build_result(
                     bgr_frame,
                     False,

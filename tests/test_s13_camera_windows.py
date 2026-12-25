@@ -29,6 +29,7 @@ class FakeWorker(QObject):
     boxGapEnded = Signal(str)
     errorOccurred = Signal(str)
     alertRaised = Signal(str)
+    shadowsDropped = Signal(str)
     finished = Signal()
     started = []                                  # (url, transport, display_only) of every start, in order
 
