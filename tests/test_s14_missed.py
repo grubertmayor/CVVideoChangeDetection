@@ -123,5 +123,19 @@ class EvalEventsTests(WatchdogTestCase):
         self.assertIn('день 1, ніч 0', out.getvalue())
 
 
+class RecordedMasksTests(WatchdogTestCase):
+    def test_another_model_setting_is_never_answered_from_old_masks(self):
+        from unittest.mock import patch
+        from tools import track_real
+        row, asked = {'clip': 'cdnet/baseline_office.mp4', 'night': False, 'fps': 15.0}, []
+        with patch.object(track_real, 'recorded_masks',
+                          lambda path, algorithm, settings, *_a: asked.append((path.name, settings['gsoc_replace_rate']))):
+            for extra in (None, {'gsoc_replace_rate': 0.01}, {'tracker_max_age': 9}):
+                track_real.masks(row, 'gsoc', 'cache', extra)
+        self.assertNotEqual(asked[0], asked[1])
+        self.assertEqual(asked[1][1], 0.01)
+        self.assertEqual(asked[0], asked[2])                 # the tracker does not change the masks
+
+
 if __name__ == '__main__':
     unittest.main()

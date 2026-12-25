@@ -89,9 +89,14 @@ def recorded_masks(path, algorithm, settings, fps, frames):
     return [_unpack(item) for item in sink]
 
 
-def masks(row, algorithm, cache):
-    return recorded_masks(Path(cache) / 'masks' / (_name(row, algorithm) + '.pkl'), algorithm,
-                          settings_for(row, algorithm, 'simple'), row['fps'],
+def masks(row, algorithm, cache, extra=None):
+    """Stored per set of values that change them: a new value of the model never gets the old masks."""
+    from tools.opt import replay
+    settings = settings_for(row, algorithm, 'simple', extra)
+    model = sorted((key, settings.get(key)) for key in replay.model_keys(algorithm))
+    made = hashlib.sha1(repr(model).encode()).hexdigest()[:10]
+    return recorded_masks(Path(cache) / 'masks' / '{}_{}.pkl'.format(_name(row, algorithm), made), algorithm,
+                          settings, row['fps'],
                           lambda: eval_events.iter_frames(CLIPS / row['clip']))
 
 
@@ -101,7 +106,7 @@ def run_masks(row, algorithm, tracker, cache, extra=None, keep_blobs=False):
 
     eval_events.configure_determinism(True)
     steps, costs, blobs = [], [], []
-    with replay.replaying(algorithm, masks(row, algorithm, cache)):
+    with replay.replaying(algorithm, masks(row, algorithm, cache, extra)):
         processor = eval_events.create_processor(algorithm, tracker, settings_for(row, algorithm, tracker, extra))
         if keep_blobs:
             track_bench.keep_blobs(processor, blobs)
