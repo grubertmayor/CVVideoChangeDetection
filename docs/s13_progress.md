@@ -9,7 +9,7 @@ After a restart: read `AGENTS.md`, the task and this file, check `git log` and `
 | T | feature/s13-t-trackers | in work |
 | U | feature/s13-u-interface | not started |
 
-Next: U.
+All three stages are merged into master.
 
 ## Stage A
 
@@ -91,6 +91,44 @@ Speed, whole pipeline, one process: SuBSENSE p95 34.9 ms (Simple), 30.5 ms (OC-S
 
 Two reviews of T: 18 findings; fixed those that change behaviour or numbers (77a8605).
 
+## Stage U (branch feature/s13-u-interface)
+
+Commit 0fed82d (with the fixes of two reviews, 24 findings). Stage T was merged as bea1be3.
+
+| Item | State | What |
+|---|---|---|
+| U1 only the picture | done | label, alert and ROI help lie over the picture; bottom panel two rows |
+| U2 shape of the video | done | tiles and own windows; HD <-> SD of another shape keeps centre and area |
+| U3 layouts | done | main + strip, grid, own windows, custom; C or the button saves |
+| U4 «Режим їзди» | done | button, Q, catalogue action; one line; Esc leaves |
+| U5 menu on every camera | done | five entries, the main camera too |
+| U6 «Налаштування -> Відео» | done | backend, transport, parameters of the pair; one reconnect per camera |
+| U7 start window | done | only the source; algorithm and size act at once |
+| U8 Детектор tab | done | short lists, own presets, stages switched off take 0 ms |
+| U9 docs and full suite | done | docs done; full suite: see below |
+
+Screenshots (git-ignored, `screenshots/s13/`): `u1_one_camera_with_alert`, `u3_main_side_{1,2,3,4,6}cam_{size}`,
+`u3_grid_{1,2,3,4,6}cam_{size}` with sizes 1100x720, 1500x920, 2560x1440, `u3_custom_3cam`, `u4_driving_mode`,
+`u4_driving_mode_alert` (all `.png`). They are offscreen pictures with coloured frames instead of video.
+
+Not checked: a real display (full screen on several monitors, dragging windows), a real camera, the radio button.
+
+### Full suite
+
+One full run on 0fed82d, three processes in parallel, 1212 s: 2414 tests, 34 failures and 4 errors (subtests counted) in 33
+tests, 1 skipped. It was not repeated after the fixes; every test that failed was run again.
+
+| Tests | Cause | Now |
+|---|---|---|
+| 15 | pass when they run alone (robot simulators, link, reconnect, alarm device, debounce); cause not studied further | pass |
+| 9 | stage T: 8 old expectations and one defect (an OpenCV error in the brightness compensation was not handled) | fixed |
+| 5 | stage U: 4 old expectations and one defect (the robot HUD was deleted together with a camera tile) | fixed |
+| 2 | `test_journal`, `test_run_files`: they expect no `FRAMEGUARD_RUNS_DIR`, the run had it set | pass without it |
+| 2 | `test_udp_s11`, `test_udp_detect_s11`: the name of the program that holds a port is not found | still fail, also on 99740ff |
+
+The 9 tests of stage T were red on master from bea1be3 until the merge of stage U: they were not in the targeted runs of T.
+Fixes: a28e02e (code), cbfa2e2 (tests). Last run of the tests above and the window tests: NOT green, see the report.
+
 ## Рішення, які я прийняв сам
 
 - A1: every sound backend plays on its own thread; tests use a silent backend (`FRAMEGUARD_SILENT_ALARM=1`).
@@ -109,3 +147,10 @@ Two reviews of T: 18 findings; fixed those that change behaviour or numbers (77a
 - T8: «Simple» stays the default tracker.
 - T: early bench runs without a temporary settings folder rewrote the user's generated `SuBSENSE.xml` in the app data folder. The
   app writes that file anew before every start of the model; no setting was lost.
+- U1: the label sits in the top right corner (the robot HUD is at the bottom left); it also holds the detector's status line and
+  the number of events, which had their own row before.
+- U3: saving in «окремі вікна» keeps that layout with the places of the windows instead of turning it into «власна».
+- U4: driving mode is the same window with everything else hidden; «окремі вікна» are shown as main + strip there; opening another
+  page (a line of «Готовність») leaves it; C works only where the cameras are seen.
+- U6: a camera whose stored transport differs keeps it until «Застосувати».
+- U8: presets of the chosen algorithm and the hidden blur for SuBSENSE apply to the webcam / file window too.
