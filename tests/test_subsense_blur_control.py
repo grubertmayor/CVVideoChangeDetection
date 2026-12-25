@@ -50,27 +50,32 @@ class SubsenseBlurControlTests(WatchdogTestCase):
         self.window.selected_algorithm = algorithm
         self.window._update_algorithm_controls()
 
-    def test_blur_control_is_greyed_only_for_subsense(self):
+    def _shown(self, widget):
+        """S13 U8: a parameter that does nothing for the algorithm is not shown at all."""
+        return not widget.parentWidget().parentWidget().isHidden()
+
+    def test_blur_control_is_hidden_only_for_subsense(self):
         control = self.window._param_controls['preprocessing_blur_size']
         label = self.window._param_labels['preprocessing_blur_size']
         self._select('subsense')
-        self.assertFalse(control.isEnabled())
-        self.assertFalse(label.isEnabled())
+        self.assertFalse(self._shown(control))
+        self.assertFalse(self._shown(label))
         self.assertIn('SuBSENSE', control.toolTip())
         for algorithm in ('gsoc', 'mog2'):
             self._select(algorithm)
+            self.assertTrue(self._shown(control), algorithm)
+            self.assertTrue(self._shown(label), algorithm)
             self.assertTrue(control.isEnabled(), algorithm)
-            self.assertTrue(label.isEnabled(), algorithm)
 
-    def test_running_state_keeps_blur_greyed_for_subsense_and_enabled_for_mog2(self):
+    def test_running_state_keeps_blur_hidden_for_subsense_and_enabled_for_mog2(self):
         control = self.window._param_controls['preprocessing_blur_size']
         self._select('subsense')
-        self.window._set_running_controls(True)
-        self.assertFalse(control.isEnabled())
-        self.window._set_running_controls(False)
-        self.assertFalse(control.isEnabled())
+        for running in (True, False):
+            self.window._set_running_controls(running)
+            self.assertFalse(self._shown(control))
         self._select('mog2')
         self.window._set_running_controls(True)
+        self.assertTrue(self._shown(control))
         self.assertTrue(control.isEnabled())       # blur applies to the running MOG2 model
 
 

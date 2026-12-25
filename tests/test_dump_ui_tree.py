@@ -68,9 +68,9 @@ class DumpUiTreeTests(WatchdogTestCase):
         simple = '\n'.join(self._render('mog2', 'simple'))
         ocsort = '\n'.join(self._render('mog2', 'ocsort'))
         self.assertIn('(tracker_center_gate)', simple)
-        self.assertNotIn('(ocsort_det_thresh)', simple)
+        self.assertNotIn('(ocsort_min_hits)', simple)
         self.assertNotIn('(tracker_center_gate)', ocsort)
-        self.assertIn('(ocsort_det_thresh)', ocsort)
+        self.assertIn('(ocsort_min_hits)', ocsort)
 
     def test_new_badges_are_marked(self):
         lines = '\n'.join(self._render('mog2', 'simple'))

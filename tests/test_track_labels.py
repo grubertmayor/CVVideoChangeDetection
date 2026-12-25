@@ -37,6 +37,8 @@ class IdMappingTests(WatchdogTestCase):
         self.assertEqual(worker.take_overlay()['boxes'], [(1, 2, 3, 4, 3), (5, 6, 7, 8, 9)])
 
     def test_the_processor_result_lists_the_id_of_every_confirmed_box(self):
+        from tests.tracking_helpers import by_hits
+        self.enterContext(by_hits())                 # the proof itself: test_motion_confirmation
         from tests.test_alerts import AlertEventTests
         case = AlertEventTests('test_result_exposes_confirmed_boxes_and_new_tracks')
         processor = case._processor([case._mask((4, 8, 16, 20)), case._mask((6, 8, 18, 20))])

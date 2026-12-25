@@ -345,6 +345,8 @@ class LiveWorkerOverlayTests(WatchdogTestCase):
         cls.application = QApplication.instance() or QApplication([])
 
     def test_live_worker_publishes_overlay_that_canvas_draws(self):
+        from tests.tracking_helpers import by_hits
+        self.enterContext(by_hits())                 # the proof itself: test_motion_confirmation
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         QSettings.setPath(

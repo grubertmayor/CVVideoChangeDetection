@@ -127,7 +127,9 @@ class FormRemovalTests(WatchdogTestCase):
             label.text()
             for label in self.window.selection_page.findChildren(QLabel)
         ]
-        self.assertIn('Розмір обробки', selection_labels)
+        # S13 U7: the start window chooses only the source, the size is in the detector's settings
+        self.assertNotIn('Розмір обробки', selection_labels)
+        self.assertIn('Розмір обробки', labels)
 
     def test_old_saved_keys_still_load_without_creating_controls(self):
         # the SuBSENSE morphology copies are migrated into the shared keys: test_params covers them

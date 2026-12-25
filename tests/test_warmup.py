@@ -73,7 +73,8 @@ class WarmupTests(WatchdogTestCase):
 
         self.assertFalse(result['calibrating'])
         self.assertTrue(result['detection_enabled'])
-        tracker.update.assert_called_once_with([], 3)
+        tracker.update.assert_called_once()                 # with the time of the frame, not its number (S13 T1)
+        self.assertEqual(len(tracker.update.call_args.args[0]), 0)
 
     def test_warmup_restarts_after_model_reset(self):
         processor, model, tracker = self._processor(
@@ -110,7 +111,8 @@ class WarmupTests(WatchdogTestCase):
         self.assertEqual(first['calibration_count'], 1)
         self.assertEqual(first['calibration_target'], 2)
         self.assertFalse(third['new_alert'])
-        tracker.update.assert_called_once_with([], 3)
+        tracker.update.assert_called_once()                 # with the time of the frame, not its number (S13 T1)
+        self.assertEqual(len(tracker.update.call_args.args[0]), 0)
         self.assertEqual(model.apply.call_count, 3)
 
     def test_frame_info_reports_warmup_state(self):

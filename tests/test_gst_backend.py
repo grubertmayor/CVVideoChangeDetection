@@ -134,7 +134,7 @@ class BackendChoiceUiTests(WatchdogTestCase):
             window._apply_gstreamer_status(status)
         return window
 
-    def test_backend_is_saved_in_video_and_transport_belongs_to_the_profile(self):
+    def test_backend_is_saved_in_video_and_the_profile_asks_no_transport(self):
         window = self._window(gst_support.GstStatus(True, 'GStreamer 1.28.9'))
         try:
             combo = window.findChild(QComboBox, 'sourceCaptureBackend')
@@ -147,8 +147,8 @@ class BackendChoiceUiTests(WatchdogTestCase):
             editor = window.ip_page.camera_editor
             self.assertTrue(window.robot_pages.profile_page.isAncestorOf(editor))
             editor.add_row(None)
-            transport = editor.table.cellWidget(0, 4)
-            self.assertEqual([transport.itemData(i) for i in range(transport.count())], ['tcp', 'udp', 'srt'])
+            boxes = editor.table.findChildren(QComboBox)              # S13 U6: asked once, in Налаштування -> Відео
+            self.assertFalse(any(box.findData('udp') >= 0 for box in boxes))
             combo.setCurrentIndex(combo.findData('gstreamer'))
             self.assertEqual(window._settings_snapshot()['capture_backend'], 'gstreamer')
             self.settings.sync()

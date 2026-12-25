@@ -110,7 +110,7 @@ class EvaluatorTests(WatchdogTestCase):
 
         lights = by_clip['lights_on.avi']
         self.assertEqual(lights['on']['false_rej'], 0)
-        self.assertEqual(lights['on']['resets'], 1)  # handled by the exposure guard
+        self.assertEqual(lights['on']['resets'], 0)  # the step is evened out before the model (S13 T6)
 
 
 if __name__ == '__main__':
