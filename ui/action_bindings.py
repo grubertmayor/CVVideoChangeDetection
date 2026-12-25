@@ -44,7 +44,8 @@ from ui.journal_model import SOURCE_SCREEN, WARNING
 
 log = logging.getLogger(__name__)
 TICK_MS = 50
-WINDOW_KEYS = {'key:G': 'Готовність', 'key:R': 'Редагування зон'}
+WINDOW_KEYS = {'key:G': 'Готовність', 'key:R': 'Редагування зон', 'key:Q': 'Режим їзди',
+               'key:C': 'Зберегти розкладку камер'}
 MODIFIER_KEYS = (Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta, Qt.Key.Key_AltGr)
 TEXT_INPUTS = (QLineEdit, QAbstractSpinBox, QPlainTextEdit, QTextEdit)
 

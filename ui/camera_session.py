@@ -214,6 +214,23 @@ class CameraSession:
         self.journal.operator(SOURCE_SCREEN, 'камера {} → {}'.format(name, transport.upper()))
         return True
 
+    def set_transports(self, transport):
+        """«Застосувати» of the video settings: every camera but srt:// gets ``transport``; the caller reopens them
+        (S13 U6). False when the profile was not saved."""
+        previous = self.setup
+        cameras = tuple(c if c.transport == 'srt' else dataclasses.replace(c, transport=transport)
+                        for c in previous.cameras)
+        if cameras == previous.cameras:
+            return True
+        self.setup = dataclasses.replace(previous, cameras=cameras)
+        if not self.save():
+            self.setup = previous
+            return False
+        for name, extra in self.extras.items():
+            extra.camera = self.setup.get(name)
+            extra.transport = extra.camera.transport
+        return True
+
     def make_main(self, name):
         """The tile layout's main camera; the detector stays on its camera (it follows «основна» only on load)."""
         detector = self.setup.detector()
@@ -240,9 +257,11 @@ class CameraSession:
         self.journal.operator(SOURCE_SCREEN, 'детектор на камері {}'.format(name))
 
     def set_layout(self, layout, save=True):
-        self.setup = dataclasses.replace(self.setup, layout=layout)
-        if save:
-            self.save()
+        previous, self.setup = self.setup, dataclasses.replace(self.setup, layout=layout)
+        if save and not self.save():
+            self.setup = previous
+            return False
+        return True
 
     def set_paused(self, paused):
         if paused == self.setup.extra_paused:

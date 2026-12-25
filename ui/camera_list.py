@@ -18,13 +18,13 @@ from PySide6.QtWidgets import (
 
 from robot import privacy
 from robot.camera_secrets import split_password
-from robot.cameras import ROLES, TRANSPORTS, Camera
+from robot.cameras import ROLES, Camera
 
-COLUMNS = ('Назва', 'HD URL', 'SD URL', 'Роль', 'Транспорт')
+COLUMNS = ('Назва', 'HD URL', 'SD URL', 'Роль')
 ROLE_TEXT = {'main': 'основна', 'extra': 'додаткова'}
 URL_COLUMNS = (1, 2)
 REAL = Qt.ItemDataRole.UserRole          # the real URL (without its password) behind a masked cell
-TRANSPORT_TEXT = {'tcp': 'TCP', 'udp': 'UDP', 'srt': 'SRT'}
+TRANSPORT = REAL + 1                     # of the name cell: the transport the profile holds for this camera (S13 U6)
 TOOLTIPS = (
     'Назва камери: так вона підписана на екрані й у журналі.',
     'URL основного (повного) потоку камери, rtsp://… або srt://…. Пароль можна вписати в URL: він зберігається '
@@ -32,8 +32,6 @@ TOOLTIPS = (
     'URL другого (меншого) потоку тієї ж камери: менше трафіку, дрібніша картинка. За замовчуванням показується '
     'саме він; HD — правою кнопкою на камері → «HD / SD».',
     'Основна камера — велика в розкладці і, якщо не вибрано іншої, камера детектора.',
-    'TCP / UDP — RTSP строго цим транспортом; SRT — програма сама запускає SRT-шлюз '
-    '(tools/relay/srt_gateway) і читає його локальний RTSP.',
 )
 
 
@@ -68,7 +66,8 @@ class CameraListEditor(QWidget):
         layout.addWidget(self.table, 1)
         buttons = QHBoxLayout()
         self.add_button = QPushButton('Додати камеру')
-        self.add_button.setToolTip('Новий рядок: назва, HD і (за бажанням) SD URL, роль, транспорт.')
+        self.add_button.setToolTip('Новий рядок: назва, HD і (за бажанням) SD URL, роль. Транспорт (TCP / UDP) — '
+                                   'у «Налаштування → Відео».')
         self.add_button.clicked.connect(lambda: self.add_row(None))
         self.remove_button = QPushButton('Видалити вибрану')
         self.remove_button.setToolTip('Прибрати вибрану камеру зі списку (збережеться з «Зберегти камери» або '
@@ -90,6 +89,7 @@ class CameraListEditor(QWidget):
         self._shown = {}                     # (row, column) -> the stream an existing camera shows
         self._loaded = ()                    # the list as last set: dirty() compares with it
         self._rendering = False
+        self.new_transport = 'tcp'           # the transport of the video settings
         self.table.itemChanged.connect(self._typed)
 
     def set_cameras(self, cameras, title='Камери'):
@@ -104,7 +104,7 @@ class CameraListEditor(QWidget):
 
     def _rows(self):
         return tuple((self._cell(row, 0), self._cell(row, 1), self._cell(row, 2),
-                      self.table.cellWidget(row, 3).currentData(), self.table.cellWidget(row, 4).currentData())
+                      self.table.cellWidget(row, 3).currentData(), self._transport(row))
                      for row in range(self.table.rowCount()))
 
     def dirty(self):
@@ -112,7 +112,8 @@ class CameraListEditor(QWidget):
         return self._rows() != self._loaded
 
     def add_row(self, camera):
-        if camera is None:
+        new = camera is None
+        if new:
             self.show_button.setChecked(True)       # a new camera: its addresses are typed, so they are shown
         row = self.table.rowCount()
         self.table.insertRow(row)
@@ -134,20 +135,21 @@ class CameraListEditor(QWidget):
         role.setCurrentIndex(role.findData(camera.role))
         role.setToolTip(TOOLTIPS[3])
         self.table.setCellWidget(row, 3, role)
-        transport = QComboBox()
-        for value in TRANSPORTS:
-            transport.addItem(TRANSPORT_TEXT[value], value)
-        transport.setCurrentIndex(transport.findData(camera.transport))
-        transport.setToolTip(TOOLTIPS[4])
-        self.table.setCellWidget(row, 4, transport)
+        self.table.item(row, 0).setData(TRANSPORT, None if new else camera.transport)
         self._shown[row] = camera.shown
+
+    def _transport(self, row):
+        """S13 U6: srt:// is known from the link; else what the profile holds; a new camera: the video settings'."""
+        if any(self._cell(row, column).lower().startswith('srt://') for column in URL_COLUMNS):
+            return 'srt'
+        stored = self.table.item(row, 0).data(TRANSPORT) if self.table.item(row, 0) is not None else None
+        return stored if stored in ('tcp', 'udp') else self.new_transport
 
     def set_transport(self, name, transport):
         """Reflect a tile choice without discarding edits to other fields."""
         for row in range(self.table.rowCount()):
             if self._cell(row, 0) == name:
-                combo = self.table.cellWidget(row, 4)
-                combo.setCurrentIndex(combo.findData(transport))
+                self.table.item(row, 0).setData(TRANSPORT, transport)
                 self._loaded = tuple(r[:4] + (transport,) if r[0] == name else r for r in self._loaded)
                 return
 
@@ -205,7 +207,7 @@ class CameraListEditor(QWidget):
                     raise ValueError('камера «{}»: URL має починатися з rtsp://, rtsps:// або srt://'.format(name))
             names.add(name)
             cameras.append(Camera(name, hd, self.table.cellWidget(row, 3).currentData(), sd,
-                                  self.table.cellWidget(row, 4).currentData(), self._shown.get(row, 'sd')))
+                                  self._transport(row), self._shown.get(row, 'sd')))
         if cameras and not any(c.role == 'main' for c in cameras):
             raise ValueError('позначте одну камеру як основну')
         return tuple(cameras)

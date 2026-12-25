@@ -133,6 +133,7 @@ from ui.panels import PanelMover
 from ui.robot_control import RobotControl
 from ui.robot_pages import RobotPages
 from ui.action_bindings import ActionBindings, BindingsSection
+from ui.driving_mode import DrivingMode
 from ui.recording import VideoRecordControl
 from ui.settings_pages import FilesPage, PrivacyPage, ServicePage, VideoCheckPage
 from ui.detector_panels import DetectorCameraChoice, EventsGallery, StageTable
@@ -182,6 +183,11 @@ def camera_options(camera, options):
     # S12 P1: the values of this camera's own pair (another pair's change does not reopen it)
     used.update({'pair:' + key: value for key, value in video_pairs.values(options, backend, camera.transport).items()})
     return used
+
+# S13 U6: rows of Налаштування -> Відео that only some pairs use
+PAIR_ROWS = tuple(video_pairs.PAIR_KEYS) + ('rtsp_gap_hold', 'rtsp_old_session_keep_s', 'gst_decoder', 'gst_retransmission',
+                                            'srt_latency_ms')
+CAMERA_WINDOWS_KEY = 'ui/camera_windows/'          # + profile: where each camera window was left
 
 LOG = logging.getLogger('app')
 _LOG_INTERVAL_S = 10.0
@@ -1253,6 +1259,8 @@ class CaptureWorker(QThread):
         self.stream = 'hd'               # S10 U3: the stream of the camera this worker shows: 'hd' | 'sd'
         self.display_only = False        # S10 U3: an extra camera: frames for the screen, no detector
         self._pending_switch = None      # S10 U3: (url, stream) asked by switch_stream
+        self._detection_wanted = False   # S13 U7: a new model starts detecting only if the old one did
+        self._stage_ms = {}              # S13 U8: the stages before the model, for the stage table
         self._switching_to = None        # S10 U3: the HUD says «перемикаю на SD» meanwhile
         self._locked_size = None         # S10 U3: (w, h) kept across an HD/SD switch, so the model stays
         self._last_processing_size = None
@@ -1580,7 +1588,25 @@ class CaptureWorker(QThread):
                 dict(processor.settings, **{key: latest[key] for key in keys})
             )
 
+    def set_algorithm(self, algorithm):
+        """Another detector on the same open video (S13 U7)."""
+        self._commands.put(('algorithm', algorithm))
+
+    def _other_algorithm(self, processor, algorithm):
+        if algorithm == self.algorithm or self.display_only:
+            return processor
+        self.algorithm = algorithm
+        numbers = processor._object_memory()._next_id
+        processor = self._create_processor(self._settings_snapshot())
+        processor._object_memory()._next_id = numbers            # event pictures and the journal name objects by id
+        if self._detection_wanted:
+            processor.start_detection()
+        with self._overlay_lock:
+            self._overlay['boxes'] = []
+        return processor
+
     def _drain_commands(self, processor):
+        """Do what the window asked; returns the processor (another one after a change of the algorithm)."""
         while True:
             try:
                 command = self._commands.get_nowait()
@@ -1589,13 +1615,17 @@ class CaptureWorker(QThread):
 
             if isinstance(command, tuple) and command[0] == 'switch_source':
                 self._pending_switch = (command[1], command[2])
+            elif isinstance(command, tuple) and command[0] == 'algorithm':
+                processor = self._other_algorithm(processor, command[1])
             elif isinstance(command, tuple) and command[0] == 'roi_zones':
                 processor.set_roi_zones(command[1])
             elif command == 'start_detection':
+                self._detection_wanted = True
                 self._sync_model_restart_settings(processor)
                 processor.start_detection()
                 self.statusChanged.emit('Детекція активна')
             elif command == 'disable_detection':
+                self._detection_wanted = False
                 processor.cancel_warmup()
                 processor.detection_enabled = False
                 processor.reset_alerts()
@@ -1603,6 +1633,7 @@ class CaptureWorker(QThread):
             elif command == 'pause':
                 self._paused = not self._paused
                 self.statusChanged.emit('Пауза' if self._paused else 'Обробка')
+        return processor
 
     def run(self):
         gc.disable()
@@ -1839,7 +1870,12 @@ class CaptureWorker(QThread):
         Status is emitted only when the filter state changes, never per frame.
         """
         self.corruption_filter.update_settings(settings)
+        if not settings.get('corruption_filter_enabled', True):
+            self._stage_ms['corrupt'] = 0.0                      # S13 U8: off = no work at all
+            return None
+        started = time.perf_counter()
         check = self.corruption_filter.process(processing_frame)
+        self._stage_ms['corrupt'] = (time.perf_counter() - started) * 1000.0
         if check.event == CORRUPTED:
             self.statusChanged.emit('Биті кадри · пропускаю ({})'.format(check.reason))
         elif check.event == RECOVERED:
@@ -1872,7 +1908,10 @@ class CaptureWorker(QThread):
         if reason is not None:
             return DetectionFrame(None, (0.0, 0.0), reason, False)
         self.stabilizer.update_settings(settings)
+        started = time.perf_counter()
         result = self.stabilizer.process(processing_frame, processor.roi_zones)
+        self._stage_ms['stabilize'] = ((time.perf_counter() - started) * 1000.0 if settings.get('wind_stabilization')
+                                       else 0.0)
         if result.rereferenced and processor.reset_for_scene_change():
             self.statusChanged.emit(
                 'Камеру зміщено · новий еталон стабілізації, прогрівання'
@@ -2042,7 +2081,7 @@ class CaptureWorker(QThread):
         last_analysed_sequence = 0
         try:
             while not self._stop_event.is_set():
-                self._drain_commands(processor)
+                processor = self._drain_commands(processor)
                 settings_version, settings = self.settings_revision()
                 changing_transport = self._requested_transport not in (None, self.rtsp_transport)
                 if is_rtsp and (self._pending_switch is not None or changing_transport):
@@ -2331,6 +2370,8 @@ class CaptureWorker(QThread):
                     frame_idx=frame_index,
                     timestamp=_frame_time(frame_details),
                 )
+                if result.get('timings') is not None:
+                    result['timings'] = {**result['timings'], **self._stage_ms}
                 self._note_box_gaps(result)
                 model_notice = result.get('model_error')     # once per burst of model errors
                 if model_notice:
@@ -2687,6 +2728,7 @@ class CaptureWorker(QThread):
         settings = self._settings_snapshot()
         processor = self._create_processor(settings)
         total_frames = int(self._capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        self._detection_wanted = True
         processor.start_detection()
 
         source_fps = self._capture.get(cv2.CAP_PROP_FPS)
@@ -2713,9 +2755,9 @@ class CaptureWorker(QThread):
         smoothed_fps = 0.0
         last_settings_version = -1
         while not self._stop_event.is_set():
-            self._drain_commands(processor)
+            processor = self._drain_commands(processor)
             while self._paused and not self._stop_event.is_set():
-                self._drain_commands(processor)
+                processor = self._drain_commands(processor)
                 time.sleep(0.02)
             if self._stop_event.is_set():
                 break
@@ -3061,6 +3103,13 @@ class VideoCanvas(QWidget):
         if self._source_size is not None:
             return self._source_size
         return (self._image.width(), self._image.height())
+
+    def picture_shape(self):
+        """Width / height of the picture as it is shown, None before the first frame (S13 U2)."""
+        if self._image.isNull():
+            return None
+        size = _display_size(*self.source_frame_size(), self._pixel_aspect)
+        return size.width() / size.height() if size.height() > 0 else None
 
     def _image_geometry(self):
         if self._image.isNull():
@@ -3826,6 +3875,11 @@ class MainWindow(QMainWindow):
         card_layout.addWidget(self.last_choice_label)
         self._fill_start_choices()
 
+        # S13 U7: the start window asks only for the source; these two live in the Детектор tab / the classic sidebar
+        self._detector_setup = QWidget()
+        self._detector_setup.setObjectName('detectorSetup')
+        setup_layout = QVBoxLayout(self._detector_setup)
+        setup_layout.setContentsMargins(0, 0, 0, 0)
         algorithm_row_widget = QWidget()
         algorithm_row = QHBoxLayout(algorithm_row_widget)
         algorithm_label = QLabel(S.DETECTION_ALGORITHM)
@@ -3840,7 +3894,8 @@ class MainWindow(QMainWindow):
             'Алгоритм віднімання фону: MOG2, GSOC або SuBSENSE.'
         )
         algorithm_row.addWidget(self.algorithm_combo, 1)
-        card_layout.addWidget(algorithm_row_widget)
+        self.algorithm_combo.currentIndexChanged.connect(self._algorithm_chosen)
+        setup_layout.addWidget(algorithm_row_widget)
         self._register_copyable_row(
             algorithm_row_widget,
             algorithm_label,
@@ -3848,7 +3903,7 @@ class MainWindow(QMainWindow):
         )
 
         self.processing_mode_combo = self._add_combo(
-            card_layout,
+            setup_layout,
             S.PROCESSING_DETAIL,
             'processing_max_dimension',
             (
@@ -3865,7 +3920,7 @@ class MainWindow(QMainWindow):
         )
         algorithm_hint.setObjectName('hintLabel')
         algorithm_hint.setWordWrap(True)
-        card_layout.addWidget(algorithm_hint)
+        setup_layout.addWidget(algorithm_hint)
         layout.addWidget(card, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         self.choose_setup_button = QPushButton(S.CHOOSE)
@@ -3884,6 +3939,20 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.start_error_label)
         layout.addStretch(1)
         return page
+
+    def _algorithm_chosen(self, _index=None):
+        """S13 U7: another algorithm works at once: a new model and warm-up, the video stays open."""
+        algorithm = self.algorithm_combo.currentData()
+        if not algorithm or algorithm == self.selected_algorithm:
+            return
+        self.selected_algorithm = algorithm
+        self.settings_store.setValue('algorithm', algorithm)
+        self.algorithm_summary.setText(S.ALGORITHM_SUMMARY.format(self.algorithm_combo.currentText()))
+        self._apply_param_level()
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.set_algorithm(algorithm)
+            self._set_running_controls(True)
+            self._set_status('Алгоритм {}: нова модель, прогрівання'.format(self.algorithm_combo.currentText()))
 
     def _select_algorithm(self, algorithm):
         index = self.algorithm_combo.findData(algorithm)
@@ -3994,7 +4063,7 @@ class MainWindow(QMainWindow):
         panels = self._panels
         panels.move('status', page.detector_header)
         panels.move('metrics', page.detector_header, 1)
-        for name in ('detection', 'parameter_buttons', 'screenshots'):
+        for name in ('setup', 'detection', 'parameter_buttons', 'screenshots'):
             panels.move(name, page.detector_left)
         panels.move('parameters', page.detector_right)
         page.detector_left.addWidget(self.stage_table)         # S10 U8: after the moved panels
@@ -4005,7 +4074,8 @@ class MainWindow(QMainWindow):
         self.ip_profile = profile
         self._show_session_profile(profile)
         self.robot_pages.set_profile(profile)
-        self.canvas.setMinimumSize(160, 90)    # S10 U3: a tile of any layout; the classic window keeps 520x360
+        self.canvas.setMinimumSize(1, 1)       # S13 U2: the tile gives the size; the classic window keeps 520x360
+        self.stop_source_button.hide()         # S13 U8: «Відключити відео» does it here
         self.canvas._empty_label.setText(S.IP_EMPTY_CANVAS)
         self._load_cameras(profile, cli_only=cli_only)
         self.page_stack.setCurrentWidget(page)
@@ -4074,21 +4144,21 @@ class MainWindow(QMainWindow):
         self.show_advanced_params.toggled.connect(self._apply_param_level)
         page.detector_right.addWidget(self.show_advanced_params)
 
+    def _param_applies(self, spec):
+        """S13 U8: a parameter that does nothing for the chosen algorithm or tracker is not shown at all."""
+        if spec.key == 'preprocessing_blur_size':
+            return self.selected_algorithm != 'subsense'
+        return True                          # a model's or a tracker's own rows hide with their subsection
+
     def _apply_param_level(self, *_):
         """Advanced rows hidden in the IP window unless «Показати розширені»; the classic window shows all."""
         show_all = self.show_advanced_params.isChecked() or self.page_stack.currentWidget() is not self.ip_page
-        algorithm_subsections = {(section, name) for section, names in self._param_algorithm_sections.items()
-                                 for name in names}
-        with_basic = {(s.section, s.subsection) for k, s in PARAM_SPECS.items()
-                      if k in self._param_labels and s.group != 'Advanced'}
-        # an algorithm's own subsection with no basic row (MOG2, OC-SORT) shows whole: choosing it shows its knobs
-        whole = algorithm_subsections - with_basic
         shown_sections, shown_subsections = set(), set()
         for key, label in self._param_labels.items():
             row = label.parentWidget()
             spec = PARAM_SPECS.get(key)
             if row is not None and spec is not None:
-                shown = show_all or spec.group != 'Advanced' or (spec.section, spec.subsection) in whole
+                shown = (show_all or spec.group != 'Advanced') and self._param_applies(spec)
                 row.setVisible(shown)
                 if shown:
                     shown_sections.add(spec.section)
@@ -4258,6 +4328,8 @@ class MainWindow(QMainWindow):
         if cli_only:
             page.camera_editor.error_label.setText('Камера сеансу з командного рядка. Для редагування виберіть профіль.')
         self._apply_privacy()                   # a new list starts masked unless Конфіденційність says otherwise
+        page.cameras_view.window_places = self._camera_window_places()
+        self._show_camera_transport()
         blocked = page.layout_combo.blockSignals(True)
         page.layout_combo.setCurrentIndex(max(0, page.layout_combo.findData(setup.layout.preset)))
         page.layout_combo.blockSignals(blocked)
@@ -4282,13 +4354,22 @@ class MainWindow(QMainWindow):
             return
         options = {key: self.settings_values.get(key, '') for key in VIDEO_OPTIONS}
         previous = self._applied_video
+        transport = self.video_transport.currentData()
+        before = {c.name: c for c in session.setup.cameras}
         try:
+            if not session.set_transports(transport):
+                raise ValueError('камери профілю змінилися, виберіть профіль ще раз')
             session.save_stream_options(options)
         except (OSError, ValueError) as error:
             self.video_result.setText(mask('Не збережено: {}'.format(error)))
             self.journal.add(JOURNAL_WARNING, 'відео', self.video_result.text())
             return
         self._applied_video = options
+        self.settings_values['rtsp_transport'] = transport           # a new camera of the list starts with it
+        self.settings_store.setValue('rtsp_transport', transport)
+        self.ip_page.camera_editor.new_transport = transport
+        for camera in session.setup.cameras:
+            self.ip_page.camera_editor.set_transport(camera.name, camera.transport)
         settings = self._capture_settings()
         reopened = []
         failed = []
@@ -4306,6 +4387,10 @@ class MainWindow(QMainWindow):
                 worker.update_settings(settings)
             else:
                 self._push_worker_settings()
+            if camera.transport != before[camera.name].transport:        # one reopen, with the new values
+                worker.switch_transport(camera.transport)
+                reopened.append(camera.name)
+                continue
             if camera_options(camera, previous) == camera_options(camera, options):
                 continue
             if camera.transport == 'srt' and previous['srt_latency_ms'] != options['srt_latency_ms']:
@@ -4318,7 +4403,8 @@ class MainWindow(QMainWindow):
         values = ', '.join('{} — {}'.format(PARAM_SPECS[k].label,
                           ('так' if v else 'ні') if isinstance(v, bool) else v) for k, v in options.items()
                            if k in PARAM_SPECS and k not in video_pairs.PAIR_KEYS)
-        pair = self._pair_in_use()
+        pair = self._pair_shown()
+        self._show_pair(pair)
         values += '; ' + video_pairs.summary(options, pair[0], pair[1], lambda key: PARAM_SPECS[key].label)
         names = ', '.join(c.name for c in session.setup.cameras) or 'камер поки немає'
         text = 'Застосовано до HD і SD ({}) · {}. Перепідключення: {}.'.format(
@@ -4340,8 +4426,8 @@ class MainWindow(QMainWindow):
     def _show_camera_tiles(self):
         setup = self.cameras.setup
         detector = self._detector_camera()
-        video = self._panels.widget('video')
-        tiles = [(detector.name, video)] + [(name, extra.canvas) for name, extra in self.cameras.extras.items()]
+        tiles = [(detector.name, self.canvas)]          # S13 U1: only the picture; its panel is the classic window's
+        tiles += [(name, extra.canvas) for name, extra in self.cameras.extras.items()]
         main = setup.main().name if setup.main() is not None else detector.name
         view = self.ip_page.cameras_view
         # S13 A5: the HUD is a child of the main camera's canvas; an extra camera's canvas goes with its tile and
@@ -4427,6 +4513,7 @@ class MainWindow(QMainWindow):
             if not self.cameras.set_transport(name, transport):
                 return
             self.ip_page.camera_editor.set_transport(name, transport)
+            self._show_pair(self._pair_shown())              # names the cameras with another transport
         else:
             self.rtsp_transport.setCurrentIndex(self.rtsp_transport.findData(transport))
         if name == self._detector_camera().name and self.worker is not None and self.worker.isRunning():
@@ -4494,13 +4581,42 @@ class MainWindow(QMainWindow):
         process.start(sys.executable, ['-m', 'tools.video_link_check', target, *options])
 
     def _camera_layout_chosen(self, _index=None):
-        preset = self.ip_page.layout_combo.currentData()
-        self.cameras.set_layout(Layout(preset, self.cameras.setup.layout.rects), save=False)
-        self.ip_page.cameras_view.set_layout(self.cameras.setup.layout)
+        preset, area = self.ip_page.layout_combo.currentData(), self.ip_page.cameras_view
+        # S13 U3: «власна» starts from what is on the screen now
+        layout = area.on_screen() if preset == 'custom' else Layout(preset, self.cameras.setup.layout.rects)
+        self.cameras.set_layout(layout, save=False)
+        area.set_layout(layout)
 
     def _camera_layout_save(self):
-        self.cameras.set_layout(self.ip_page.cameras_view.current_layout())
-        self.journal.operator(SOURCE_SCREEN, 'розкладку камер збережено ({})'.format(self.cameras.where()))
+        """The button or C: what is on the screen becomes «власна», the layout of this profile. Cameras in windows of
+        their own stay that layout: their places are saved as they are moved."""
+        area = self.ip_page.cameras_view
+        if not area.tiles:
+            return
+        layout = area.arrangement()
+        saved = self.cameras.set_layout(layout)
+        if not self.driving.active:
+            area.set_layout(layout)
+        combo = self.ip_page.layout_combo
+        blocked = combo.blockSignals(True)
+        combo.setCurrentIndex(combo.findData(layout.preset))
+        combo.blockSignals(blocked)
+        area.show_message('Розкладку збережено · {}'.format(self.cameras.where()) if saved
+                          else 'Розкладку НЕ збережено: причина у «Журналі»')
+        if saved:
+            self.journal.operator(SOURCE_SCREEN, 'розкладку камер збережено ({})'.format(self.cameras.where()))
+
+    def _camera_window_places(self):
+        try:
+            places = json.loads(self.settings_store.value(CAMERA_WINDOWS_KEY + (self.cameras.profile or '-'), '') or '{}')
+            return {str(name): tuple(int(v) for v in rect) for name, rect in places.items() if len(rect) == 4}
+        except (AttributeError, TypeError, ValueError) as error:
+            LOG.warning('places of the camera windows not read: %s', error)
+            return {}
+
+    def _camera_window_placed(self, _name, _rect):
+        self.settings_store.setValue(CAMERA_WINDOWS_KEY + (self.cameras.profile or '-'),
+                                     json.dumps(self.ip_page.cameras_view.window_places))
 
     def _camera_layout_reset(self):
         self.cameras.set_layout(Layout())
@@ -4546,9 +4662,14 @@ class MainWindow(QMainWindow):
         return True
 
     def _enter_classic_mode(self):
+        self.driving.leave()
         self.canvas.setMinimumSize(520, 360)
         self.canvas._empty_label.setText(S.EMPTY_CANVAS)
         self._panels.restore_all()
+        if self.canvas.parentWidget() is not self._video_box:       # it was the picture of a camera tile (S13 U1)
+            self._video_box.layout().insertWidget(2, self.canvas, 1)
+            self.canvas.show()
+        self.stop_source_button.show()
         self.connect_rtsp_button.show()
         self._unregister_global_hotkey()
         self.page_stack.setCurrentWidget(self.configuration_page)
@@ -4690,7 +4811,23 @@ class MainWindow(QMainWindow):
                 else:
                     visible = True
                 widget.setVisible(visible and not widget.property('levelEmpty'))   # S10 U8: no basic rows
-        self._update_blur_control()
+        self._update_presets()
+
+    def _update_presets(self):
+        """S13 U8: only the chosen algorithm's presets; none (MOG2): no row."""
+        combo = getattr(self, 'preset_combo', None)
+        if combo is None:
+            return
+        chosen = combo.currentData()
+        blocked = combo.blockSignals(True)
+        combo.clear()
+        for name, title in OPTIMAL_PRESETS:
+            if name.rsplit('_', 1)[0] == self.selected_algorithm:
+                combo.addItem(title, name)
+        combo.setCurrentIndex(max(0, combo.findData(chosen)))
+        combo.blockSignals(blocked)
+        combo.parentWidget().setVisible(combo.count() > 0)
+        self.reset_optimal_button.setVisible(combo.count() > 0)
 
     def _update_blur_control(self):
         """SuBSENSE never blurs the frame: the shared blur control is greyed for it."""
@@ -4708,6 +4845,7 @@ class MainWindow(QMainWindow):
 
     def _show_selection_page(self):
         if self._ensure_stopped():
+            self.driving.leave()               # S13 U4
             self.robot_ui.disconnect()         # S10 U4: neutral x3, no disarm (the robot's own timeout stops it)
             self.robot_pages.stop_tools()      # S10 U5: a stand test or a probe of the Робот tab: Ctrl+C
             self.cameras.stop_all()            # S10 U3: extra cameras, SRT gateways, camera windows
@@ -4919,6 +5057,7 @@ class MainWindow(QMainWindow):
 
         source_card, source_layout = self._make_card(S.CARD_INPUT_SOURCE)
         self.source_card_heading = source_layout.itemAt(0).widget()
+        sidebar_layout.addWidget(self._panels.slot('setup', self._detector_setup))
 
         self.camera_controls = QWidget()
         self.camera_controls.setObjectName('sourceControls:camera')
@@ -5036,8 +5175,12 @@ class MainWindow(QMainWindow):
             )
         )
         self._set_gstreamer_choice_enabled(False, 'Перевірка GStreamer…')
+        step = lambda n, text: self._add_section(rtsp_controls_layout, 'Крок {} · {}'.format(n, text))
+        step(1, 'програма прийому відео (бекенд)')
         self._add_source_row(rtsp_controls_layout, 'capture_backend', self.capture_backend)
-        self._add_section(rtsp_controls_layout, 'Джерело та захоплення')
+        step(2, 'транспорт усіх камер профілю')
+        self._build_transport_step(rtsp_controls_layout)
+        step(3, 'параметри цієї пари')
         timeout_row_widget = QWidget()
         timeout_row_widget.setObjectName('sourceWidget:rtsp_open_timeout_s')
         timeout_row_layout = QHBoxLayout(timeout_row_widget)
@@ -5115,7 +5258,6 @@ class MainWindow(QMainWindow):
         self.rtsp_old_session_keep.valueChanged.connect(
             lambda value: self._setting_changed('rtsp_old_session_keep_s', value))
         self._add_source_row(rtsp_controls_layout, 'rtsp_old_session_keep_s', self.rtsp_old_session_keep)
-        self._build_pair_chooser(rtsp_controls_layout)
         guard_spec = PARAM_SPECS['rtsp_latency_guard_ms']
         self.rtsp_latency_guard = NoWheelSpinBox()
         self.rtsp_latency_guard.setObjectName('sourceRtspLatencyGuard')
@@ -5394,7 +5536,7 @@ class MainWindow(QMainWindow):
         sidebar_scroll.setWidget(sidebar)
         body.addWidget(sidebar_scroll)
 
-        video_box = QWidget()
+        video_box = self._video_box = QWidget()
         video_box.setObjectName('videoPanel')
         content = QVBoxLayout(video_box)
         content.setContentsMargins(0, 0, 0, 0)
@@ -5472,6 +5614,8 @@ class MainWindow(QMainWindow):
         self.readiness_shortcut = self.robot_ui.shortcut     # G in IP mode; R always edits ROI
         self.robot_pages = RobotPages(self)         # S10 U5: the seven steps of the Робот tab
         self.robot_ui.attach_pages(self.robot_pages)
+        self.driving = DrivingMode(self)             # S13 U4
+        self.ip_page.cameras_view.windowPlaced.connect(self._camera_window_placed)
         self.action_bindings = ActionBindings(self)  # S10 U6: catalog actions on keys / remote buttons, macros
         self.robot_pages.attach_bindings(BindingsSection(self.action_bindings, self.robot_pages))
         self.video_record = VideoRecordControl(self, self.settings_store)   # S10 U7: «Запис відео»
@@ -6145,7 +6289,7 @@ class MainWindow(QMainWindow):
         self._set_status('Параметри розділу «{}» скинуто.'.format(section))
 
     def _setting_changed(self, key, value):
-        if key in video_pairs.PAIR_KEYS and hasattr(self, 'video_pair'):
+        if key in video_pairs.PAIR_KEYS and hasattr(self, 'video_transport'):
             # S12 P1: a value of the pair shown belongs to that pair only (a key the shown pair does not use: the
             # same backend's other transport, which does); the common key mirrors it for tools reading it
             backend, transport = self._pair_shown()
@@ -6158,8 +6302,8 @@ class MainWindow(QMainWindow):
                 self.settings_values[key] = value
                 self._show_pair(self._pair_shown())
         self.settings_values[key] = value
-        if key in ('capture_backend', 'rtsp_transport') and hasattr(self, 'video_pair'):
-            self._show_pair(self._pair_in_use())
+        if key == 'capture_backend' and hasattr(self, 'video_transport'):
+            self._show_pair(self._pair_shown())
         if key in VIDEO_OPTIONS:
             if self.selected_source_type == 'rtsp' and not self.cameras.cli_only:
                 self.video_result.setText('Є зміни. Натисніть «Застосувати» для HD і SD всіх камер профілю.')
@@ -6176,7 +6320,7 @@ class MainWindow(QMainWindow):
                 self._set_status(MODEL_PENDING_STATUS)
             self._push_worker_settings()
         if key == 'tracker_type':
-            self._update_algorithm_controls()
+            self._apply_param_level()
         if key == 'alarm_muted':
             self.alarm_muted_label.setVisible(bool(value))
             if value:
@@ -6390,43 +6534,62 @@ class MainWindow(QMainWindow):
             self._start_worker('camera', camera_index, '', None)
 
     # -- S12 P1: the video values of a backend + transport pair ---------------------------------------------------
-    def _build_pair_chooser(self, layout):
+    def _build_transport_step(self, layout):
+        """S13 U6: the transport «Застосувати» gives to every camera of the profile, and what the pair uses."""
         row = QWidget()
-        row.setObjectName('sourceWidget:video_pair')
+        row.setObjectName('sourceWidget:video_transport')
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 0, 0, 0)
-        label = QLabel('Набір значень відео · NEW')
-        tip = ('Значення відео підібрані окремо для кожної пари бекенд · транспорт; для кожної камери береться '
-               'набір її власного транспорту. Тут видно набір пари, що зараз у роботі, і можна переглянути інші. '
-               'Змінене значення належить лише показаній парі; «Повернути рекомендовані» скидає лише її.')
-        label.setToolTip(tip)
-        self.video_pair = QComboBox()
-        self.video_pair.setObjectName('sourceVideoPair')
-        self.video_pair.setToolTip(tip)
-        for backend, transport in video_pairs.PAIRS:
-            self.video_pair.addItem(video_pairs.pair_title(backend, transport), video_pairs.pair_name(backend, transport))
-        self.video_pair.currentIndexChanged.connect(lambda _i: self._show_pair(self._pair_shown()))
+        label = QLabel('Транспорт · NEW')
+        tip = ('[NEW] Транспорт, який «Застосувати» дає всім камерам профілю одразу. TCP — лише цілі кадри, але на слабкому '
+               'зв’язку картинка чекає на втрачені пакети. UDP — картинка йде далі, після втрат може бути пошкоджена. Одну '
+               'камеру можна потім перемкнути правою кнопкою на ній; наступне «Застосувати» знову змінить усі. Камери '
+               'srt:// лишаються на SRT. Нижче видно лише параметри вибраної пари; змінене значення належить тільки їй. '
+               'Варіанти: TCP / UDP. За замовчуванням: TCP.')
+        self.video_transport = QComboBox()
+        self.video_transport.setObjectName('sourceVideoTransport')
+        for text, value in (('TCP', 'tcp'), ('UDP', 'udp')):
+            self.video_transport.addItem(text, value)
+        self.video_transport.currentIndexChanged.connect(lambda _i: self._transport_step_chosen())
+        for widget in (label, self.video_transport):
+            widget.setToolTip(tip)
         self.video_pair_reset = QPushButton('Повернути рекомендовані')
         self.video_pair_reset.setObjectName('sourceVideoPairReset')
-        self.video_pair_reset.setToolTip('Скинути власні значення показаної пари до рекомендованих (інші пари не змінюються).')
+        self.video_pair_reset.setToolTip('Скинути власні значення показаної пари до рекомендованих. Інші пари не змінюються.')
         self.video_pair_reset.clicked.connect(self._reset_pair)
         row_layout.addWidget(label)
         row_layout.addStretch(1)
-        row_layout.addWidget(self.video_pair)
+        row_layout.addWidget(self.video_transport)
         row_layout.addWidget(self.video_pair_reset)
         layout.addWidget(row)
+        self.video_transport_note = QLabel()
+        self.video_transport_note.setObjectName('hintLabel')
+        self.video_transport_note.setWordWrap(True)
+        layout.addWidget(self.video_transport_note)
         self.video_pair_values = QLabel()
         self.video_pair_values.setObjectName('sourceVideoPairValues')
         self.video_pair_values.setWordWrap(True)
         layout.addWidget(self.video_pair_values)
+
+    def _transport_step_chosen(self):
+        self._show_pair(self._pair_shown())
+        if self.selected_source_type == 'rtsp' and not self.cameras.cli_only:
+            self.video_result.setText('Є зміни. Натисніть «Застосувати» для HD і SD всіх камер профілю.')
+
+    def _show_camera_transport(self):
+        """The profile's cameras were loaded: the step shows the transport they have (the main camera's)."""
+        setup = self.cameras.setup
+        ordered = [c for c in (setup.main(),) + setup.cameras if c is not None and c.transport in ('tcp', 'udp')]
+        transport = ordered[0].transport if ordered else normalize_rtsp_transport(self.settings_values.get('rtsp_transport'))
+        self.ip_page.camera_editor.new_transport = transport
+        self._show_pair((self.capture_backend.currentData() or 'pyav', transport))
 
     def _pair_in_use(self):
         transport = normalize_rtsp_transport(self._session_rtsp_transport or self.settings_values.get('rtsp_transport'))
         return self.settings_values.get('capture_backend', 'pyav'), 'udp' if transport == 'udp' else 'tcp'
 
     def _pair_shown(self):
-        name = self.video_pair.currentData()
-        return tuple(name.split('-', 1)) if name else self._pair_in_use()
+        return self.capture_backend.currentData() or 'pyav', self.video_transport.currentData() or 'tcp'
 
     def _pair_controls(self):
         return {'rtsp_latency_guard_ms': self.rtsp_latency_guard, 'rtsp_catchup_timeout_s': self.rtsp_catchup,
@@ -6437,14 +6600,25 @@ class MainWindow(QMainWindow):
     def _show_pair(self, pair):
         """Show the pair's values: only the rows it uses, its values, which ones are recommended."""
         backend, transport = pair
-        self._set_control_value(self.video_pair, video_pairs.pair_name(backend, transport))
+        self._set_control_value(self.video_transport, transport)
         vals = video_pairs.values(self.settings_values, backend, transport)
-        for key, field in self._pair_controls().items():
+        cameras = self.cameras.setup.cameras if hasattr(self, 'cameras') else ()
+        shown = set(vals) | camera_options(Camera('пара', transport=transport), dict(
+            self.settings_values, capture_backend=backend)).keys()
+        if any(is_srt_url(c.url) or c.transport == 'srt' for c in cameras):
+            shown.add('srt_latency_ms')
+        for key in PAIR_ROWS:                              # S13 U6: a row the pair does not use is not there
             row = self.findChild(QWidget, 'sourceWidget:{}'.format(key))
             if row is not None:
-                row.setVisible(key in vals)
+                row.setVisible(key in shown)
+        if 'gst_decoder' not in shown:
+            self.gst_decoder_note.hide()
+        for key, field in self._pair_controls().items():
             if key in vals:
                 self._set_control_value(field, vals[key])
+        other = ['{} ({})'.format(c.name, c.transport.upper()) for c in cameras if c.transport != transport]
+        self.video_transport_note.setText('Зараз інакше: {}.'.format(', '.join(other)) if other else '')
+        self.video_transport_note.setVisible(bool(other))
         in_use = ' (у роботі)' if (backend, transport) == self._pair_in_use() else ''
         self.video_pair_values.setText(video_pairs.summary(
             self.settings_values, backend, transport, lambda key: PARAM_SPECS[key].label) + in_use)
@@ -7179,8 +7353,29 @@ class MainWindow(QMainWindow):
         if info['artifact_suspicious']:
             self.event_label.setText('Різкий кадр · оновлення фону затримано')
 
+    def active_alert_text(self):
+        return self.alert_banner.text() if self.alert_banner.property('alert') else ''
+
+    def video_delay_ms(self):
+        """The delay of the detector camera's picture, None when it is not known."""
+        worker = self.worker
+        if worker is None or not worker.isRunning() or self.worker_source_type != 'rtsp':
+            return None
+        pair = worker_hud_state(worker, 'детектор')
+        if pair is None or pair[0] not in ('ok', 'catchup'):
+            return None
+        return worker.take_metrics().get('stream_lag_ms')
+
+    def _sync_tile_labels(self):
+        """S13 U1: the alert and the ROI help lie over the detector camera's picture."""
+        for tile in self.ip_page.cameras_view.tiles.values():
+            if tile.canvas is self.canvas:
+                tile.set_alert('' if self.driving.active else self.active_alert_text())
+                tile.set_hint(ROI_HINT_IP if self.canvas.draw_mode else '')
+
     def _refresh_frame(self):
         self._alarm.tick()                      # repeats the beep, when that is the only way to sound
+        self._sync_tile_labels()
         worker = self.worker
         if worker is None or not worker.isRunning():
             return
@@ -7429,6 +7624,8 @@ class MainWindow(QMainWindow):
         self.ip_page.cameras_view.close_windows()
         self._unregister_global_hotkey()
         self.ip_page.close_filters()
+        self.driving.leave()
+        self.driving.shutdown()
         self.action_bindings.shutdown()
         # a closed window does no more work: its timers stop (they kept running in every closed test window)
         for timer in (self.refresh_timer, self.top_bar_timer, self._model_apply_timer, self._alarm_test_timer):
