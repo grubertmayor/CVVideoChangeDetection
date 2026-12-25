@@ -5659,7 +5659,7 @@ class MainWindow(QMainWindow):
                 self._enter_ip_mode('', cli_only=True)
             else:
                 self.page_stack.setCurrentWidget(self.configuration_page)
-        self._update_algorithm_controls()
+        self._apply_param_level()                 # the rows of the first algorithm too, nobody has chosen one yet
         self._set_running_controls(False)
 
     @staticmethod
@@ -7007,25 +7007,17 @@ class MainWindow(QMainWindow):
         self.stop_source_button.setEnabled(running)
         is_camera = running and self.worker_source_type in ('camera', 'rtsp')
         is_video = running and self.worker_source_type == 'video'
-        is_mog2 = running and self.selected_algorithm == 'mog2'
-        is_gsoc = running and self.selected_algorithm == 'gsoc'
-        is_subsense = running and self.selected_algorithm == 'subsense'
         self.start_detection_button.setEnabled(is_camera)
         self.stop_detection_button.setEnabled(is_camera)
         self.pause_button.setEnabled(is_video)
-        for field in (
-            *self._mog2_numeric_fields().values(),
-            self.mog2_detect_shadows,
-        ):
-            field.setEnabled(not running or is_mog2)
-        for field in self._gsoc_fields().values():
-            field.setEnabled(not running or is_gsoc)
-        for field in self._subsense_fields().values():
-            field.setEnabled(not running or is_subsense)
+        fields = {'mog2': (*self._mog2_numeric_fields().values(), self.mog2_detect_shadows),
+                  'gsoc': tuple(self._gsoc_fields().values()), 'subsense': tuple(self._subsense_fields().values())}
+        used = {id(field) for field in fields.get(self.selected_algorithm, ())}      # a field may belong to several
+        for field in {id(field): field for group in fields.values() for field in group}.values():
+            field.setEnabled(not running or id(field) in used)
         if self.selected_algorithm == 'mog2':
             self.mog2_shadow_value.setEnabled(
                 self.mog2_detect_shadows.isChecked()
-                and (not running or is_mog2)
             )
         self.output_path.setEnabled(not running)
         self.output_browse_button.setEnabled(not running)
