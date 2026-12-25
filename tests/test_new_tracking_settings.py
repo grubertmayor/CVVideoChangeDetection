@@ -16,7 +16,7 @@ CURRENT_NEW_SETTINGS = {
     'tracker_center_gate': 2.5,
     'alert_dedup_iou': 0.3,
     'tracker_sigma_floor_px': 0.4,
-    'tracker_max_step_bodies': 0.6,
+    'tracker_max_step_bodies': 0.45,
     'tracker_max_age': 5,
     'tracker_box_memory_s': 3.0,
     'ocsort_center_gate_bodies': 2.5,

@@ -215,7 +215,7 @@ def diag_clip(task):
         morph = seen['morph'] > 127
         labels = reader.frame(number) if reader is not None else None
         pre_blobs = None
-        sticky = processor._sticky
+        memory = processor._memory
         for box in present:
             oid = box[4]
             meta = watched[oid]
@@ -249,26 +249,22 @@ def diag_clip(task):
             track = None
             confirmed = False
             fails = []
-            if sticky is not None:
+            if memory is not None:
                 best = 0.0
-                for identity in sticky.identities.values():
-                    if identity['last_box_frame'] != number or identity['box'] is None:
-                        continue
-                    tb = identity['box']
+                for track_id, tb in memory.observed_tracks.items():
                     iou = _iou(tb, box[:4])
                     cx, cy = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
                     if iou < TRACK_IOU and tb[0] <= cx < tb[2] and tb[1] <= cy < tb[3]:
                         iou = TRACK_IOU            # GT centre inside the track box
                     if iou >= TRACK_IOU and iou > best:
-                        best, track = iou, identity
+                        best, track = iou, track_id
                 if track is not None:
-                    confirmed = bool(track['ever_confirmed'])
+                    confirmed = track in memory.confirmed_tracks
                     if not confirmed:
-                        confirmer = copy.copy(sticky.confirmer)
-                        fails = _fails(StickyMetrics.metrics(sticky, confirmer, track['frames'], number))
-                    tracks_of[oid][track['id']] = tracks_of[oid].get(track['id'], 0) + 1
+                        fails = _fails(_proof(processor, memory, track))
+                    tracks_of[oid][track] = tracks_of[oid].get(track, 0) + 1
             records[oid].append({'frame': number, 'raw': round(cover, 3), 'pre': pre, 'final': final is not None,
-                                 'merged': merged, 'track': None if track is None else track['id'],
+                                 'merged': merged, 'track': track,
                                  'confirmed': confirmed, 'fails': fails, 'share': share})
             # one snapshot per object: the frame where it got furthest (ties: best coverage)
             level = (confirmed, track is not None, final is not None and not merged, final is not None,
@@ -298,10 +294,6 @@ def diag_clip(task):
             continue
         kind_, oid = _attribute(gt, frame_no, abox, roi)
         fates.setdefault(track_id, []).append((frame_no, kind_, oid))
-    last_confirm = {}
-    if processor._sticky is not None:
-        for identity in processor._sticky.identities.values():
-            last_confirm[identity['id']] = identity['ever_confirmed']
     for snap in snapshots.values():
         snap['level'] = [bool(v) if not isinstance(v, float) else v for v in snap['level']]
     return {'clip': row['clip'], 'fps': float(row['fps']), 'score': result, 'groups': found, 'records': records, 'tracks': tracks_of, 'fates': fates,
@@ -309,12 +301,11 @@ def diag_clip(task):
             'procedural': procedural}
 
 
-class StickyMetrics:
-    @staticmethod
-    def metrics(sticky, confirmer, frames, frame_index):
-        window = max(confirmer.stat_window_max, confirmer.min_hits)
-        indices = list(range(int(frame_index) - window + 1, int(frame_index) + 1))
-        return confirmer.metrics([frames.get(i) for i in indices], indices)
+def _proof(processor, memory, number):
+    """The motion metrics of the raw track behind an unconfirmed id."""
+    raw = next((d['raw_id'] for d in memory.alert_details if d['id'] == number), None)
+    state = next((s for s in processor.tracker.get_track_states() if int(s['id']) == raw), None)
+    return memory.confirmer.metrics(state['boxes'], state['times']) if state is not None else {}
 
 
 def summary_file():

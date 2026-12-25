@@ -51,8 +51,8 @@ class SameObjectTests(MemoryCase):
         self.assertEqual(sorted(shown), [1])                    # its box and id at once, without a proof
         self.assertEqual(self.alerts, [1])
 
-    def test_it_may_also_come_back_where_it_was_lost(self):
-        x = self.walk(Raw(1), 60, 20)
+    def test_a_slow_one_may_also_come_back_where_it_was_lost(self):
+        x = self.walk(Raw(1), 60, 20, speed=1.0)
         self.nothing(16)
         self.assertEqual(sorted(self.frame((Raw(2), person(x), False))), [1])
 
@@ -101,6 +101,23 @@ class SameObjectTests(MemoryCase):
 
 
 class AnotherObjectTests(MemoryCase):
+    def test_the_next_car_on_the_same_road(self):
+        car = lambda x: (x - 20, 80, x + 20, 100)
+        first, second = Raw(1), Raw(2)
+        for i in range(12):
+            self.frame((first, car(60 + 10 * i), True))
+        self.nothing(16)                                         # it drove on behind a house; the next one follows
+        for i in range(12):
+            shown = self.frame((second, car(150 + 10 * i), i > 6))
+        self.assertEqual(len(set(self.alerts)), 2)
+        self.assertEqual(sorted(shown), [self.alerts[1]])
+
+    def test_what_drove_out_of_the_picture_is_forgotten(self):
+        x = self.walk(Raw(1), 262, 12, speed=5.0)
+        self.nothing(4)
+        self.assertEqual(self.memory.objects, {})
+        self.assertGreater(x, 300)
+
     def test_a_second_object_that_enters_where_the_first_was_lost(self):
         x = self.walk(Raw(1), 60, 20)
         self.nothing(8)

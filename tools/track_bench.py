@@ -49,7 +49,8 @@ def analysed(count, fps, lost):
 
 
 def settings_for(algorithm, tracker, fps, extra=None):
-    preset = json.loads((ROOT / 'presets' / '{}_day.json'.format(algorithm)).read_text(encoding='utf-8'))
+    path = ROOT / 'presets' / '{}_day.json'.format(algorithm)               # MOG2 has none: its defaults
+    preset = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
     settings = dict(eval_events.BASE_SETTINGS)
     settings.update({k: v for k, v in preset.items() if k != 'meta'})
     settings.update(extra or {})

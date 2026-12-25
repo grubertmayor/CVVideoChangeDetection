@@ -9,11 +9,13 @@ The rules, in the order they are applied to one frame:
 
 1. A raw track that belongs to an object moves its box. If the raw tracker jumped to a blob that cannot be the object (too
    far; after a gap also another size), the two are separated and that blob has to prove itself.
-2. A lost object takes the nearest free blob within ``REACH_BODIES`` body lengths, size ratio at most ``SIZE_RATIO``. The
-   blob must be new since the loss, or have been a part of the object, or fill its place at nearly its size, or have
-   swallowed it (legs that grew to the whole body): a leaf that was there all the time is not it.
-3. The taken blob is still checked as any other. When it proves its own motion and that motion does not fit the object
-   (it runs back against the object's way), it is another object: new id, own alarm.
+2. A lost object takes the nearest free blob where its own way leads, within ``REACH_BODIES`` body lengths and a part of
+   that way, size ratio at most ``SIZE_RATIO`` (``LONG_SIZE_RATIO`` after a longer gap). The blob must be new since the
+   loss, or have been a part of the object, or fill its place at nearly its size, or have swallowed it (legs that grew to
+   the whole body): a leaf that was there all the time is not it. An object whose way leads out of the picture has ended.
+3. The taken blob is still checked as any other. When it proves its own motion and its speed differs from the object's (the
+   next car, a person in the place of a false alarm), it is another object: new id, own alarm. In doubt it is another one:
+   a second alarm is better than none.
 4. A taken blob that stays where it is for ``STILL_S`` seconds without a proof is uncovered background or noise: the
    object ends, and that blob needs its own proof.
 5. A confirmed track that overlaps a visible object and moves with it is a part of it (legs and body, a car and its
@@ -25,7 +27,7 @@ import math
 from motion_confirmer import body_size, center
 
 DEFAULT_MEMORY_S = 3.0
-REACH_BODIES = 1.0
+REACH_BODIES = 0.5
 SIZE_RATIO = 3.0
 SAME_RATIO = 1.6                      # a blob of this size ratio in the object's place is the object
 SHRINK_PER_S = 0.8                    # the remembered whole size: half of the object may be hidden
@@ -33,8 +35,10 @@ STILL_S = 2.5
 STILL_BODIES = 0.35
 GAP_S = 0.3                           # a shorter time without a box is not worth a word
 BLIND_LIMIT_S = 12.0                  # real time without a box: a prediction over a longer way means nothing
-AGAINST = -0.35                       # cosine between the old and the new way
-MOVING_BODIES_S = 0.25                # slower than this has no direction to compare
+LONG_GAP_S = 0.5                      # after a longer gap the size has to agree better
+LONG_SIZE_RATIO = 2.0
+OTHER_WAY = 0.4                       # another object: the speeds differ by this share of the faster one ...
+OTHER_WAY_BODIES_S = 0.3              # ... and by this many bodies per second
 
 
 def _ratio(first, second):
@@ -132,13 +136,22 @@ class ObjectMemory:
         if not any_size and _ratio(item['full'], box) > SIZE_RATIO:
             return None
         gap = max(0.0, now - item['seen'])
+        if gap > LONG_GAP_S and not any_size and _ratio(item['full'], box) > LONG_SIZE_RATIO:
+            return None
         reach = REACH_BODIES * max(body_size(item['full']), body_size(box), 8.0)
-        speed = math.hypot(*item['velocity'])
-        ahead = _moved(item['full'], item['velocity'], gap)
-        distance = min(_distance(item['full'], box), _distance(ahead, box))
-        # the longer nobody looked, the less certain the place
-        score = distance / (reach + 0.35 * speed * min(gap, 4.0))
+        # Only where its own way leads: what comes out where a fast object was lost is the next one behind it. The longer
+        # nobody looked, the less certain the place; a slow object may also still be where it was.
+        score = _distance(_moved(item['full'], item['velocity'], gap), box) / (
+            reach + 0.35 * math.hypot(*item['velocity']) * min(gap, 4.0))
         return score if score <= 1.0 else None
+
+    def _left(self, item, now):
+        """The way of a lost object leads out of the picture."""
+        size = self.confirmer.frame_size
+        if size is None:
+            return False
+        x, y = center(_moved(item['full'], item['velocity'], now - item['seen']))
+        return not (0 <= x <= size[0] and 0 <= y <= size[1])
 
     def _follow(self, raw, state, now, fps):
         item = self.objects.get(self._owner.get(raw))
@@ -245,11 +258,9 @@ class ObjectMemory:
 
     def _other_way(self, item, state):
         old, new = item['before'][0], state['velocity']
-        body = max(body_size(item['full']), 1.0)
-        a, b = math.hypot(*old), math.hypot(*new)
-        if min(a, b) < MOVING_BODIES_S * body:
-            return False
-        return (old[0] * new[0] + old[1] * new[1]) / (a * b) < AGAINST
+        apart = math.hypot(old[0] - new[0], old[1] - new[1])
+        return apart > max(OTHER_WAY * max(math.hypot(*old), math.hypot(*new)),
+                           OTHER_WAY_BODIES_S * max(body_size(item['full']), 1.0))
 
     def _give_back(self, item, raw, now):
         """The blob was not the object: it is lost again, from where it was before."""
@@ -321,7 +332,7 @@ class ObjectMemory:
                 self.confirmed_tracks[number] = _union([item['shown']] + pieces.get(number, []))
                 continue
             item['aged'] += aged
-            if item['aged'] > self.memory_s or now - item['seen'] > BLIND_LIMIT_S:
+            if item['aged'] > self.memory_s or now - item['seen'] > BLIND_LIMIT_S or self._left(item, now):
                 del self.objects[number]
                 continue
             self.lost[number] = _moved(item['full'], item['velocity'], now - item['seen'])

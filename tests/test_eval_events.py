@@ -45,7 +45,7 @@ def blob_alert_detail(
             't_stat': 12.345,
             'net_body': 0.312,
             'straightness': 0.951,
-            'speed_body_frame': speed,
+            'speed_body_s': speed,
             'conditions': {},
             'reason': 'statistical',
         },
@@ -59,7 +59,7 @@ class FakeProcessor:
         self.confirmed_tracks = {}
         self.alert_details = []
 
-    def process_frame(self, frame, use_artifact_filter=False, frame_idx=None):
+    def process_frame(self, frame, use_artifact_filter=False, frame_idx=None, timestamp=None):
         self.calls.append(frame_idx)
         new_tracks = [1] if frame_idx in self.alert_frames else []
         details = []
@@ -479,7 +479,7 @@ class EvalEventsTests(WatchdogTestCase):
         self.assertIn('area=120px (0.21% frame)', text)
         self.assertIn('bbox=20x8', text)
         self.assertIn('fill=0.600', text)
-        self.assertIn('speed=0.250body/frame', text)
+        self.assertIn('speed=0.250body/s', text)
 
     def test_true_event_details_select_first_alert_after_first_frame(self):
         details = [
@@ -511,7 +511,7 @@ class EvalEventsTests(WatchdogTestCase):
         self.assertIn('area=200px (0.35% frame)', text)
         self.assertIn('bbox=20x8', text)
         self.assertIn('fill=0.750', text)
-        self.assertIn('speed=0.400body/frame', text)
+        self.assertIn('speed=0.400body/s', text)
 
     def test_blob_distribution_table_reports_area_and_fill_quantiles(self):
         false_details = [

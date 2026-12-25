@@ -33,21 +33,21 @@ STRAIGHT_KEYS = ('tracker_straight_w040', 'tracker_straight_w065', 'tracker_stra
 GROWTH_KEYS = ('tracker_growth_w100', 'tracker_growth_w200')
 GROWTH_T_KEYS = ('tracker_growth_t_w100', 'tracker_growth_t_w200')
 DEFAULTS = {
-    'tracker_shift_w040': 0.6, 'tracker_t_w040': 8.0, 'tracker_straight_w040': 0.8,
-    'tracker_shift_w065': 0.5, 'tracker_t_w065': 8.0, 'tracker_straight_w065': 0.8,
-    'tracker_shift_w100': 0.42, 'tracker_t_w100': 10.0, 'tracker_straight_w100': 0.85,
-    'tracker_shift_w200': 0.38, 'tracker_t_w200': 14.0, 'tracker_straight_w200': 0.88,
-    'tracker_growth_w100': 0.18, 'tracker_growth_t_w100': 12.0,
-    'tracker_growth_w200': 0.18, 'tracker_growth_t_w200': 14.0,
-    'tracker_turn_share': 0.25,
+    'tracker_shift_w040': 0.5, 'tracker_t_w040': 15.0, 'tracker_straight_w040': 0.82,
+    'tracker_shift_w065': 0.42, 'tracker_t_w065': 16.0, 'tracker_straight_w065': 0.88,
+    'tracker_shift_w100': 0.28, 'tracker_t_w100': 14.0, 'tracker_straight_w100': 0.92,
+    'tracker_shift_w200': 0.24, 'tracker_t_w200': 14.0, 'tracker_straight_w200': 0.88,
+    'tracker_growth_w100': 0.23, 'tracker_growth_t_w100': 7.0,
+    'tracker_growth_w200': 0.09, 'tracker_growth_t_w200': 6.0,
+    'tracker_turn_share': 0.4,
+    'tracker_growth_sides': 0.6,
 }
 DEFAULT_MIN_HITS = 3
-DEFAULT_MAX_STEP_BODIES = 0.6
+DEFAULT_MAX_STEP_BODIES = 0.45
 DEFAULT_SIGMA_FLOOR_PX = 0.4
 MIN_POINTS = 4                        # observations in a window; the size test needs 6
 MIN_GROWTH_POINTS = 6
 INDEPENDENT_PER_S = 16.0             # boxes nearer in time repeat the same error: they add no certainty
-BOTH_SIDES = 0.4                      # width and height each change at least this share of their mean
 
 
 def center(box):
@@ -238,7 +238,7 @@ class MotionConfirmer:
         if strength < t_min or not _same_way(z, self.thresholds['tracker_turn_share']):
             return None
         for side in (wide, high):
-            if float(centred @ (side - side.mean())) / spread * slope < BOTH_SIDES * slope * slope:
+            if float(centred @ (side - side.mean())) / spread * slope < self.thresholds['tracker_growth_sides'] * slope * slope:
                 return None
         return dict(self._reject('growth' if slope > 0 else 'shrink'), confirmed=True, points=n, window=window, body=body,
                     t_stat=strength, growth=slope * span, conditions={'growth': True})

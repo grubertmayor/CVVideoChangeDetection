@@ -4858,6 +4858,12 @@ class MainWindow(QMainWindow):
                 'track=999.99, blur=999.99, morph=999.99 +99',
             ),
         )
+        self.box_gaps_label = self._metric_value(
+            '0',
+            'boxGapsLabel',
+            box_gap_totals(None),
+            ('0', S.BOX_GAPS.format(9999, 9999)),
+        )
         self.min_move_label = self._metric_value(
             S.BODY_SPEED_NONE,
             'motionMinSpeedLabel',
@@ -4875,6 +4881,8 @@ class MainWindow(QMainWindow):
             (S.METRIC_DROPS, self.dropped_frames_label, 'Пропущені кадри показу.'),
             (S.METRIC_CORRUPTED, self.corrupted_frames_label, 'Пропущені биті кадри.'),
             (S.METRIC_STAGES, self.stage_timing_label, 'Час етапів детектора.'),
+            (S.METRIC_BOX_GAPS, self.box_gaps_label, 'Скільки разів бокс об’єкта зникав і повертався. Причини — у '
+                                                     'підказці над числом.'),
             (S.METRIC_MIN_MOVE, self.min_move_label, 'Найповільніший рух, який ще підтверджується.'),
         )
         for column, (caption, value, tooltip) in enumerate(metric_pairs):
@@ -7079,7 +7087,10 @@ class MainWindow(QMainWindow):
                 ) if 'max_age_s' in metrics else '{}. Аналізується кожен кадр ({:.1f} к/с).'.format(
                     fps_text, float(metrics['analysis_fps']))
             )
-        self.stage_timing_label.setToolTip(box_gap_totals(metrics.get('box_gaps')))
+        gaps = metrics.get('box_gaps') or {}
+        self.box_gaps_label.setToolTip(box_gap_totals(gaps))
+        self._set_metric_text(self.box_gaps_label, S.BOX_GAPS.format(
+            sum(count for count, _s in gaps.values()), sum(s for _c, s in gaps.values())) if gaps else '0')
         timings = metrics.get('stage_timings') or {}
         shown = [
             '{}={:.2f}'.format(stage, value)
