@@ -33,16 +33,19 @@ from ui.settings_pages import CHECK_TOOLS, SECRET_ENV, ToolDialog, ToolForm, _hi
 from ui.tool_runner import parser_of
 import video_pairs
 from params import PARAM_SPECS, PIPELINE_ORDER
+from tools.video_link_check import link_loss_text
 from video_pairs import BACKEND_NAMES
 
 log = logging.getLogger(__name__)
 
 STREAMS = (('hd', 'HD (основний потік)'), ('sd', 'SD (менший потік)'))
-COLUMNS = ('Камера', 'Відкрилась', 'Кадр/с', 'Затримка', 'Втрати пакетів', 'Висновок')
+COLUMNS = ('Камера', 'Відео', 'Кадр/с', 'Бітрейт', 'Втрати', 'Висновок')
 WITH_VIDEO = ('video_link_check', 'rtsp_check')          # tools that read the stream: they take backend and transport
 FROM_SETTINGS = ('backend', 'transport', 'name', 'json', 'show_addresses', 'weak_link')      # never asked in the form
 NOT_VALUES = {'capture_backend', 'rtsp_transport', 'rtsp_url', 'rtsp_sub_url', 'weak_link_mode'}    # words of their own or an address
 MISSING = '—'
+WINDOW_SECONDS = 20              # per camera, changeable in the form; the console's default stays 60
+PROGRESS_MS = 500
 SHOWN_WARNING = ('Відео зараз показується: друга сесія перевірки додатково навантажує канал, тож результат може бути '
                  'гіршим, ніж без неї.')
 
@@ -106,46 +109,55 @@ def _number(value, pattern='{:.1f}'):
     return MISSING if value is None else pattern.format(value).replace('.', ',')
 
 
+def not_checked(name, why):
+    return (name,) + (MISSING,) * (len(COLUMNS) - 2) + (why,)
+
+
 def row_of(name, result, code):
-    """(camera, opened, fps, delay, losses, verdict in plain words) from the tool's JSON and its exit code."""
-    result = result or {}
+    """(camera, video, fps, bitrate, loss, verdict in plain words) from the tool's JSON and its exit code. «Не працює»
+    only when the tool itself says that the opening failed (S15 V1)."""
+    if not result:
+        return not_checked(name, 'немає результату: перевірку перервано')
     if 'opened' in result:                                   # rtsp_check
         frames, shown, sent = result.get('frames', 0), result.get('measured_fps'), result.get('stream_fps')
-        delay, lost, frozen, tcp, damaged = None, None, 0.0, False, result.get('corrupted')
+        frozen, tcp, link = 0.0, False, {}
     else:                                                    # video_link_check
-        part, packets = result.get('frames') or {}, result.get('packets') or {}
-        frames, shown, sent = part.get('frames', 0), part.get('fps_shown'), packets.get('fps_in')
-        delay = part.get('delay_p50_ms') if part.get('coded') else packets.get('delay_estimate_ms')
-        lost = (result.get('logs') or {}).get('rtp_missed')
+        part, link = result.get('frames') or {}, result.get('link') or {}
+        frames, shown, sent = part.get('frames', 0), part.get('fps_shown'), (result.get('packets') or {}).get('fps_in')
         frozen, tcp = part.get('frozen_s') or 0.0, 'prefer_tcp' in (result.get('warnings') or ())
-        damaged = part.get('smeared')
+    ended = ''                                               # '' = the whole time was measured
+    if result.get('stopped') or not result.get('finished'):
+        ended = 'перевірку {} через {:.0f} с'.format('зупинено' if result.get('stopped') else 'перервано',
+                                                     result.get('watched_s') or 0.0)
     if not frames:
-        opened = bool(result.get('opened'))
-        return (name, 'так' if opened else 'ні', MISSING, MISSING, MISSING,
-                'відкрилась, але жодного кадру не прийшло' if opened else
-                'не працює: немає зв’язку, адреса чи пароль неправильні або інший транспорт (подробиці вище)')
-    problems = []
+        if result.get('open_failed'):
+            return (name, 'ні') + (MISSING,) * 3 + (
+                'не працює: немає зв’язку, адреса чи пароль неправильні або інший транспорт (подробиці вище)',)
+        if ended:
+            return not_checked(name, ended + ': відео ще не з’явилося')
+        return (name, 'ні') + (MISSING,) * 3 + ('за {:.0f} с не прийшло жодного кадру (подробиці вище)'.format(
+            result.get('watched_s') or 0.0),)
+    problems = ['{}: відео йде, {} кадр/с'.format(ended, _number(shown))] if ended else []
     if result.get('ended_early'):
         problems.append('потік обірвався через {} с'.format(_number(result.get('watched_s'))))
     if result.get('reopens'):
         problems.append('відео переривалося (перепідключень {})'.format(result['reopens']))
-    if damaged:
-        problems.append('є биті кадри ({} із {})'.format(damaged, frames))
     if frozen >= 1.0:
         problems.append('є завмирання ({} с)'.format(_number(frozen)))
     if shown and sent and shown < 0.8 * sent:
         problems.append('приходить менше кадрів, ніж дає камера ({} із {})'.format(_number(shown), _number(sent)))
-    if lost:
+    if (link.get('loss') or 0.0) >= 0.01:
         problems.append('є втрати пакетів')
     if tcp:
         problems.append('на цьому каналі краще TCP')
     others = [w for w in result.get('warnings') or () if w != 'prefer_tcp']
     if others:
         problems.append('є поради щодо налаштувань камери (вище)')
-    if code:
+    if code and not ended:
         problems.append('перевірка закінчилась з помилкою (вище)')
-    return (name, 'так', _number(shown), MISSING if delay is None else '{:.0f} мс'.format(delay),
-            MISSING if lost is None else str(lost), '; '.join(problems) or 'добре')
+    kbps = link.get('kbps')
+    return (name, 'так', _number(shown), MISSING if kbps is None else '{:.0f} кбіт/с'.format(kbps),
+            link_loss_text(link), '; '.join(problems) or 'добре')
 
 
 class CheckDialog(ToolDialog):
@@ -157,6 +169,12 @@ class CheckDialog(ToolDialog):
         self.tool, self.jobs, self.rows = tool, list(jobs), []
         self._folder = tempfile.TemporaryDirectory(prefix='frameguard_check_', ignore_cleanup_errors=True)
         self._now, self._stopped = None, False
+        self.progress = QLabel('')
+        self.progress.setObjectName('videoCheckProgress')
+        self.layout().insertWidget(0, self.progress)
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setInterval(PROGRESS_MS)
+        self._progress_timer.timeout.connect(self._show_progress)
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setObjectName('videoCheckTable')
         self.table.setHorizontalHeaderLabels(COLUMNS)
@@ -177,32 +195,57 @@ class CheckDialog(ToolDialog):
             argv = argv + ['--json', self._json()]
         self.runner._line('— камера {} ({} з {}) —'.format(name, len(self.rows) + 1, len(self.jobs)))
         self.runner.run(self.tool, argv, env=env)
+        self._show_progress()
+        self._progress_timer.start()
 
     def _json(self):
         return os.path.join(self._folder.name, '{}.json'.format(len(self.rows)))
 
+    def _result(self):
+        """What the tool has written so far, None before that."""
+        try:
+            with open(self._json(), encoding='utf-8') as handle:
+                return json.load(handle)
+        except (OSError, ValueError) as error:
+            log.debug('no result of %s yet: %s', self.tool, error)
+            return None
+
+    def _show_progress(self):
+        if self._now is None:
+            return
+        text = 'камера {} з {}'.format(len(self.rows) + 1, len(self.jobs))
+        result = self._result() if self.tool in WITH_VIDEO else None
+        if result and result.get('seconds'):
+            text += ' · {:.0f} / {:.0f} с'.format(min(result.get('watched_s') or 0.0, result['seconds']), result['seconds'])
+        self.progress.setText(text)
+
     def _stop(self):
         self._stopped = True                     # «Зупинити» ends the whole queue, not only this camera
+        if self._now is None and len(self.rows) < len(self.jobs):
+            self._end()                          # between two cameras: nothing runs that could finish
 
     def _one_finished(self, code):
         if self._now is None:
             return
         name, self._now = self._now[0], None
         if self.tool in WITH_VIDEO:
-            try:
-                with open(self._json(), encoding='utf-8') as handle:
-                    result = json.load(handle)
-            except (OSError, ValueError) as error:
-                log.info('no result of %s: %s', self.tool, error)
-                result = None
+            result = self._result()
+            if result is None:
+                log.info('no result of %s for the camera %s', self.tool, name)
             self.rows.append(row_of(name, result, code))
         else:
-            self.rows.append((name, MISSING, MISSING, MISSING, MISSING,
-                              'готово, результат вище' if code == 0 else 'не вдалося (подробиці вище)'))
+            self.rows.append(not_checked(name, 'готово, результат вище' if code == 0 else 'перевірку зупинено'
+                                         if self._stopped else 'не вдалося (подробиці вище)'))
         if len(self.rows) < len(self.jobs) and not self._stopped:
             QTimer.singleShot(0, self._next)     # the finished process is let go first
         else:
-            self._show_table()
+            self._end()
+
+    def _end(self):
+        self._progress_timer.stop()
+        self.progress.hide()
+        self.rows += [not_checked(job[0], 'не перевірено') for job in self.jobs[len(self.rows):]]
+        self._show_table()
 
     def _next(self):
         if self._now is None and not self._stopped and self.isVisible():
@@ -221,6 +264,7 @@ class CheckDialog(ToolDialog):
 
     def done(self, result):
         self._now, self._stopped = None, True
+        self._progress_timer.stop()
         super().done(result)
         self._folder.cleanup()
 
@@ -231,6 +275,8 @@ class CameraToolForm(ToolForm):
     def __init__(self, tool, about, page):
         super().__init__(tool, about, skip=FROM_SETTINGS)
         self.page = page
+        if tool in WITH_VIDEO:
+            self.options.set_values({'seconds': WINDOW_SECONDS})
         self.refusal = _hint('')
         self.refusal.setObjectName('{}:refusal'.format(tool))
         self.full_check = QPushButton('Відкрити повну перевірку')

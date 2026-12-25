@@ -30,10 +30,9 @@ class DescribeTest(WatchdogTestCase):
         from tools.video_link_check import describe
         text = '\n'.join(describe({'backend': 'ffmpeg', 'frames': {'frames': 10, 'coded': 0, 'smeared': 0},
                                     'logs_analysis': {'decode_error': 0}}))
-        self.assertIn('розмазаних — не вимірюється (не тестова камера)', text)
-        self.assertIn('затримка — не вимірюється (не тестова камера)', text)
         self.assertIn('помилок декодування — не вимірюється', text)
-        self.assertNotIn('розмазаних 0', text)
+        self.assertNotIn('розмазаних', text)                     # S15 V3: no line at all
+        self.assertNotIn('затримка', text)
 
     def test_lines_name_every_number(self):
         from tools.video_link_check import describe
@@ -150,13 +149,13 @@ class OverridesTest(WatchdogTestCase):
     def test_analysis_and_raw_pyav_share_the_selected_open_timeout(self):
         from unittest.mock import patch
         from tools import video_link_check as check
-        for backend in ('pyav', 'pyav-raw'):
+        for backend in ('ffmpeg', 'pyav-raw'):                   # S15 V2: 'pyav' opens nothing besides the check
             with self.subTest(backend=backend), patch('av.open', side_effect=TimeoutError()) as opened, \
                     patch.object(check, 'run_app', return_value={}), patch.object(check, 'extra_checks'), \
-                    patch('builtins.print'), patch.object(check, 'install_ffmpeg_log_counters'):
-                with self.assertRaises(TimeoutError):
-                    check.main(['rtsp://camera.example/live', '--backend', backend, '--settings', 'defaults',
-                                '--set', 'rtsp_open_timeout_s=8.5'])
+                    patch('builtins.print'), patch.object(check, 'install_ffmpeg_log_counters'), \
+                    patch.object(check, 'ANALYSIS_RETRY_S', 0.01):
+                check.main(['rtsp://camera.example/live', '--backend', backend, '--settings', 'defaults',
+                            '--set', 'rtsp_open_timeout_s=8.5'])
                 self.assertEqual(opened.call_args.kwargs['timeout'][0], 8.5)
                 self.assertEqual(opened.call_args.kwargs['options']['timeout'], '8500000')
 

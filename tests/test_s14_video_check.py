@@ -15,9 +15,11 @@ from ui import video_check
 from ui.tool_runner import ToolRunner
 
 SHOTS = Path(__file__).resolve().parents[1] / 'screenshots' / 's14'
-GOOD = {'packets': {'fps_in': 25.0, 'delay_estimate_ms': 180}, 'logs': {'rtp_missed': 0},
+GOOD = {'finished': True, 'packets': {'fps_in': 25.0, 'delay_estimate_ms': 180}, 'logs': {'rtp_missed': 0},
+        'link': {'kind': 'udp', 'lost': 0, 'received': 900, 'loss': 0.0, 'kbps': 512.0},
         'frames': {'frames': 250, 'fps_shown': 24.8, 'freezes': 0, 'frozen_s': 0.0}, 'warnings': []}
-WEAK = {'packets': {'fps_in': 25.0}, 'logs': {'rtp_missed': 412},
+WEAK = {'finished': True, 'packets': {'fps_in': 25.0}, 'logs': {'rtp_missed': 412},
+        'link': {'kind': 'udp', 'lost': 412, 'received': 588, 'loss': 0.412, 'kbps': 300.0},
         'frames': {'frames': 90, 'fps_shown': 9.0, 'freezes': 6, 'frozen_s': 7.5}, 'warnings': ['prefer_tcp']}
 SECRET = 'rtsp://admin:Sekret42@10.0.0.6/1'
 
@@ -25,30 +27,31 @@ SECRET = 'rtsp://admin:Sekret42@10.0.0.6/1'
 class SummaryRowTests(WatchdogTestCase):
     def test_plain_words(self):
         row = video_check.row_of('front', GOOD, 0)
-        self.assertEqual(row[:5], ('front', 'так', '24,8', '180 мс', '0'))
+        self.assertEqual(row[:5], ('front', 'так', '24,8', '512 кбіт/с', '0 %'))
         self.assertEqual(row[5], 'добре')
         row = video_check.row_of('rear', WEAK, 0)
-        self.assertEqual(row[4], '412')
+        self.assertEqual(row[4], '41 %')
         for words in ('завмирання', 'втрати', 'TCP'):
             self.assertIn(words, row[5])
 
     def test_a_camera_that_did_not_open(self):
-        for result, code in (({'error': 'timeout'}, 2), ({'frames': {'frames': 0}}, 1), (None, 3)):
+        for result, code in (({'error': 'timeout', 'open_failed': True, 'finished': True}, 2),
+                             ({'frames': {'frames': 0}, 'finished': True}, 1)):
             with self.subTest(code=code):
                 row = video_check.row_of('front', result, code)
                 self.assertEqual(row[1], 'ні')
                 self.assertIn('не', row[5])
 
     def test_the_quick_check(self):
-        row = video_check.row_of('front', {'opened': True, 'frames': 100, 'measured_fps': 12.0, 'stream_fps': 25.0}, 0)
+        row = video_check.row_of('front', {'opened': True, 'frames': 100, 'measured_fps': 12.0, 'stream_fps': 25.0,
+                                           'finished': True}, 0)
         self.assertEqual(row[1:3], ('так', '12,0'))
         self.assertIn('менше кадрів', row[5])
 
-    def test_a_broken_or_damaged_stream_is_not_good(self):
-        quick = {'opened': True, 'frames': 50, 'measured_fps': 25.0, 'stream_fps': 25.0, 'watched_s': 2.0}
+    def test_a_broken_stream_is_not_good(self):
+        quick = {'opened': True, 'frames': 50, 'measured_fps': 25.0, 'stream_fps': 25.0, 'watched_s': 2.0, 'finished': True}
         full = {**GOOD, 'reopens': 0}
-        cases = ((dict(quick, ended_early=True), 'обірвався'), (dict(quick, corrupted=25), 'биті кадри'),
-                 (dict(full, reopens=2), 'перепідключ'), (dict(full, frames={**GOOD['frames'], 'smeared': 9}), 'биті кадри'))
+        cases = ((dict(quick, ended_early=True), 'обірвався'), (dict(full, reopens=2), 'перепідключ'))
         for result, words in cases:
             with self.subTest(words):
                 self.assertIn(words, video_check.row_of('front', result, 0)[5])
@@ -168,7 +171,7 @@ class PageTests(InterfaceCase):
     def test_a_camera_that_fails_does_not_stop_the_others(self):
         page = self.page_with(cameras(2))
         dialog = page.forms['video_link_check'].run()
-        self.end(None, 2)
+        self.end({'open_failed': True, 'finished': True}, 2)
         self.end(GOOD)
         self.assertEqual([dialog.table.item(r, 1).text() for r in range(2)], ['ні', 'так'])
 
