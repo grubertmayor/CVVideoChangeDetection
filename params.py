@@ -1192,6 +1192,15 @@ _SPECS = (
         tracker_reason='Read by the shared object memory.',
     ),
     _spec(
+        'large_object_min_pct', 'Великий новий об’єкт (% кадру)', 'float', 4.0, 0.0, 50.0, 0.5, '% кадру',
+        'Новий об’єкт, бокс якого займає щонайменше стільки відсотків кадру три кадри поспіль (не менше 0,12 с), дає тривогу одразу, без доказу руху: рука чи машина поруч заходить за чверть секунди і стає. Діє лише в перші 1,5 с життя об’єкта; не діє під час навчання фону, секунду після нього і на стрибку яскравості',
+        'лише дуже великі об’єкти дають миттєву тривогу, менше хибних від раптових змін картинки',
+        'миттєву тривогу дають і менші об’єкти, більше хибних від світла та гілок; 0 вимикає правило, лишається тільки доказ руху',
+        PIPELINE_ORDER[10], group='Basic', impact='accuracy', new=True, guessed=True,
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Shared proof: a large new object.',
+    ),
+    _spec(
         'tracker_shift_w040', 'Доказ руху за 0,4 с: зсув', 'float', 0.5, 0.05, 3.0, 0.02, 'довжин тіла',
         'На скільки довжин тіла має зсунутися центр бокса за вікно 0,4 с (його доводять швидкі об’єкти). Досить одного з чотирьох вікон',
         'менше хибних тривог від гілок, пізніша тривога',
@@ -1858,7 +1867,7 @@ BASIC_PARAMS = frozenset({
     'preprocessing_blur_size', 'warmup_frames', 'gsoc_replace_rate', 'gsoc_hits_threshold',
     'subsense_min_color_dist_threshold', 'subsense_color_input', 'mog2_var_threshold', 'mog2_history',
     'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',
-    'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
+    'large_object_min_pct', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
 })
 for _key, _spec_of in list(PARAM_SPECS.items()):
     if _spec_of.ui:

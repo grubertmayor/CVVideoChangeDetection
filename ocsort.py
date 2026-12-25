@@ -570,9 +570,9 @@ class OCSort:
             self.trackers.append(KalmanBoxTracker(dets[d], delta_t=self.delta_t, now=now, fps=fps,
                                                   history_s=confirmer.history_s))
         for track in self.trackers:
-            if track.confirmed or track.missed or len(track.times) < confirmer.required_observations:
+            if track.confirmed or track.missed:
                 continue
-            track.metrics = confirmer.metrics(track.boxes, track.times)
+            track.metrics = confirmer.judge(track.boxes, track.times, track.born)
             track.confirmed = track.metrics['confirmed']
         self.trackers = [t for t in self.trackers if t.missed < self.max_age]
         rows = [np.append(t.last_observation, t.id + 1) for t in self.trackers if t.confirmed]

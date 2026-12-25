@@ -236,7 +236,7 @@ class ObjectMemory:
             return
         proof = self._proof(raw, state)
         if item is not None:
-            if proof is not None:
+            if proof is not None and proof.get('reason') != 'large':       # its size says nothing about its way
                 if self._other_way(item, state):
                     self._give_back(item, raw, now)
                     self._new(raw, state, now, frame, proof)
@@ -246,6 +246,7 @@ class ObjectMemory:
                 body = max(body_size(item['full']), 1.0)
                 if _distance(item['taken_box'], state['box']) < STILL_BODIES * body:
                     self._give_back(item, raw, now)          # rule 4
+                    self._since[raw] = now                   # it is not new any more: only its motion counts
                     item['aged'] = math.inf
                     return
                 item.update(taken=now, taken_box=item['box'])

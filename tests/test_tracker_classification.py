@@ -15,6 +15,7 @@ COMMON_KEYS = frozenset({
     'tracker_type',
     'tracker_max_age',
     'tracker_box_memory_s',
+    'large_object_min_pct',
     'tracker_sigma_floor_px',
     'tracker_max_step_bodies',
     'tracker_turn_share',

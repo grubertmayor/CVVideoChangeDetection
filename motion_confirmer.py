@@ -16,6 +16,12 @@ slow people and removed no false alarm). In a window the centre must
 An object that comes towards the camera or goes away hardly moves its centre: it is proven by its size, the mean of
 ln(width) and ln(height). It must grow, or shrink, by ``change`` as steadily as above, and width **and** height must both go
 that way. (Each side alone is too noisy: a person 12 px wide swings the legs; a car that turns changes only one side.)
+
+A large new object needs none of this (S14 H): a hand is in within four frames and then stands. A track not older than
+``LARGE_MAX_AGE_S`` whose box covered at least ``large_min_pct`` of the picture in its last three sights, over at least
+``LARGE_SPAN_S`` of real time, is confirmed at once. ``quiet_since``: earlier sights do not count (the processor moves it on
+after a warm-up and after a jump of the brightness, when a large part of the picture may differ from the model). What
+was born in ``jump``, a pair of times around such a jump, was made by it and is no new object at all.
 """
 
 import math
@@ -48,6 +54,10 @@ DEFAULT_MAX_STEP_BODIES = 0.45
 DEFAULT_SIGMA_FLOOR_PX = 0.4
 MIN_POINTS = 4                        # observations in a window; the size test needs 6
 MIN_GROWTH_POINTS = 6
+DEFAULT_LARGE_MIN_PCT = 4.0
+LARGE_MAX_AGE_S = 1.5
+LARGE_SIGHTS = 3
+LARGE_SPAN_S = 0.12                   # three sights at 16 fps; at 30 fps 0.1 s of a damaged picture must not alert
 INDEPENDENT_PER_S = 16.0             # boxes nearer in time repeat the same error: they add no certainty
 
 
@@ -105,17 +115,23 @@ class MotionConfirmer:
     """``metrics(boxes, times)`` decides; ``times`` in seconds, ``None`` boxes are frames without the object."""
 
     def __init__(self, min_hits=DEFAULT_MIN_HITS, max_step_bodies=DEFAULT_MAX_STEP_BODIES,
-                 sigma_floor_px=DEFAULT_SIGMA_FLOOR_PX, fps=REFERENCE_FPS, frame_size=None, thresholds=None):
+                 sigma_floor_px=DEFAULT_SIGMA_FLOOR_PX, fps=REFERENCE_FPS, frame_size=None, thresholds=None,
+                 large_min_pct=DEFAULT_LARGE_MIN_PCT):
+        self.quiet_since = -math.inf
+        self.jump = (math.inf, -math.inf)
+        self.large_min_pct = DEFAULT_LARGE_MIN_PCT
         self.thresholds = dict(DEFAULTS)
         self.last_metrics = {}
         self.min_hits, self.max_step_bodies = DEFAULT_MIN_HITS, DEFAULT_MAX_STEP_BODIES
         self.sigma_floor_px, self.fps, self.frame_size = DEFAULT_SIGMA_FLOOR_PX, REFERENCE_FPS, None
         self.configure(min_hits=min_hits, max_step_bodies=max_step_bodies, sigma_floor_px=sigma_floor_px, fps=fps,
-                       frame_size=frame_size, thresholds=thresholds)
+                       frame_size=frame_size, thresholds=thresholds, large_min_pct=large_min_pct)
 
     def configure(self, min_hits=None, max_step_bodies=None, sigma_floor_px=None, fps=None, frame_size=None,
-                  thresholds=None):
+                  thresholds=None, large_min_pct=None):
         """Change single values; None keeps one."""
+        if large_min_pct is not None:
+            self.large_min_pct = max(0.0, float(large_min_pct))
         if min_hits is not None:
             self.min_hits = max(1, int(min_hits))
         if max_step_bodies is not None:
@@ -158,6 +174,30 @@ class MotionConfirmer:
         """The decision and the numbers of the window that proved it (else of the window nearest to a proof)."""
         self.last_metrics = self._decide(boxes, times)
         return dict(self.last_metrics)
+
+    def judge(self, boxes, times, born):
+        """The decision about a track that is seen now: it moves, or it is large and new."""
+        result = self.metrics(boxes, times) if len(times) >= self.required_observations else self._reject()
+        if not result['confirmed'] and self._large_and_new(boxes, times, born):
+            result.update(confirmed=True, reason='large', body=body_size(boxes[-1]))
+            self.last_metrics = dict(result)
+        return result
+
+    def _large_and_new(self, boxes, times, born):
+        now = times[-1]
+        if self.large_min_pct <= 0 or self.frame_size is None or now - born > LARGE_MAX_AGE_S or len(times) < LARGE_SIGHTS:
+            return False
+        if self.jump[0] <= born <= self.jump[1]:
+            return False
+        smallest = self.large_min_pct / 100.0 * self.frame_size[0] * self.frame_size[1]
+        sights = 0
+        for t, box in zip(reversed(times), reversed(boxes)):
+            if t <= self.quiet_since or (box[2] - box[0]) * (box[3] - box[1]) < smallest:
+                return False
+            sights += 1
+            if sights >= LARGE_SIGHTS and now - t >= LARGE_SPAN_S - 1e-6:
+                return True
+        return False
 
     def _decide(self, boxes, times):
         if times is None:

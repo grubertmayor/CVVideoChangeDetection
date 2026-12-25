@@ -47,6 +47,10 @@ def _log_rate_limited(key, message, *args):
     _LOGGER.warning(message, *args)
 
 
+# S14 H: the picture may differ from the model everywhere, a large blob means nothing then
+LARGE_AFTER_WARMUP_S = 1.0       # what stood there while the model learned uncovers its background when it leaves
+LARGE_GAIN_STEP = 0.05           # the camera's exposure changed by this share from one frame to the next
+
 # SuBSENSE model errors closer together than this are one burst: one status message.
 MODEL_ERROR_BURST_S = 5.0
 
@@ -247,6 +251,7 @@ def motion_confirmer_from_settings(
         fps=fps if fps is not None else settings.get('_capture_fps', REFERENCE_FPS),
         frame_size=frame_size,
         thresholds={key: settings.get(key) for key in MOTION_DEFAULTS},
+        large_min_pct=settings.get('large_object_min_pct'),
     )
 
 
@@ -391,9 +396,7 @@ class SimpleTracker:
         for track in self.tracks:
             if track['confirmed'] or track['missed']:
                 continue
-            if len(track['times']) < self.motion_confirmer.required_observations:
-                continue
-            track['metrics'] = self.motion_confirmer.metrics(track['positions'], track['times'])
+            track['metrics'] = self.motion_confirmer.judge(track['positions'], track['times'], track['born'])
             if track['metrics']['confirmed']:
                 track['confirmed'] = True
                 self._newly_confirmed_ids.append(track['id'])
@@ -688,6 +691,9 @@ class BaseProcessor:
         self._keep_objects = False       # this warm-up comes from an exposure change: the scene is the same
         self.box_gaps = []               # (id, seconds, reason) of boxes that came back on this frame (S13 T7)
         self._light_error_at = float('-inf')
+        self._gain_seen = 1.0            # brightness gain of the last frame
+        self._quiet_since = float('-inf')   # large new objects count only from here on (S14 H)
+        self._jump = (float('inf'), float('-inf'))      # the last jump of the brightness, first and last moment
         self.light_ms = 0.0              # compensation + exposure guard on the last frame, for the stage table
         self.box_lost = []               # the same for boxes that never came back
         self._mask = None
@@ -776,6 +782,7 @@ class BaseProcessor:
             self.warmup_target = max(0, int(frames))
         self.warmup_count = 0
         self.warmup_active = self.warmup_target > 0
+        self._quiet_since = self.clock.now + LARGE_AFTER_WARMUP_S
         self.calibration_active = self.warmup_active
         self.calibration_count = 0
         self.calibration_target = self.warmup_target
@@ -829,6 +836,12 @@ class BaseProcessor:
         if self.scene_resets != resets and steady is not bgr_frame:
             self.exposure_guard.forget_level()                # it has seen the scaled frame
             steady = self._steady_light(bgr_frame)
+        gain, before = self.brightness.gain, self._gain_seen
+        self._gain_seen = gain
+        if abs(gain / before - 1.0) > LARGE_GAIN_STEP:
+            now, period = self.clock.now, 1.5 / float(self.settings.get('_capture_fps') or REFERENCE_FPS)
+            self._quiet_since = max(self._quiet_since, now)
+            self._jump = (self._jump[0] if now <= self._jump[1] else now, now + period)     # a ramp is one jump
         # both switched off: no work at all (S13 U8)
         self.light_ms = (time.perf_counter() - started) * 1000.0 if self.brightness.enabled or self.exposure_guard.enabled else 0.0
         return steady
@@ -880,6 +893,7 @@ class BaseProcessor:
             return False
         self.warmup_count += 1
         self.calibration_count = self.warmup_count
+        self._quiet_since = self.clock.now + LARGE_AFTER_WARMUP_S
         if self.warmup_count >= self.warmup_target:
             self.warmup_active = False
             self.calibration_active = False
@@ -1077,6 +1091,9 @@ class BaseProcessor:
         detected = bool(self.blobs)
         self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
         boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
+        confirmer = getattr(self.tracker, 'motion_confirmer', None)
+        if isinstance(confirmer, MotionConfirmer):               # a settings change makes a new one
+            confirmer.quiet_since, confirmer.jump = self._quiet_since, self._jump
         self.tracker.update(boxes, frame_idx, now)
         elapsed = 0.0 if self._tracked_at is None else now - self._tracked_at
         self._tracked_at = now
