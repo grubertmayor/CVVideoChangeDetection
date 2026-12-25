@@ -164,7 +164,7 @@ Detector:
   stays, so swaying shade of leaves still alerts at times; an object that has alerted is never judged, a person with
   their shadow is one object (S14 S).
 - The mask is cleaned against the empty scene before the blobs are built (`clean_mask_enabled`, on; S15 D1). In doubt a part
-  stays an object: looser limits lost hands before a plain wall. Only darker parts count as shadows; a brighter one may be
+  stays an object: looser limits lost hands before a plain wall. In a dark scene a brighter part stays, it may be
   headlights. What was cut as shade is not learned as the scene.
 - Most of the picture on another place for 1 s, in all four quarters, and standing still: «Камеру зрушено, вчу фон заново».
   An object close to the lens never does that (S15 D4).

@@ -2,7 +2,7 @@
 import dataclasses
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -10,6 +10,7 @@ from tests import WatchdogTestCase
 from tests.test_s13_interface import InterfaceCase, cameras
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
+from PySide6.QtWidgets import QApplication
 
 import app
 from robot.cameras import Camera, CameraSetup, Layout
@@ -241,6 +242,23 @@ class WindowTests(InterfaceCase):
             contrast = (1.05) / ((plate / 255.0) ** 2.2 + 0.05)               # white letters
             self.assertGreater(contrast, 4.5, (name, plate))
             self.assertLess(app.HUD_PLATE_ALPHA, 190)                         # more transparent than it was
+
+
+class EndedCameraTests(WatchdogTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.application = QApplication.instance() or QApplication([])
+
+    def test_an_extra_camera_that_ended_shows_no_old_numbers(self):
+        from ui.extra_camera import ExtraCamera
+
+        for end in ('stop', 'retire'):
+            with self.subTest(end), patch('ui.extra_camera.QTimer'):
+                extra = ExtraCamera.__new__(ExtraCamera)
+                extra.timer, extra.canvas, extra.scaler, extra.worker = Mock(), Mock(), Mock(), Mock()
+                extra._ending = None
+                getattr(ExtraCamera, end)(extra)
+                extra.canvas.set_hud_text.assert_called_with('')
 
 
 if __name__ == '__main__':

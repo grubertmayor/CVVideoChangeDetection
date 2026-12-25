@@ -195,8 +195,9 @@ class HeadlightTests(WatchdogTestCase):
         left, whole = self.lit(45, 1.8)
         self.assertGreater(left, 0.9 * whole)
 
-    def test_a_shadow_on_a_floor_goes(self):
+    def test_a_shadow_on_a_floor_goes_and_so_does_the_light_when_it_left(self):
         self.assertEqual(self.lit(130, 0.6)[0], 0)
+        self.assertEqual(self.lit(130, 1.5)[0], 0)
 
 
 class GrayHandTests(WatchdogTestCase):

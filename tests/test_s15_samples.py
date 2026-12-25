@@ -93,6 +93,19 @@ class RecorderTests(WatchdogTestCase):
         self.assertEqual(len(self.sample()[1]['frames']), 45)
         self.assertFalse(self.recorder.save())                                               # closed: nothing to save
 
+    def test_a_second_sample_right_after_the_first_is_whole_too(self):
+        self.feed(0, 5)
+        self.recorder.save()
+        self.feed(5, 110)                                         # the first one is over with its last frame, none is kept
+        self.assertTrue(self.finished.wait(10))
+        while self.recorder._kept:
+            self.recorder._kept.clear()
+        self.finished.clear()
+        self.assertTrue(self.recorder.save())
+        self.feed(110, 215)
+        self.assertTrue(self.finished.wait(10))
+        self.assertGreater(self.done[1][1], 95)
+
     def test_the_memory_has_a_limit(self):
         self.assertEqual(sample_recorder.MAX_BYTES, 60 * 1024 * 1024)
         self.recorder.max_bytes = 300_000

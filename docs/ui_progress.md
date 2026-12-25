@@ -270,3 +270,8 @@ Details: `docs/s13_progress.md`.
 Numbers and open limits: `docs/s14_progress.md`.
 - M 89d96a0, H 5d8c797, S f3a188a, O 45c5e6f, C1 + C2 9703afa, C3 f9839c8; review fixes 9e181c8, ed855a5, c4e0fed, tests 60f52d3, b8f3765.
 - Full suite: 2503 tests, 1 failure (also on master), so not merged; see s14_progress.md.
+
+## S15: clean boxes, honest video check, sample recorder (branch feature/s15)
+
+Numbers and open limits: `docs/s15_progress.md`.
+- V1-V3 007981b, 6b306f3, V4 11e7a6e; D 79d213b; R 0f9e8b5; review fixes and the last rules of D: the commit after them.

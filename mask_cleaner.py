@@ -8,10 +8,10 @@ box of the object beside it or gets a box of its own. Four steps, all against th
 1. same       the place looks as the empty scene does: no foreground. Needs no texture, cuts trails.
 2. soft       shade, glow or a reflection beside an object that changes slowly, all channels one way: cut away where it
               fades into the surroundings without an edge. The inside of a hand or a white shirt has edges all round.
-3. lit        a whole darker part whose brightness ratio changes slowly and that has no sharp outline is only a shadow.
+3. lit        a whole part whose brightness ratio changes slowly and that has no sharp outline is only lit differently.
               «Sharp» is measured against the depth of the shade: a faint car in the snow has a faint but sharp outline.
-              A brighter part stays: it was the light of headlights, which runs before the car (day clips and the user's
-              room had none). ShadowFilter still judges a patch of sun.
+              In a dark scene a brighter part stays: it is the light of headlights or a torch, which runs before the
+              object. By day it is a place that a shadow has left.
 4. uncovered  the outline of the part is in the picture of the scene but not in the frame: an object stood there when the
               scene was learned. Dropped, and the place is learned at once. Only a part that stands still: the blurred
               outline of a fast hand is weaker than the texture it covers. An outline that is hard to see now (a door
@@ -38,6 +38,7 @@ SOFT_STEP, SOFT_COLOUR, SOFT_OPEN = 0.03, 0.10, 0.3      # shade beside an objec
 OUTLINE_SHARE = 0.85                             # the outline must be smoother still than the inside
 SHARP, NO_SLOPE = 0.16, 0.015                    # slope of the outline / depth of the shade: shadows <= 0.12, faint cars 0.2
 LIT_COLOUR = 0.35                                # log ratio, highest - lowest channel: shadows <= 0.18, headlights 0.9
+DARK_SCENE = 85.0                                # mean gray level: night streets 71-81, the darkest day clip 101
 FACTORS = (0.42, 2.3)                            # brightness now / before that light can explain
 UNCOVERED_LEVELS = 1.5                           # how much weaker the outline is now, gray levels per px
 SURE_S, STILL_S, STILL_OVERLAP = 0.15, 0.5, 0.85  # how long a part stands still: clear outline, doubtful outline
@@ -68,11 +69,11 @@ def _sharp(light):
     return max(NO_SLOPE, SHARP * abs(float(np.median(_some(light)))))
 
 
-def _overlap(a, b):
-    w, h = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
-    if w <= 0 or h <= 0:
-        return 0.0
-    return w * h / float((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - w * h)
+def _overlaps(box, others):
+    """Overlap (intersection / union) of ``box`` with every row of ``others``."""
+    size = np.minimum(others[:, 2:], box[2:]) - np.maximum(others[:, :2], box[:2])
+    both = np.maximum(size, 0).prod(axis=1)
+    return both / ((others[:, 2:] - others[:, :2]).prod(axis=1) + (box[2] - box[0]) * (box[3] - box[1]) - both)
 
 
 class _Compared:
@@ -168,11 +169,16 @@ class _Compared:
         return float(((was > 2 * now) & (was > OLD_LEVELS)).mean()), float(((now > 2 * was) & (now > OLD_LEVELS)).mean())
 
 
-def _only_lit(part, inside, seen, at, edge_limit, spread_limit):
+def _only_lit(part, inside, seen, at, edge_limit, spread_limit, dark_scene=False):
     rows, columns = (_some(each) for each in np.nonzero(inside))          # a sample of the part, the cheap questions first
-    light, levels, one_way, colour, step = (each[at][rows, columns] for each in (
-        seen.light, seen.gray_change, seen.one_way, seen.colour, seen.step))
-    if np.median(light) >= 0 or light.std() >= spread_limit or one_way.mean() <= 0.95 or np.median(colour) >= LIT_COLOUR:
+    light = seen.light[at][rows, columns]
+    if dark_scene and np.median(light) >= 0:
+        return False
+    if light.std() >= spread_limit:
+        return False
+    levels, one_way, colour, step = (each[at][rows, columns] for each in (
+        seen.gray_change, seen.one_way, seen.colour, seen.step))
+    if one_way.mean() <= 0.95 or np.median(colour) >= LIT_COLOUR:
         return False
     low, high = math.log(FACTORS[0]), math.log(FACTORS[1])
     if ((light > low) & (light < high)).mean() <= 0.97 or max(
@@ -193,10 +199,14 @@ class MaskCleaner:
 
     def reset(self):
         self._still = []                         # (box, seconds in the same place) of the parts of the last frame
+        self._places = None                      # the same boxes, one row each
         self.shade = None                        # what the last frame lost as mere light: a passing shadow is not the scene
 
     def _stands_since(self, box, seconds):
-        return next((since + seconds for old, since in self._still if _overlap(box, old) >= STILL_OVERLAP), 0.0)
+        if not self._still:
+            return 0.0
+        same = np.flatnonzero(_overlaps(np.array(box), self._places) >= STILL_OVERLAP)
+        return self._still[same[0]][1] + seconds if len(same) else 0.0
 
     def clean(self, frame, mask, scene, settings=None, unseen=None, seconds=0.0):
         """(mask without what is not an object, {step: parts it removed}).
@@ -210,6 +220,7 @@ class MaskCleaner:
         if w == 0 or scene is None or scene.shape != frame.shape:
             self._still = []
             return mask, counts
+        dark = float(np.dot(cv2.mean(scene)[:3], (0.114, 0.587, 0.299))) < DARK_SCENE
         height, width = mask.shape[:2]
         top, left_side = max(0, y - MARGIN), max(0, x - MARGIN)
         region = slice(top, min(height, y + h + MARGIN)), slice(left_side, min(width, x + w + MARGIN))
@@ -237,7 +248,7 @@ class MaskCleaner:
             at = slice(max(0, y - 5), y + h + 5), slice(max(0, x - 5), x + w + 5)
             part = (labels[at] == number).astype(np.uint8)
             inside = part > 0
-            if _only_lit(part, inside, seen, at, limits['clean_edge_limit'], limits['clean_spread_limit']):
+            if _only_lit(part, inside, seen, at, limits['clean_edge_limit'], limits['clean_spread_limit'], dark):
                 left[at][inside] = 0
                 shade[at][inside] = 255
                 counts['lit'] += 1
@@ -257,6 +268,7 @@ class MaskCleaner:
                 continue
             still.append((box, since))
         self._still = still
+        self._places = np.array([box for box, _since in still])
         if shade.any():
             self.shade = np.zeros_like(mask)
             self.shade[region] = shade

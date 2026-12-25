@@ -129,6 +129,7 @@ class ExtraCamera:
     def retire(self):
         """Ask the capture to end without waiting for it; the worker while it still runs, else None (S13 A3)."""
         self.timer.stop()
+        self.canvas.set_hud_text('')             # no numbers of a stream that has ended
         worker, scaler = self.worker, self.scaler
         self.worker = self.scaler = None
         if scaler is not None:
@@ -142,6 +143,7 @@ class ExtraCamera:
 
     def stop(self, timeout=5.0):
         self.timer.stop()
+        self.canvas.set_hud_text('')
         worker, scaler = self.worker, self.scaler
         self.worker = self.scaler = None
         if scaler is not None:

@@ -64,7 +64,10 @@ class CameraTurned:
         if not self._another_place(cells, _cells(scene)):
             self._since = None
             return False
-        if earlier is None or not self._stands_still(cells, earlier):
+        if earlier is None:
+            return False
+        if not self._stands_still(cells, earlier):
+            self._since = None
             return False
         if self._since is None:
             self._since = now

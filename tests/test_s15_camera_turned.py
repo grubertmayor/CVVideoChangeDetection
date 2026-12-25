@@ -62,6 +62,13 @@ class CameraTurnedTests(WatchdogTestCase):
         wide = np.hstack([self.here, self.there, self.here])
         self.assertEqual(turns([wide[:, 8 * i:8 * i + 320] for i in range(80)], self.here), [])
 
+    def test_the_whole_second_must_stand_still(self):
+        """Somebody in a patterned coat before the lens: still for a moment, then moving, then still again."""
+        wide = np.hstack([self.there, self.here[:, ::-1], self.there])
+        moving = [wide[:, 24 * i:24 * i + 320] for i in range(1, 16)]
+        pictures = [self.there] * 14 + moving + [wide[:, 360:680]] * 12
+        self.assertEqual(turns(pictures, self.here), [])
+
     def test_a_scene_without_texture_says_nothing(self):
         self.assertEqual(turns([self.there] * 48, np.full((240, 320, 3), 120, np.float32)), [])
 

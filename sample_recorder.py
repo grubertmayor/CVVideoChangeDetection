@@ -124,6 +124,8 @@ class SampleRecorder:
         self._kept.append((jpeg.tobytes(), record))
         self._bytes += len(self._kept[-1][0])
         if self._sample is not None:
+            if self._sample['pressed_at'] is None:           # pressed before any frame was kept
+                self._sample['pressed_at'] = record['t']
             self._write_kept()
             if not 0 <= record['t'] - self._sample['pressed_at'] < AFTER_S:
                 self._finish()
@@ -136,7 +138,7 @@ class SampleRecorder:
         folder = next(path for path in (self.folder / (stamp + end) for end in [''] + ['_%d' % n for n in range(2, 100)])
                       if not path.exists())
         folder.mkdir(parents=True)
-        self._sample = {'folder': folder, 'frames': [], 'pressed_at': self._kept[-1][1]['t'] if self._kept else 0.0}
+        self._sample = {'folder': folder, 'frames': [], 'pressed_at': self._kept[-1][1]['t'] if self._kept else None}
         self._write_kept()
 
     def _write_kept(self):
