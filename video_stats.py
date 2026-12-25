@@ -8,6 +8,8 @@ Works with any camera: no ONVIF, no brand knowledge, only what the receiver sees
   than its best frame a frame arrives relative to its pts (arrival - pts, minus the window's minimum).
 - FrameStats: per shown frame (time, measured delay or None, smeared or not): shown fps, freezes (a picture
   held longer than freeze_s), delay percentiles, smeared frames.
+- LinkMeter: lost and received RTP packets and bytes with their times (S15 V4): the last 10 s for the plate on the
+  picture, the totals for the video check.
 - FfmpegLogCounters: a logging.Handler for PyAV's 'libav' loggers that turns FFmpeg's per-packet messages
   ('RTP: missed N packets', 'error while decoding MB ...', ...) into counters with a sequence number, so a
   reader can tell whether anything went wrong while it demuxed / decoded one frame, and keeps them off the
@@ -20,6 +22,23 @@ import threading
 from collections import deque
 
 RTP_PAYLOAD_BYTES = 1400              # a camera's RTP packet payload, about (MTU 1500 - headers)
+LINK_STALE_S = 2.0                    # no packet for this long: a loss or a bitrate would be an old number
+
+
+def rtp_packets(size):
+    """About how many RTP packets carried a compressed frame of ``size`` bytes."""
+    return -(-int(size) // RTP_PAYLOAD_BYTES)
+
+
+def loss_ratio(lost, received):
+    total = lost + received
+    return lost / total if total > 0 else None
+
+
+def loss_text(loss):
+    """Whole per cent; something lost is never '0 %'."""
+    percent = loss * 100.0
+    return '<1 %' if 0 < percent < 1 else '{:.0f} %'.format(percent)
 
 
 def percentile(values, q):
@@ -106,6 +125,49 @@ class PacketStats:
         if estimate is not None:
             out['delay_estimate_ms'] = estimate
         return out
+
+
+class LinkMeter:
+    """Lost and received RTP packets and bytes: a window with times and the totals. One thread adds, others read."""
+
+    def __init__(self, window_s=10.0):
+        self.window_s = float(window_s)
+        self._lock = threading.Lock()
+        self._entries = deque()               # (time, received, lost, bytes)
+        self._last_at = None                  # the last time anything arrived
+        self._totals = {'received': 0, 'lost': 0, 'bytes': 0}
+
+    def add(self, now, received=0, lost=0, size=0):
+        with self._lock:
+            self._entries.append((now, received, lost, size))
+            if received or size:
+                self._last_at = now
+            for key, value in (('received', received), ('lost', lost), ('bytes', size)):
+                self._totals[key] += value
+            self._forget(now)
+
+    def _forget(self, now):
+        while self._entries and self._entries[0][0] < now - self.window_s:
+            self._entries.popleft()
+
+    def window(self, now):
+        """{'lost', 'received', 'loss' (0..1 or None), 'kbps'} of the last window; None when nothing arrived for
+        LINK_STALE_S."""
+        with self._lock:
+            self._forget(now)
+            if self._last_at is None or now - self._last_at >= LINK_STALE_S:
+                return None
+            entries = list(self._entries)
+        received, lost, size = (sum(entry[i] for entry in entries) for i in (1, 2, 3))
+        out = {'received': received, 'lost': lost, 'loss': loss_ratio(lost, received), 'kbps': None}
+        span = entries[-1][0] - entries[0][0] if entries else 0.0
+        if span > 0:                          # n frames cover n frame intervals
+            out['kbps'] = size * 8.0 / (span * len(entries) / (len(entries) - 1)) / 1000.0
+        return out
+
+    def totals(self):
+        with self._lock:
+            return dict(self._totals)
 
 
 class FrameStats:
@@ -226,14 +288,23 @@ class FfmpegLogCounters(logging.Handler):
             return dict(self.counts, events=dict(self.events), sequence=self.sequence, other=self.other)
 
 
+def hear_every_message():
+    """PyAV gives equal messages in a row as one '(repeated N more times)': losses of the same size were counted once
+    (S15 V4: 6 lost packets instead of 18)."""
+    import av.logging as av_logging
+    av_logging.set_skip_repeated(False)
+
+
 def install_ffmpeg_log_counters(av_module=None, level=None):
     """A FfmpegLogCounters on PyAV's 'libav' logger (propagation off: nothing on the console) with FFmpeg's
-    level raised to WARNING so the per-packet messages are produced. Returns the handler."""
+    level raised to WARNING so the per-packet messages are produced, each of them (hear_every_message). Returns the
+    handler."""
     if av_module is None:
         import av as av_module                  # noqa: N813
     import av.logging as av_logging
     counters = FfmpegLogCounters()
     av_logging.set_level(av_logging.WARNING if level is None else level)
+    hear_every_message()
     logger = logging.getLogger('libav')
     logger.addHandler(counters)
     logger.propagate = False

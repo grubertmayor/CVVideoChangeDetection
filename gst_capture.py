@@ -45,6 +45,7 @@ import numpy as np
 
 import gst_support
 from rtsp_secrets import mask_rtsp_text
+from video_stats import LinkMeter
 
 LOG = logging.getLogger('gst_capture')
 _LOG_INTERVAL_S = 10.0
@@ -228,6 +229,7 @@ class KeyframeGate:
         self.waiting = True
         self.dropped = 0
         self.probe_id = None
+        self.on_bytes = None
 
     def accept(self, buffer):
         if self.waiting:
@@ -236,6 +238,11 @@ class KeyframeGate:
                 return False
             self.waiting = False
         return True
+
+    def took(self, buffer):
+        """S15 V4: the bytes of a frame, for the bitrate (a frame dropped here did arrive)."""
+        if self.on_bytes is not None:
+            self.on_bytes(buffer.get_size())
 
     def accept_list(self, buffers):
         """A buffer list is judged by its first buffer (h264parse/h265parse push one access unit each)."""
@@ -253,13 +260,74 @@ class KeyframeGate:
     def probe(self, _pad, info):
         Gst = self._Gst
         if info.type & Gst.PadProbeType.BUFFER:
-            return Gst.PadProbeReturn.OK if self.accept(info.get_buffer()) else Gst.PadProbeReturn.DROP
+            buffer = info.get_buffer()
+            self.took(buffer)
+            return Gst.PadProbeReturn.OK if self.accept(buffer) else Gst.PadProbeReturn.DROP
         if info.type & Gst.PadProbeType.BUFFER_LIST:
-            return Gst.PadProbeReturn.OK if self.accept_list(info.get_buffer_list()) else Gst.PadProbeReturn.DROP
+            buffers = info.get_buffer_list()
+            for index in range(buffers.length()):
+                self.took(buffers.get(index))
+            return Gst.PadProbeReturn.OK if self.accept_list(buffers) else Gst.PadProbeReturn.DROP
         event = info.get_event()
         if event is not None:
             self.on_event(event)
         return Gst.PadProbeReturn.OK
+
+
+class LinkWatch:
+    """S15 V4: lost and received packets from the rtpjitterbuffer's own counters (they only grow: differences), bytes
+    from the parser's probe. ``poll`` runs on the reader thread, at most every POLL_S."""
+
+    POLL_S = 0.5
+
+    def __init__(self, transport):
+        self.transport = transport
+        self.meter = LinkMeter()
+        self._lock = threading.Lock()
+        self._buffers = []                    # [jitter buffer, lost, pushed at the last poll]
+        self._bytes = 0
+        self._polled_at = None
+
+    def watch(self, jitterbuffer):
+        with self._lock:
+            self._buffers.append([jitterbuffer, 0, 0])
+
+    def took(self, size):
+        with self._lock:
+            self._bytes += size
+
+    @staticmethod
+    def _is_video(jitterbuffer):
+        """False only for a buffer known to carry something else (the sound's losses are not the picture's)."""
+        pad = jitterbuffer.get_static_pad('sink') if hasattr(jitterbuffer, 'get_static_pad') else None
+        caps = pad.get_current_caps() if pad is not None else None
+        media = caps.get_structure(0).get_string('media') if caps is not None and caps.get_size() else None
+        return media in (None, 'video')
+
+    def poll(self, now):
+        if self._polled_at is not None and now - self._polled_at < self.POLL_S:
+            return
+        self._polled_at = now
+        with self._lock:
+            buffers, size, self._bytes = list(self._buffers), self._bytes, 0
+        lost = received = 0
+        for entry in buffers:
+            if not self._is_video(entry[0]):
+                continue
+            stats = entry[0].get_property('stats')
+            now_lost, now_pushed = (stats.get_uint64(key)[1] for key in ('num-lost', 'num-pushed'))
+            lost += max(0, now_lost - entry[1])
+            received += max(0, now_pushed - entry[2])
+            entry[1:] = now_lost, now_pushed
+        self.meter.add(now, received, lost, size)
+
+    def numbers(self, now):
+        numbers = self.meter.window(now)
+        if numbers is None:
+            return None
+        if self.transport != 'udp':
+            numbers['loss'] = None
+        return dict(numbers, kind=self.transport)
 
 
 def choose_decoder(codec, preference, decoders):
@@ -406,6 +474,7 @@ class GstRtspCapture:
         self.corrupted_dropped = 0
         self._gates = []
         self._decoder_delay = DecoderDelay()
+        self._link = LinkWatch(transport)
         self._url = url
 
         self._pipeline = Gst.Pipeline.new('rtsp')
@@ -438,6 +507,7 @@ class GstRtspCapture:
         self._convert.link(caps)
         caps.link(self._sink)
         source.connect('pad-added', self._on_pad_added)
+        source.connect('new-manager', self._on_new_manager)
         if '?' in url:
             source.connect('on-sdp', self._on_sdp)      # only a query is lost by rtspsrc
         self._bus = self._pipeline.get_bus()
@@ -465,8 +535,16 @@ class GstRtspCapture:
         except (TypeError, ValueError, AttributeError) as error:
             self._set_error('cannot adjust the SDP control URLs: {}'.format(error))
 
+    def _on_new_manager(self, _source, manager):
+        # rtpbin; on GStreamer's thread, before the first packet
+        try:
+            manager.connect('new-jitterbuffer', lambda _bin, buffer, _session, _ssrc: self._link.watch(buffer))
+        except TypeError as error:              # another RTP manager without that signal: no loss figure
+            LOG.info('GStreamer: no packet counters: %s', error)
+
     def _gate_keyframes(self, parse):
         gate = KeyframeGate(self._Gst)
+        gate.on_bytes = self._link.took
         Gst = self._Gst
         if parse.find_property('config-interval') is not None:
             # SPS/PPS with every keyframe: the first frame after the gate decodes even when the
@@ -581,6 +659,13 @@ class GstRtspCapture:
         ms, frames = self._decoder_delay.ms(), self._decoder_delay.held_frames()
         return None if ms is None or frames is None else (self.decoder_name, ms, frames)
 
+    def link_numbers(self, now=None):
+        """S15 V4: as PyAvRtspCapture.link_numbers."""
+        return self._link.numbers(time.perf_counter() if now is None else now)
+
+    def link_totals(self):
+        return dict(self._link.meter.totals(), kind=self.transport)
+
     # -- cv2.VideoCapture contract ----------------------------------------------------------------
 
     @property
@@ -596,6 +681,7 @@ class GstRtspCapture:
         if self._sample is not None:          # the frame that proved the open
             return True
         self._poll_bus()
+        self._link.poll(time.perf_counter())
         if self._error is not None:
             return False
         deadline = time.monotonic() + self._stall_ns / 1e9

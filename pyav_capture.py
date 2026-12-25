@@ -29,7 +29,7 @@ import time
 
 import cv2
 
-from video_stats import FfmpegLogCounters, PacketStats
+from video_stats import FfmpegLogCounters, LinkMeter, PacketStats, hear_every_message, rtp_packets
 
 LOG = logging.getLogger('app.pyav')
 RELEASE_JOIN_S = 2.0                  # release() waits this long for the reader (it never closes under it)
@@ -83,6 +83,7 @@ class LogRouter(logging.Handler):
                 logger.propagate = False          # never on the console (DEBUG_ENV: the 'ffmpeg' logger)
                 logger.setLevel(logging.DEBUG)
                 cls._instance = router
+            hear_every_message()
             return cls._instance
 
     def register(self, thread_ident, sink):
@@ -182,6 +183,7 @@ class PyAvRtspCapture:
         self.error = None
         self.counters = FfmpegLogCounters()
         self.packets = PacketStats(window_s=10.0)
+        self.link = LinkMeter()
         self._released = False
         # S7 V4, TCP only: a backlog (packets arriving more than latency_guard_ms behind their PTS) is skipped
         # up to the newest key frame instead of being decoded and shown late; 0 = off
@@ -238,6 +240,7 @@ class PyAvRtspCapture:
         if self.router is not None:
             self.router.register(ident, self.counters)
         mark = self.counters.sequence
+        lost_before = 0
         try:
             for packet in self._container.demux(self._stream):
                 if self._stop.is_set():
@@ -248,6 +251,9 @@ class PyAvRtspCapture:
                 pts_s = packet.pts * self._time_base if packet.pts is not None and self._time_base else None
                 if packet.size:
                     self.packets.add(now, packet.size, packet.is_keyframe, pts_s)
+                    lost = self.counters.counts['rtp_missed']
+                    self.link.add(now, rtp_packets(packet.size), lost - lost_before, packet.size)
+                    lost_before = lost
                 if self._skip_for_catch_up(now, pts_s, packet.is_keyframe):
                     self._stats['skipped'] += 1
                     mark = self.counters.sequence
@@ -496,6 +502,24 @@ class PyAvRtspCapture:
         if self.catching_up_s() >= self.catchup_timeout_s > 0:
             return 'catchup'                 # S7 V4: could not catch up in time: a fresh session will
         return None
+
+    def link_numbers(self, now=None):
+        """S15 V4: {'kind', 'loss' (0..1; None but on UDP), 'kbps', 'lost', 'received'} of the last 10 s; None when no
+        packet came for 2 s. TCP and SRT repair a loss themselves: it shows as delay, not as lost packets."""
+        numbers = self.link.window(self._clock() if now is None else now)
+        if numbers is None:
+            return None
+        if self.transport != 'udp':
+            numbers['loss'] = None
+        return dict(numbers, kind=self.transport)
+
+    def link_totals(self):
+        return dict(self.link.totals(), kind=self.transport)
+
+    def stream_info(self):
+        """The codec as the video check shows it."""
+        ctx = self._stream.codec_context
+        return {'codec': self.codec, 'profile': getattr(ctx, 'profile', None), 'width': self.width, 'height': self.height}
 
     def stats(self):
         out = dict(self._stats)
