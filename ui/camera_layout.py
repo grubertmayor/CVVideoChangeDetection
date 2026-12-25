@@ -320,13 +320,17 @@ class CameraWindow(QWidget):
             self.tile.setGeometry(QRect(*(round(v) for v in fit(self.tile.aspect, (0, 0, self.width(), self.height())))))
 
     def take_shape(self):
-        """Another picture shape: the centre and the area of the window stay."""
+        """Another picture shape: the centre and the area of the window stay, its title bar never leaves the screen."""
         if self.isMaximized() or self.isFullScreen():
             return self.place()
         old, aspect = self.geometry(), self.tile.aspect
         width = math.sqrt(old.width() * old.height() * aspect)
         size = QSize(round(width), round(width / aspect))
-        self.setGeometry(QRect(old.center() - QPoint(size.width() // 2, size.height() // 2), size))
+        corner = old.center() - QPoint(size.width() // 2, size.height() // 2)
+        screen, frame = self.screen().availableGeometry(), self.frameGeometry()
+        corner.setX(max(corner.x(), min(old.x(), screen.x() + old.x() - frame.x())))
+        corner.setY(max(corner.y(), min(old.y(), screen.y() + old.y() - frame.y())))      # below the title bar
+        self.setGeometry(QRect(corner, size))
 
     def _settled(self):
         if self.tile is None or not self.isVisible():

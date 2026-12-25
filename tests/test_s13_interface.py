@@ -235,6 +235,17 @@ class CustomLayoutTests(InterfaceCase):
         self.enter('s13')
         self.assertEqual(window.ip_page.cameras_view.windows['cam2'].geometry().getRect()[:2], place[:2])
 
+    def test_a_new_shape_never_moves_the_top_of_an_own_window_off_the_screen(self):
+        self.place(2, 'windows')
+        own = self.open().ip_page.cameras_view.windows['cam2']
+        screen = own.screen().availableGeometry()
+        own.setGeometry(screen.x() + 2, screen.y() + 2, 640, 360)       # 4:3 about the same centre: 58 px higher
+        self.frames()
+        self.settle()
+        self.assertAlmostEqual(own.width() / own.height(), OLD, delta=0.03)
+        self.assertGreaterEqual(own.frameGeometry().top(), screen.top())
+        self.assertGreaterEqual(own.frameGeometry().left(), screen.left())
+
     def test_the_right_click_menu_of_every_camera(self):
         self.place(3)
         self.open()
