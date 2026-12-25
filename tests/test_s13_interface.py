@@ -138,19 +138,6 @@ class LayoutMatrixTests(InterfaceCase):
         self.assertEqual((tile.alert.text(), tile.alert.isHidden()), ('НОВИЙ ОБ’ЄКТ #3', False))
         self.shot('u1_one_camera_with_alert')
 
-    def test_another_shape_of_the_same_camera_in_a_custom_layout_keeps_its_centre(self):
-        self.place(2, 'custom', (('cam1', (0.1, 0.1, 0.5, 0.5)), ('cam2', (0.6, 0.6, 0.3, 0.3))))
-        self.open()
-        self.frames()
-        before = self.window.ip_page.cameras_view.tiles['cam1'].geometry()
-        self.window.canvas._image = QImage(640, 480, QImage.Format.Format_RGB888)
-        self.window.ip_page.cameras_view.check_shapes()
-        after = self.window.ip_page.cameras_view.tiles['cam1'].geometry()
-        self.assertAlmostEqual(after.width() / after.height(), OLD, delta=0.03)
-        self.assertLess((after.center() - before.center()).manhattanLength(), 5)
-        self.assertAlmostEqual(after.width() * after.height(), before.width() * before.height(),
-                               delta=0.05 * before.width() * before.height())
-
 
 class CustomLayoutTests(InterfaceCase):
     def mouse(self, canvas, kind, pos):
@@ -187,12 +174,12 @@ class CustomLayoutTests(InterfaceCase):
         self.drag('cam2', QPoint(w - 1, h - 1), QPoint(-40, -30))
         x2, y2, w2, h2 = self.rects()['cam2']
         self.assertEqual((x2, y2), (x, y))
-        self.assertLess(w2, w)
-        self.assertAlmostEqual(w2 / h2, OLD, delta=0.04)
+        self.assertEqual((w2, h2), (w - 40, h - 30))                             # S14 C1: any shape
         window.driving.shortcuts['C'].activated.emit()
         self.assertIn('збережено', window.ip_page.cameras_view._message.text())
         stored = self.store.get('s13').camera_setup.layout
-        self.assertEqual((stored.preset, stored.rects[-1][0]), ('custom', 'cam2'))     # touched last = in front
+        self.assertEqual((stored.preset, [name for name, _rect in stored.rects]),
+                         ('custom', ['cam1', 'cam2', 'cam3']))                    # S14 C2: touching changes no order
         placed = self.rects()
         window._show_selection_page()
         self.enter('s13')
@@ -291,7 +278,7 @@ class DrivingModeTests(InterfaceCase):
         self.assertEqual(window.geometry(), geometry)
         self.assertEqual((FakeWorker.started, list(getattr(window.worker, 'commands', ()))), (started, commands))
 
-    def test_custom_is_scaled_as_a_whole(self):
+    def test_custom_is_the_same_arrangement_on_the_whole_screen(self):
         self.place(2, 'custom', (('cam1', (0.0, 0.0, 0.6, 0.6)), ('cam2', (0.6, 0.6, 0.3, 0.3))))
         window = self.open()
         self.frames()
@@ -299,8 +286,9 @@ class DrivingModeTests(InterfaceCase):
         window.driving.enter('екран')
         self.settle()
         after = self.rects()
-        factors = [after[n][2] / before[n][2] for n in before] + [after[n][3] / before[n][3] for n in before]
-        self.assertLess(max(factors) - min(factors), 0.03)
+        for side in (2, 3):                                  # S14 C1: each side takes the whole screen
+            factors = [after[n][side] / before[n][side] for n in before]
+            self.assertLess(max(factors) - min(factors), 0.03)
         window.driving.leave()
         self.settle()
         for name in before:
@@ -436,7 +424,7 @@ class DetectorTabTests(InterfaceCase):
     COMMON = {'corruption_filter_enabled', 'wind_stabilization', 'exposure_guard_enabled', 'brightness_compensation_enabled',
               'warmup_frames', 'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',
               'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted',
-              'analysis_max_stride'}
+              'analysis_max_stride', 'large_object_min_pct', 'shadow_filter_enabled'}
     OWN = {'subsense': {'subsense_min_color_dist_threshold', 'subsense_color_input'},
            'gsoc': {'gsoc_replace_rate', 'gsoc_hits_threshold', 'preprocessing_blur_size'},
            'mog2': {'mog2_var_threshold', 'mog2_history', 'preprocessing_blur_size'}}

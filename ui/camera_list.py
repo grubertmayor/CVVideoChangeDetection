@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 from robot import privacy
 from robot.camera_secrets import split_password
 from robot.cameras import ROLES, Camera
+from ui.camera_layout import add_order_actions
 
 COLUMNS = ('Назва', 'HD URL', 'SD URL', 'Роль')
 ROLE_TEXT = {'main': 'основна', 'extra': 'додаткова'}
@@ -63,6 +65,9 @@ class CameraListEditor(QWidget):
         for column, tip in enumerate(TOOLTIPS):
             self.table.horizontalHeaderItem(column).setToolTip(tip)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.arrange = None                  # S14 C2: (can(name), bring(name, front)) of the camera area
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_menu)
         layout.addWidget(self.table, 1)
         buttons = QHBoxLayout()
         self.add_button = QPushButton('Додати камеру')
@@ -91,6 +96,22 @@ class CameraListEditor(QWidget):
         self._rendering = False
         self.new_transport = 'tcp'           # the transport of the video settings
         self.table.itemChanged.connect(self._typed)
+
+    def menu_for(self, name):
+        """Which camera lies on which: here also a camera that another one hides completely can be reached."""
+        menu = QMenu(self)
+        can, bring = self.arrange or (lambda _name: False, lambda _name, _front: None)
+        actions = add_order_actions(menu, lambda front: bring(name, front))
+        if not can(name):
+            for action in actions:
+                action.setEnabled(False)
+            menu.addAction('Порядок камер є лише в розкладці «Власна»').setEnabled(False)
+        return menu
+
+    def _show_menu(self, position):
+        row = self.table.rowAt(position.y())
+        if row >= 0:
+            self.menu_for(self._cell(row, 0)).exec(self.table.viewport().mapToGlobal(position))
 
     def set_cameras(self, cameras, title='Камери'):
         self.heading.setText(title)

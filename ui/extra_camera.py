@@ -106,7 +106,8 @@ class ExtraCamera:
         if worker is None:
             return
         ratio = self.canvas.devicePixelRatioF()
-        scaler.set_target(round(self.canvas.width() * ratio), round(self.canvas.height() * ratio))
+        scaler.set_target(round(self.canvas.width() * ratio), round(self.canvas.height() * ratio),
+                          getattr(self.canvas, 'stretched', False))
         display = scaler.take()
         now = time.perf_counter()
         if display is not None and display['sequence'] != self._last_sequence:

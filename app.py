@@ -3028,16 +3028,16 @@ class DisplayScaler:
     def __init__(self, source):
         self._source = source
         self._lock = threading.Lock()
-        self._target = (0, 0)
+        self._target = (0, 0, False)
         self._latest = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name='display-scaler', daemon=True)
         self._thread.start()
 
-    def set_target(self, width, height):
-        """Canvas size in physical pixels."""
+    def set_target(self, width, height, stretched=False):
+        """Canvas size in physical pixels; stretched: the picture takes exactly this shape (S14 C1)."""
         with self._lock:
-            self._target = (max(0, int(width)), max(0, int(height)))
+            self._target = (max(0, int(width)), max(0, int(height)), bool(stretched))
 
     def take(self):
         """The newest scaled frame dict (with 'source_size'), or None if nothing new."""
@@ -3053,10 +3053,13 @@ class DisplayScaler:
         self._thread.join(timeout)
 
     @staticmethod
-    def fit(frame, target, pixel_aspect=(1, 1)):
+    def fit(frame, target, pixel_aspect=(1, 1), stretched=False):
         height, width = frame.shape[:2]
         if target[0] <= 0 or target[1] <= 0:
             return frame
+        if stretched:                                     # each side on its own, never enlarged here
+            size = min(width, target[0]), min(height, target[1])
+            return frame if size == (width, height) else cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
         fitted = _display_size(width, height, pixel_aspect).scaled(QSize(*target), Qt.AspectRatioMode.KeepAspectRatio)
         if fitted.isEmpty():
             return frame
@@ -3072,9 +3075,9 @@ class DisplayScaler:
                     continue
                 frame = display['frame']
                 with self._lock:
-                    target = self._target
+                    *target, stretched = self._target
                 scaled = dict(display)
-                scaled['frame'] = self.fit(frame, target, display.get('pixel_aspect', (1, 1)))
+                scaled['frame'] = self.fit(frame, target, display.get('pixel_aspect', (1, 1)), stretched)
                 scaled['source_size'] = (frame.shape[1], frame.shape[0])
             except (cv2.error, KeyError, AttributeError, ValueError) as error:
                 _log_rate_limited('display-scaler', 'Display scaling failed: %s', error)
@@ -3100,6 +3103,7 @@ class VideoCanvas(QWidget):
         self._source_size = None            # (w, h) of the camera frame the overlays refer to
         self._pixel_aspect = (1, 1)
         self.last_paint_scaled = False
+        self.stretched = False              # S14 C1: the custom layout fills the widget, whatever the video's shape
         self.resized = None                 # callback: the display target size changed
         self.corrupted_indicator = False
         self.draw_mode = False
@@ -3149,9 +3153,20 @@ class VideoCanvas(QWidget):
         size = _display_size(*self.source_frame_size(), self._pixel_aspect)
         return size.width() / size.height() if size.height() > 0 else None
 
+    def set_stretched(self, on):
+        """Fill the whole widget; x and y then have scales of their own, for the boxes, zones and clicks too."""
+        if bool(on) == self.stretched:
+            return
+        self.stretched = bool(on)
+        if self.resized is not None:
+            self.resized()
+        self.update()
+
     def _image_geometry(self):
         if self._image.isNull():
             return None
+        if self.stretched:
+            return self.rect() if self.width() > 0 and self.height() > 0 else None
         image_size = _display_size(*self.source_frame_size(), self._pixel_aspect).scaled(
             self.size(), Qt.AspectRatioMode.KeepAspectRatio
         )
@@ -5676,6 +5691,7 @@ class MainWindow(QMainWindow):
         view.makeMain.connect(self._camera_menu_main)
         view.reconnect.connect(self._camera_menu_reconnect)
         view.checkStream.connect(self._camera_menu_check)
+        self.ip_page.camera_editor.arrange = (view.can_arrange, view.bring)
         self.ip_page.layout_combo.currentIndexChanged.connect(self._camera_layout_chosen)
         self.ip_page.save_layout_button.clicked.connect(self._camera_layout_save)
         self.ip_page.reset_layout_button.clicked.connect(self._camera_layout_reset)
@@ -7205,7 +7221,8 @@ class MainWindow(QMainWindow):
         scaler = getattr(self, '_display_scaler', None)
         if scaler is not None:
             ratio = self.canvas.devicePixelRatioF()
-            scaler.set_target(round(self.canvas.width() * ratio), round(self.canvas.height() * ratio))
+            scaler.set_target(round(self.canvas.width() * ratio), round(self.canvas.height() * ratio),
+                              self.canvas.stretched)
 
     def _set_network_metric(self, metrics):
         if getattr(self, 'worker_source_type', None) != 'rtsp':
