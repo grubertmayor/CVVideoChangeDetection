@@ -415,7 +415,7 @@ Before stage 4 (done):
   the survivors), skips the motion statistics while a track has fewer
   observations than the confirmer needs, and StickyIdentityTracker keeps only
   the current frame's alert details (the list grew by one entry per track per
-  frame). `tests/test_tracker_noise_equivalence.py` compares tracks, alerts and
+  frame). `tests/test_tracker_noise_equivalence.py` (removed in S13 T: the trackers changed) compared tracks, alerts and
   ids with a frozen copy of the old classes (`tests/legacy_tracking.py`).
   Replay of every carried combination (TUNE + VALIDATION, 193 clip runs):
   identical confirmed boxes, active ids, new tracks and alert details; tracker

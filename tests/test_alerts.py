@@ -1,6 +1,7 @@
 import unittest
 
 from tests import WatchdogTestCase
+from tests.tracking_helpers import by_hits
 from unittest.mock import Mock
 
 import numpy as np
@@ -10,6 +11,9 @@ from frame_processor import MOG2FrameProcessor
 
 
 class AlertEventTests(WatchdogTestCase):
+    def setUp(self):
+        self.enterContext(by_hits())                 # the proof itself: test_motion_confirmation
+
     def _mask(self, box=None):
         mask = np.zeros((48, 64), dtype=np.uint8)
         if box is not None:

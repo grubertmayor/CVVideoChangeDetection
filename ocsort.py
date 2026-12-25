@@ -1,15 +1,25 @@
 """
 OC-SORT Tracker Implementation
-Adapted from https://github.com/noahcao/OC_SORT
+Adapted from https://github.com/noahcao/OC_SORT (MIT License, Copyright (c) 2021 Yifu Zhang, 2022 Jinkun Cao).
+The re-update after a loss (ORU) follows the paper, the original and roboflow/trackers (Apache-2.0); no code was copied
+from the latter.
+
+Differences from the original, because the detections are motion blobs from a camera on a weak link (S13 T1, T4):
+- time is real: a step of the filter covers the seconds since the last frame, in units of the nominal frame period;
+- a blob has no confidence. Every detection counts the same, so what the original does with the score (threshold, BYTE,
+  score x direction cost) is left out;
+- a small fast object moves further than its own size between two frames: a centre-distance gate helps where IoU is 0.
 """
 
 from __future__ import print_function
+
+import collections
 
 import mkl_compat  # noqa: F401  (must precede numpy import)
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from motion_confirmer import MotionConfirmer
+from motion_confirmer import MotionConfirmer, velocity
 
 
 def iou_batch(bboxes1, bboxes2):
@@ -196,17 +206,6 @@ ASSO_FUNCS = {
 }
 
 
-def k_previous_obs(observations, cur_age, k):
-    if len(observations) == 0:
-        return [-1, -1, -1, -1, -1]
-    for i in range(k):
-        dt = k - i
-        if cur_age - dt in observations:
-            return observations[cur_age - dt]
-    max_age = max(observations.keys())
-    return observations[max_age]
-
-
 def convert_bbox_to_z(bbox):
     """
     Takes a bounding box in the form [x1,y1,x2,y2] and returns z in the form
@@ -290,6 +289,7 @@ def associate(
     previous_obs,
     vdc_weight,
     center_gate_bodies=0.0,
+    gates=None,
 ):
     if len(trackers) == 0:
         return np.empty((0, 2), dtype=int), np.arange(len(detections)), np.empty((0, 5), dtype=int)
@@ -303,8 +303,7 @@ def associate(
     diff_angle = np.arccos(diff_angle_cos)
     diff_angle = (np.pi / 2.0 - np.abs(diff_angle)) / np.pi
 
-    valid_mask = np.ones(previous_obs.shape[0])
-    valid_mask[previous_obs[:, 4] < 0] = 0
+    valid_mask = np.any(velocities != 0, axis=1).astype(np.float64)      # no direction before the second sight
 
     iou_matrix = iou_batch(detections, trackers)
     if center_gate_bodies > 0:
@@ -314,26 +313,23 @@ def associate(
         # and give qualifying fallback pairs a score between the IoU threshold
         # and 1.0 so the existing Hungarian matcher and filter stay unchanged.
         distances = normalized_center_distance(detections, trackers)
-        fallback = (
-            (distances <= center_gate_bodies)
-            & (iou_matrix < iou_threshold)
-        )
+        gate = np.full(len(trackers), float(center_gate_bodies)) if gates is None else np.asarray(gates, dtype=np.float64)
+        gate = gate[np.newaxis, :]
+        fallback = (distances <= gate) & (iou_matrix < iou_threshold)
         fallback_scores = (
             iou_threshold
             + (1.0 - iou_threshold)
-            * (1.0 - distances / center_gate_bodies)
+            * (1.0 - distances / np.maximum(gate, 1e-6))
         )
         iou_matrix = np.where(
             fallback,
             np.maximum(iou_matrix, fallback_scores),
             iou_matrix,
         )
-    scores = detections[:, -1][:, np.newaxis]
     valid_mask = valid_mask[:, np.newaxis]
 
     angle_diff_cost = (valid_mask * diff_angle) * vdc_weight
     angle_diff_cost = angle_diff_cost.T
-    angle_diff_cost = angle_diff_cost * scores
 
     if min(iou_matrix.shape) > 0:
         a = (iou_matrix > iou_threshold).astype(np.int32)
@@ -348,360 +344,251 @@ def associate(
 
 
 class KalmanFilterNew:
-    """Simplified Kalman filter for OC-SORT (constant velocity model)"""
+    """Constant-velocity Kalman filter of a box (x, y, area, aspect, and the speeds of the first three)."""
+
     def __init__(self, dim_x=7, dim_z=4):
-        self.dim_x = dim_x
-        self.dim_z = dim_z
         self.x = np.zeros((dim_x, 1))
         self.P = np.eye(dim_x)
         self.Q = np.eye(dim_x)
         self.F = np.eye(dim_x)
-        self.H = np.zeros((dim_z, dim_x))
+        self.H = np.eye(dim_z, dim_x)
         self.R = np.eye(dim_z)
         self._I = np.eye(dim_x)
-        self._alpha_sq = 1.0
-        self.M = np.zeros((dim_x, dim_z))
-        self.z = np.array([[None] * dim_z]).T
-        self.K = np.zeros((dim_x, dim_z))
-        self.y = np.zeros((dim_z, 1))
-        self.S = np.zeros((dim_z, dim_z))
-        self.SI = np.zeros((dim_z, dim_z))
+        self._frozen = None
 
-    def predict(self):
-        if (self.x[6] + self.x[2]) <= 0:
-            self.x[6] *= 0.0
-
-        self.x = np.dot(self.F, self.x)
-        self.P = self._alpha_sq * np.dot(np.dot(self.F, self.P), self.F.T) + self.Q
-
-        self.x_prior = self.x.copy()
-        self.P_prior = self.P.copy()
+    def predict(self, step=1.0):
+        """``step``: frame periods since the last frame (1.0 without lost frames)."""
+        self.F[0, 4] = self.F[1, 5] = self.F[2, 6] = step
+        if self.x[6, 0] * step + self.x[2, 0] <= 0:
+            self.x[6] = 0.0
+        self.x = self.F @ self.x
+        self.P = self.F @ self.P @ self.F.T + self.Q * step
 
     def update(self, z):
-        if z is None:
-            return
-        z = np.array(z).reshape((4, 1))
+        z = np.asarray(z, dtype=np.float64).reshape((4, 1))
+        pht = self.P @ self.H.T
+        gain = pht @ np.linalg.inv(self.H @ pht + self.R)
+        self.x = self.x + gain @ (z - self.H @ self.x)
+        rest = self._I - gain @ self.H
+        self.P = rest @ self.P @ rest.T + gain @ self.R @ gain.T
 
-        self.y = z - np.dot(self.H, self.x)
+    def freeze(self, state):
+        """Keep the state of the last real sight: everything predicted after it is a guess."""
+        self._frozen = state
 
-        PHT = np.dot(self.P, self.H.T)
-        self.S = np.dot(self.H, PHT) + self.R
-        self.SI = np.linalg.inv(self.S)
-        self.K = np.dot(PHT, self.SI)
-
-        self.x = self.x + np.dot(self.K, self.y)
-
-        I_KH = self._I - np.dot(self.K, self.H)
-        self.P = np.dot(np.dot(I_KH, self.P), I_KH.T) + np.dot(np.dot(self.K, self.R), self.K.T)
-
-        self.z = z.copy()
-        self.x_post = self.x.copy()
-        self.P_post = self.P.copy()
-
-    def freeze(self):
-        pass
-
-    def unfreeze(self):
-        pass
+    def unfreeze(self, steps, path):
+        """ORU: the object is found again. Go back to its last real sight and walk the straight way to the new one
+        (``path``: a box per virtual frame, ``steps``: their lengths), so the speed is that of the way really gone and
+        not the error the blind prediction has piled up."""
+        if self._frozen is None:
+            return False
+        self.x, self.P = self._frozen
+        self._frozen = None
+        for step, box in zip(steps, path):
+            self.predict(step)
+            self.update(box)
+        return True
 
 
 class KalmanBoxTracker:
     count = 0
+    ORU_STEPS = 24                       # virtual frames of the longest way that is rebuilt
 
-    _F = np.array([
-        [1, 0, 0, 0, 1, 0, 0],
-        [0, 1, 0, 0, 0, 1, 0],
-        [0, 0, 1, 0, 0, 0, 1],
-        [0, 0, 0, 1, 0, 0, 0],
-        [0, 0, 0, 0, 1, 0, 0],
-        [0, 0, 0, 0, 0, 1, 0],
-        [0, 0, 0, 0, 0, 0, 1]
-    ], dtype=np.float64)
-
-    _H = np.array([
-        [1, 0, 0, 0, 0, 0, 0],
-        [0, 1, 0, 0, 0, 0, 0],
-        [0, 0, 1, 0, 0, 0, 0],
-        [0, 0, 0, 1, 0, 0, 0]
-    ], dtype=np.float64)
-
-    def __init__(self, bbox, delta_t=3, orig=False):
-        if not orig:
-            self.kf = KalmanFilterNew(dim_x=7, dim_z=4)
-        else:
-            from filterpy.kalman import KalmanFilter
-            self.kf = KalmanFilter(dim_x=7, dim_z=4)
-
-        self.kf.F = KalmanBoxTracker._F
-        self.kf.H = KalmanBoxTracker._H
-
+    def __init__(self, bbox, delta_t=3, now=0.0, fps=25.0, history_s=2.1):
+        self.kf = KalmanFilterNew(dim_x=7, dim_z=4)
         self.kf.R[2:, 2:] *= 10.
         self.kf.P[4:, 4:] *= 1000.
         self.kf.P *= 10.
         self.kf.Q[-1, -1] *= 0.01
         self.kf.Q[4:, 4:] *= 0.01
-
-        self.kf.x[:4] = convert_bbox_to_z(bbox)
-        self.time_since_update = 0
+        box = np.asarray(bbox, dtype=np.float64)[:4]
+        self.kf.x[:4] = convert_bbox_to_z(box)
         self.id = KalmanBoxTracker.count
         KalmanBoxTracker.count += 1
-        self.history = []
-        # The detection that creates the track is its first hit, so a track is
-        # confirmed on the N-th consecutive detection with min_hits=N.
+        self.fps, self.history_s, self.delta_t = float(fps), float(history_s), delta_t
+        # the detection that creates the track is its first hit
         self.hits = 1
-        self.hit_streak = 1
-        # Confirmation is sticky: a coasting track stays confirmed until the
-        # tracker retires it, even though hit_streak resets on missed frames.
+        self.missed = 0                  # analysed frames without a blob
+        # confirmation is sticky: a coasting track stays confirmed until it is retired
         self.confirmed = False
-        self.age = 0
-        self.last_observation = bbox
-        self.observations = {0: bbox}
-        self.history_observations = [bbox]
-        self.velocity = None
-        self.delta_t = delta_t
+        self.metrics = {}
+        self.last_observation = box
+        self.born = now
+        self.times, self.boxes = collections.deque([now]), collections.deque([tuple(box)])
+        self.velocity = None             # unit direction (dy, dx) over the last delta_t frames
+        self._predicted_at = now
 
-    def update(self, bbox):
-        if bbox is not None:
-            if self.last_observation.sum() >= 0:
-                previous_box = None
-                for i in range(self.delta_t):
-                    dt = self.delta_t - i
-                    if self.age - dt in self.observations:
-                        previous_box = self.observations[self.age - dt]
-                        break
-                if previous_box is None:
-                    previous_box = self.last_observation
-                self.velocity = speed_direction(previous_box, bbox)
+    def earlier_box(self, now):
+        """The box about ``delta_t`` frame periods ago, else the last one."""
+        wanted = now - (self.delta_t + 0.5) / self.fps
+        for t, box in zip(self.times, self.boxes):
+            if t >= wanted:
+                return box
+        return self.boxes[-1]
 
-            self.last_observation = bbox
-            self.observations[self.age] = bbox
-            self.history_observations.append(bbox)
+    def update(self, bbox, now):
+        if bbox is None:
+            if self.missed == 0:
+                self.kf.freeze(self._last_state)
+            self.missed += 1
+            return
+        box = np.asarray(bbox, dtype=np.float64)[:4]
+        self.velocity = speed_direction(self.earlier_box(now), box)
+        gap = max(now - self.times[-1], 1e-6) * self.fps         # in frame periods
+        rebuilt = False
+        if gap > 1.5:
+            if self.missed == 0:                                # frames were lost, not the object
+                self.kf.freeze(self._last_state)
+            count = int(min(max(2, round(gap)), self.ORU_STEPS))
+            shares = [(i + 1) / count for i in range(count)]
+            path = [convert_bbox_to_z(self.last_observation + share * (box - self.last_observation)) for share in shares]
+            rebuilt = self.kf.unfreeze([gap / count] * count, path)
+        if not rebuilt:
+            self.kf.update(convert_bbox_to_z(box))
+        self._last_state = (self.kf.x.copy(), self.kf.P.copy())
+        self.last_observation = box
+        self.times.append(now)
+        self.boxes.append(tuple(box))
+        while self.times[0] < now - self.history_s or len(self.times) > 256:
+            self.times.popleft()
+            self.boxes.popleft()
+        self.missed = 0
+        self.hits += 1
 
-            self.time_since_update = 0
-            self.history = []
-            self.hits += 1
-            self.hit_streak += 1
-            self.kf.update(convert_bbox_to_z(bbox))
-        else:
-            self.kf.update(None)
-            self.hit_streak = 0
-
-    def predict(self):
-        if (self.kf.x[6] + self.kf.x[2]) <= 0:
-            self.kf.x[6] *= 0.0
-
-        self.kf.predict()
-        self.age += 1
-        if self.time_since_update > 0:
-            self.hit_streak = 0
-        self.time_since_update += 1
-        self.history.append(convert_x_to_bbox(self.kf.x))
-        return self.history[-1]
+    def predict(self, now):
+        if self.hits == 1 and self.missed == 0:
+            self._last_state = (self.kf.x.copy(), self.kf.P.copy())
+        self.kf.predict(max(now - self._predicted_at, 0.0) * self.fps)
+        self._predicted_at = now
+        return self.get_state()
 
     def get_state(self):
         return convert_x_to_bbox(self.kf.x)
 
+    def speed(self):
+        """Centre speed in px/s from the observations, as the simple tracker measures it."""
+        return velocity(self.times, self.boxes)
+
 
 class OCSort:
     """
-    OC-SORT Tracker
-    
+    OC-SORT tracker over motion blobs.
+
     Parameters:
-        det_thresh: Detection confidence threshold (use 0.8 for our fixed score)
-        max_age: Maximum frames to keep a track without updates
-        min_hits: Minimum hits to confirm a track
-        iou_threshold: IoU threshold for association
-        delta_t: Time steps for velocity estimation
-        asso_func: Association function ('iou', 'giou', 'ciou', 'diou', 'ct_dist')
-        inertia: Weight for velocity direction consistency
-        use_byte: Whether to use BYTE association for low-confidence detections
-        center_gate_bodies: size-normalized centre-distance fallback gate
+        max_age: analysed frames a track is kept without a blob
+        min_hits: observations a track needs before it can be confirmed
+        iou_threshold: overlap needed for an association
+        delta_t: frame periods over which the direction of motion is taken
+        asso_func: overlap measure of the second round ('iou', 'giou', 'ciou', 'diou', 'ct_dist')
+        inertia: weight of keeping the direction
+        center_gate_bodies: centre distance, in body lengths, that also associates when boxes do not overlap
     """
-    def __init__(self, det_thresh=0.8, max_age=30, min_hits=3,
-                 iou_threshold=0.3, delta_t=3, asso_func="iou", inertia=0.2,
-                 use_byte=False, motion_confirmer=None,
-                 center_gate_bodies=0.0):
+
+    BLIND_S = 3.0                 # unseen for longer in real time: the object memory looks for it, not this track
+    GATE_PERIODS = 3.0            # the centre gate grows with the time since the last sight, up to this many frames
+    FIRST_GATE_BODIES = 2.5       # one sight only: no speed yet, so a fast object needs the wide gate
+
+    def __init__(self, max_age=30, min_hits=3, iou_threshold=0.3, delta_t=3, asso_func="iou", inertia=0.2,
+                 motion_confirmer=None, center_gate_bodies=0.0):
         self.max_age = max_age
         self.min_hits = min_hits
         self.motion_confirmer = motion_confirmer or MotionConfirmer(min_hits=min_hits)
         self.iou_threshold = iou_threshold
         self.trackers = []
         self.frame_count = 0
-        self.det_thresh = det_thresh
         self.delta_t = delta_t
         self.asso_func = ASSO_FUNCS[asso_func]
         self.inertia = inertia
-        self.use_byte = use_byte
         self.center_gate_bodies = float(center_gate_bodies)
+        self._now = None
 
-    def update(self, output_results):
-        """
-        Update tracker with new detections.
-        
-        Args:
-            output_results: numpy array of detections in format [[x1,y1,x2,y2,score],...]
-            
-        Returns:
-            numpy array of [x1,y1,x2,y2,track_id] for confirmed tracks
-        """
-        if output_results is None:
+    def _gates(self, tracks, now):
+        """Centre gate of each track in body lengths: wider while its speed is unknown and after a gap."""
+        if self.center_gate_bodies <= 0:
+            return np.zeros(len(tracks))
+        fps = self.motion_confirmer.fps
+        return np.array([
+            max(self.center_gate_bodies, self.FIRST_GATE_BODIES if track.hits == 1 else 0.0)
+            * min(max((now - track.times[-1]) * fps, 1.0), self.GATE_PERIODS) for track in tracks])
+
+    def update(self, dets, now=None):
+        """``dets``: [[x1, y1, x2, y2], ...] of this frame, ``now`` its time in seconds. Returns
+        [[x1, y1, x2, y2, id], ...] of the confirmed tracks, coasting ones too."""
+        if dets is None:
             return np.empty((0, 5))
-
+        fps = self.motion_confirmer.fps
         self.frame_count += 1
+        if now is None:
+            now = self.frame_count / fps
+        if self._now is not None and now <= self._now:
+            now = self._now + 1.0 / fps
+        self._now = now
+        dets = np.asarray(dets, dtype=np.float64)
+        dets = dets[:, :4] if dets.size else np.empty((0, 4))
 
-        # post_process detections
-        if output_results.shape[1] == 5:
-            scores = output_results[:, 4]
-            bboxes = output_results[:, :4]
-        else:
-            output_results = output_results.cpu().numpy()
-            scores = output_results[:, 4] * output_results[:, 5]
-            bboxes = output_results[:, :4]  # x1y1x2y2
+        self.trackers = [t for t in self.trackers if now - t.times[-1] <= self.BLIND_S]
+        predicted = [track.predict(now)[0] for track in self.trackers]
+        alive = [i for i, box in enumerate(predicted) if np.all(np.isfinite(box))]
+        self.trackers = [self.trackers[i] for i in alive]
+        trks = np.array([predicted[i] for i in alive]).reshape(-1, 4)
+        gates = self._gates(self.trackers, now)
 
-        dets = np.concatenate((bboxes, np.expand_dims(scores, axis=-1)), axis=1)
-        inds_low = scores > 0.1
-        inds_high = scores < self.det_thresh
-        inds_second = np.logical_and(inds_low, inds_high)  # self.det_thresh > score > 0.1, for second matching
-        dets_second = dets[inds_second]  # detections for second matching
-        remain_inds = scores > self.det_thresh
-        dets = dets[remain_inds]
-
-        # get predicted locations from existing trackers
-        trks = np.zeros((len(self.trackers), 5))
-        to_del = []
-        for t, trk in enumerate(self.trackers):
-            pos = trk.predict()[0]
-            trks[t] = [pos[0], pos[1], pos[2], pos[3], 0]
-            if np.any(np.isnan(pos)):
-                to_del.append(t)
-        trks = np.ma.compress_rows(np.ma.masked_invalid(trks))
-        for t in reversed(to_del):
-            self.trackers.pop(t)
-
-        _zero_vel = np.array((0, 0))
-        velocities = np.array(
-            [trk.velocity if trk.velocity is not None else _zero_vel for trk in self.trackers])
-        last_boxes = np.array([trk.last_observation for trk in self.trackers])
-        k_observations = np.array(
-            [k_previous_obs(trk.observations, trk.age, self.delta_t) for trk in self.trackers])
-
-        """
-            First round of association
-        """
-        if len(dets) > 0 and len(trks) > 0:
+        # first round: predicted boxes, overlap or centre distance, plus keeping the direction
+        if len(dets) and len(trks):
             matched, unmatched_dets, unmatched_trks = associate(
-                dets,
-                trks,
-                self.iou_threshold,
-                velocities,
-                k_observations,
-                self.inertia,
-                self.center_gate_bodies,
-            )
+                dets, trks, self.iou_threshold,
+                np.array([t.velocity if t.velocity is not None else (0.0, 0.0) for t in self.trackers]),
+                np.array([t.earlier_box(now) for t in self.trackers]),
+                self.inertia, self.center_gate_bodies, gates)
         else:
-            matched = np.empty((0, 2), dtype=int)
-            unmatched_dets = np.arange(len(dets))
-            unmatched_trks = np.arange(len(trks))
+            matched, unmatched_dets, unmatched_trks = [], np.arange(len(dets)), np.arange(len(trks))
+        for d, t in matched:
+            self.trackers[t].update(dets[d], now)
 
-        for m in matched:
-            self.trackers[m[1]].update(dets[m[0], :])
-
-        """
-            Second round of associaton by OCR
-        """
-        # BYTE association
-        if self.use_byte and len(dets_second) > 0 and len(unmatched_trks) > 0:
-            u_trks = trks[unmatched_trks]
-            iou_left = self.asso_func(dets_second, u_trks)          # iou between low score detections and unmatched tracks
-            iou_left = np.array(iou_left)
-            if iou_left.size > 0 and iou_left.max() > self.iou_threshold:
-                matched_indices = linear_assignment(-iou_left)
-                to_remove_trk_indices = []
-                for m in matched_indices:
-                    det_ind, trk_ind = m[0], unmatched_trks[m[1]]
-                    if iou_left[m[0], m[1]] < self.iou_threshold:
+        # second round (OCR): what is left, against the last real sight instead of the prediction
+        if len(unmatched_dets) and len(unmatched_trks):
+            left = dets[unmatched_dets]
+            last = np.array([self.trackers[t].last_observation for t in unmatched_trks])
+            score = np.array(self.asso_func(left, last))
+            near = normalized_center_distance(left, last) <= gates[unmatched_trks][np.newaxis, :]
+            score = np.where(near, np.maximum(score, self.iou_threshold + 1e-3), score)
+            if score.max() > self.iou_threshold:
+                done_dets, done_trks = [], []
+                for i, j in linear_assignment(-score):
+                    if score[i, j] < self.iou_threshold:
                         continue
-                    self.trackers[trk_ind].update(dets_second[det_ind, :])
-                    to_remove_trk_indices.append(trk_ind)
-                unmatched_trks = np.setdiff1d(unmatched_trks, np.array(to_remove_trk_indices))
+                    self.trackers[unmatched_trks[j]].update(dets[unmatched_dets[i]], now)
+                    done_dets.append(unmatched_dets[i])
+                    done_trks.append(unmatched_trks[j])
+                unmatched_dets = np.setdiff1d(unmatched_dets, done_dets)
+                unmatched_trks = np.setdiff1d(unmatched_trks, done_trks)
+        for t in unmatched_trks:
+            self.trackers[t].update(None, now)
 
-        if len(unmatched_dets) > 0 and len(unmatched_trks) > 0:
-            left_dets = dets[unmatched_dets]
-            left_trks = last_boxes[unmatched_trks]
-            iou_left = self.asso_func(left_dets, left_trks)
-            iou_left = np.array(iou_left)
-            if iou_left.size > 0 and iou_left.max() > self.iou_threshold:
-                rematched_indices = linear_assignment(-iou_left)
-                to_remove_det_indices = []
-                to_remove_trk_indices = []
-                for m in rematched_indices:
-                    det_ind, trk_ind = unmatched_dets[m[0]], unmatched_trks[m[1]]
-                    if iou_left[m[0], m[1]] < self.iou_threshold:
-                        continue
-                    self.trackers[trk_ind].update(dets[det_ind, :])
-                    to_remove_det_indices.append(det_ind)
-                    to_remove_trk_indices.append(trk_ind)
-                unmatched_dets = np.setdiff1d(unmatched_dets, np.array(to_remove_det_indices))
-                unmatched_trks = np.setdiff1d(unmatched_trks, np.array(to_remove_trk_indices))
-
-        for m in unmatched_trks:
-            self.trackers[m].update(None)
-
-        # create and initialise new trackers for unmatched detections
-        for i in unmatched_dets:
-            trk = KalmanBoxTracker(dets[i, :], delta_t=self.delta_t)
-            self.trackers.append(trk)
-        ret = []
-        for trk in self.trackers:
-            if trk.confirmed or trk.hit_streak < self.min_hits:
+        confirmer = self.motion_confirmer
+        for d in unmatched_dets:
+            self.trackers.append(KalmanBoxTracker(dets[d], delta_t=self.delta_t, now=now, fps=fps,
+                                                  history_s=confirmer.history_s))
+        for track in self.trackers:
+            if track.confirmed or track.missed or len(track.times) < confirmer.required_observations:
                 continue
-            # Frame-aligned history: missing observations stay None so the
-            # shared statistical gate sees gaps and pauses exactly as
-            # SimpleTracker does.  Ages are the tracker's frame indices.
-            first_age = trk.age - self.motion_confirmer.stat_window_max + 1
-            ages = list(range(first_age, trk.age + 1))
-            boxes = [trk.observations.get(age) for age in ages]
-            if self.motion_confirmer.is_confirmed(boxes, ages):
-                trk.confirmed = True
-        for index in range(len(self.trackers) - 1, -1, -1):
-            trk = self.trackers[index]
-            retiring = trk.time_since_update >= self.max_age
-            # Coasting tracks stay in the confirmed output. A track is removed
-            # from that output only on the frame the tracker retires it.
-            if trk.confirmed and not retiring:
-                if trk.last_observation.sum() < 0:
-                    d = trk.get_state()[0]
-                else:
-                    d = trk.last_observation[:4]
-                # +1 as MOT benchmark requires positive.
-                ret.append(np.concatenate((d, [trk.id + 1])).reshape(1, -1))
-            if retiring:
-                self.trackers.pop(index)
-        if len(ret) > 0:
-            return np.concatenate(ret)
-        return np.empty((0, 5))
+            track.metrics = confirmer.metrics(track.boxes, track.times)
+            track.confirmed = track.metrics['confirmed']
+        self.trackers = [t for t in self.trackers if t.missed < self.max_age]
+        rows = [np.append(t.last_observation, t.id + 1) for t in self.trackers if t.confirmed]
+        return np.array(rows) if rows else np.empty((0, 5))
 
     def reset(self):
         """Reset tracker state without reusing track IDs."""
         self.trackers = []
         self.frame_count = 0
+        self._now = None
 
     def get_confirmed_count(self):
         """Return number of confirmed tracks that have not been retired."""
         return sum(1 for trk in self.trackers if trk.confirmed)
 
     def get_alive_confirmed_tracks(self):
-        """Confirmed, non-retired tracks, including coasting tracks.
-
-        Returns:
-            dict: track id -> {'box': box, 'coasting': bool}
-        """
-        tracks = {}
-        for trk in self.trackers:
-            if not trk.confirmed:
-                continue
-            tracks[trk.id + 1] = {
-                'box': tuple(float(value) for value in trk.last_observation[:4]),
-                'coasting': trk.time_since_update > 0,
-            }
-        return tracks
+        """{id: {'box', 'coasting'}} of confirmed, non-retired tracks, including coasting ones."""
+        return {trk.id + 1: {'box': tuple(float(v) for v in trk.last_observation), 'coasting': trk.missed > 0}
+                for trk in self.trackers if trk.confirmed}

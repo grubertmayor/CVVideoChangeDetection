@@ -2,6 +2,7 @@ import re
 import unittest
 
 from tests import WatchdogTestCase
+from tests.tracking_helpers import by_hits
 from unittest.mock import Mock, patch
 
 import cv2
@@ -16,6 +17,9 @@ from frame_processor import (
 
 
 class FrameProcessorTests(WatchdogTestCase):
+    def setUp(self):
+        self.enterContext(by_hits())                 # the proof itself: test_motion_confirmation
+
     def test_mog2_starts_immediately_and_uses_area_and_signal_thresholds(self):
         settings = dict(
             DEFAULT_MOG2_SETTINGS,

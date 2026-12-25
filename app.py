@@ -20,6 +20,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import cv2
 import logging
+import math
 import numpy as np
 from PySide6.QtCore import (
     QProcess,
@@ -413,6 +414,42 @@ def last_choice_text(source, profile, names):
         else:
             words += ' · {} (профілю вже немає)'.format(profile)
     return S.LAST_CHOICE.format(words)
+
+
+BOX_GAP_LINE_S = 5.0
+BOX_GAP_REASONS = {
+    'frames': 'не було кадрів (зв’язок)',
+    'reset': 'зміна яскравості',
+    'mask': 'детектор його не бачив (сховався або злився з фоном)',
+    'filtered': 'видима частина замала, її відкинув фільтр',
+    'unconfirmed': 'на його місці був інший рух без доказу',
+}
+
+
+def box_gap_text(number, seconds, reason, back=True):
+    """S13 T7: «Об’єкт #5: бокс зник на 2,1 с · причина: зміна яскравості»."""
+    return ('Об’єкт #{}: бокс зник на {} с · причина: {}' if back else
+            'Об’єкт #{}: бокс зник і за {} с не повернувся · причина: {}').format(
+        number, '{:.1f}'.format(seconds).replace('.', ','), BOX_GAP_REASONS.get(reason, reason))
+
+
+def box_gap_totals(gaps):
+    """Tooltip lines of the detector metrics: every reason, how often, how long."""
+    if not gaps:
+        return 'Бокси об’єктів не зникали.'
+    rows = sorted(gaps.items(), key=lambda item: -item[1][1])
+    return 'Скільки разів бокс об’єкта зникав:\n' + '\n'.join(
+        '{}: {} ({} с)'.format(BOX_GAP_REASONS.get(reason, reason), count, '{:.1f}'.format(total).replace('.', ','))
+        for reason, (count, total) in rows)
+
+
+def _frame_time(details):
+    """Seconds of a live frame for the trackers (S13 T1): the stream's own time on this PC's clock when it is known (what
+    waited in a queue is not late motion), else the moment of capture."""
+    captured_at = float(details.get('captured_at') or 0.0)
+    if captured_at <= 0:
+        return None
+    return captured_at - float(details.get('stream_lag_ms') or 0.0) / 1000.0
 
 
 def new_object_alert_text(track_id):
@@ -1169,6 +1206,9 @@ class _NoDetector:
     def reset_alerts(self):
         pass
 
+    def video_resumed(self):
+        pass
+
     def cancel_warmup(self):
         pass
 
@@ -1183,6 +1223,7 @@ class CaptureWorker(QThread):
     statusChanged = Signal(str)
     errorOccurred = Signal(str)
     alertRaised = Signal(str)
+    boxGapEnded = Signal(str)           # S13 T7: why an object had no box, for the journal
 
     def __init__(
         self,
@@ -1205,6 +1246,7 @@ class CaptureWorker(QThread):
         self.screenshot_writer = screenshot_writer
         self.rtsp_transport = normalize_rtsp_transport(rtsp_transport)
         self._requested_transport = None
+        self._box_gap_line_at, self._box_gaps_unsaid = -math.inf, 0       # S13 T7
         self._active_rtsp_transport = None
         self.camera_name = None          # S7 V3: a robot profile's camera name; errors show it instead of the URL
         self.native_processing = False   # S7 V6 / S10 U3: an SD stream: processed at no more than 640 px
@@ -1435,6 +1477,25 @@ class CaptureWorker(QThread):
             )
             if alert_latency_ms is not None:
                 self._metrics['alert_latency_ms'] = max(0.0, float(alert_latency_ms))
+
+    def _note_box_gaps(self, result):
+        """S13 T7: totals of the lost boxes in the metrics, one journal line at most every BOX_GAP_LINE_S."""
+        lost = list(result.get('box_lost') or ())
+        gaps = lost + list(result.get('box_gaps') or ())
+        if not gaps:
+            return
+        with self._metrics_lock:
+            totals = {reason: tuple(value) for reason, value in (self._metrics.get('box_gaps') or {}).items()}
+            for _number, seconds, reason in gaps:
+                count, total = totals.get(reason, (0, 0.0))
+                totals[reason] = (count + 1, total + float(seconds))
+            self._metrics['box_gaps'] = totals
+        now = time.monotonic()
+        if now - self._box_gap_line_at < BOX_GAP_LINE_S:
+            self._box_gaps_unsaid += len(gaps)
+            return
+        unsaid, self._box_gaps_unsaid, self._box_gap_line_at = self._box_gaps_unsaid + len(gaps) - 1, 0, now
+        self.boxGapEnded.emit(box_gap_text(*gaps[-1], back=len(gaps) > len(lost)) + (' (і ще {})'.format(unsaid) if unsaid else ''))
 
     def _settings_snapshot(self):
         """The settings with the video values of this camera's backend + transport pair (S12 P1, video_pairs)."""
@@ -2003,8 +2064,8 @@ class CaptureWorker(QThread):
                         self._reconnect_attempt = None        # a switch is not a reconnect: the HUD clears
                     if reader is None:
                         break
-                    # the same reset as after a reconnect: tracks of the old stream, a running lag hold
-                    processor.reset_alerts()
+                    # as after a reconnect: raw tracks start over, the objects are looked for
+                    processor.video_resumed()
                     lag_over_since = None
                     recover_from = None
                     signal_lost = False
@@ -2052,7 +2113,7 @@ class CaptureWorker(QThread):
                         )
                         signal_lost = True
                     # Keep the previous tracker state (and banner ids) while the
-                    # signal is down. State is cleared only on reconnect.
+                    # signal is down. The objects survive the reconnect too.
                     if read_error is not None and not is_rtsp:
                         raise RuntimeError(
                             'Не вдалося прочитати кадр із веб-камери {}: {}'.format(
@@ -2063,8 +2124,8 @@ class CaptureWorker(QThread):
                     if is_rtsp:
                         if stalled:
                             # watchdog: reopen in the background; the tracker state
-                            # stays while the signal is down and is cleared once the
-                            # new connection is open
+                            # stays while the signal is down; objects are looked for
+                            # again once the new connection is open
                             recover_from = last_good_frame_time
                             on_tcp = (self._active_rtsp_transport or self.rtsp_transport) == 'tcp'
                             self._empty_tcp_sessions = (self._empty_tcp_sessions + 1
@@ -2089,7 +2150,7 @@ class CaptureWorker(QThread):
                                 signal_lost = False
                                 recover_from = None
                                 continue
-                            processor.reset_alerts()
+                            processor.video_resumed()
                             last_sequence = 0
                             last_generation = 0
                             last_good_frame_time = time.perf_counter()
@@ -2121,7 +2182,7 @@ class CaptureWorker(QThread):
                         last_good_frame_time = time.perf_counter()
                         frames_since_good = 0
                         signal_lost = False
-                        processor.reset_alerts()
+                        processor.video_resumed()
                     continue
 
                 frames_since_good = 0
@@ -2154,7 +2215,7 @@ class CaptureWorker(QThread):
                         reader = self._reconnect_rtsp(reader, 'latency')
                         if reader is None:
                             break
-                        processor.reset_alerts()
+                        processor.video_resumed()
                         last_sequence = 0
                         last_generation = 0
                         last_good_frame_time = time.perf_counter()
@@ -2268,7 +2329,9 @@ class CaptureWorker(QThread):
                     stabilized_frame,
                     use_artifact_filter=True,
                     frame_idx=frame_index,
+                    timestamp=_frame_time(frame_details),
                 )
+                self._note_box_gaps(result)
                 model_notice = result.get('model_error')     # once per burst of model errors
                 if model_notice:
                     self.statusChanged.emit(model_notice)
@@ -2719,7 +2782,9 @@ class CaptureWorker(QThread):
                 continue
 
             _t0 = time.perf_counter()
-            result = processor.process_frame(stabilized_frame, frame_idx=frame_index)
+            result = processor.process_frame(
+                stabilized_frame, frame_idx=frame_index, timestamp=frame_index / max(self._capture_fps(), 1e-6))
+            self._note_box_gaps(result)
             model_notice = result.get('model_error')     # once per burst of model errors
             if model_notice:
                 self.statusChanged.emit(model_notice)
@@ -4795,6 +4860,12 @@ class MainWindow(QMainWindow):
                 'track=999.99, blur=999.99, morph=999.99 +99',
             ),
         )
+        self.box_gaps_label = self._metric_value(
+            '0',
+            'boxGapsLabel',
+            box_gap_totals(None),
+            ('0', S.BOX_GAPS.format(9999, 9999)),
+        )
         self.min_move_label = self._metric_value(
             S.BODY_SPEED_NONE,
             'motionMinSpeedLabel',
@@ -4812,6 +4883,8 @@ class MainWindow(QMainWindow):
             (S.METRIC_DROPS, self.dropped_frames_label, 'Пропущені кадри показу.'),
             (S.METRIC_CORRUPTED, self.corrupted_frames_label, 'Пропущені биті кадри.'),
             (S.METRIC_STAGES, self.stage_timing_label, 'Час етапів детектора.'),
+            (S.METRIC_BOX_GAPS, self.box_gaps_label, 'Скільки разів бокс об’єкта зникав і повертався. Причини — у '
+                                                     'підказці над числом.'),
             (S.METRIC_MIN_MOVE, self.min_move_label, 'Найповільніший рух, який ще підтверджується.'),
         )
         for column, (caption, value, tooltip) in enumerate(metric_pairs):
@@ -6593,6 +6666,8 @@ class MainWindow(QMainWindow):
                 else None
             )
         )
+        if hasattr(worker, 'boxGapEnded'):
+            worker.boxGapEnded.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
         worker.alertRaised.connect(
             lambda message, source_worker=worker: (
                 self._show_alert(message)
@@ -7014,6 +7089,10 @@ class MainWindow(QMainWindow):
                 ) if 'max_age_s' in metrics else '{}. Аналізується кожен кадр ({:.1f} к/с).'.format(
                     fps_text, float(metrics['analysis_fps']))
             )
+        gaps = metrics.get('box_gaps') or {}
+        self.box_gaps_label.setToolTip(box_gap_totals(gaps))
+        self._set_metric_text(self.box_gaps_label, S.BOX_GAPS.format(
+            sum(count for count, _s in gaps.values()), sum(s for _c, s in gaps.values())) if gaps else '0')
         timings = metrics.get('stage_timings') or {}
         shown = [
             '{}={:.2f}'.format(stage, value)

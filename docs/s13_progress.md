@@ -9,7 +9,7 @@ After a restart: read `AGENTS.md`, the task and this file, check `git log` and `
 | T | feature/s13-t-trackers | in work |
 | U | feature/s13-u-interface | not started |
 
-Next: T (settings registered, thresholds being tuned on `tools.track_bench`).
+Next: U.
 
 ## Stage A
 
@@ -43,6 +43,54 @@ Tests of A: test_s13_alarm 13, test_s13_camera_windows 21, test_s13_gst_decoder 
 modules: OK (3 skipped, 429 s). `start()` of the alarm took 17-18 ms twice while a benchmark used every core and 0.3-1.3 ms on an
 idle PC; the 10 ms limit stays, the test takes the best of five tries.
 
+## Stage T (branch feature/s13-t-trackers)
+
+Commits: a4f2baa, c275801, review fixes 77a8605, 5188138. Stage A was merged as 99740ff.
+
+| Item | State | What |
+|---|---|---|
+| T1 real time | done | frame times everywhere; lost frames and link pauses do not age a track or make it «faster» |
+| T2 proof of motion | done | windows 0.4 / 0.65 / 1 / 2 s, growth windows 1 / 2 s; all limits are settings. Deviation: the 2 s window is not stricter than the 1 s one (stricter lost slow people on real clips) |
+| T3 memory of swaying places | measured, removed | false alarms unchanged, a person towards the camera 4.8 -> 12.8 s |
+| T4 OC-SORT | done | real time steps, second round by the last sight, re-update from the last real sight |
+| T5 object memory | done | same id after a pole, pause, reconnect, exposure step; a follower on the same path is a new object |
+| T6 brightness | done | one gain per frame; what it cannot repair goes to the exposure guard |
+| T7 why the box was away | done | metric «бокс зникав», one journal line per 5 s with the reason |
+| T8 bench and thresholds | partly | bench done, thresholds chosen; three limits not met, see below |
+
+`tools.track_bench --seeds 0,1` (generated scenes, 32 with objects + 12 where nothing moves; before -> after):
+
+| Frames | Model / tracker | missed | extra alerts | false, nothing moves | false, moving scenes | box share mean / worst |
+|---|---|---|---|---|---|---|
+| all | SuBSENSE Simple | 4 -> 0 | 8 -> 3 | 2 -> 0 | 4 -> 0 | .946/.24 -> 1.00/1.00 |
+| all | SuBSENSE OC-SORT | 4 -> 0 | 10 -> 4 | 1 -> 0 | 0 -> 0 | .949/.34 -> 1.00/1.00 |
+| all | GSOC Simple | 6 -> 0 | 5 -> 0 | 114 -> 19 | 51 -> 7 | .903/.16 -> 1.00/1.00 |
+| all | GSOC OC-SORT | 6 -> 0 | 6 -> 4 | 52 -> 16 | 24 -> 4 | .889/.15 -> .989/.78 |
+| 3 of 8 lost | SuBSENSE Simple / OC-SORT | 4 -> 0 / 5 -> 0 | 12 -> 2 / 17 -> 3 | 6 -> 5 / 4 -> 5 | 0 / 0 | worst .98 / .94 |
+| 3 of 8 lost | GSOC Simple / OC-SORT | 6 -> 0 / 6 -> 0 | 17 -> 1 / 10 -> 0 | 71 -> 19 / 27 -> 10 | 41 -> 5 / 16 -> 3 | worst 1.00 / .12 |
+| 1 s pauses | SuBSENSE Simple / OC-SORT | 5 -> 0 / 5 -> 0 | 7 -> 2 / 6 -> 3 | 5 -> 5 / 7 -> 5 | 5 -> 0 / 2 -> 0 | worst .21 / .21 |
+| 1 s pauses | GSOC Simple / OC-SORT | 5 -> 0 / 5 -> 1 | 8 -> 2 / 7 -> 2 | 101 -> 20 / 53 -> 26 | 33 -> 11 / 19 -> 4 | worst .56 / .47 |
+| half rate | SuBSENSE Simple / OC-SORT | 4 -> 0 / 4 -> 0 | 5 -> 3 / 3 -> 4 | 4 -> 2 / 4 -> 2 | 0 / 0 | worst .90 / .90 |
+| half rate | GSOC Simple / OC-SORT | 6 -> 0 / 6 -> 0 | 4 -> 1 / 3 -> 2 | 53 -> 22 / 20 -> 18 | 17 -> 5 / 12 -> 4 | worst .85 / .69 |
+
+Real CDnet clips (381 events a person must see; «missed» = no alert of its own, «no box» = never shown at all):
+
+| Model / tracker | day: missed (no box) | day: false | night: missed (no box) | night: false |
+|---|---|---|---|---|
+| SuBSENSE Simple | 36 (12) -> 56 (20) | 82 -> 48 | 89 (32) -> 94 (25) | 34 -> 9 |
+| SuBSENSE OC-SORT | 54 (17) -> 68 (40) | 34 -> 36 | 124 (76) -> 136 (96) | 23 -> 3 |
+| GSOC Simple | 49 (14) -> 66 (19) | 124 -> 57 | 107 (66) -> 151 (64) | 64 -> 9 |
+| GSOC OC-SORT | 63 (26) -> 72 (42) | 65 -> 36 | 155 (109) -> 180 (159) | 37 -> 2 |
+
+**Not met:** 1) on real clips more objects than before get no alert of their own, though false alarms fell 2-7 times. Part of it is
+that ids no longer change (each new id used to alert), part is real: SuBSENSE Simple by day shows no box for 20 events instead of
+12. Looser: `tracker_shift_w...`, `tracker_t_w...`. 2) a car towards the camera at 50 km/h with SuBSENSE: 2.3 s, limit 2.0
+(before 3.2). 3) box share under 90 % for that car after a 1 s pause and for a person behind a bush with GSOC + OC-SORT.
+
+Speed, whole pipeline, one process: SuBSENSE p95 34.9 ms (Simple), 30.5 ms (OC-SORT), limit 50.
+
+Two reviews of T: 18 findings; fixed those that change behaviour or numbers (77a8605).
+
 ## Рішення, які я прийняв сам
 
 - A1: every sound backend plays on its own thread; tests use a silent backend (`FRAMEGUARD_SILENT_ALARM=1`).
@@ -54,3 +102,10 @@ idle PC; the 10 ms limit stays, the test takes the best of five tries.
 - A6: the readiness panel lies over the right 300 px of the video instead of shrinking it; the robot functions scroll sideways.
 - A7: «авто» is the software decoder (before: hardware when present). It is the only one that held no frame on both kinds of
   stream; at 320-640 px its CPU cost is small.
+- T5: an object ends when nothing is found for 3 s of analysed time or 12 s of real time, when the blob taken for it stands still
+  for 2.5 s without a proof, or when its way leads out of the picture.
+- T: objects survive a reconnect, an HD/SD switch and an exposure reset; stopping the detector forgets them.
+- T8: a threshold set tuned on generated scenes only missed more on real clips (82 instead of 36), so both were used.
+- T8: «Simple» stays the default tracker.
+- T: early bench runs without a temporary settings folder rewrote the user's generated `SuBSENSE.xml` in the app data folder. The
+  app writes that file anew before every start of the model; no setting was lost.

@@ -53,6 +53,7 @@ from frame_processor import (
     SubsenseFrameProcessor,
 )
 from corruption import CorruptionFilter
+from motion_confirmer import DEFAULTS as MOTION_DEFAULTS
 from params import PARAM_SPECS, migrate_min_area_settings, migrate_morphology_settings
 from stabilizer import FrameStabilizer
 
@@ -121,15 +122,11 @@ BASE_SETTINGS.update(DEFAULT_GSOC_SETTINGS)
 BASE_SETTINGS.update(DEFAULT_SUBSense_SETTINGS)
 BASE_SETTINGS.update(DEFAULT_OCSORT_SETTINGS)
 for _key in (
-    'tracker_min_displacement_bodies',
-    'tracker_t_stat_min',
-    'tracker_straightness_min',
-    'tracker_stat_window_min',
-    'tracker_stat_window_max',
+    *MOTION_DEFAULTS,
     'tracker_sigma_floor_px',
-    'tracker_min_size_growth',
-    'tracker_size_growth_cv',
-    'tracker_stillness_bodies',
+    'tracker_max_step_bodies',
+    'tracker_box_memory_s',
+    'brightness_compensation_enabled',
     'tracker_max_age',
     'alert_dedup_iou',
     'ocsort_center_gate_bodies',
@@ -603,6 +600,7 @@ def evaluate_clip(
             processing_frame,
             use_artifact_filter=artifact_filter,
             frame_idx=analysed_index,
+            timestamp=(frame_number - 1) / max(float(fps), 1e-6),
         )
         frame_count += 1
         alerted_ids = {
@@ -768,14 +766,14 @@ def format_blob_debug(detail, kind='false alarm'):
     if area_pct is None and area is not None and frame_pixels:
         area_pct = 100.0 * float(area) / float(frame_pixels)
 
-    speed = metrics.get('speed_body_frame')
+    speed = metrics.get('speed_body_s')
     if speed is None and metrics.get('speed') is not None and metrics.get('body'):
         speed = float(metrics['speed']) / float(metrics['body'])
 
     return (
         '{kind} frame {frame}: track {id} (raw {raw}) box={box} '
         'area={area}px ({area_pct}% frame) bbox={width}x{height} '
-        'fill={fill} speed={speed}body/frame '
+        'fill={fill} speed={speed}body/s '
         't_stat={t_stat:.2f} net/body={net_body:.3f} '
         'straightness={straightness:.3f} passing={reason} '
         'conditions={conditions}'.format(

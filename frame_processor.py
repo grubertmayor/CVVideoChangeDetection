@@ -4,6 +4,7 @@ Frame processing algorithms for change detection.
 
 import mkl_compat  # noqa: F401  (must precede numpy import)
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -17,20 +18,10 @@ import numpy as np
 from library.Blob import extract_blobs
 from library.DynamicData import DynamicData
 from library.utils import StageTimer, filter_blobs, _get_morph_kernels
-from motion_confirmer import (
-    MotionConfirmer,
-    DEFAULT_MAX_STEP_BODIES,
-    DEFAULT_MIN_DISPLACEMENT_BODIES,
-    DEFAULT_MIN_SIZE_GROWTH,
-    DEFAULT_SIGMA_FLOOR_PX,
-    DEFAULT_SIZE_GROWTH_CV,
-    DEFAULT_STAT_WINDOW_MAX,
-    DEFAULT_STAT_WINDOW_MIN,
-    DEFAULT_STILLNESS_BODIES,
-    DEFAULT_STRAIGHTNESS_MIN,
-    DEFAULT_T_MIN,
-    REFERENCE_FPS,
-)
+from motion_confirmer import DEFAULTS as MOTION_DEFAULTS, MotionConfirmer, REFERENCE_FPS, velocity
+from brightness import SIZE as BRIGHTNESS_SIZE
+from brightness import BrightnessCompensation
+from object_memory import ObjectMemory
 from params import PARAM_SPECS, model_restart_keys
 from ocsort import ASSO_FUNCS, OCSort
 from exposure_guard import (
@@ -249,389 +240,39 @@ def motion_confirmer_from_settings(
     Replaced heuristic keys (motion window, path efficiency, direction
     consistency and edge gating) are deliberately not read.
     """
-    capture_fps = fps
-    if capture_fps is None:
-        capture_fps = settings.get('_capture_fps', REFERENCE_FPS)
     return MotionConfirmer(
-        min_hits=int(
-            min_hits if min_hits is not None else settings.get(
-                'tracker_confirm_n', 3
-            )
-        ),
-        min_displacement_bodies=settings.get(
-            'tracker_min_displacement_bodies', DEFAULT_MIN_DISPLACEMENT_BODIES
-        ),
-        t_min=settings.get('tracker_t_stat_min', DEFAULT_T_MIN),
-        straightness_min=settings.get(
-            'tracker_straightness_min', DEFAULT_STRAIGHTNESS_MIN
-        ),
-        stat_window_min=settings.get(
-            'tracker_stat_window_min', DEFAULT_STAT_WINDOW_MIN
-        ),
-        stat_window_max=settings.get(
-            'tracker_stat_window_max', DEFAULT_STAT_WINDOW_MAX
-        ),
-        sigma_floor_px=settings.get(
-            'tracker_sigma_floor_px', DEFAULT_SIGMA_FLOOR_PX
-        ),
-        fps=capture_fps,
+        min_hits=int(min_hits if min_hits is not None else settings.get('tracker_confirm_n', 3)),
+        max_step_bodies=settings.get('tracker_max_step_bodies'),
+        sigma_floor_px=settings.get('tracker_sigma_floor_px'),
+        fps=fps if fps is not None else settings.get('_capture_fps', REFERENCE_FPS),
         frame_size=frame_size,
-        min_size_growth=settings.get(
-            'tracker_min_size_growth', DEFAULT_MIN_SIZE_GROWTH
-        ),
-        size_growth_cv=settings.get(
-            'tracker_size_growth_cv', DEFAULT_SIZE_GROWTH_CV
-        ),
-        stillness_bodies=settings.get(
-            'tracker_stillness_bodies', DEFAULT_STILLNESS_BODIES
-        ),
-        max_step_bodies=settings.get(
-            'tracker_max_step_bodies', DEFAULT_MAX_STEP_BODIES
-        ),
+        thresholds={key: settings.get(key) for key in MOTION_DEFAULTS},
     )
 
 
-class StickyIdentityTracker:
-    """Keep one alert identity across tracker gaps and box splits.
+class FrameClock:
+    """Seconds of the analysed frames, from the camera's own times. A clock that jumps back (reconnect, camera restart)
+    or stands still counts one frame period; nothing ever sees time run backwards."""
 
-    The native trackers may retire an id while the physical object is still
-    visible, or split one merged blob into several fresh raw tracks.  Counting
-    those raw ids as new events creates duplicate alerts.  This class maps raw
-    tracks back to a retained identity by size-normalised centre continuity,
-    keeps the identity confirmed while it is alive, and re-runs the shared
-    statistical gate on the combined history when a raw id changes.  It never
-    filters an alert by IoU or proximity alone: it only preserves identity.
-    """
+    def __init__(self):
+        self.now = 0.0
+        self._last = None
 
-    MATCH_BODIES = 1.5
-    # A raw-id handover is only trusted for a short tracker gap.  Longer gaps
-    # are treated as a new physical object so a delayed second object cannot
-    # inherit the first object's alert identity.
-    HANDOVER_GAP_FRAMES = 10
-    # An ALERTED identity is reused only when it was lost for fewer than
-    # reuse_frames frames AND the new box is similar (area ratio and centre
-    # distance below); otherwise the box is a new object: new identity,
-    # statistical confirmation, a new alert (a duplicate beats a miss).
-    REUSE_AREA_RATIO = 2.0
-    REUSE_CENTER_HEIGHTS = 1.0
-
-    def __init__(self, max_age=15, confirmer=None, reuse_frames=None):
-        self.max_age = max(1, int(max_age))
-        self.confirmer = confirmer if confirmer is not None else MotionConfirmer()
-        # None: unrestricted reuse (the behaviour before tracker_identity_reuse_frames)
-        self.reuse_frames = None if reuse_frames is None else max(0, int(reuse_frames))
-        self.reset()
-
-    @classmethod
-    def _similar(cls, old, new):
-        old_area = max(1e-9, (old[2] - old[0]) * (old[3] - old[1]))
-        new_area = max(1e-9, (new[2] - new[0]) * (new[3] - new[1]))
-        if max(old_area, new_area) / min(old_area, new_area) > cls.REUSE_AREA_RATIO:
-            return False
-        first, second = cls._center(old), cls._center(new)
-        distance = ((first[0] - second[0]) ** 2 + (first[1] - second[1]) ** 2) ** 0.5
-        return distance <= cls.REUSE_CENTER_HEIGHTS * max(1.0, float(old[3]) - float(old[1]))
-
-    def _reuse_allowed(self, identity, box, frame_index):
-        """May ``box`` continue ``identity``?  Only alerted identities are restricted."""
-        if self.reuse_frames is None or not identity['ever_confirmed'] or box is None or identity['box'] is None:
-            return True
-        # processed frames, not frame numbers: frames skipped upstream (corrupt) are not a loss
-        lost = self._tick - identity.get('last_box_tick', self._tick) - 1
-        if lost <= 0:
-            return True
-        return lost < self.reuse_frames and self._similar(identity['box'], box)
-
-    def reset(self):
-        self._tick = 0               # frames closed by finish_frame()
-        self.identities = {}
-        self._raw_to_id = {}
-        self._next_id = 1
-        self._frame_decisions = []
-        self.alert_details = []
-        self.confirmed_tracks = {}
-        self.observed_tracks = {}    # every identity with a box this frame, confirmed or not
-        self.active_ids = []
-
-    @staticmethod
-    def _center(box):
-        return ((float(box[0]) + float(box[2])) / 2.0,
-                (float(box[1]) + float(box[3])) / 2.0)
-
-    @staticmethod
-    def _body(box):
-        return max(abs(float(box[2]) - float(box[0])),
-                   abs(float(box[3]) - float(box[1])))
-
-    @classmethod
-    def _predict_box(cls, frames, frame_index):
-        items = sorted(
-            (int(frame), tuple(box))
-            for frame, box in frames.items()
-            if box is not None
-        )
-        if not items:
-            return None
-        last_frame, last_box = items[-1]
-        center = cls._center(last_box)
-        velocity = (0.0, 0.0)
-        if len(items) >= 2:
-            previous_frame, previous_box = items[-2]
-            elapsed = max(1, last_frame - previous_frame)
-            previous_center = cls._center(previous_box)
-            velocity = (
-                (center[0] - previous_center[0]) / elapsed,
-                (center[1] - previous_center[1]) / elapsed,
-            )
-        delta = max(0, int(frame_index) - last_frame)
-        return (
-            last_box[0] + velocity[0] * delta,
-            last_box[1] + velocity[1] * delta,
-            last_box[2] + velocity[0] * delta,
-            last_box[3] + velocity[1] * delta,
-        )
-
-    @classmethod
-    def _identity_distance(cls, frames, frame_index, box):
-        predicted = cls._predict_box(frames, frame_index)
-        if predicted is None or box is None:
-            return float('inf')
-        first = cls._center(predicted)
-        second = cls._center(box)
-        distance = ((first[0] - second[0]) ** 2 +
-                    (first[1] - second[1]) ** 2) ** 0.5
-        body = max(cls._body(predicted), cls._body(box), 1.0)
-        return distance / body
-
-    def _retain_frames(self, frames):
-        limit = max(self.confirmer.stat_window_max + 2, 4)
-        ordered = sorted(frames, key=lambda value: int(value))
-        return {frame: frames[frame] for frame in ordered[-limit:]}
-
-    def _metrics(self, frames, frame_index, observed=False):
-        """Statistics over the last window frames; observed=True (a track
-        re-associated after a gap): over the last window OBSERVED frames, so
-        the statistics continue from the old track instead of restarting."""
-        window = max(self.confirmer.stat_window_max, self.confirmer.min_hits)
-        if observed:
-            indices = sorted(int(f) for f, b in frames.items() if b is not None and int(f) <= int(frame_index))
-            indices = indices[-window:]
-            return self.confirmer.metrics([frames.get(i) for i in indices], indices)
-        first = int(frame_index) - window + 1
-        indices = list(range(first, int(frame_index) + 1))
-        boxes = [frames.get(index) for index in indices]
-        return self.confirmer.metrics(boxes, indices)
-
-    @staticmethod
-    def _diagnostic_metrics(metrics):
-        body = float(metrics.get('body', 0.0))
-        speed = float(metrics.get('speed', 0.0))
-        return {
-            't_stat': float(metrics.get('t_stat', 0.0)),
-            'net_body': float(metrics.get('net_body', 0.0)),
-            'straightness': float(metrics.get('straightness', 0.0)),
-            'max_step': float(metrics.get('max_step', 0.0)),
-            'speed': speed,
-            'body': body,
-            'speed_body_frame': speed / body if body > 0.0 else 0.0,
-            'conditions': dict(metrics.get('conditions') or {}),
-            'reason': metrics.get('reason', 'insufficient_history'),
-            'points': int(metrics.get('points', 0)),
-        }
-
-    def _is_confirmed(self, frames, frame_index, continuation):
-        return bool(self._metrics(frames, frame_index)['confirmed'])
-
-    def observe(
-        self, raw_id, box, frames, frame_index, raw_confirmed, coasting=False
-    ):
-        """Observe one raw track and return its effective alert decision."""
-        frame_index = int(frame_index)
-        raw_id = None if raw_id is None else int(raw_id)
-        identity = None
-        continuation = False
-        detached = False
-        if raw_id is not None and raw_id in self._raw_to_id and not coasting and not self._reuse_allowed(
-                self.identities[self._raw_to_id[raw_id]], box, frame_index):
-            # the native tracker re-associated an alerted track to a different object
-            del self._raw_to_id[raw_id]
-            detached = True
-        if raw_id is not None and raw_id in self._raw_to_id:
-            identity = self.identities[self._raw_to_id[raw_id]]
-            continuation = raw_id in identity['continued_raw_ids']
-        elif detached:
-            pass
-        else:
-            best_score = None
-            for candidate in self.identities.values():
-                if frame_index - candidate['last_frame'] > self.max_age:
-                    continue
-                if (
-                    frame_index - candidate['last_box_frame']
-                    > self.HANDOVER_GAP_FRAMES
-                ):
-                    continue
-                if (
-                    candidate['last_frame'] == frame_index
-                    and candidate['had_box_this_frame']
-                ):
-                    continue
-                if not self._reuse_allowed(candidate, box, frame_index):
-                    continue
-                score = self._identity_distance(
-                    candidate['frames'], frame_index, box
-                )
-                if score > self.MATCH_BODIES:
-                    continue
-                if best_score is None or score < best_score:
-                    best_score = score
-                    identity = candidate
-            continuation = identity is not None
-
-        if identity is None:
-            canonical_id = self._next_id
-            self._next_id += 1
-            identity = {
-                'id': canonical_id,
-                'raw_id': raw_id,
-                'frames': {},
-                'box': None,
-                'last_frame': frame_index,
-                'last_box_frame': frame_index,
-                'confirmed': False,
-                'ever_confirmed': False,
-                'continued_raw_ids': set(),
-                'had_box_this_frame': False,
-                'since': frame_index if detached else None,
-                'handovers': 0,
-            }
-            self.identities[canonical_id] = identity
-        else:
-            canonical_id = identity['id']
-            identity['raw_id'] = raw_id if raw_id is not None else identity['raw_id']
-            identity['last_frame'] = frame_index
-
-        merged = dict(identity['frames'])
-        since = identity.get('since')
-        for observed_frame, observed_box in (frames or {}).items():
-            if observed_box is not None and (since is None or int(observed_frame) >= since):
-                merged[int(observed_frame)] = tuple(observed_box)
-        identity['had_box_this_frame'] = not coasting and box is not None
-        if identity['had_box_this_frame']:
-            identity['last_box_tick'] = self._tick
-            merged[frame_index] = tuple(box)
-            identity['box'] = tuple(box)
-            identity['last_box_frame'] = frame_index
-        identity['frames'] = self._retain_frames(merged)
-        if raw_id is not None:
-            self._raw_to_id[raw_id] = canonical_id
-            if continuation:
-                if raw_id not in identity['continued_raw_ids']:
-                    identity['handovers'] = identity.get('handovers', 0) + 1
-                identity['continued_raw_ids'].add(raw_id)
-            elif detached:
-                # a detached track proves its own motion from here on
-                identity['continued_raw_ids'].add(raw_id)
-                continuation = True
-
-        already_confirmed = identity['ever_confirmed']
-        metrics = {}
-        if already_confirmed:
-            confirmed = True
-        elif continuation:
-            metrics = self._metrics(identity['frames'], frame_index,
-                                    observed=identity.get('handovers', 0) > 0)
-            confirmed = bool(metrics['confirmed'])
-        else:
-            confirmed = bool(raw_confirmed)
-            if confirmed:
-                # Raw confirmation already happened in the native tracker;
-                # recompute the shared statistics here only for diagnostics.
-                metrics = self._metrics(identity['frames'], frame_index)
-        if confirmed:
-            identity['confirmed'] = True
-            identity['ever_confirmed'] = True
-
-        first_confirmation = confirmed and not already_confirmed
-        if already_confirmed:
-            reason = 'same identity'
-        elif first_confirmation and continuation:
-            reason = 'sticky continuation from raw {}'.format(raw_id)
-        elif first_confirmation:
-            reason = 'new object'
-        else:
-            reason = 'candidate'
-
-        decision = {
-            'id': canonical_id,
-            'raw_id': raw_id,
-            'box': identity['box'],
-            'frame': frame_index,
-            'confirmed': confirmed,
-            'new': first_confirmation,
-            'coasting': bool(coasting or box is None),
-            'reason': reason,
-            'metrics': self._diagnostic_metrics(metrics),
-        }
-        self._frame_decisions.append(decision)
-        self.alert_details.append({
-            'frame': frame_index,
-            'id': canonical_id,
-            'raw_id': raw_id,
-            'box': identity['box'],
-            'reason': reason,
-            'confirmed': confirmed,
-            'new': first_confirmation,
-            'active_ids': [],
-            'metrics': decision['metrics'],
-        })
-        return decision
-
-    def finish_frame(self, frame_index):
-        """Close one frame and retire identities older than ``max_age``."""
-        frame_index = int(frame_index)
-        self._tick += 1
-        self.confirmed_tracks = {
-            decision['id']: decision['box']
-            for decision in self._frame_decisions
-            if decision['confirmed'] and not decision['coasting']
-            and decision['box'] is not None
-        }
-        self.observed_tracks = {
-            decision['id']: decision['box']
-            for decision in self._frame_decisions
-            if not decision['coasting'] and decision['box'] is not None
-        }
-        self.active_ids = sorted({
-            decision['id'] for decision in self._frame_decisions
-            if decision['confirmed']
-        })
-        # Only this frame's details are read (BaseProcessor._update_tracking);
-        # older ones are dropped so a long stream does not grow the list.
-        self.alert_details = [
-            detail for detail in self.alert_details
-            if detail['frame'] == frame_index
-        ]
-        for detail in self.alert_details:
-            detail['active_ids'] = list(self.active_ids)
-
-        retired = {
-            identity_id for identity_id, identity in self.identities.items()
-            if frame_index - identity['last_frame'] > self.max_age
-        }
-        if retired:
-            for identity_id in retired:
-                self.identities.pop(identity_id, None)
-            self._raw_to_id = {
-                raw_id: mapped_id for raw_id, mapped_id in self._raw_to_id.items()
-                if mapped_id not in retired
-            }
-        self._frame_decisions = []
-        return self.confirmed_tracks
+    def tick(self, stamp, fps):
+        period = 1.0 / max(float(fps), 0.01)
+        step = period if stamp is None or self._last is None else float(stamp) - self._last
+        if stamp is not None:
+            self._last = float(stamp)
+        self.now += step if step > 1e-4 else period
+        return self.now
 
 
 class SimpleTracker:
-    """IoU tracker with velocity-assisted association and motion confirmation."""
+    """Overlap and centre-distance tracker with a predicted place; the shared proof confirms motion. All times are
+    seconds: a lost frame or a link pause does not make an object look faster."""
+
+    GATE_PERIODS = 3.0            # the search area grows with the time since the last sight, up to this many frames
+    BLIND_S = 3.0                 # unseen for longer in real time: the object memory looks for it, not this track
 
     def __init__(self):
         self.tracks = []
@@ -642,70 +283,12 @@ class SimpleTracker:
         self.iou_threshold = 0.3
         self.ioumin_threshold = 0.2
         self.confirm_n = 3
-        self.confirm_m = 5
         self.center_gate = 2.5
         self.motion_confirmer = MotionConfirmer(min_hits=self.confirm_n)
         self._frame_idx = 0
+        self._now = None
         self._confirmed_tracks = {}
         self._newly_confirmed_ids = []
-
-    def configure(
-        self,
-        iou_threshold,
-        ioumin_threshold,
-        confirm_n,
-        confirm_m,
-        displacement_pct=None,
-        max_age=None,
-        center_gate=2.5,
-        motion_window=None,
-        path_efficiency=None,
-        direction_consistency=None,
-        min_displacement_bodies=None,
-        min_size_growth=None,
-        size_growth_cv=None,
-        stillness_bodies=None,
-        gating_factor=None,
-        net_displacement_pct=None,
-        size_change_weight=None,
-        t_stat_min=None,
-        straightness_min=None,
-        stat_window_min=None,
-        stat_window_max=None,
-        sigma_floor_px=None,
-        max_step_bodies=None,
-        fps=None,
-    ):
-        """Configure association and the shared statistical motion gate.
-
-        Legacy heuristic, percent-of-diagonal and additive-size arguments are
-        accepted for old callers but deliberately ignored.
-        """
-        self.iou_threshold = iou_threshold
-        self.ioumin_threshold = ioumin_threshold
-        self.confirm_n = max(1, int(confirm_n))
-        self.confirm_m = max(self.confirm_n, int(confirm_m))
-        self.center_gate = max(0.01, float(center_gate))
-        self.motion_confirmer.configure(
-            min_hits=self.confirm_n,
-            min_displacement_bodies=min_displacement_bodies,
-            min_size_growth=min_size_growth,
-            size_growth_cv=size_growth_cv,
-            stillness_bodies=stillness_bodies,
-            t_min=t_stat_min,
-            straightness_min=straightness_min,
-            stat_window_min=stat_window_min,
-            stat_window_max=stat_window_max,
-            sigma_floor_px=sigma_floor_px,
-            max_step_bodies=max_step_bodies,
-            fps=fps,
-        )
-        if max_age is not None:
-            self.max_age = max(1, int(max_age))
-        history_length = max(self.confirm_m, self.motion_confirmer.stat_window_max)
-        for track in self.tracks:
-            for key in ('history', 'positions', 'frames'):
-                track[key] = deque(track[key], maxlen=history_length)
 
     def set_frame_size(self, width, height):
         self.frame_width = width
@@ -713,262 +296,118 @@ class SimpleTracker:
         self.motion_confirmer.configure(frame_size=(width, height))
 
     def set_capture_fps(self, fps):
-        """Scale confirmation windows and noise floor to the capture rate."""
+        """The analysed frame rate: ``max_age`` counts its frames, times without a stamp are derived from it."""
         if fps and fps > 0:
             self.motion_confirmer.configure(fps=float(fps))
-            history_length = max(
-                self.confirm_m, self.motion_confirmer.stat_window_max
-            )
-            for track in self.tracks:
-                for key in ('history', 'positions', 'frames'):
-                    track[key] = deque(track[key], maxlen=history_length)
 
     def reset(self):
         self.tracks = []
         self.next_id = 1
         self._frame_idx = 0
+        self._now = None
         self._confirmed_tracks = {}
         self._newly_confirmed_ids = []
 
     @staticmethod
-    def _center(box):
-        return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+    def _overlaps(first, second):
+        """(IoU, share of the smaller box)."""
+        w = min(first[2], second[2]) - max(first[0], second[0])
+        h = min(first[3], second[3]) - max(first[1], second[1])
+        inter = max(0.0, w) * max(0.0, h)
+        if inter <= 0:
+            return 0.0, 0.0
+        area1 = (first[2] - first[0]) * (first[3] - first[1])
+        area2 = (second[2] - second[0]) * (second[3] - second[1])
+        return inter / max(area1 + area2 - inter, 1e-9), inter / max(min(area1, area2), 1e-9)
 
-    @staticmethod
-    def _distance(first, second):
-        return ((first[0] - second[0]) ** 2 + (first[1] - second[1]) ** 2) ** 0.5
-
-    @staticmethod
-    def _area(box):
-        return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
-
-    def _iou(self, box1, box2):
-        x1 = max(box1[0], box2[0])
-        y1 = max(box1[1], box2[1])
-        x2 = min(box1[2], box2[2])
-        y2 = min(box1[3], box2[3])
-        inter = max(0, x2 - x1) * max(0, y2 - y1)
-        area1 = (box1[2] - box1[0]) * (box1[3] - box1[1])
-        area2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
-        union = area1 + area2 - inter
-        return inter / union if union > 0 else 0
-
-    def _ioumin(self, box1, box2):
-        x1 = max(box1[0], box2[0])
-        y1 = max(box1[1], box2[1])
-        x2 = min(box1[2], box2[2])
-        y2 = min(box1[3], box2[3])
-        inter = max(0, x2 - x1) * max(0, y2 - y1)
-        area1 = (box1[2] - box1[0]) * (box1[3] - box1[1])
-        area2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
-        return inter / min(area1, area2) if min(area1, area2) > 0 else 0
-
-    def _new_track(self, box, frame_idx):
-        history_length = max(self.confirm_m, self.motion_confirmer.stat_window_max)
-        track = {
-            'id': self.next_id,
-            'box': tuple(box),
-            'history': deque(maxlen=history_length),
-            'positions': deque(maxlen=history_length),
-            'frames': deque(maxlen=history_length),
-            'missed': 0,
-            'confirmed': False,
-            'start_center': self._center(box),
-            'velocity': None,
-            'last_frame': frame_idx,
-        }
+    def _new_track(self, box, now):
+        track = {'id': self.next_id, 'box': tuple(box), 'times': deque(), 'positions': deque(), 'missed': 0,
+                 'confirmed': False, 'metrics': {}, 'velocity': (0.0, 0.0), 'born': now}
         self.next_id += 1
-        self._record_hit(track, box, frame_idx)
+        self._record_hit(track, box, now)
         return track
 
-    def _last_valid_position(self, track):
-        for box, frame_idx in zip(reversed(track['positions']), reversed(track['frames'])):
-            if box is not None:
-                return box, frame_idx
-        return track['box'], track['last_frame']
-
-    def _record_hit(self, track, box, frame_idx):
-        previous_box, previous_frame = self._last_valid_position(track)
-        if frame_idx > previous_frame:
-            previous_center = self._center(previous_box)
-            current_center = self._center(box)
-            delta = frame_idx - previous_frame
-            track['velocity'] = (
-                (current_center[0] - previous_center[0]) / delta,
-                (current_center[1] - previous_center[1]) / delta,
-            )
+    def _record_hit(self, track, box, now):
         track['box'] = tuple(box)
-        track['last_frame'] = frame_idx
-        track['missed'] = 0
-        track['history'].append(True)
+        track['times'].append(now)
         track['positions'].append(tuple(box))
-        track['frames'].append(frame_idx)
+        while track['times'][0] < now - self.motion_confirmer.history_s or len(track['times']) > 256:
+            track['times'].popleft()
+            track['positions'].popleft()
+        track['missed'] = 0
+        track['velocity'] = velocity(track['times'], track['positions'])
 
-    def _record_miss(self, track, frame_idx):
-        track['missed'] += 1
-        track['history'].append(False)
-        track['positions'].append(None)
-        track['frames'].append(frame_idx)
+    @staticmethod
+    def _predict_box(track, now):
+        box, (vx, vy) = track['box'], track['velocity']
+        ahead = max(0.0, now - track['times'][-1])
+        return box[0] + vx * ahead, box[1] + vy * ahead, box[2] + vx * ahead, box[3] + vy * ahead
 
-    def _predict_box(self, track, frame_idx):
-        box, last_frame = self._last_valid_position(track)
-        velocity = track.get('velocity')
-        if velocity is None or frame_idx <= last_frame:
-            return box
-        delta = frame_idx - last_frame
-        return (
-            box[0] + velocity[0] * delta,
-            box[1] + velocity[1] * delta,
-            box[2] + velocity[0] * delta,
-            box[3] + velocity[1] * delta,
-        )
-
-    def _match_score(self, track, box, frame_idx):
-        return self._score_predicted(
-            self._predict_box(track, frame_idx),
-            self._last_valid_position(track)[1], box, frame_idx,
-        )
-
-    def _score_predicted(self, predicted, last_frame, box, frame_idx):
-        center_distance = self._distance(self._center(predicted), self._center(box))
-        size = max(
-            predicted[2] - predicted[0], predicted[3] - predicted[1],
-            box[2] - box[0], box[3] - box[1],
-        )
-        # A fast object can move more than one box width between frames. Scale
-        # the centre gate by the frame-number delta so skipped frames never
-        # cause an existing track to be replaced by a new identity.
-        elapsed = max(1, frame_idx - last_frame)
-        # _gated_pairs pre-checks this same gate in numpy: change both together.
-        gate = max(self.center_gate * size, 8.0) * min(elapsed, 30)
-        if center_distance > gate:
-            return None
-        iou = self._iou(predicted, box)
-        ioumin = self._ioumin(predicted, box)
-        overlap_score = max(iou, ioumin)
-        if iou < self.iou_threshold and ioumin < self.ioumin_threshold:
-            overlap_score = min(overlap_score, self.iou_threshold / 2.0)
-        return overlap_score + (1.0 - center_distance / gate)
-
-    def _gated_pairs(self, boxes, frame_idx):
-        """(track index, box index, predicted box, last frame) of the pairs that
-        may pass the centre gate (the formula of _score_predicted: change both
-        together).  A vectorized pre-check with a small margin;
-        _score_predicted then applies the exact gate, so the result equals
-        scoring every pair."""
+    def _candidates(self, boxes, now):
+        """[(score, track index, box index)], best first: overlap plus nearness to the predicted place."""
         if not self.tracks or not boxes:
             return []
-        predictions = [
-            (self._predict_box(track, frame_idx), self._last_valid_position(track)[1])
-            for track in self.tracks
-        ]
-        predicted = np.array([p for p, _ in predictions], dtype=np.float64)
-        elapsed = np.minimum(np.maximum(
-            1, frame_idx - np.array([f for _, f in predictions], dtype=np.float64)
-        ), 30)
+        predicted = np.array([self._predict_box(track, now) for track in self.tracks], dtype=np.float64)
+        periods = np.array([(now - track['times'][-1]) * self.motion_confirmer.fps for track in self.tracks])
         current = np.array(boxes, dtype=np.float64).reshape(-1, 4)
         size = np.maximum(
             np.maximum(predicted[:, 2] - predicted[:, 0], predicted[:, 3] - predicted[:, 1])[:, None],
             np.maximum(current[:, 2] - current[:, 0], current[:, 3] - current[:, 1])[None, :],
         )
-        gate = np.maximum(self.center_gate * size, 8.0) * elapsed[:, None]
+        gate = np.maximum(self.center_gate * size, 8.0) * np.clip(periods, 1.0, self.GATE_PERIODS)[:, None]
         dx = ((predicted[:, 0] + predicted[:, 2]) / 2.0)[:, None] - ((current[:, 0] + current[:, 2]) / 2.0)[None, :]
         dy = ((predicted[:, 1] + predicted[:, 3]) / 2.0)[:, None] - ((current[:, 1] + current[:, 3]) / 2.0)[None, :]
-        near = np.sqrt(dx * dx + dy * dy) <= gate * (1.0 + 1e-9) + 1e-6
-        return [
-            (int(t), int(b), predictions[t][0], predictions[t][1])
-            for t, b in zip(*np.nonzero(near))
-        ]
+        distance = np.sqrt(dx * dx + dy * dy)
+        found = []
+        for t, b in zip(*np.nonzero(distance <= gate)):
+            iou, share = self._overlaps(predicted[t], current[b])
+            score = max(iou, share)
+            if iou < self.iou_threshold and share < self.ioumin_threshold:
+                score = min(score, self.iou_threshold / 2.0)
+            found.append((score + 1.0 - distance[t, b] / gate[t, b], int(t), int(b)))
+        return sorted(found, reverse=True)
 
-    def _is_confirmed(self, track):
-        if track['confirmed']:
-            return True
-        confirmer = self.motion_confirmer
-        last_frame = track['frames'][-1]
-        first_frame = last_frame - confirmer.stat_window_max + 1
-        # Fewer observations than the confirmer requires: its answer is a
-        # rejection ('insufficient_history'), so skip building the history.
-        observed_count = sum(
-            1 for frame_idx, box in zip(track['frames'], track['positions'])
-            if box is not None and frame_idx >= first_frame
-        )
-        if observed_count < confirmer.required_observations:
-            confirmer.reject_insufficient()
-            return False
-        # Rebuild a frame-aligned history: missing detections stay as None so
-        # the shared MotionConfirmer can see pauses and gaps correctly.
-        observed = dict(zip(track['frames'], track['positions']))
-        frames = list(range(first_frame, last_frame + 1))
-        boxes = [observed.get(frame_idx) for frame_idx in frames]
-        return self.motion_confirmer.is_confirmed(boxes, frames)
-
-    def update(self, boxes, frame_idx=None):
-        if frame_idx is None:
-            self._frame_idx += 1
-            frame_idx = self._frame_idx
-        else:
-            frame_idx = int(frame_idx)
-            self._frame_idx = frame_idx
-
-        candidates = []
-        for track_index, box_index, predicted, last_frame in self._gated_pairs(boxes, frame_idx):
-            score = self._score_predicted(predicted, last_frame, boxes[box_index], frame_idx)
-            if score is not None:
-                candidates.append((score, track_index, box_index))
-
-        candidates.sort(reverse=True)
-        matched_tracks = set()
-        matched_boxes = set()
-        for _, track_index, box_index in candidates:
-            if track_index in matched_tracks or box_index in matched_boxes:
-                continue
-            self._record_hit(self.tracks[track_index], boxes[box_index], frame_idx)
-            matched_tracks.add(track_index)
-            matched_boxes.add(box_index)
-
+    def update(self, boxes, frame_idx=None, now=None):
+        """``now``: seconds of this frame; without it frame numbers divided by the frame rate."""
+        self._frame_idx = self._frame_idx + 1 if frame_idx is None else int(frame_idx)
+        if now is None:
+            now = self._frame_idx / self.motion_confirmer.fps
+        if self._now is not None and now <= self._now:
+            now = self._now + 1.0 / self.motion_confirmer.fps
+        self._now = now
+        self.tracks = [track for track in self.tracks if now - track['times'][-1] <= self.BLIND_S]
+        matched_tracks, matched_boxes = set(), set()
+        for _score, t, b in self._candidates(boxes, now):
+            if t not in matched_tracks and b not in matched_boxes:
+                self._record_hit(self.tracks[t], boxes[b], now)
+                matched_tracks.add(t)
+                matched_boxes.add(b)
         for index, track in enumerate(self.tracks):
             if index not in matched_tracks:
-                self._record_miss(track, frame_idx)
-
-        for box_index, box in enumerate(boxes):
-            if box_index not in matched_boxes:
-                self.tracks.append(self._new_track(box, frame_idx))
-
-        self.tracks = [
-            track for track in self.tracks
-            if track['missed'] < self.max_age or track['history'][-1]
-        ]
-
-        previous_ids = {
-            track['id'] for track in self.tracks if track['confirmed']
-        }
+                track['missed'] += 1              # analysed frames: a pause without frames does not age a track
+        self.tracks = [track for track in self.tracks if track['missed'] < self.max_age]
+        self.tracks.extend(self._new_track(box, now) for index, box in enumerate(boxes) if index not in matched_boxes)
+        self._newly_confirmed_ids = []
         for track in self.tracks:
-            if self._is_confirmed(track):
+            if track['confirmed'] or track['missed']:
+                continue
+            if len(track['times']) < self.motion_confirmer.required_observations:
+                continue
+            track['metrics'] = self.motion_confirmer.metrics(track['positions'], track['times'])
+            if track['metrics']['confirmed']:
                 track['confirmed'] = True
-
-        visible = [
-            track for track in self.tracks
-            if track['confirmed'] and track['history'][-1]
-        ]
-        self._confirmed_tracks = {track['id']: tuple(track['box']) for track in visible}
-        self._newly_confirmed_ids = [
-            track['id'] for track in visible if track['id'] not in previous_ids
-        ]
-        return [track['id'] for track in visible]
+                self._newly_confirmed_ids.append(track['id'])
+        self._confirmed_tracks = {
+            track['id']: tuple(track['box']) for track in self.tracks if track['confirmed'] and not track['missed']}
+        return list(self._confirmed_tracks)
 
     def get_confirmed_count(self):
         return sum(1 for t in self.tracks if t['confirmed'])
 
     def get_alive_confirmed_tracks(self):
         """Confirmed, non-retired tracks, including coasting tracks."""
-        return {
-            track['id']: {
-                'box': tuple(track['box']),
-                'coasting': not track['history'][-1],
-            }
-            for track in self.tracks
-            if track['confirmed']
-        }
+        return {track['id']: {'box': tuple(track['box']), 'coasting': track['missed'] > 0}
+                for track in self.tracks if track['confirmed']}
 
     def get_confirmed_tracks(self):
         return dict(self._confirmed_tracks)
@@ -980,43 +419,20 @@ class SimpleTracker:
         return list(self._newly_confirmed_ids)
 
     def get_track_states(self):
-        """Expose all tracks, including candidates, for sticky identities."""
-        states = []
-        for track in self.tracks:
-            observed = dict(zip(
-                (int(frame) for frame in track['frames']), track['positions']
-            ))
-            states.append({
-                'id': track['id'],
-                'box': tuple(track['box']),
-                'frames': observed,
-                'confirmed': bool(track['confirmed']),
-                'coasting': not bool(track['history'][-1]) if track['history'] else False,
-            })
-        return states
+        """Every track, candidates too, for the object memory."""
+        return [{'id': track['id'], 'box': tuple(track['box']), 'times': tuple(track['times']),
+                 'boxes': tuple(track['positions']), 'velocity': track['velocity'], 'confirmed': track['confirmed'],
+                 'metrics': track['metrics'], 'coasting': track['missed'] > 0, 'born': track['born']} for track in self.tracks]
 
     def update_settings(self, settings):
-        self.configure(
-            settings.get('tracker_iou_threshold', 0.3),
-            settings.get('tracker_ioumin_threshold', 0.2),
-            settings.get('tracker_confirm_n', 3),
-            settings.get('tracker_confirm_m', 5),
-            max_age=settings.get(
-                'tracker_max_age', settings.get('ocsort_max_age', 15)
-            ),
-            center_gate=settings.get('tracker_center_gate', 2.5),
-            min_displacement_bodies=settings.get('tracker_min_displacement_bodies'),
-            min_size_growth=settings.get('tracker_min_size_growth'),
-            size_growth_cv=settings.get('tracker_size_growth_cv'),
-            stillness_bodies=settings.get('tracker_stillness_bodies'),
-            t_stat_min=settings.get('tracker_t_stat_min'),
-            straightness_min=settings.get('tracker_straightness_min'),
-            stat_window_min=settings.get('tracker_stat_window_min'),
-            stat_window_max=settings.get('tracker_stat_window_max'),
-            sigma_floor_px=settings.get('tracker_sigma_floor_px'),
-            max_step_bodies=settings.get('tracker_max_step_bodies'),
-            fps=settings.get('_capture_fps'),
-        )
+        self.iou_threshold = settings.get('tracker_iou_threshold', 0.3)
+        self.ioumin_threshold = settings.get('tracker_ioumin_threshold', 0.2)
+        self.confirm_n = max(1, int(settings.get('tracker_confirm_n', 3)))
+        self.center_gate = max(0.01, float(settings.get('tracker_center_gate', 2.5)))
+        self.max_age = max(1, int(settings.get('tracker_max_age', settings.get('ocsort_max_age', 15))))
+        self.motion_confirmer = motion_confirmer_from_settings(
+            settings, min_hits=self.confirm_n, frame_size=self.motion_confirmer.frame_size,
+            fps=settings.get('_capture_fps', self.motion_confirmer.fps))
 
 
 class OCSortTracker:
@@ -1024,14 +440,8 @@ class OCSortTracker:
     OC-SORT Tracker wrapper for compatibility with existing processor interface.
     
     Parameters:
-        det_thresh: Detection confidence threshold (use 0.8 for our fixed score)
-        max_age: Maximum frames to keep a track without updates
-        min_hits: Minimum hits to confirm a track
-        iou_threshold: IoU threshold for association
-        delta_t: Time steps for velocity estimation
-        asso_func: Association function ('iou', 'giou', 'ciou', 'diou', 'ct_dist')
-        inertia: Weight for velocity direction consistency
-        use_byte: Whether to use BYTE association for low-confidence detections
+        max_age: analysed frames a track lives without a blob
+        min_hits, iou_threshold, delta_t, asso_func, inertia, center_gate_bodies: see ocsort.OCSort
     """
     def __init__(self, settings, strict=False):
         self.settings = dict(settings)
@@ -1071,14 +481,12 @@ class OCSortTracker:
                 fps=self.settings.get('_capture_fps'),
             )
             self.tracker = OCSort(
-                det_thresh=self.settings.get('ocsort_det_thresh', 0.8),
                 max_age=self._max_age_from_settings(self.settings),
                 min_hits=min_hits,
                 iou_threshold=self.settings.get('ocsort_iou_threshold', 0.3),
                 delta_t=self.settings.get('ocsort_delta_t', 3),
                 asso_func=self.settings.get('ocsort_asso_func', 'iou'),
                 inertia=self.settings.get('ocsort_inertia', 0.2),
-                use_byte=self.settings.get('ocsort_use_byte', False),
                 motion_confirmer=self.motion_confirmer,
                 center_gate_bodies=self.settings.get(
                     'ocsort_center_gate_bodies', 0.0
@@ -1102,8 +510,7 @@ class OCSortTracker:
             return
         try:
             for key in (
-                'det_thresh', 'min_hits', 'iou_threshold',
-                'delta_t', 'inertia', 'use_byte', 'center_gate_bodies',
+                'min_hits', 'iou_threshold', 'delta_t', 'inertia', 'center_gate_bodies',
             ):
                 setting = 'ocsort_' + key
                 if setting in settings:
@@ -1146,7 +553,7 @@ class OCSortTracker:
         self._newly_confirmed_ids = []
         self._previous_ids = set()
 
-    def update(self, boxes, frame_idx=None):
+    def update(self, boxes, frame_idx=None, now=None):
         if frame_idx is None:
             self.frame_idx += 1
         else:
@@ -1154,17 +561,12 @@ class OCSortTracker:
         if not self.tracker:
             return []
 
-        dets = np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
-        # OC-SORT requires a five-column array even when there are no detections.
-        fixed_score = self.settings.get('ocsort_fixed_score', 1.0)
-        if len(dets):
-            scores = np.full((len(dets), 1), fixed_score, dtype=np.float32)
-            dets = np.concatenate([dets, scores], axis=1)
-        else:
-            dets = np.empty((0, 5), dtype=np.float32)
+        dets = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+        if now is None:
+            now = self.frame_idx / (self.motion_confirmer.fps if self.motion_confirmer else REFERENCE_FPS)
 
         try:
-            result = self.tracker.update(dets)
+            result = self.tracker.update(dets, now)
             ids = [int(track_id) for track_id in result[:, 4]]
             alive = None
             if hasattr(self.tracker, 'get_alive_confirmed_tracks'):
@@ -1234,41 +636,11 @@ class OCSortTracker:
         """Expose all OC-SORT tracks, including candidates, for sticky IDs."""
         if not self.tracker:
             return []
-        states = []
-        for track in self.tracker.trackers:
-            frames = {
-                self.frame_idx - (track.age - int(age)): tuple(float(value) for value in box[:4])
-                for age, box in track.observations.items()
-                if box is not None
-            }
-            states.append({
-                'id': track.id + 1,
-                'box': tuple(float(value) for value in track.last_observation[:4]),
-                'frames': frames,
-                'confirmed': bool(track.confirmed),
-                'coasting': track.time_since_update > 0,
-            })
-        return states
-
-
-def _legacy_aware_value(settings, new_key, legacy_key, new_default, legacy_default):
-    """Resolve a newly exposed key without breaking older saved settings.
-
-    Older settings may customize ``legacy_key`` while never having seen
-    ``new_key``.  Keep that customization effective until the new key is set
-    to a non-default value.
-    """
-    new_value = settings.get(new_key)
-    legacy_value = settings.get(legacy_key)
-    if new_value is None:
-        return legacy_value if legacy_value is not None else new_default
-    if (
-        legacy_value is not None
-        and legacy_value != legacy_default
-        and new_value == new_default
-    ):
-        return legacy_value
-    return new_value
+        return [{'id': track.id + 1, 'box': tuple(float(v) for v in track.last_observation[:4]),
+                 'times': tuple(track.times), 'boxes': tuple(track.boxes), 'velocity': track.speed(),
+                 'confirmed': bool(track.confirmed), 'metrics': track.metrics, 'coasting': track.missed > 0,
+                 'born': track.born}
+                for track in self.tracker.trackers]
 
 
 def create_tracker(settings):
@@ -1308,16 +680,25 @@ class BaseProcessor:
         self.alert_dedup_iou = float(settings.get('alert_dedup_iou', 0.3))
         self.alerted_ids = set()
         self.recent_alert_boxes = []
-        self._sticky = None
+        self._memory = None
         self._fallback_frame = 0
+        self.clock = FrameClock()
+        self._tracked_at = None          # clock time of the last frame the tracker saw
+        self._blind_reason = None        # why frames did not reach the tracker: the model relearned
+        self._keep_objects = False       # this warm-up comes from an exposure change: the scene is the same
+        self.box_gaps = []               # (id, seconds, reason) of boxes that came back on this frame (S13 T7)
+        self.box_lost = []               # the same for boxes that never came back
+        self._mask = None
         self.confirmed_tracks = {}
         self.alert_details = []
         self.tracker = create_tracker(settings)
         self.data = DynamicData().noVisual()
         self.roi_zones = []
         self.roi_mask_cache = RoiMaskCache()
+        self.brightness_mask_cache = RoiMaskCache()     # another size: one cache would rebuild both on every frame
         self.scene_resets = 0
         self.exposure_guard = ExposureGuard(settings)
+        self.brightness = BrightnessCompensation()
         # WARMUP_REASON_EXPOSURE while a guard-triggered warm-up runs.
         self.warmup_reason = None
 
@@ -1397,7 +778,7 @@ class BaseProcessor:
         self.calibration_count = 0
         self.calibration_target = self.warmup_target
         self.tracker.reset()
-        self.reset_alerts()
+        self.reset_alerts(self._keep_objects)
 
     def restart_warmup(self):
         """Restart warm-up only when detection is currently active."""
@@ -1418,6 +799,27 @@ class BaseProcessor:
         self._relearn_background(warmup_frames)
         self.scene_resets += 1
         return True
+
+    def _steady_light(self, bgr_frame):
+        """The frame at the brightness the model has learned (S13 T6); the guard behind it sees what is left."""
+        self.brightness.enabled = bool(self.settings.get(
+            'brightness_compensation_enabled', PARAM_SPECS['brightness_compensation_enabled'].default))
+        if not self.detection_enabled and not self.warmup_active and not self.calibration_active:
+            self.brightness.reset()
+            return bgr_frame
+        ignored = self.brightness_mask_cache.get(self.roi_zones, *BRIGHTNESS_SIZE) if self.roi_zones else None
+        return self.brightness.apply(bgr_frame, ignored)
+
+    def _learned_light(self, bgr_frame):
+        """The frame for the model: at the learned brightness, or as it is when the guard has just started a new model
+        (its first frame must have the brightness of all the later ones)."""
+        steady = self._steady_light(bgr_frame)
+        resets = self.scene_resets
+        self._guard_exposure(steady)
+        if self.scene_resets == resets or steady is bgr_frame:
+            return steady
+        self.exposure_guard.forget_level()                    # it has seen the scaled frame
+        return self._steady_light(bgr_frame)
 
     def _guard_exposure(self, bgr_frame):
         """Feed the exposure guard; relearn the background on a jump."""
@@ -1440,12 +842,17 @@ class BaseProcessor:
         )
         # ABSORBED (a further jump during the guard's own relearn) needs nothing more:
         # the online models are already relearning from scratch
-        if event == JUMP and self.reset_for_scene_change(
-            self.exposure_guard.warmup_frames
-        ):
-            self.warmup_reason = WARMUP_REASON_EXPOSURE
+        if event == JUMP:
+            self._keep_objects = True          # the light changed, not the scene: objects are looked for afterwards
+            try:
+                if self.reset_for_scene_change(self.exposure_guard.warmup_frames):
+                    self.warmup_reason = WARMUP_REASON_EXPOSURE
+                    self._blind_reason = 'reset'
+            finally:
+                self._keep_objects = False
 
     def _relearn_background(self, warmup_frames=None):
+        self.brightness.reset()
         reset_model = getattr(self, '_reset_model', None)
         if reset_model is not None:
             reset_model()  # recreates the model and restarts warm-up
@@ -1467,7 +874,7 @@ class BaseProcessor:
             # A guard warm-up may be shorter; the next warm-up uses the
             # configured length again.
             self.warmup_target = self._warmup_target_from_settings(self.settings)
-            self.reset_alerts()
+            self.reset_alerts(keep_objects=self.warmup_reason == WARMUP_REASON_EXPOSURE)
         return True
 
     def cancel_warmup(self):
@@ -1477,19 +884,30 @@ class BaseProcessor:
         self.warmup_count = 0
         self.reset_alerts()
 
-    def reset_alerts(self):
-        # track ids restart after this: consumers keyed by id (event screenshots) start over
-        self.alert_generation = getattr(self, 'alert_generation', 0) + 1
-        self.alert_confirmed = False
+    def reset_alerts(self, keep_objects=False):
         self.active_ids = []
-        self.alerted_ids.clear()
-        self.recent_alert_boxes.clear()
+        self.alert_confirmed = False
         self.confirmed_tracks = {}
         self.alert_details = []
-        if self._sticky is not None:
-            self._sticky.reset()
+        self.box_gaps = []
+        self.box_lost = []
         self.blobs.clear()
         self.data.nblobs = 0
+        if keep_objects:
+            if self._memory is not None:
+                self._memory.forget_tracks()
+            return
+        # track ids start over for the user: consumers keyed by id (event screenshots) start over too
+        self.alert_generation = getattr(self, 'alert_generation', 0) + 1
+        self.alerted_ids.clear()
+        self.recent_alert_boxes.clear()
+        if self._memory is not None:
+            self._memory.reset()
+
+    def video_resumed(self):
+        """The same camera is back (reconnect, HD / SD, TCP / UDP): objects are kept and looked for where they should
+        be by now (S13 T5)."""
+        self._blind_reason = None
 
     @staticmethod
     def _validate_frame(bgr_frame):
@@ -1510,6 +928,7 @@ class BaseProcessor:
         return mask
 
     def _extract_blobs(self, mask, timer):
+        self._mask = mask
         self.blobs[:] = extract_blobs(
             mask,
             min_distance=int(self.settings.get('blob_merge_distance', 16)),
@@ -1578,29 +997,34 @@ class BaseProcessor:
             detail['bbox_height'] = height
             detail['fill_ratio'] = float(blob_fill)
 
-    def _sticky_max_age(self):
-        if isinstance(self.tracker, SimpleTracker):
-            return self.tracker.max_age
-        if isinstance(self.tracker, OCSortTracker):
-            return self.tracker._max_age_from_settings(self.tracker.settings)
-        return int(self.settings.get('tracker_max_age', 15))
+    def _object_memory(self):
+        confirmer = getattr(self.tracker, 'motion_confirmer', None) or MotionConfirmer()
+        seconds = float(self.settings.get('tracker_box_memory_s', PARAM_SPECS['tracker_box_memory_s'].default))
+        if self._memory is None:
+            self._memory = ObjectMemory(confirmer, seconds)
+        self._memory.confirmer = confirmer
+        self._memory.memory_s = seconds
+        return self._memory
 
-    def _sticky_for_current_tracker(self):
-        confirmer = getattr(self.tracker, 'motion_confirmer', None)
-        if confirmer is None:
-            confirmer = MotionConfirmer()
-        max_age = self._sticky_max_age()
-        reuse = int(self.settings.get(
-            'tracker_identity_reuse_frames', PARAM_SPECS['tracker_identity_reuse_frames'].default))
-        if (
-            self._sticky is None
-            or self._sticky.confirmer is not confirmer
-            or self._sticky.max_age != max_age
-        ):
-            self._sticky = StickyIdentityTracker(max_age, confirmer, None if reuse < 0 else reuse)
-        # a negative value (evaluation only, outside the UI range) keeps the unrestricted reuse
-        self._sticky.reuse_frames = None if reuse < 0 else reuse
-        return self._sticky
+    def _tick(self, timestamp, frame_idx):
+        """The time of this frame on the processor's clock: the camera's time, else frame number / frame rate."""
+        fps = float(self.settings.get('_capture_fps') or REFERENCE_FPS)
+        if timestamp is None and frame_idx is not None:
+            timestamp = int(frame_idx) / fps
+        return self.clock.tick(timestamp, fps)
+
+    def _why_no_box(self, box):
+        """What stands at the place of a lost object: nothing, something too small, or a blob without a proof."""
+        if self._mask is None:
+            return 'mask'
+        height, width = self._mask.shape[:2]
+        x1, y1 = max(0, int(box[0])), max(0, int(box[1]))
+        x2, y2 = min(width, int(math.ceil(box[2]))), min(height, int(math.ceil(box[3])))
+        if x2 <= x1 or y2 <= y1:
+            return 'mask'
+        if any(b.minX < x2 and b.maxX > x1 and b.minY < y2 and b.maxY > y1 for b in self.blobs):
+            return 'unconfirmed'
+        return 'filtered' if cv2.countNonZero(self._mask[y1:y2, x1:x2]) > 0 else 'mask'
 
     def _tracking_frame_index(self, frame_idx):
         if frame_idx is not None:
@@ -1634,15 +1058,23 @@ class BaseProcessor:
             alive = getter() if callable(getter) else None
         return alive if isinstance(alive, dict) else {}
 
-    def _update_tracking(self, bgr_frame, frame_idx, timer):
+    def _update_tracking(self, bgr_frame, frame_idx, timer, timestamp=None):
+        if timestamp is not None:
+            self._tick(timestamp, frame_idx)
+        now, fps = self.clock.now, float(self.settings.get('_capture_fps') or REFERENCE_FPS)
         detected = bool(self.blobs)
         self.tracker.set_frame_size(bgr_frame.shape[1], bgr_frame.shape[0])
         boxes = [(b.minX, b.minY, b.maxX, b.maxY) for b in self.blobs]
-        self.tracker.update(boxes, frame_idx)
+        self.tracker.update(boxes, frame_idx, now)
+        elapsed = 0.0 if self._tracked_at is None else now - self._tracked_at
+        self._tracked_at = now
+        blind_reason, self._blind_reason = self._blind_reason or 'frames', None
+        self.box_gaps = []
+        self.box_lost = []
 
         tracking_frame = self._tracking_frame_index(frame_idx)
         states = self._native_track_states()
-        sticky = self._sticky_for_current_tracker()
+        memory = self._object_memory()
         legacy_new_ids = []
         if states is None:
             # Custom trackers and test doubles may only expose the legacy
@@ -1663,23 +1095,19 @@ class BaseProcessor:
                 except Exception:
                     legacy_new_ids = []
         else:
-            for state in states:
-                sticky.observe(
-                    state['id'],
-                    state['box'],
-                    state['frames'],
-                    tracking_frame,
-                    state['confirmed'],
-                    coasting=state['coasting'],
-                )
-            sticky.finish_frame(tracking_frame)
-            self.confirmed_tracks = dict(sticky.confirmed_tracks)
-            observed = dict(sticky.observed_tracks)
-            active_ids = sticky.active_ids
-            self.alert_details = [
-                detail for detail in sticky.alert_details
-                if detail['frame'] == tracking_frame
-            ]
+            if elapsed > 2.5 / fps:                    # frames missing, or a warm-up without tracking
+                for number in memory.objects:
+                    memory.why_lost(number, blind_reason, elapsed)
+            memory.update(states, now, fps, tracking_frame)
+            for number, box in memory.lost.items():
+                memory.why_lost(number, self._why_no_box(box), min(elapsed, 1.0 / fps))
+            self.box_gaps = [(number, seconds, max(why, key=why.get) if why else 'frames')
+                             for number, seconds, why in memory.returned]
+            self.box_lost = [(number, seconds, max(why, key=why.get)) for number, seconds, why in memory.ended]
+            self.confirmed_tracks = dict(memory.confirmed_tracks)
+            observed = dict(memory.observed_tracks)
+            active_ids = memory.active_ids
+            self.alert_details = list(memory.alert_details)
 
         ignored_ids = set()
         confirmed_tracks = {}
@@ -1728,7 +1156,7 @@ class BaseProcessor:
                 continue
             considered_ids.add(track_id)
             box = confirmed_tracks[track_id]
-            # Sticky identities have already resolved merge/split continuity.
+            # The object memory has already resolved merge/split continuity.
             # IoU de-dup is only a legacy fallback for trackers without native
             # states; applying it here would suppress a second real object
             # that enters the same place at the same time.
@@ -1810,6 +1238,8 @@ class BaseProcessor:
             'track_boxes': self._track_boxes_for(confirmed_boxes),
             'alert_generation': getattr(self, 'alert_generation', 0),
             'new_tracks': list(new_tracks or []),
+            'box_gaps': list(self.box_gaps),
+            'box_lost': list(self.box_lost),
             'active_ids': list(self.active_ids),
             'warmup_reason': (
                 self.warmup_reason
@@ -1873,9 +1303,10 @@ class MOG2FrameProcessor(BaseProcessor):
         self._reset_model()
         self.reset_alerts()
 
-    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
+    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None, timestamp=None):
         self._validate_frame(bgr_frame)
-        self._guard_exposure(bgr_frame)
+        self._tick(timestamp, frame_idx)
+        bgr_frame = self._learned_light(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
@@ -2008,9 +1439,10 @@ class GSOCFrameProcessor(BaseProcessor):
         self._reset_model()
         self.reset_alerts()
 
-    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
+    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None, timestamp=None):
         self._validate_frame(bgr_frame)
-        self._guard_exposure(bgr_frame)
+        self._tick(timestamp, frame_idx)
+        bgr_frame = self._learned_light(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
 
         output = bgr_frame
@@ -2148,9 +1580,10 @@ class SubsenseFrameProcessor(BaseProcessor):
         close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k))
         return open_kernel, close_kernel
 
-    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None):
+    def process_frame(self, bgr_frame, use_artifact_filter=False, frame_idx=None, timestamp=None):
         self._validate_frame(bgr_frame)
-        self._guard_exposure(bgr_frame)
+        self._tick(timestamp, frame_idx)
+        bgr_frame = self._learned_light(bgr_frame)
         bgr_frame = self._apply_roi_to_input(bgr_frame)
         output = bgr_frame
         new_alert = False

@@ -1,6 +1,7 @@
 import unittest
 
 from tests import WatchdogTestCase
+from tests.tracking_helpers import by_hits
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -34,12 +35,6 @@ def _settings(tracker_type, max_age=MAX_AGE):
         tracker_type=tracker_type,
         tracker_confirm_n=1,
         tracker_confirm_m=5,
-        tracker_stat_window_min=2,
-        tracker_stat_window_max=2,
-        tracker_t_stat_min=0.0,
-        tracker_straightness_min=0.0,
-        tracker_sigma_floor_px=0.0,
-        tracker_min_displacement_bodies=0.05,
         ocsort_min_hits=1,
         tracker_max_age=max_age,
         ocsort_max_age=max_age,
@@ -56,6 +51,9 @@ def _mask(box=None):
 
 
 class BannerStateTests(WatchdogTestCase):
+    def setUp(self):
+        self.enterContext(by_hits())
+
     def _processor(self, tracker_type, masks):
         processor = MOG2FrameProcessor(_settings(tracker_type))
         processor.start_detection()

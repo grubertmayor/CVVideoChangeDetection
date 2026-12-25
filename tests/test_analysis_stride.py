@@ -117,7 +117,7 @@ class EvalStrideTests(WatchdogTestCase):
             def __init__(self):
                 self.frames = []
 
-            def process_frame(self, frame, use_artifact_filter=True, frame_idx=None):
+            def process_frame(self, frame, use_artifact_filter=True, frame_idx=None, timestamp=None):
                 self.frames.append(frame_idx)
                 return {'new_tracks': [1]} if frame_idx == 3 else {}
 

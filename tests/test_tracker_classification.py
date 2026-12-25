@@ -14,17 +14,27 @@ import params
 COMMON_KEYS = frozenset({
     'tracker_type',
     'tracker_max_age',
-    'tracker_identity_reuse_frames',
-    'tracker_min_displacement_bodies',
-    'tracker_t_stat_min',
-    'tracker_straightness_min',
-    'tracker_stat_window_min',
-    'tracker_stat_window_max',
+    'tracker_box_memory_s',
     'tracker_sigma_floor_px',
-    'tracker_min_size_growth',
-    'tracker_size_growth_cv',
-    'tracker_stillness_bodies',
     'tracker_max_step_bodies',
+    'tracker_turn_share',
+    'tracker_growth_sides',
+    'tracker_growth_w100',
+    'tracker_growth_t_w100',
+    'tracker_growth_w200',
+    'tracker_growth_t_w200',
+    'tracker_shift_w040',
+    'tracker_shift_w065',
+    'tracker_shift_w100',
+    'tracker_shift_w200',
+    'tracker_t_w040',
+    'tracker_t_w065',
+    'tracker_t_w100',
+    'tracker_t_w200',
+    'tracker_straight_w040',
+    'tracker_straight_w065',
+    'tracker_straight_w100',
+    'tracker_straight_w200',
 })
 SIMPLE_KEYS = frozenset({
     'tracker_iou_threshold',
@@ -34,14 +44,12 @@ SIMPLE_KEYS = frozenset({
     'tracker_center_gate',
 })
 OCSORT_KEYS = frozenset({
-    'ocsort_det_thresh',
     'ocsort_min_hits',
     'ocsort_iou_threshold',
     'ocsort_center_gate_bodies',
     'ocsort_delta_t',
     'ocsort_asso_func',
     'ocsort_inertia',
-    'ocsort_use_byte',
 })
 ALL_KEYS = COMMON_KEYS | SIMPLE_KEYS | OCSORT_KEYS
 

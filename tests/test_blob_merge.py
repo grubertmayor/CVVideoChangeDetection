@@ -8,7 +8,7 @@ import numpy as np
 
 from tests import WatchdogTestCase
 
-from frame_processor import DEFAULT_MOG2_SETTINGS, MOG2FrameProcessor, StickyIdentityTracker, extract_blobs
+from frame_processor import DEFAULT_MOG2_SETTINGS, MOG2FrameProcessor, extract_blobs
 from library.Blob import Blob
 from library.utils import filter_blobs
 import params
@@ -178,23 +178,6 @@ class BlobMergeTests(WatchdogTestCase):
         self.assertEqual(detail['bbox_height'], 20)
         self.assertLess(detail['fill_ratio'], 0.1)
         self.assertAlmostEqual(detail['area_pct_frame'], 1.25)
-
-    def test_diagnostic_metrics_include_speed_in_bodies_per_frame(self):
-        metrics = {
-            'speed': 5.0,
-            'body': 20.0,
-            't_stat': 9.0,
-            'net_body': 0.5,
-            'straightness': 0.9,
-            'max_step': 0.2,
-            'conditions': {},
-            'reason': 'statistical',
-            'points': 5,
-        }
-
-        diagnostic = StickyIdentityTracker._diagnostic_metrics(metrics)
-
-        self.assertAlmostEqual(diagnostic['speed_body_frame'], 0.25)
 
 
 if __name__ == '__main__':

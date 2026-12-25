@@ -40,10 +40,10 @@ SUMMARY = RESULTS / 'stage6_summary.json'
 SPLITS = ('tune', 'validation', 'holdout')
 LEGACY_REUSE = -1                  # unrestricted identity reuse (the tracker before the fix)
 TUNE_AXES = {                      # values from the user's request; windows in 25-FPS frames
-    'tracker_identity_reuse_frames': (0, 3, 8, 15),
-    'tracker_stat_window': ((4, 8), (4, 16), (4, 24), (6, 32)),
-    'tracker_t_stat_min': (1.0, 3.0, 5.0, 7.0),
-    'tracker_min_displacement_bodies': (0.15, 0.25, 0.4, 0.55),
+    'tracker_box_memory_s': (1.0, 3.0, 5.0),   # S13 T: the old keys do nothing any more
+    'tracker_t_w100': (10.0, 14.0, 18.0),
+    'tracker_shift_w100': (0.2, 0.28, 0.4),
+    'tracker_shift_w200': (0.18, 0.24, 0.35),
     'tracker_max_age': (5, 10, 15, 25),
 }
 START_REUSE = 15                   # start of the round: closest to the old behaviour
