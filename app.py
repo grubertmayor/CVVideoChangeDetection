@@ -1677,7 +1677,6 @@ class CaptureWorker(QThread):
             self.errorOccurred.emit(str(exc))
         finally:
             gc.enable()
-            self.samples.close()
             if self._snapshots is not None:
                 self._snapshots.flush()          # events still collecting their best frame
             if self._capture is not None:
@@ -2478,6 +2477,7 @@ class CaptureWorker(QThread):
                 # whole pipeline: model, morphology, blobs, tracker, publishing, alerts
                 stride.record((time.perf_counter() - pipeline_started) * 1000.0)
         finally:
+            self.samples.close()
             # reader is None when stop came during a reopen (the old one is stopped)
             if reader is not None and not reader.stop():
                 raise RuntimeError('Could not stop the live video reader thread.')

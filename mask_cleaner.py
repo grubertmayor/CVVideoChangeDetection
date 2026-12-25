@@ -122,7 +122,7 @@ class _Compared:
             part = (labels[at] == number).astype(np.uint8)
             around = cv2.subtract(cv2.dilate(part, _SQUARE[5]), part) > 0
             fades = around & (mask[at] == 0) & (self.smooth[at] < SOFT_STEP)
-            if (np.count_nonzero(fades) >= SOFT_OPEN * np.count_nonzero(around)
+            if (fades.any() and np.count_nonzero(fades) >= SOFT_OPEN * np.count_nonzero(around)       # none: it fills the picture
                     and np.percentile(self.step[at][fades], 75) < _sharp(self.light[at][part > 0])):
                 out[at] |= part
         return out

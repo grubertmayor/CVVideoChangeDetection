@@ -39,6 +39,7 @@ def _settings(tracker_type, max_age=MAX_AGE):
         tracker_max_age=max_age,
         ocsort_max_age=max_age,
     )
+    settings['clean_mask_enabled'] = False  # the masks are made up, the picture never changes
     return settings
 
 

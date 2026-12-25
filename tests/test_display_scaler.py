@@ -150,6 +150,7 @@ class WindowUsesScalerTests(WatchdogTestCase):
         worker.take_metrics.return_value = {}
         worker.hud_state.return_value = ('ok', None)
         worker.video_kbps.return_value = None
+        worker.link_numbers.return_value = None
         window.worker = worker
         window.canvas.resize(640, 360)
         for index, (width, height, num, den, expected) in enumerate((

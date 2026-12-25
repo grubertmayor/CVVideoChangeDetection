@@ -139,7 +139,7 @@ class DetectionEqualityTests(WatchdogTestCase):
         }
         for (old, tracker), want in expected.items():
             with self.subTest(old=old, tracker=tracker):
-                self.assertEqual(run_clip(MOG2FrameProcessor, tracker, {'min_area': old}), want)
+                self.assertEqual(run_clip(MOG2FrameProcessor, tracker, {'min_area': old, 'clean_mask_enabled': False}), want)
 
     def test_gsoc_alerts_equal_the_old_code(self):
         # GSOC masks vary between runs (CLAUDE.md): at 2 px the flicker gives a run-dependent extra

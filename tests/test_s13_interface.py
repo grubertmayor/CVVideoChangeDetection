@@ -424,7 +424,7 @@ class DetectorTabTests(InterfaceCase):
     COMMON = {'corruption_filter_enabled', 'wind_stabilization', 'exposure_guard_enabled', 'brightness_compensation_enabled',
               'warmup_frames', 'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',
               'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted',
-              'analysis_max_stride', 'large_object_min_pct', 'shadow_filter_enabled'}
+              'analysis_max_stride', 'large_object_min_pct', 'shadow_filter_enabled', 'clean_mask_enabled'}
     OWN = {'subsense': {'subsense_min_color_dist_threshold', 'subsense_color_input'},
            'gsoc': {'gsoc_replace_rate', 'gsoc_hits_threshold', 'preprocessing_blur_size'},
            'mog2': {'mog2_var_threshold', 'mog2_history', 'preprocessing_blur_size'}}

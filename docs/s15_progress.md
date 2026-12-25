@@ -85,3 +85,11 @@ seconds of the sample, so its first alerts can differ.
 
 Review (`code-review`): a turned camera had to stand still the whole second; a second sample pressed at once was cut short; an
 ended extra camera kept its old numbers. All three fixed with tests.
+
+## Full suite
+
+21 batches, one process each: 2602 tests, 57 min. The run found failures in 14 modules: one real crash (a soft change of light
+over the whole picture in `mask_cleaner`), one thread left open (`sample_recorder` when only the live loop ends), test doubles
+without the new signals and pictures, and two tests that read the default run folder while `FRAMEGUARD_RUNS_DIR` was set for
+the run. After the fixes these modules passed, one process each; the whole suite was not run a second time.
+`test_25_hz_with_cpu_load_processes` passed. Two batches crashed on exit after «OK», as in S14.

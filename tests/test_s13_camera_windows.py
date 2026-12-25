@@ -30,6 +30,8 @@ class FakeWorker(QObject):
     errorOccurred = Signal(str)
     alertRaised = Signal(str)
     shadowsDropped = Signal(str)
+    cameraTurned = Signal(str)
+    sampleDone = Signal(str, int, str)
     finished = Signal()
     started = []                                  # (url, transport, display_only) of every start, in order
 

@@ -644,7 +644,8 @@ def evaluate_clip(
             rejected_frames.append(frame_number)
             frame_count += 1
             continue
-        picture = processing_frame.shape[1], processing_frame.shape[0]
+        if hasattr(processing_frame, 'shape'):
+            picture = processing_frame.shape[1], processing_frame.shape[0]
         result = processor.process_frame(
             processing_frame,
             use_artifact_filter=artifact_filter,

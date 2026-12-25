@@ -200,6 +200,14 @@ class HeadlightTests(WatchdogTestCase):
         self.assertEqual(self.lit(130, 1.5)[0], 0)
 
 
+class WholePictureTests(WatchdogTestCase):
+    def test_a_change_of_light_over_the_whole_picture(self):
+        scene = np.full((120, 160, 3), 120, np.float32)
+        for factor in (0.8, 1.2):
+            cleaned, _counts = MaskCleaner().clean((scene * factor).astype(np.uint8), np.full((120, 160), 255, np.uint8), scene)
+            self.assertEqual(cleaned.shape, (120, 160))
+
+
 class GrayHandTests(WatchdogTestCase):
     """A hand exactly as gray as the wall: only pieces of it reach the mask, where it covers a window or a sign."""
 

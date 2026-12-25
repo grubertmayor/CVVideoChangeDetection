@@ -42,6 +42,7 @@ class AlertEventTests(WatchdogTestCase):
             ocsort_min_hits=1,
             alert_cooldown_s=0.1,
         )
+        settings['clean_mask_enabled'] = False  # the masks are made up, the picture never changes
         processor = MOG2FrameProcessor(settings)
         processor.start_detection()
         model = Mock()

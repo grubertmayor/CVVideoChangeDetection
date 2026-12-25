@@ -274,4 +274,5 @@ Numbers and open limits: `docs/s14_progress.md`.
 ## S15: clean boxes, honest video check, sample recorder (branch feature/s15)
 
 Numbers and open limits: `docs/s15_progress.md`.
-- V1-V3 007981b, 6b306f3, V4 11e7a6e; D 79d213b; R 0f9e8b5; review fixes and the last rules of D: the commit after them.
+- V1-V3 007981b, 6b306f3, V4 11e7a6e; D 79d213b; R 0f9e8b5; review fixes and the last rules of D 6988556; fixes after the
+  full run: the commit after it. 2602 tests; see s15_progress.md.
