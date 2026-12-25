@@ -23,6 +23,11 @@ CSV::
     clip,first_object_frame,fps
     clip1.mp4,42,25
 
+«пропущено» counts the objects the alarm never went off on: no box of an alerted identity ever covered them (tools.missed);
+«без власної тривоги» counts those without an alert of their own. A label with ``events`` and ``gt`` (boxes per frame, as
+datasets/clips/labels.json has) is scored object by object, one with ``night`` counts as a night event. A label without
+boxes has one object, and any alerted box on the screen after its first frame counts as on it.
+
 Use ``--zero-based-labels`` when frame numbers start at zero. Every clip is
 processed by the same headless processor classes used by the application; no
 Qt or GUI components are involved.
@@ -53,6 +58,7 @@ from frame_processor import (
     SubsenseFrameProcessor,
 )
 from corruption import CorruptionFilter
+from tools import missed
 from motion_confirmer import DEFAULTS as MOTION_DEFAULTS
 from params import PARAM_SPECS, migrate_min_area_settings, migrate_morphology_settings
 from stabilizer import FrameStabilizer
@@ -126,6 +132,7 @@ for _key in (
     'tracker_sigma_floor_px',
     'tracker_max_step_bodies',
     'tracker_box_memory_s',
+    'large_object_min_pct',
     'brightness_compensation_enabled',
     'tracker_max_age',
     'alert_dedup_iou',
@@ -171,6 +178,8 @@ class Label:
     kind: str = ''
     # Frames with injected corruption (P0.9); the filter should reject them.
     corrupted_frames: tuple = ()
+    night: bool = False
+    row: dict = field(default=None, compare=False)       # the whole label when it names boxes per frame (``gt``)
 
     def __post_init__(self):
         if self.first_frame < 1:
@@ -191,6 +200,16 @@ class ClipResult:
     motion_start_frame: int = None
     negative: bool = False
     rejected_frames: list = field(default_factory=list)
+    night: bool = False
+    shown: list = field(default_factory=list)        # (frame, id, box) of every box of an alerted identity
+    scored: dict = None                              # with boxes per frame: objects, false alarms, repeated alerts
+
+    @property
+    def objects(self):
+        """[(night, ever under an alerted box, had an alert of its own), ...]"""
+        if self.scored is not None:
+            return [(self.night, o['shown'], o['own']) for o in self.scored['objects']]
+        return [] if self.negative else [(self.night, not self.missed, not self.no_own_alert)]
 
     @property
     def valid_alerts(self):
@@ -198,6 +217,8 @@ class ClipResult:
 
     @property
     def false_alarms(self):
+        if self.scored is not None:
+            return self.scored['false']
         if self.negative:
             return len(self.alerts)
         return sum(1 for frame_number, _ in self.alerts if frame_number < self.first_frame)
@@ -218,11 +239,18 @@ class ClipResult:
         return None if frames is None else frames * 1000.0 / max(self.fps, 1e-9)
 
     @property
-    def missed(self):
+    def no_own_alert(self):
         return not self.negative and not self.valid_alerts
 
     @property
+    def missed(self):
+        """The alarm never went off on it: also no box of an identity that had alerted earlier."""
+        return self.no_own_alert and not any(frame >= self.first_frame for frame, _track, _box in self.shown)
+
+    @property
     def duplicate_alerts(self):
+        if self.scored is not None:
+            return self.scored['duplicates']
         if self.negative:
             return 0
         return max(0, len(self.valid_alerts) - 1)
@@ -289,7 +317,7 @@ class ClipResult:
 
     @property
     def expected_events(self):
-        return 0 if self.negative else 1
+        return len(self.objects)
 
     @property
     def false_alarms_per_hour(self):
@@ -304,6 +332,8 @@ class CombinationSummary:
     results: list
     detected: int = 0
     missed: int = 0
+    no_own_alert: int = 0
+    totals: dict = field(default_factory=dict)
     false_alarms: int = 0
     mean_tta_frames: float = None
     mean_tta_ms: float = None
@@ -365,6 +395,8 @@ def _entry_from_mapping(data, zero_based=False):
         motion_start_frame=motion_start,
         negative=_as_bool(data.get('negative', False)),
         kind=str(data.get('kind', '') or ''),
+        night=_as_bool(data.get('night', False)),
+        row=dict(data, clip=clip) if data.get('gt') and data.get('events') else None,
         corrupted_frames=tuple(
             frame + (1 if zero_based else 0)
             for frame in _frame_list(data.get('corrupted_frames'))
@@ -572,13 +604,15 @@ def evaluate_clip(
     artifact_filter=True,
     max_frames=None,
     transform=None,
+    clips_dir=None,
 ):
-    """Run one clip and return alert/timing metrics."""
+    """Run one clip and return alert/timing metrics. ``clips_dir``: where the label's boxes per frame are."""
     alerts = []
     alert_details = []
     timings = {}
     frame_count = 0
     rejected_frames = []
+    shown = missed.ShownBoxes()
     skipped = 0
     for frame_number, frame in enumerate(frames, start=1):
         if max_frames is not None and frame_count >= max_frames:
@@ -626,9 +660,10 @@ def evaluate_clip(
                 'alerted', int(detail.get('id', -1)) in alerted_ids
             )
         alert_details.extend(details)
+        shown.add(frame_number, result.get('confirmed_ids') or [], result.get('confirmed_boxes') or [], alerted_ids)
         for stage, milliseconds in (result.get('timings') or {}).items():
             timings.setdefault(stage, []).append(float(milliseconds))
-    return ClipResult(
+    result = ClipResult(
         name=label.clip,
         first_frame=label.first_frame,
         fps=float(fps),
@@ -639,7 +674,28 @@ def evaluate_clip(
         motion_start_frame=label.motion_start_frame,
         negative=label.negative,
         rejected_frames=rejected_frames,
+        night=label.night,
+        shown=shown.rows,
     )
+    if label.row is not None and clips_dir is not None:
+        result.scored = score_objects(label.row, clips_dir, result)
+    return result
+
+
+def score_objects(row, clips_dir, result):
+    """Every required object of a clip with boxes per frame."""
+    from tools.opt import evaluate            # it imports this module
+
+    gt = evaluate.load_gt(row, clips_dir)
+    boxes = {(int(d['frame']), int(d.get('id', -1))): d.get('box') for d in result.alert_details}
+    run = evaluate.ClipRun(row['clip'], alerts=[(frame, track, boxes.get((frame, track)))
+                                                for frame, track in result.alerts])
+    found = evaluate.score_clip(row, gt, run)
+    covered = missed.covered_objects(result.shown, gt)
+    events = [event for event in found['events'] if event['tier'] == 'required']
+    return {'false': found['false_alarms'], 'duplicates': sum(event['duplicates'] for event in found['events']),
+            'objects': [{'id': event['object_id'], 'own': event['detected'],
+                         'shown': event['detected'] or event['object_id'] in covered} for event in events]}
 
 
 def run_combination(clips_dir, labels, algorithm, tracker, settings, args):
@@ -667,17 +723,16 @@ def run_combination(clips_dir, labels, algorithm, tracker, settings, args):
                 artifact_filter=not args.no_artifact_filter,
                 max_frames=args.max_frames,
                 transform=transform,
+                clips_dir=clips_dir,
             )
         )
     return results
 
 
 def summarize_combination(algorithm, tracker, results):
-    events = sum(result.expected_events for result in results)
-    detections = sum(
-        1 for result in results
-        if result.expected_events and not result.missed
-    )
+    totals = missed.totals([found for result in results for found in result.objects])
+    events, lost, no_own = (sum(part[index] for part in totals.values()) for index in range(3))
+    detections = events - lost
     duplicates = sum(result.duplicate_alerts for result in results)
     time_to_alert = [
         result.time_to_alert_frames
@@ -711,7 +766,9 @@ def summarize_combination(algorithm, tracker, results):
         tracker=tracker,
         results=results,
         detected=detections,
-        missed=events - detections,
+        missed=lost,
+        no_own_alert=no_own,
+        totals=totals,
         false_alarms=false_alarms,
         mean_tta_frames=(
             sum(time_to_alert) / len(time_to_alert) if time_to_alert else None
@@ -909,11 +966,12 @@ def format_summary(summary):
         'clip', 'frames', 'fps', 'first obj', 'motion start', 'first alert',
         'TTA frames', 'TTA ms', 'motion TTA', 'events', 'detections',
         'duplicates', 'negative min', 'false alarms', 'false alarms/h',
-        'missed',
+        missed.MISSED, missed.NO_OWN,
     )
     rows = []
     for result in summary.results:
-        detected = bool(result.expected_events and not result.missed)
+        lost = sum(not found[1] for found in result.objects)
+        no_own = sum(not found[2] for found in result.objects)
         rows.append((
             result.name,
             str(result.frame_count),
@@ -925,7 +983,7 @@ def format_summary(summary):
             _format_number(result.time_to_alert_ms, 1),
             _format_number(result.time_from_motion_start_frames, 0),
             str(result.expected_events),
-            '1' if detected else '0',
+            str(result.expected_events - lost),
             str(result.duplicate_alerts),
             '{:.1f}'.format(result.negative_minutes),
             str(result.false_alarms),
@@ -933,7 +991,8 @@ def format_summary(summary):
                 _format_number(result.false_alarms_per_hour, 1)
                 if summary.false_alarm_rate_meaningful else 'n/a'
             ),
-            '—' if result.negative else ('yes' if result.missed else 'no'),
+            '—' if result.negative else str(lost),
+            '—' if result.negative else str(no_own),
         ))
     rows.append((
         'ALL',
@@ -955,6 +1014,7 @@ def format_summary(summary):
             if summary.false_alarm_rate_meaningful else 'n/a'
         ),
         str(summary.missed),
+        str(summary.no_own_alert),
     ))
 
     widths = [
@@ -967,6 +1027,8 @@ def format_summary(summary):
     for row in rows:
         lines.append('  '.join(value.ljust(widths[index]) for index, value in enumerate(row)))
 
+    if summary.totals:
+        lines.append(missed.totals_text(summary.totals))
     if not summary.false_alarm_rate_meaningful:
         lines.append(
             'False-alarm rate not statistically meaningful: negative video '
@@ -1066,6 +1128,8 @@ def mode_header(deterministic):
 
 def main(argv=None):
     args = build_parser().parse_args(argv if argv is not None else sys.argv[1:])
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
     labels = load_labels(args.labels, zero_based=args.zero_based_labels)
     settings = settings_from_args(args)
     algorithms = [
