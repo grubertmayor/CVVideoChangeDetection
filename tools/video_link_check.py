@@ -57,7 +57,7 @@ def build_parser():
                         help='бекенд застосунку (pyav — типовий, ffmpeg = OpenCV, gstreamer); pyav-raw — пряме '
                              'читання PyAV без застосунку (кожен декодований кадр, і битий теж)')
     parser.add_argument('--transport', choices=('udp', 'tcp'), default='udp')
-    parser.add_argument('--seconds', type=float, default=60.0)
+    parser.add_argument('--seconds', type=float, default=60.0, help='скільки секунд дивитися потік')
     parser.add_argument('--analyze-s', type=float, default=10.0,
                         help='для ffmpeg / gstreamer: спершу стільки секунд аналізу потоку через PyAV (0 = ні)')
     parser.add_argument('--name', default='камера', help='як показувати камеру замість адреси')

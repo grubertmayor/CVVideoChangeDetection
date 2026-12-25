@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import app  # noqa: E402
 from robot.robot_profiles import ProfileStore  # noqa: E402
-from ui import settings_pages  # noqa: E402
+from ui import settings_pages, video_check  # noqa: E402
 from ui.settings_pages import (FilesPage, ServicePage, ToolForm, has_credentials, split_secrets,  # noqa: E402
                                 split_words)
 
@@ -115,7 +115,8 @@ class ToolFormTests(WatchdogTestCase):
             start.assert_called_once()
 
     def test_rtsp_check_runs_in_a_dialog_without_the_password_on_its_command_line(self):
-        page = self.page = settings_pages.VideoCheckPage()
+        page = self.page = video_check.VideoCheckPage(lambda: video_check.Source(options={'capture_backend': 'ffmpeg'}))
+        page.other_address.setChecked(True)          # S14 C3: the cameras of the profile come first
         form = page.forms['rtsp_check']
         page.tabs.setCurrentWidget(form)
         form.positional['url'].setText(SECRET_URL)
@@ -153,7 +154,7 @@ class ToolFormTests(WatchdogTestCase):
         self.assertEqual(form.positional['targets'].echoMode(), form.positional['targets'].EchoMode.PasswordEchoOnEdit)
 
     def test_the_four_check_tools_have_their_forms(self):
-        page = settings_pages.VideoCheckPage()
+        page = video_check.VideoCheckPage()
         self.assertEqual(sorted(page.forms), ['onvif_read', 'path_mtu_check', 'rtsp_check', 'video_link_check'])
         self.assertIn('--onvif', ' '.join(page.forms['video_link_check'].options.argv({'onvif': True})))
 

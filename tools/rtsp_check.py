@@ -15,6 +15,7 @@ the app's saved ones, read-only. Exit codes: 0 frames received, 1 opened but no 
 """
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -36,6 +37,9 @@ def build_parser():
     parser.add_argument('--seconds', type=_positive, default=10.0, help='how long to read frames (default 10)')
     parser.add_argument('--open-timeout', type=_positive, default=None,
                         help='open timeout in s (default: the saved app setting rtsp_open_timeout_s)')
+    parser.add_argument('--set', action='append', default=[], metavar='KEY=VALUE',
+                        help='change one app setting for this check (repeatable)')
+    parser.add_argument('--json', default=None, help='write the numbers to this JSON file')
     parser.add_argument('--show', action='store_true', help='show the frames in a window (Esc stops)')
     return parser
 
@@ -176,8 +180,15 @@ def main(argv=None):
         return 3
     from PySide6.QtCore import QCoreApplication
     _qt = QCoreApplication.instance() or QCoreApplication([])   # noqa: F841  (the worker is a QObject)
-    code, _report = check(url, args.transport, args.backend, args.seconds, args.open_timeout, args.show,
-                          settings=saved_settings())
+    settings = saved_settings()
+    if args.set:
+        from tools.video_link_check import apply_overrides
+        settings = apply_overrides(settings, args.set, args.backend, args.transport)
+    code, report = check(url, args.transport, args.backend, args.seconds, args.open_timeout, args.show,
+                         settings=settings)
+    if args.json:                          # S14 C3: the numbers for the table of the window (no address in them)
+        with open(args.json, 'w', encoding='utf-8') as handle:
+            json.dump(report, handle, ensure_ascii=False, indent=1)
     return code
 
 

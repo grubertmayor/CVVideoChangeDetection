@@ -135,9 +135,10 @@ from ui.robot_pages import RobotPages
 from ui.action_bindings import ActionBindings, BindingsSection
 from ui.driving_mode import DrivingMode
 from ui.recording import VideoRecordControl
-from ui.settings_pages import FilesPage, PrivacyPage, ServicePage, VideoCheckPage
+from ui.settings_pages import FilesPage, PrivacyPage, ServicePage
 from ui.detector_panels import DetectorCameraChoice, EventsGallery, StageTable
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
+from ui.video_check import Source as VideoCheckSource, VideoCheckPage, pair_words
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
@@ -4163,7 +4164,7 @@ class MainWindow(QMainWindow):
         open_snapshots.clicked.connect(lambda: self._open_folder(snapshots_dir))
         output_layout.addWidget(open_snapshots, 0, Qt.AlignmentFlag.AlignLeft)
         page.add_settings_tab('Вивід', output)
-        self.video_check_page = VideoCheckPage()
+        self.video_check_page = VideoCheckPage(self._video_check_source)
         page.add_settings_tab('Перевірка відео', self.video_check_page)
         self.privacy_page = PrivacyPage(self.settings_store)
         self.privacy_page.changed.connect(self._show_addresses)
@@ -4335,6 +4336,10 @@ class MainWindow(QMainWindow):
         if profile_page is not None and hasattr(profile_page, 'eye'):
             profile_page.eye.setChecked(bool(on))
 
+    def _refresh_video_check(self):
+        if hasattr(self, 'video_check_page'):   # built after the first camera list
+            self.video_check_page.refresh()
+
     def _apply_privacy(self):
         if hasattr(self, 'privacy_page'):       # built after the first camera list
             self._show_addresses(self.privacy_page.show_addresses.isChecked())
@@ -4370,6 +4375,7 @@ class MainWindow(QMainWindow):
                 self.journal.add(JOURNAL_INFO, 'відео', pairs_migration_text(options, moved))
         self._applied_video = {key: options.get(key, '') for key in VIDEO_OPTIONS}
         self.settings_values.update(self._applied_video)
+        self._refresh_video_check()
         self._restore_controls()
         self._show_camera_transport()
         self.video_result.clear()
@@ -4594,16 +4600,28 @@ class MainWindow(QMainWindow):
             self.cameras.extras[name].reconnect()
         self.journal.operator(SOURCE_SCREEN, 'перепідключити камеру {}'.format(name))
 
+    def _check_options(self):
+        """The applied values of Налаштування → Відео: the checks use them, not what is only typed there."""
+        return {**self.settings_values, **self._applied_video}
+
+    def _video_check_source(self):
+        """S14 C3: what «Перевірка відео» works on: the open profile's cameras and the applied video settings."""
+        cameras = self.cameras.setup.cameras or tuple(c for c in (self._form_camera(),) if c.url)
+        return VideoCheckSource(cameras=tuple(cameras), options=self._check_options(), transport=self._pair_in_use()[1],
+                                shown=self.ip_video_connected(), full_url=self.cameras.secrets.full_url)
+
     def _camera_menu_check(self, name):
         """«Перевірити потік…»: tools.video_link_check on this camera, its lines into the journal."""
         camera = self.cameras.setup.get(name) or self._form_camera()
-        options = []
+        video = self._check_options()                       # S14 C3: as in Налаштування → Відео
+        backend = video.get('capture_backend') or 'pyav'
+        options = ['--backend', backend]
         if camera.transport == 'srt' and self.cameras.profile and self.cameras.setup.get(name):
             target = '{}/{}'.format(self.cameras.profile, name)
         else:
             target = self.cameras.secrets.full_url(camera.url)
             if camera.transport in ('tcp', 'udp'):
-                options = ['--transport', camera.transport]
+                options += pair_words(video, backend, camera.transport) + ['--transport', camera.transport]
         if not target:
             return
         process = QProcess(self)
