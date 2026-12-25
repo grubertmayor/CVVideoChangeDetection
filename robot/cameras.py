@@ -43,6 +43,7 @@ class Camera:
     sd_url: str = ''
     transport: str = 'tcp'          # tcp | udp | srt
     shown: str = 'sd'               # hd | sd: the stream shown (and detected on); saved per camera
+    show_data: object = None        # S15 V4: the plate with ms, loss and kbit/s: True / False, None = by the role
 
     def __post_init__(self):
         if not str(self.name).strip():
@@ -69,6 +70,10 @@ class Camera:
         """The shown stream's URL."""
         return self.stream_url(self.url_role)
 
+    @property
+    def shows_data(self):
+        return self.role == 'main' if self.show_data is None else bool(self.show_data)
+
     def stream_url(self, stream):
         return self.hd_url if stream == 'hd' else self.sd_url
 
@@ -82,8 +87,9 @@ class Camera:
         return dataclasses.replace(self, shown='sd' if self.url_role == 'hd' else 'hd')
 
     def to_json(self):
-        return {'name': self.name, 'url': self.hd_url or self.sd_url, 'role': self.role, 'hd_url': self.hd_url,
-                'sd_url': self.sd_url, 'transport': self.transport, 'shown': self.shown}
+        out = {'name': self.name, 'url': self.hd_url or self.sd_url, 'role': self.role, 'hd_url': self.hd_url,
+               'sd_url': self.sd_url, 'transport': self.transport, 'shown': self.shown}
+        return out if self.show_data is None else dict(out, show_data=bool(self.show_data))
 
     @classmethod
     def from_json(cls, data):
@@ -96,7 +102,8 @@ class Camera:
         # an entry written before S10 U3 (no "shown") was watched in HD: it stays HD until switched
         shown = str(data.get('shown') or ('sd' if 'hd_url' in data or 'sd_url' in data else 'hd')).lower()
         return cls(str(data['name']), hd, str(data.get('role', 'main') or 'main').lower(), sd,
-                   str(data.get('transport', 'tcp') or 'tcp').lower(), shown)
+                   str(data.get('transport', 'tcp') or 'tcp').lower(), shown,
+                   None if data.get('show_data') is None else bool(data['show_data']))
 
 
 def cameras_from_json(items):

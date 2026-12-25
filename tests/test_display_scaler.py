@@ -187,6 +187,7 @@ class WindowUsesScalerTests(WatchdogTestCase):
                 worker.isRunning.return_value = True
                 worker.take_overlay.return_value = {}
                 worker.take_metrics.return_value = {}
+                worker.link_numbers.return_value = None
                 worker.take_latest_frame.return_value = None
                 window.worker = worker
                 window.worker_source_type = 'rtsp'

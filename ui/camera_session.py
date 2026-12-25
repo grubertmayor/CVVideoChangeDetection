@@ -214,6 +214,20 @@ class CameraSession:
         self.journal.operator(SOURCE_SCREEN, 'камера {} → {}'.format(name, transport.upper()))
         return True
 
+    def set_show_data(self, name, on):
+        """S15 V4: the plate with the video's numbers on this camera; saved in the profile."""
+        camera = self.setup.get(name)
+        if camera is None:
+            return False
+        previous, self.setup = self.setup, self.setup.replace_camera(dataclasses.replace(camera, show_data=bool(on)))
+        if not self.save():
+            self.setup = previous
+            return False
+        if name in self.extras:
+            self.extras[name].camera = self.setup.get(name)
+        self.journal.operator(SOURCE_SCREEN, 'камера {}: дані відео {}'.format(name, 'показано' if on else 'сховано'))
+        return True
+
     def set_transports(self, transport):
         """«Застосувати» of the video settings: every camera but srt:// gets ``transport``; the caller reopens them
         (S13 U6). False when the profile was not saved."""

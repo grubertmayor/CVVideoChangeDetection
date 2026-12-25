@@ -16,6 +16,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFrame, QLabel, QMenu, QVBoxLayout, QWidget
 
 from robot.cameras import Layout
+from ui.video_plate import MENU_TEXT
 
 GAP = 6
 STRIP_SHARE = 0.2           # main_side: at least this share of the width for the other cameras
@@ -420,6 +421,7 @@ class CameraArea(QWidget):
     toggleStream = Signal(str)
     changeTransport = Signal(str, str)
     checkStream = Signal(str)
+    showData = Signal(str, bool)             # S15 V4: the plate with ms, loss, kbit/s on this camera
     reconnect = Signal(str)
     layoutEdited = Signal()
     windowPlaced = Signal(str, tuple)        # 'windows': camera name, (x, y, w, h) on the screen
@@ -430,6 +432,7 @@ class CameraArea(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.tiles = {}                      # name -> CameraTile, in camera order
         self.transport_for = None            # read on menu open, including unsaved session cameras
+        self.data_shown_for = None           # name -> (on, tooltip) or None: no such entry (a camera of no profile)
         self.windows = {}                    # 'windows' preset: name -> its top-level window
         self.window_places = {}              # name -> (x, y, w, h), where the user left it
         self._closed_windows = set()
@@ -678,6 +681,15 @@ class CameraArea(QWidget):
             action = menu.addAction('Перейти на {} (лише ця камера)'.format(target.upper()))
             action.setObjectName('changeTransport')
             action.triggered.connect(lambda: self.changeTransport.emit(name, target))
+        shown = self.data_shown_for(name) if self.data_shown_for else None
+        if shown is not None:
+            menu.setToolTipsVisible(True)
+            data = menu.addAction(MENU_TEXT)
+            data.setObjectName('showVideoData')
+            data.setCheckable(True)
+            data.setChecked(shown[0])
+            data.setToolTip(shown[1])
+            data.triggered.connect(lambda on: self.showData.emit(name, on))
         check = menu.addAction('Перевірити потік…')
         check.triggered.connect(lambda: self.checkStream.emit(name))
         again = menu.addAction('Перепідключити')

@@ -24,7 +24,7 @@ _STOPPING = set()               # captures asked to stop that have not ended yet
 
 class ExtraCamera:
     def __init__(self, camera, url, transport, make_worker, make_canvas, make_scaler, state_text=None,
-                 on_error=None):
+                 on_error=None, plate_text=None):
         self.camera = camera
         self.url = url
         self.transport = transport
@@ -35,6 +35,8 @@ class ExtraCamera:
         self._make_worker = make_worker
         self._make_scaler = make_scaler
         self._state_text = state_text or (lambda _worker: '')   # worker -> '' when the video is fine
+        # S15 V4: (camera, worker, now, stalled) -> the plate, '' when it is switched off
+        self._plate_text = plate_text or (lambda _camera, _worker, _now, _stalled: '')
         self._on_error = on_error or (lambda _text: None)         # the capture's error, for the journal
         self.worker = None
         self.scaler = None
@@ -118,9 +120,11 @@ class ExtraCamera:
             self.canvas.set_frame(display['frame'], source_size=display.get('source_size'),
                                   pixel_aspect=display.get('pixel_aspect', (1, 1)))
         state = self._state_text(worker)
-        if not state and self._last_frame_at is not None and now - self._last_frame_at >= STALL_S:
+        stalled = self._last_frame_at is not None and now - self._last_frame_at >= STALL_S
+        if not state and stalled:
             state = 'немає сигналу {} с'.format(int(now - self._last_frame_at))
         self.canvas.set_stale_text(state)
+        self.canvas.set_hud_text(self._plate_text(self.camera, worker, now, stalled))
 
     def retire(self):
         """Ask the capture to end without waiting for it; the worker while it still runs, else None (S13 A3)."""

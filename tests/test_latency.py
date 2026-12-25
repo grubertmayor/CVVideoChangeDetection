@@ -182,6 +182,7 @@ class LatencyTests(WatchdogTestCase):
             'dropped_frames': 2,
         }
         worker = Mock()
+        worker.link_numbers.return_value = None
         worker.isRunning.return_value = True
         worker.take_display_frame.return_value = display
         worker.take_latest_frame.return_value = None

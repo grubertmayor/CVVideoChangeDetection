@@ -176,7 +176,7 @@ class CameraWindowTests(WatchdogTestCase):
         menu = self.window.ip_page.cameras_view.menu_for('rear')
         texts = [action.text() for action in menu.actions()]
         self.assertEqual(texts, ['Зробити основною', 'Показати HD', 'Перейти на UDP (лише ця камера)',
-                                 'Перевірити потік…', 'Перепідключити'])
+                                 'Показувати дані відео', 'Перевірити потік…', 'Перепідключити'])
         menu.actions()[0].trigger()
         self.assertEqual(ProfileStore().get('cams1').camera_setup.main().name, 'rear')
 
@@ -338,17 +338,6 @@ class CameraWindowTests(WatchdogTestCase):
         self.assertTrue(setup.extra_paused)
         self.assertFalse(self.window.settings_values['weak_link_mode'])
         self.assertIsNone(self.window.findChild(app.QCheckBox, 'sourceWeakLink'))
-
-    def test_kbps_on_the_video_can_be_hidden(self):
-        worker = Mock()
-        worker.hud_state.return_value = ('ok', '')
-        worker.take_metrics.return_value = {'stream_lag_ms': 100.0}
-        worker.video_kbps.return_value = 250.0
-        worker.stream = 'hd'
-        self.window.worker_source_type = 'rtsp'
-        self.assertIn('250 кбіт/с', self.window._hud_text(worker, 1.0, 1.0, 2.0))
-        self.window.hud_kbps.setChecked(False)
-        self.assertNotIn('кбіт/с', self.window._hud_text(worker, 1.0, 1.0, 2.0))
 
     # -- review fixes ------------------------------------------------------------------------------------
     def test_make_main_keeps_the_detector_on_its_camera(self):

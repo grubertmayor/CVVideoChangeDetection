@@ -19,3 +19,9 @@ blocked only below 30).
   9 % (283 of 3027), TCP shows «TCP», FFmpeg «—» (its bitrate comes from the separate analysis). The proxy dropped 8.6-9.5 %.
 - PyAV hid equal messages in a row: 6 x «missed 3 packets» were counted as 3 (LogRouter) and 0 (after another test);
   now 18. Cost: 6.1-6.7 ms of one core per 200 messages (0.7 %).
+- V4: `ui/video_plate.py`, one plate per camera (extra cameras too), «Показувати дані відео» in the camera's menu, saved as
+  `show_data` in the profile (absent = by the role). Numbers change at most once a second, the plate is as wide as three
+  digits of ms, two of per cent, four of kbit/s. On UDP the state «втрата пакетів» is not written: the figure says it and
+  the picture goes on. On TCP it is written, the picture waits for a key frame. White letters keep a contrast above 4.5 on
+  white. Simulated 10 % loss in `link_impairment`: 10.1 % on the plate.
+  Screenshots (local): `screenshots/s15/v4_plate_on_white.png`, `v4_plate_on_black.png`, `v4_plate_reconnect.png`.

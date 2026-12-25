@@ -155,6 +155,7 @@ class FileSourceOverlayTests(WatchdogTestCase):
                 worker = MagicMock()
                 worker.isRunning.return_value = True
                 worker.take_metrics.return_value = {}
+                worker.link_numbers.return_value = None
                 worker.take_overlay.return_value = {'boxes': [(90, 90, 99, 99, 8)], 'sequence': 9}   # newer
                 info = dict(state='', fps=0.0, nblobs=0, total_frames=0, frame_index=8,
                             overlay_boxes=[(10, 10, 50, 50, 3)])
