@@ -120,6 +120,21 @@ class OCSortRegressionTests(WatchdogTestCase):
 
 
 class OCSortAssociationRegressionTests(WatchdogTestCase):
+    def test_no_library_is_looked_for_on_the_disk_on_every_frame(self):
+        """The optional «lap» is not installed here: each frame searched for it again, about 1 ms (S15)."""
+        import sys
+        from ocsort import linear_assignment
+
+        asked = []
+        finder = Mock(find_spec=lambda name, path=None, target=None: asked.append(name))
+        sys.meta_path.insert(0, finder)
+        try:
+            pairs = linear_assignment(np.array([[-1.0, 0.0], [0.0, -1.0]]))
+        finally:
+            sys.meta_path.remove(finder)
+        self.assertEqual(sorted(map(tuple, np.asarray(pairs).tolist())), [(0, 0), (1, 1)])
+        self.assertEqual(asked, [])
+
     def test_one_detection_continues_while_second_track_is_lost(self):
         tracker = make_ocsort(min_hits=1, max_age=3, iou_threshold=0.3)
 
