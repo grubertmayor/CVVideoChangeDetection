@@ -206,14 +206,16 @@ class VideoReconnectTests(WatchdogTestCase):
     def test_fifty_cycles_leak_no_thread_and_no_open_session(self):
         captures = [PausingCapture(stop_after=6, name=str(k)) for k in range(51)]
         captures.append(PausingCapture(name='last'))
-        before = threading.active_count()
+        # threads by identity, not by number: a session of the test before may still be closing here, and its end hid
+        # a thread of this test that was still at work
+        before = set(threading.enumerate())
         with Run(list(captures), rtsp_stall_timeout_ms=200) as run:
             self.assertTrue(run.wait_for(lambda: run.reconnects() >= 50, 60))
             current = run.worker._capture
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and threading.active_count() > before:
+        while time.monotonic() < deadline and set(threading.enumerate()) - before:
             time.sleep(0.05)
-        self.assertLessEqual(threading.active_count(), before)
+        self.assertEqual(set(threading.enumerate()) - before, set())
         opened = [c for c in captures if c.delivered and c is not current]
         self.assertTrue(all(c.released.is_set() for c in opened))
 

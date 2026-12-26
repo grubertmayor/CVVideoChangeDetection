@@ -894,7 +894,7 @@ class BatteryWarningTest(Base):
         def broken(*_a):
             raise ValueError('bad battery data')
         self.teleop.battery.update = broken
-        time.sleep(1.0)
+        time.sleep(3.0)             # over 1 s one pause of the PC of 75 ms was already more than the 6 %
         self.assertAlmostEqual(self.teleop.status().rate_hz, RATE_HZ, delta=0.06 * RATE_HZ)
 
 

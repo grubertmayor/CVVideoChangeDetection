@@ -39,6 +39,7 @@ class FramerTest(WatchdogTestCase):
 
 class RelayToTcpRobotTest(WatchdogTestCase):
     relay_args = ()
+    first_heartbeat_s = 5
 
     def setUp(self):
         super().setUp()
@@ -55,7 +56,7 @@ class RelayToTcpRobotTest(WatchdogTestCase):
         self.addCleanup(self.relay.stop)
         self.gcs = Gcs('udpout:127.0.0.1:{}'.format(self.relay.port))
         self.addCleanup(self.gcs.close)
-        self.gcs.wait('HEARTBEAT', timeout=5)
+        self.gcs.wait('HEARTBEAT', timeout=self.first_heartbeat_s)
 
 
 class SendErrorTest(RelayToTcpRobotTest):
@@ -93,6 +94,7 @@ class CleanRelayTest(RelayToTcpRobotTest):
 
 class LossyRelayTest(RelayToTcpRobotTest):
     relay_args = ('--loss', '0.2', '--seed', '3')
+    first_heartbeat_s = 15          # one a second, and this seed loses the first ones: it came after 3.0-5.0 s
 
     def test_loss_both_ways(self):
         self.gcs.command_retry(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, mavlink.MAVLINK_MSG_ID_ATTITUDE, 20000,
