@@ -275,4 +275,6 @@ Numbers and open limits: `docs/s14_progress.md`.
 
 Numbers and open limits: `docs/s15_progress.md`.
 - V1-V3 007981b, 6b306f3, V4 11e7a6e; D 79d213b; R 0f9e8b5; review fixes and the last rules of D 6988556; fixes after the
-  full run: the commit after it. 2602 tests; see s15_progress.md.
+  full run 3772994. Merged as 99e4c6a before the suite was green; see s15_progress.md.
+- Branch feature/s15-green: four tests that failed by chance 3fb77a5, GSOC at night faster 938e57f, 3ae9de6. Full suite: 2602
+  tests, 0 red.
