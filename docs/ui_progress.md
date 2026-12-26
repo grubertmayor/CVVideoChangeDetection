@@ -278,3 +278,7 @@ Numbers and open limits: `docs/s15_progress.md`.
   full run 3772994. Merged as 99e4c6a before the suite was green; see s15_progress.md.
 - Branch feature/s15-green: four tests that failed by chance 3fb77a5, GSOC at night faster 938e57f, 3ae9de6. Full suite: 2602
   tests, 0 red.
+
+## Test of 100 DISARM toggles (branch feature/disarm-test)
+
+- The baseline is taken after the last press is handled d68af2c; the program is unchanged. The full suite was not run.
