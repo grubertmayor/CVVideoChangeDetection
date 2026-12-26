@@ -559,6 +559,27 @@ _SPECS = (
         subsection='Захист від засвітлення', new=True, guessed=True,
     ),
     _spec(
+        'light_switch_guard_enabled', 'Захист від вмикання світла', 'bool', True, 0, 1, 1, '',
+        'Удень і в кімнаті — увімкнути: увімкнене світло не дає тривоги. Вночі надворі — вимкнути: інакше фари '
+        'машини чи ліхтарик можуть на секунду засліпити детектор. Правило: за пів секунди щонайменше половина '
+        'картинки стала іншої яскравості або кольору, а речі на ній ті самі. Працює окремо від «Захист від зміни '
+        'експозиції». Пресети «день» його вмикають, «ніч» — вимикають',
+        'Увімкнено: лампу ввімкнули чи вимкнули — детектор близько секунди вивчає картинку заново, без тривог; '
+        'знайдені об’єкти пам’ятає',
+        'Вимкнено: правило не працює зовсім; увімкнене світло може дати рамку на всю картинку і тривогу',
+        PIPELINE_ORDER[4], group='Advanced', impact='both',
+        subsection='Захист від засвітлення', new=True, guessed=True,
+    ),
+    _spec(
+        'light_switch_warmup_s', 'Світло: прогрівання після вмикання', 'float', 0.9, 0.2, 5.0, 0.1, 'с',
+        'Скільки секунд після ввімкненого чи вимкненого світла фон вивчається заново без тривог. Камера за цей час '
+        'встигає підлаштувати експозицію (близько 0.3 с).',
+        'Надійніше з повільною автоекспозицією, але довше без тривог',
+        'Швидше повертаються тривоги, але фон може ще не встигнути вивчитися',
+        PIPELINE_ORDER[4], group='Advanced', impact='both',
+        subsection='Захист від засвітлення', new=True, guessed=True,
+    ),
+    _spec(
         'exposure_jump_threshold_pct', 'Засвітлення: поріг стрибка', 'float', 15.0, 1.0, 100.0, 1.0, '%',
         'Відносна зміна середньої яскравості за <= 3 кадри, яку вважаємо стрибком '
         'експозиції. Кадр (без ROI-зон) ділиться на сітку 4×4; стрибок — коли '
@@ -1957,7 +1978,7 @@ def sanitize_settings(settings):
 
 # S13 U8: what the Детектор tab shows without «Показати всі параметри»; the rest is 'Advanced'
 BASIC_PARAMS = frozenset({
-    'corruption_filter_enabled', 'wind_stabilization', 'exposure_guard_enabled', 'brightness_compensation_enabled',
+    'corruption_filter_enabled', 'wind_stabilization', 'exposure_guard_enabled', 'light_switch_guard_enabled', 'brightness_compensation_enabled',
     'preprocessing_blur_size', 'warmup_frames', 'gsoc_replace_rate', 'gsoc_hits_threshold',
     'subsense_min_color_dist_threshold', 'subsense_color_input', 'mog2_var_threshold', 'mog2_history',
     'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',

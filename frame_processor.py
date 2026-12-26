@@ -26,12 +26,14 @@ from params import PARAM_SPECS, model_restart_keys
 from ocsort import ASSO_FUNCS, OCSort
 from exposure_guard import (
     JUMP,
+    LIGHT_KEY,
     WARMUP_REASON_EXPOSURE,
     ExposureGuard,
     cell_means,
 )
 from roi import RoiMaskCache, normalize_rects
 from camera_turned import CameraTurned
+from light_switched import LightSwitched
 from mask_cleaner import DEFAULTS as CLEAN_DEFAULTS
 from mask_cleaner import MaskCleaner
 from shadow_filter import DEFAULTS as SHADOW_DEFAULTS
@@ -716,6 +718,7 @@ class BaseProcessor:
         self.brightness_mask_cache = RoiMaskCache()     # another size: one cache would rebuild both on every frame
         self.scene_resets = 0
         self.exposure_guard = ExposureGuard(settings)
+        self._light_switched = LightSwitched()
         self.brightness = BrightnessCompensation()
         self._light_meter = BrightnessCompensation()    # finds the jumps while the compensation is switched off
         self._light = ShadowFilter()
@@ -804,6 +807,7 @@ class BaseProcessor:
         self._light.reset()
         self._cleaner.reset()
         self._turned.reset()
+        self._light_switched.reset()
         self.calibration_active = self.warmup_active
         self.calibration_count = 0
         self.calibration_target = self.warmup_target
@@ -862,6 +866,8 @@ class BaseProcessor:
             steady = bgr_frame
         resets = self.scene_resets
         self._guard_exposure(steady)
+        if self._light_rule_on():
+            self._watch_light_switch(steady, looked=self.scene_resets != resets)
         if self.scene_resets != resets and steady is not bgr_frame:
             self.exposure_guard.forget_level()                # it has seen the scaled frame
             steady = self._steady_light(bgr_frame)
@@ -872,8 +878,27 @@ class BaseProcessor:
             self._quiet_since = max(self._quiet_since, now)
             self._jump = (self._jump[0] if now <= self._jump[1] else now, now + period)     # a ramp is one jump
         # both switched off: no work at all (S13 U8)
-        self.light_ms = (time.perf_counter() - started) * 1000.0 if self.brightness.enabled or self.exposure_guard.enabled else 0.0
+        self.light_ms = (time.perf_counter() - started) * 1000.0 if (
+            self.brightness.enabled or self.exposure_guard.enabled or self._light_rule_on()) else 0.0
         return steady
+
+    def _light_rule_on(self):
+        return bool(self.settings.get(LIGHT_KEY, PARAM_SPECS[LIGHT_KEY].default))
+
+    def _watch_light_switch(self, bgr_frame, looked):
+        """S16 L: the light was switched on or off: learn anew, as after an exposure jump. ``looked``: the guard has just
+        done it."""
+        if not self.exposure_guard.enabled:
+            self.exposure_guard.limit.tick()              # the limit of restarts counts frames
+        if looked or not self.detection_enabled or self.warmup_active or self.calibration_active:
+            self._light_switched.reset()
+            return
+        ignored = self.brightness_mask_cache.get(self.roi_zones, *BRIGHTNESS_SIZE) if self.roi_zones else None
+        if self._light_switched.look(bgr_frame, self.clock.now, ignored) and self.exposure_guard.limit.restart():
+            fps = float(self.settings.get('_capture_fps') or REFERENCE_FPS)
+            seconds = float(self.settings.get('light_switch_warmup_s', PARAM_SPECS['light_switch_warmup_s'].default))
+            self._learn_new_light(max(1, int(round(seconds * fps))))
+            self.exposure_guard.forget_level()            # it must not answer the same switch once more
 
     def _guard_exposure(self, bgr_frame):
         """Feed the exposure guard; relearn the background on a jump."""
@@ -897,13 +922,16 @@ class BaseProcessor:
         # ABSORBED (a further jump during the guard's own relearn) needs nothing more:
         # the online models are already relearning from scratch
         if event == JUMP:
-            self._keep_objects = True          # the light changed, not the scene: objects are looked for afterwards
-            try:
-                if self.reset_for_scene_change(self.exposure_guard.warmup_frames):
-                    self.warmup_reason = WARMUP_REASON_EXPOSURE
-                    self._blind_reason = 'reset'
-            finally:
-                self._keep_objects = False
+            self._learn_new_light(self.exposure_guard.warmup_frames)
+
+    def _learn_new_light(self, warmup_frames):
+        self._keep_objects = True              # the light changed, not the scene: objects are looked for afterwards
+        try:
+            if self.reset_for_scene_change(warmup_frames):
+                self.warmup_reason = WARMUP_REASON_EXPOSURE
+                self._blind_reason = 'reset'
+        finally:
+            self._keep_objects = False
 
     def _relearn_background(self, warmup_frames=None):
         self.brightness.reset()

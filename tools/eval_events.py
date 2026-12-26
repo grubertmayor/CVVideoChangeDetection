@@ -145,6 +145,8 @@ for _key in (
     'clean_spread_limit',
     'clean_uncovered_ratio',
     'brightness_compensation_enabled',
+    'light_switch_guard_enabled',
+    'light_switch_warmup_s',
     'tracker_max_age',
     'alert_dedup_iou',
     'ocsort_center_gate_bodies',

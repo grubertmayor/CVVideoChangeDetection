@@ -106,6 +106,8 @@
  "stabilization_reference_ema": 0.02,
  "stabilization_rereference_frames": 30,
  "exposure_guard_enabled": true,
+ "light_switch_guard_enabled": false,
+ "light_switch_warmup_s": 0.9,
  "exposure_jump_threshold_pct": 15.0,
  "exposure_ema_rate": 0.05,
  "exposure_warmup_frames": 0,

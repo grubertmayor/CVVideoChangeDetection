@@ -25,6 +25,7 @@ def guard_settings(**overrides):
         _capture_fps=FPS,
         exposure_guard_enabled=True,
         brightness_compensation_enabled=False,       # S13 T6 repairs these steps before the guard sees them
+        light_switch_guard_enabled=False,            # S16 L answers such a step too: here the guard works alone
     )
     settings.update(overrides)
     return settings
