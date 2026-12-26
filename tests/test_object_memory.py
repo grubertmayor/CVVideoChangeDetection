@@ -111,6 +111,21 @@ class SameObjectTests(MemoryCase):
             self.frame((body, (x - 8, 70, x + 8, 88), True), (other, (left, 92, left + 10, 110), True))
         self.assertEqual(len(self.alerts), 2)
 
+    def test_who_gets_out_of_a_car_and_walks_along_it_is_a_new_object_at_once(self):
+        """The car dissolves to a small rest; for something as small as a person 25 px/s is no standing still."""
+        car, person_ = Raw(1), Raw(2)
+        for step in range(20):
+            self.frame((car, (20 + 2 * step, 60, 120 + 2 * step, 110), True))
+        for _ in range(int(3 * FPS)):
+            self.frame((car, (58, 60, 158, 110), True))
+        for step in range(int(2 * FPS)):
+            self.frame((car, (58, 60, max(88, 158 - 3 * step), 90), True))
+        self.assertEqual(self.alerts, [1])
+        for step in range(int(FPS)):                             # still beside the car, 25 px in this second
+            left = 95 + step * 25 / FPS
+            self.frame((car, (58, 60, 88, 90), True), (person_, (left, 80, left + 8, 100), step > FPS / 2))
+        self.assertEqual(len(self.alerts), 2)
+
     def test_the_glow_of_headlights_over_the_street_makes_nobody_its_piece(self):
         """S15 D3: a «place» of more than half of the picture says nothing about where somebody stands."""
         glow, car = Raw(1), Raw(2)

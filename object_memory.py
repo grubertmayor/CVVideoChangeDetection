@@ -22,8 +22,9 @@ The rules, in the order they are applied to one frame:
 5. A confirmed track that overlaps a visible object and moves with it is a part of it (legs and body, a car and its
    shadow): no second box, no second id. The object's box covers both.
 6. Somebody who stands dissolves into the background in pieces, while the remembered whole size shrinks. What stands still
-   inside the place where they came to rest is a piece of them as well (S15 D3). What moves there is somebody else. A place
-   of more than half of the picture is the glow of headlights, not somebody who stands: cars in it are no pieces.
+   inside the place where they came to rest is a piece of them as well (S15 D3). What moves there, or has its own proof and
+   moves by its own size, is somebody else: a person who gets out of a car. A place of more than half of the picture is the
+   glow of headlights, not somebody who stands: cars in it are no pieces.
 """
 
 import math
@@ -195,7 +196,8 @@ class ObjectMemory:
             return False
         if picture and (place[2] - place[0]) * (place[3] - place[1]) > LARGEST_PLACE * picture[0] * picture[1]:
             return False
-        return math.hypot(*state['velocity']) <= STILL_BODIES * max(body_size(place), 1.0)
+        size = body_size(state['box'] if state['confirmed'] else place)          # with its own proof its own size counts
+        return math.hypot(*state['velocity']) <= STILL_BODIES * max(size, 1.0)
 
     # -- rule 2
 
