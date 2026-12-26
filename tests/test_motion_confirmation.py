@@ -84,6 +84,29 @@ class WhatMovesTests(WatchdogTestCase):
         self.assertProven(across(0.8), whole + 1.1, keep=lambda i: not 5 <= i < 21)      # one second without frames
 
 
+class HiddenPartTests(WatchdogTestCase):
+    """S15 D5: somebody who is seen for a second between two walls, first the upper half, then also the legs."""
+
+    # the blobs of GSOC in CDnet shadow_cubicle, frames 1634-1650, 15 fps: nobody was told about this person
+    SEEN = ((162, 71, 173, 92), (162, 63, 175, 92), (162, 63, 176, 93), (163, 63, 178, 93), (165, 63, 180, 115),
+            (166, 63, 181, 115), (163, 63, 183, 115), (170, 63, 184, 115), (172, 67, 186, 115), (173, 67, 187, 115),
+            (173, 67, 189, 116), (173, 67, 190, 115), (173, 68, 191, 115), (174, 70, 192, 115), (175, 71, 193, 115),
+            (183, 72, 193, 85), (185, 72, 193, 85))
+
+    def test_who_comes_out_from_behind_something_is_proven_by_the_steady_edge(self):
+        for kind in TRACKERS:
+            with self.subTest(tracker=kind):
+                self.assertIsNotNone(first_proof(kind, lambda t: [self.SEEN[round(t * 15)]], 16 / 15, fps=15.0, noise=0.0))
+
+    def test_a_person_who_stands_while_the_legs_come_and_go_does_not_move(self):
+        shown = np.random.default_rng(4).random(200) > 0.5
+        for kind in TRACKERS:
+            for seed in (1, 2, 3):
+                with self.subTest(tracker=kind, seed=seed):
+                    self.assertIsNone(first_proof(
+                        kind, lambda t: [(92, 60, 108, 104 if shown[int(t / 0.3)] else 82)], 6.0, seed=seed))
+
+
 class WhatOnlySwaysTests(WatchdogTestCase):
     def assertNeverProven(self, path, **more):
         for kind in TRACKERS:
