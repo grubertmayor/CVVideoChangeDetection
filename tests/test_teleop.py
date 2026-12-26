@@ -127,6 +127,7 @@ class StubControl:
         fields = dict(dict(connected=True, device='TX12'), **fields)
         self.c = ControlInput(t=time.perf_counter(), **fields)
         self.requests = []
+        self.takes = 0                     # how often the send loop asked: once per tick
         self._lock = threading.Lock()
 
     def set(self, **fields):
@@ -145,6 +146,7 @@ class StubControl:
     def take_requests(self):
         with self._lock:
             out, self.requests = self.requests, []
+            self.takes += 1
             return out
 
 
@@ -987,6 +989,13 @@ class DisarmIntentSurvivesLossTest(Base):
         m = self.link.mavlink
         return [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
 
+    def wait_until_handled(self):
+        """Every press so far is handled: the tick that took the last one has ended (a later tick has begun) and the
+        command thread has nothing left to send."""
+        takes = self.control.takes
+        self.assertTrue(wait_for(lambda: self.control.takes >= takes + 2, 3))
+        self.assertTrue(wait_for(lambda: self.teleop.status().command_pending is None, 3))
+
     def test_disarm_retried_after_reconnect_until_confirmed(self):
         # F2: DISARM during LOST timed out and was never retried -> robot stayed armed.
         from robot.link import LinkState
@@ -1026,6 +1035,7 @@ class DisarmIntentSurvivesLossTest(Base):
         # position is set. No ARM command may be sent at any point.
         arms = [p for _c, p in self.link.cmds(m.MAV_CMD_COMPONENT_ARM_DISARM) if p[:1] == (1,)]
         self.assertEqual(arms, [])
+        self.wait_until_handled()          # else the DISARM of press 100 is counted together with the final one
         baseline = len(self.disarms())
         self.control.request('disarm', 'pult: SF')
         self.link.results[m.MAV_CMD_COMPONENT_ARM_DISARM] = [None] * 200
