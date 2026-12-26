@@ -1,7 +1,7 @@
 import statistics
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -9,6 +9,7 @@ import numpy as np
 from tests import WatchdogTestCase
 
 from frame_processor import DEFAULT_MOG2_SETTINGS, MOG2FrameProcessor, extract_blobs
+from library import Blob as blob_module
 from library.Blob import Blob
 from library.utils import filter_blobs
 import params
@@ -45,6 +46,27 @@ def two_specks(gap, y=10, x=10, width=1, height=1):
 
 
 class BlobMergeTests(WatchdogTestCase):
+    def test_few_blobs_are_the_same_as_by_sorting_all_pixels(self):
+        """S15: the fast way for a usual frame gives the same boxes, areas, fill and order as the slow one."""
+        random = np.random.default_rng(7)
+
+        def described(mask, distance, area):
+            return [(b.minX, b.minY, b.maxX, b.maxY, b.width, b.height, b.area, b.fill, b.id, b.light, b.contours)
+                    for b in extract_blobs(mask, distance, area)]
+
+        seen = set()
+        for number in range(120):
+            mask = np.zeros((90, 160), np.uint8)
+            for _ in range(int(random.integers(0, 40 if number % 4 == 0 else 8))):
+                x, y = int(random.integers(0, 160)), int(random.integers(0, 90))
+                cv2.circle(mask, (x, y), int(random.integers(0, 9)), 255, -1)
+            for distance, area in ((16, 80), (0, None), (8, 1)):
+                fast = described(mask, distance, area)
+                with patch.object(blob_module, '_FEW', -1):
+                    self.assertEqual(fast, described(mask, distance, area))
+                seen.add(len(fast) > blob_module._FEW)
+        self.assertEqual(seen, {False, True})                   # both ways were taken
+
     def test_merge_gap_threshold_and_original_pixel_bbox(self):
         near, left, right = two_specks(6)
         blobs = extract_blobs(near, min_distance=8)

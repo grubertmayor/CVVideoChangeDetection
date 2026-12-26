@@ -19,6 +19,11 @@ import mkl_compat  # noqa: F401  (must precede numpy import)
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+try:                              # once: a failed import searches the disk again every time, 1 ms per frame
+    import lap
+except ImportError:
+    lap = None
+
 from motion_confirmer import MotionConfirmer, velocity
 
 
@@ -243,14 +248,11 @@ def speed_direction(bbox1, bbox2):
 
 
 def linear_assignment(cost_matrix):
-    try:
-        import lap
+    if lap is not None:
         _, x, y = lap.lapjv(cost_matrix, extend_cost=True)
         return np.array([[y[i], i] for i in x if i >= 0])
-    except ImportError:
-        from scipy.optimize import linear_sum_assignment
-        x, y = linear_sum_assignment(cost_matrix)
-        return np.array(list(zip(x, y)))
+    x, y = linear_sum_assignment(cost_matrix)
+    return np.array(list(zip(x, y)))
 
 
 def speed_direction_batch(dets, tracks):

@@ -17,6 +17,11 @@ An object that comes towards the camera or goes away hardly moves its centre: it
 ln(width) and ln(height). It must grow, or shrink, by ``change`` as steadily as above, and width **and** height must both go
 that way. (Each side alone is too noisy: a person 12 px wide swings the legs; a car that turns changes only one side.)
 
+Somebody who comes out from behind something appears in parts, first the head, then the legs (S15 D5). The centre jumps with
+every part, so the proof fails, but one edge goes steadily. When the height changed by ``GREW`` within a window, the same
+proof is tried with the upper and with the lower edge, with the same limits. The shift has to be sideways: the edge of a
+patch that grows or dissolves at one side walks as well.
+
 A large new object needs none of this (S14 H): a hand is in within four frames and then stands. A track not older than
 ``LARGE_MAX_AGE_S`` whose box covered at least ``large_min_pct`` of the picture in its last three sights, over at least
 ``LARGE_SPAN_S`` of real time, is confirmed at once. ``quiet_since``: earlier sights do not count (the processor moves it on
@@ -24,6 +29,7 @@ after a warm-up and after a jump of the brightness, when a large part of the pic
 was born in ``jump``, a pair of times around such a jump, was made by it and is no new object at all.
 """
 
+import bisect
 import math
 
 import numpy as np
@@ -52,6 +58,7 @@ DEFAULTS = {
 DEFAULT_MIN_HITS = 3
 DEFAULT_MAX_STEP_BODIES = 0.45
 DEFAULT_SIGMA_FLOOR_PX = 0.4
+GREW = 1.5                            # highest / lowest box in the window: a part of the object was hidden
 MIN_POINTS = 4                        # observations in a window; the size test needs 6
 MIN_GROWTH_POINTS = 6
 DEFAULT_LARGE_MIN_PCT = 4.0
@@ -94,6 +101,18 @@ def _slope(t, y):
 def _weight(points, window):
     """The same motion gives the same t at 16, 25 and 60 frames per second."""
     return min(1.0, math.sqrt(INDEPENDENT_PER_S * window / points))
+
+
+def _jumps(t, x, y, size):
+    """Body lengths per 1/25 s between two sights."""
+    steps = np.hypot(np.diff(x), np.diff(y))
+    return steps / ((size[1:] + size[:-1]) / 2.0) / np.maximum(np.diff(t), 1e-3) / REFERENCE_FPS
+
+
+def _way(xs, ys, first, stride):
+    """The way walked in ~5 steps, as in ``_moves``, on plain lists: a few points are faster without numpy."""
+    points = list(zip(xs[first::stride], ys[first::stride])) + [(xs[-1], ys[-1])]
+    return sum(math.dist(p, q) for p, q in zip(points, points[1:]))
 
 
 def _same_way(values, share):
@@ -214,8 +233,7 @@ class MotionConfirmer:
         x, y = (b[:, 0] + b[:, 2]) / 2.0, (b[:, 1] + b[:, 3]) / 2.0
         w, h = np.maximum(b[:, 2] - b[:, 0], 1e-3), np.maximum(b[:, 3] - b[:, 1], 1e-3)
         size = np.maximum(w, h)
-        steps = np.hypot(np.diff(x), np.diff(y))
-        jump = steps / ((size[1:] + size[:-1]) / 2.0) / np.maximum(np.diff(t), 1e-3) / REFERENCE_FPS
+        jump = _jumps(t, x, y, size)
         best = None
         for window, shift, t_min, straight in self._motion:
             result = self._moves(window, shift, t_min, straight, t, x, y, size, jump)
@@ -225,11 +243,39 @@ class MotionConfirmer:
                 return result
             if best is None or sum(result['conditions'].values()) > sum(best['conditions'].values()):
                 best = result
+        result = self._steady_edge(t, x, b, h, size)
+        if result is not None:
+            return result
         for window, change, t_min in self._growth:
             result = self._grows(window, change, t_min, t, w, h, size)
             if result is not None:
                 return result
         return best if best is not None else self._reject('window_too_short')
+
+    def _steady_edge(self, t, x, b, h, size):
+        """The same proof with the upper or the lower edge in place of the centre, else None."""
+        high = h.tolist()
+        if max(high) < GREW * min(high):
+            return None
+        # a few numbers are faster without numpy, and most tracks end at one of these cheap tests
+        times, xs, body, sides = t.tolist(), x.tolist(), size.tolist(), None
+        for window, shift, t_min, straight in self._motion:
+            first = bisect.bisect_left(times, times[-1] - window - 1e-6)
+            n = len(times) - first
+            if n < MIN_POINTS or max(high[first:]) < GREW * min(high[first:]):
+                continue
+            if sides is None:
+                sides = [(edge, edge.tolist()) for edge in (b[:, 1], b[:, 3])]
+            if abs(xs[-1] - xs[first]) < shift * sum(body[first:]) / n:
+                continue                                     # a patch that grows or dissolves at one side goes nowhere
+            for edge, ys in sides:
+                net = math.hypot(xs[-1] - xs[first], ys[-1] - ys[first])
+                if net < straight * _way(xs, ys, first, max(1, n // 5)):
+                    continue
+                result = self._moves(window, shift, t_min, straight, t, x, edge, size, _jumps(t, x, edge, size))
+                if result is not None and result['confirmed']:
+                    return result
+        return None
 
     def _moves(self, window, shift, t_min, straight, t, x, y, size, jump):
         first = int(np.searchsorted(t, t[-1] - window - 1e-6))

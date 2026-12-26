@@ -3,6 +3,7 @@ import numpy as np
 
 
 _KERNEL_CACHE = {}
+_FEW = 24                          # up to so many blobs one box after another is faster than sorting all pixels
 
 
 def _dilation_kernel(distance):
@@ -41,6 +42,28 @@ def _make_blob(area, x0, x1, y0, y1, fill):
     return blob
 
 
+def _few_blobs(mask, connectivity, min_area):
+    """The blobs when there are few of them (every usual frame), else None: then the pixels are sorted."""
+    count, labels = cv2.connectedComponents(connectivity, connectivity=8, ltype=cv2.CV_16U)
+    if count > 65535:
+        return None
+    areas = cv2.calcHist([labels], [0], mask, [count], [0, count])[:, 0].astype(np.int32)
+    areas[0] = 0
+    active = np.flatnonzero(areas >= max(1, int(min_area or 0)))
+    if len(active) > _FEW:
+        return None
+    boxes = []
+    for number in active.tolist():
+        x, y, w, h = cv2.boundingRect(cv2.bitwise_and(cv2.inRange(labels, number, number), mask))
+        boxes.append((y, x, w, h, int(areas[number])))
+    blobs = []
+    for y, x, w, h, area in sorted(boxes, key=lambda box: box[:2]):
+        blob = _make_blob(area, x, x + w, y, y + h, area / (w * h))
+        blob.id = len(blobs)
+        blobs.append(blob)
+    return blobs
+
+
 def extract_blobs(mask, min_distance=8, min_area=None, contours=None):
     """Extract blobs from a mask and merge components near each other.
 
@@ -60,6 +83,11 @@ def extract_blobs(mask, min_distance=8, min_area=None, contours=None):
         connectivity = cv2.dilate(mask, _dilation_kernel(min_distance))
     else:
         connectivity = mask
+
+    if contours is None and mask.dtype == np.uint8 and mask.ndim == 2:
+        blobs = _few_blobs(mask, connectivity, min_area)
+        if blobs is not None:
+            return blobs
 
     # Only the dilated labels are needed for connectivity; its statistics are
     # deliberately unused so no dilated geometry can leak into the result.

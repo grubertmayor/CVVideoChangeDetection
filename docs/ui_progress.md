@@ -278,6 +278,8 @@ Numbers and open limits: `docs/s15_progress.md`.
   full run 3772994. Merged as 99e4c6a before the suite was green; see s15_progress.md.
 - Branch feature/s15-green: four tests that failed by chance 3fb77a5, GSOC at night faster 938e57f, 3ae9de6. Full suite: 2602
   tests, 0 red.
+- Branch feature/s15-rest: faster blobs, shadow filter and OC-SORT ea1ac07; D5 the proof by an edge eff32f8, e91fd5f; D3 tried in
+  48d51b1 and 3bf1341, taken out in ae72fab. No row of D5 misses more than S14.
 
 ## Test of 100 DISARM toggles (branch feature/disarm-test)
 

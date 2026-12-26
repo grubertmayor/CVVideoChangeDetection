@@ -78,6 +78,60 @@ class SameObjectTests(MemoryCase):
         self.assertEqual((shown[1][1], shown[1][3]), (70.0, 116.0))
         self.assertEqual(self.alerts, [1])
 
+    def stand_and_dissolve(self, body, x):
+        """3 s on the spot, then the background learns the middle and only the upper part is left for 2 s."""
+        for _ in range(int(3 * FPS)):
+            self.frame((body, person(x), True))
+        for step in range(int(2 * FPS)):
+            self.frame((body, (x - 8, 70, x + 8, max(88, 110 - step)), True))
+
+    def test_the_raw_track_may_jump_to_the_legs_of_a_standing_person(self):
+        body, upper = Raw(1), Raw(2)
+        x = self.walk(body, 60, 20)
+        self.stand_and_dissolve(body, x)
+        for _ in range(int(FPS)):
+            shown = self.frame((body, (x - 7, 103, x + 7, 110), True), (upper, (x - 8, 70, x + 8, 88), True))
+        self.assertEqual((sorted(shown), self.alerts), ([1], [1]))
+
+    def test_somebody_else_at_the_place_of_a_standing_person_is_a_new_object(self):
+        body, other = Raw(1), Raw(2)
+        x = self.walk(body, 60, 20)
+        self.stand_and_dissolve(body, x)
+        for step in range(int(FPS)):                             # comes out from behind the person, 2 px per frame
+            left = x - 6 + 2 * step
+            self.frame((body, (x - 8, 70, x + 8, 88), True), (other, (left, 92, left + 10, 110), True))
+        self.assertEqual(len(self.alerts), 2)
+
+    def test_who_gets_out_of_a_car_and_walks_along_it_is_a_new_object_at_once(self):
+        """S15 D3: the parts of an object that stands must never swallow somebody who comes later."""
+        car, person_ = Raw(1), Raw(2)
+        for step in range(20):
+            self.frame((car, (20 + 2 * step, 60, 120 + 2 * step, 110), True))
+        for _ in range(int(3 * FPS)):
+            self.frame((car, (58, 60, 158, 110), True))
+        for step in range(int(2 * FPS)):
+            self.frame((car, (58, 60, max(88, 158 - 3 * step), 90), True))
+        self.assertEqual(self.alerts, [1])
+        for step in range(int(FPS)):                             # still beside the car, 25 px in this second
+            left = 95 + step * 25 / FPS
+            self.frame((car, (58, 60, 88, 90), True), (person_, (left, 80, left + 8, 100), step > FPS / 2))
+        self.assertEqual(len(self.alerts), 2)
+
+    def test_a_large_hand_that_stops_before_a_parked_car_alerts_at_once(self):
+        """Large and new is an object of its own, wherever it stands (S14 H)."""
+        car, hand = Raw(1), Raw(2)
+        for step in range(20):
+            self.frame((car, (20 + 2 * step, 60, 120 + 2 * step, 110), True))
+        for step in range(int(5 * FPS)):                         # parked, and dissolves to a small rest
+            self.frame((car, (58, 60, max(88, 158 - max(0, step - 48) * 3), 90 if step > 48 else 110), True))
+        self.assertEqual(self.alerts, [1])
+        for _ in range(4):
+            self.now += 1.0 / FPS
+            self.memory.update([car.state(self.now, (58, 60, 88, 90), True),
+                                hand.state(self.now, (98, 60, 153, 110), len(hand.times) >= 2, reason='large')], self.now, FPS)
+            self.alerts += [d['id'] for d in self.memory.alert_details if d['new'] and d['confirmed']]
+        self.assertEqual(len(self.alerts), 2)
+
     def test_the_part_that_is_left_continues_the_object(self):
         head, legs = Raw(1), Raw(2)
         for i in range(20):

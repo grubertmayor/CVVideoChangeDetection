@@ -82,6 +82,39 @@ def _colour_change(now, before):
     return cv2.resize(change, (width, height), interpolation=cv2.INTER_NEAREST)
 
 
+class _Maps:
+    """Pictures of one region: enough texture and another colour at once, the dear comparison of the texture when asked."""
+
+    def __init__(self, frame, background, unseen, region, min_correlation, color_limit):
+        x1, y1, x2, y2 = region
+        now, before = frame[y1:y2, x1:x2], background[y1:y2, x1:x2]
+        self._min_correlation, self._light = min_correlation, None
+        self._a, self._b = (cv2.boxFilter(_gray(each), cv2.CV_32F, (3, 3)) for each in (now, before))
+        self._mean_b = _mean(self._b)
+        self._var_b = cv2.subtract(_mean(cv2.multiply(self._b, self._b)), cv2.multiply(self._mean_b, self._mean_b))
+        self._local_a, self._local_b = (cv2.max(cv2.blur(each, (GAIN_WINDOW, GAIN_WINDOW)), 4.0) for each in (self._a, self._b))
+        steps = cv2.log(cv2.divide(self._local_a, self._local_b))
+        steep = cv2.magnitude(cv2.Sobel(steps, cv2.CV_32F, 1, 0, scale=0.125),
+                              cv2.Sobel(steps, cv2.CV_32F, 0, 1, scale=0.125)) > STEEP_EDGE
+        self.textured = (self._var_b > TEXTURE_VARIANCE) & (~steep | (self._var_b > STRONG_VARIANCE))
+        self.other_colour = _colour_change(now, before) >= color_limit
+        self._seen = None if unseen is None else unseen[y1:y2, x1:x2] == 0
+        if self._seen is not None:
+            self.textured, self.other_colour = self.textured & self._seen, self.other_colour & self._seen
+
+    def light(self):
+        """Ratio of the brightness, only light, clearly another surface."""
+        if self._light is None:
+            ratio = cv2.divide(cv2.add(_mean(self._a), 2.0), cv2.add(self._mean_b, 2.0))
+            alike = _correlation(cv2.divide(self._a, self._local_a, scale=100.0), cv2.divide(self._b, self._local_b, scale=100.0))
+            light = (alike > self._min_correlation) & ~self.other_colour & (ratio > SHADOW_LIMIT) & (ratio < SUN_LIMIT)
+            gone = (self._var_b > CLEAR_VARIANCE) & (alike < GONE_CORRELATION)
+            if self._seen is not None:
+                gone = gone & self._seen
+            self._light = ratio, light, gone | self.other_colour
+        return self._light
+
+
 class ShadowFilter:
     """``learn`` during the warm-up, ``follow`` on every later frame, ``light_shares`` for the blobs of a frame."""
 
@@ -153,52 +186,32 @@ class ShadowFilter:
         if len(boxes) > 1 and sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in around) > WHOLE_FRAME_SHARE * width * height:
             left, top, right, bottom = zip(*around)                  # many blobs: every pixel once
             whole = min(left), min(top), max(right), max(bottom)
-            maps = self._compare(frame, whole, min_correlation, color_limit)
+            maps = _Maps(frame, self.background, self._unseen, whole, min_correlation, color_limit)
         shares = []
         for (x1, y1, x2, y2), place in zip(inner, around):
             if x2 <= x1 or y2 <= y1:
                 shares.append(None)
                 continue
             region = whole or place
-            found = maps if whole else self._compare(frame, region, min_correlation, color_limit)
+            found = maps if whole else _Maps(frame, self.background, self._unseen, region, min_correlation, color_limit)
             part = slice(y1 - region[1], y2 - region[1]), slice(x1 - region[0], x2 - region[0])
-            shares.append(self._share(mask[y1:y2, x1:x2], [each[part] for each in found], solid_px))
+            shares.append(self._share(mask[y1:y2, x1:x2], found, part, solid_px))
         return shares
 
-    def _compare(self, frame, region, min_correlation, color_limit):
-        """Pictures of the region: ratio of the brightness, enough texture, only light, clearly another surface."""
-        x1, y1, x2, y2 = region
-        now, before = frame[y1:y2, x1:x2], self.background[y1:y2, x1:x2]
-        a = cv2.boxFilter(_gray(now), cv2.CV_32F, (3, 3))
-        b = cv2.boxFilter(_gray(before), cv2.CV_32F, (3, 3))
-        mean_b = _mean(b)
-        ratio = cv2.divide(cv2.add(_mean(a), 2.0), cv2.add(mean_b, 2.0))
-        var_b = cv2.subtract(_mean(cv2.multiply(b, b)), cv2.multiply(mean_b, mean_b))
-        local_a, local_b = (cv2.max(cv2.blur(each, (GAIN_WINDOW, GAIN_WINDOW)), 4.0) for each in (a, b))
-        alike = _correlation(cv2.divide(a, local_a, scale=100.0), cv2.divide(b, local_b, scale=100.0))
-        other_colour = _colour_change(now, before) >= color_limit
-        light = (alike > min_correlation) & ~other_colour & (ratio > SHADOW_LIMIT) & (ratio < SUN_LIMIT)
-        gone = other_colour | ((var_b > CLEAR_VARIANCE) & (alike < GONE_CORRELATION))
-        steps = cv2.log(cv2.divide(local_a, local_b))
-        steep = cv2.magnitude(cv2.Sobel(steps, cv2.CV_32F, 1, 0, scale=0.125),
-                              cv2.Sobel(steps, cv2.CV_32F, 0, 1, scale=0.125)) > STEEP_EDGE
-        textured = (var_b > TEXTURE_VARIANCE) & (~steep | (var_b > STRONG_VARIANCE))
-        if self._unseen is not None:
-            seen = self._unseen[y1:y2, x1:x2] == 0
-            textured, gone = textured & seen, gone & seen
-        return ratio, textured, light, gone
-
-    def _share(self, blob, maps, solid_px):
-        ratio, textured, light, gone = maps
+    def _share(self, blob, maps, part, solid_px):
         core = cv2.erode(blob, _INNER, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
         total = int(np.count_nonzero(core))
         if total < 20:
             core = blob > 0
             total = int(np.count_nonzero(core))
-        textured = textured & core
+        textured = maps.textured[part] & core
         count = int(np.count_nonzero(textured))
         if count < max(MIN_TEXTURED_PX, MIN_TEXTURED_SHARE * total):
             return None
+        coloured = core & maps.other_colour[part]
+        if 0 < solid_px <= np.count_nonzero(coloured) and self._solid(coloured, solid_px):
+            return 0.0                                           # its colour says it already, the texture need not be compared
+        ratio, light, gone = (each[part] for each in maps.light())
         light = light & textured
         found = int(np.count_nonzero(light))
         if solid_px > 0 and found:
