@@ -10,6 +10,12 @@ from tests.robot_helpers import start_robot
 from tests.test_robot_link import free_port, wait_for
 
 
+def process_is_quiet(seconds=0.5, share=0.2):
+    cpu = time.process_time()
+    time.sleep(seconds)
+    return time.process_time() - cpu < share * seconds
+
+
 class TcpReconnectTests(WatchdogTestCase):
     def test_a_robot_that_comes_back_after_long_is_reached_within_about_a_second(self):
         from robot.journal import Journal
@@ -22,6 +28,8 @@ class TcpReconnectTests(WatchdogTestCase):
         journal = Journal(link)
         self.addCleanup(journal.close)
         self.assertTrue(wait_for(lambda: link.status().target is not None, 5))
+        # importing OpenCV keeps the process busy for about 3 s more; that is not the work of the link
+        self.assertTrue(wait_for(process_is_quiet, 20), 'the process never became quiet')
         first.stop()                                           # the robot is switched off
         cpu0, t0 = time.process_time(), time.perf_counter()
         time.sleep(12.0)                                       # switched off: every attempt refused
