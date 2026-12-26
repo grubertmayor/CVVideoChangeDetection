@@ -126,8 +126,11 @@ class RobotProfile:
         if not self.detected:
             return ''
         typed = self.typed or '?'
-        if not show and self.transport != 'serial' and typed not in ('?', '14550'):
-            typed = privacy.PORT_MASK
+        if self.transport != 'serial' and typed not in ('?', '14550'):
+            if show:
+                privacy.register_arguments(typed.split(), targets=True)       # mask() must find it again
+            else:
+                typed = privacy.PORT_MASK
         return 'визначено автоматично {} з «{}»'.format(self.detected_at or '(час невідомий)', typed)
 
     @classmethod

@@ -4430,11 +4430,14 @@ class MainWindow(QMainWindow):
             self._old_kbps_switch()
         setup = self.cameras.setup
         page = self.ip_page
-        page.camera_editor.set_cameras(setup.cameras, 'Камери · {}'.format(self.cameras.where()))
+        owner = 'cli:' if cli_only else 'profile:' + self.cameras.profile
+        another = page.camera_editor.owner != owner
+        page.camera_editor.set_cameras(setup.cameras, 'Камери · {}'.format(self.cameras.where()), owner=owner)
         page.camera_editor.setEnabled(not cli_only)
         if cli_only:
             page.camera_editor.error_label.setText('Камера сеансу з командного рядка. Для редагування виберіть профіль.')
-        self._apply_privacy()                   # a new list starts masked unless Конфіденційність says otherwise
+        if another:                             # S16 B3: only another profile closes the eyes (or Конфіденційність)
+            self._apply_privacy()
         places = self._camera_window_places()
         if places != page.cameras_view.window_places:             # another profile: its own places
             page.cameras_view.close_windows()
@@ -4769,9 +4772,8 @@ class MainWindow(QMainWindow):
                 'тоді повторіть зміну.')
             self._show_camera_tiles()
             return
-        self.ip_page.camera_editor.set_cameras(self.cameras.setup.cameras,
-                                               'Камери · {}'.format(self.cameras.where()))
-        self._apply_privacy()
+        self.ip_page.camera_editor.set_cameras(self.cameras.setup.cameras, 'Камери · {}'.format(self.cameras.where()),
+                                               owner=self.ip_page.camera_editor.owner)
         self._show_camera_tiles()
         self._show_pair(self._pair_shown())          # an srt:// camera more or less: its row (S13 U6)
 

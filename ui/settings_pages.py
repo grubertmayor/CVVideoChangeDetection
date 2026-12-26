@@ -11,6 +11,7 @@
 """
 import logging
 import os
+import re
 import shlex
 import sys
 
@@ -82,6 +83,30 @@ def has_credentials(word):
     """A URL with a user / password in it (rtsp://user:pass@host/...)."""
     return '://' in word and ('@' in word.split('://', 1)[1].split('/', 1)[0]
                               or any(pattern.search(word) for pattern in privacy.SECRETS))
+
+
+HIDDEN = '***'
+_PASSWORDS = re.compile(r'(?i)(?<=://)([^\s/@:]*:)(\S+)(?=@)|((?:token|key|password|passphrase|passwd|pwd|secret)=)([^\s&]+)')
+
+
+def hide_passwords(text, known=()):
+    """(text with *** for every password, the passwords in order). ``known``: those of the text before an edit; a *** in
+    the new text stands for one of them, by its place or, when another address was added, in their order (S16 B3)."""
+    typed = [match.group(2) or match.group(4) for match in _PASSWORDS.finditer(text)]
+    if len(known) == len(typed):
+        passwords = [old if new == HIDDEN else new for old, new in zip(known, typed)]
+    else:
+        left = iter(known if typed.count(HIDDEN) == len(known) else ())
+        passwords = [next(left, HIDDEN) if new == HIDDEN else new for new in typed]
+
+    def hide(match):
+        return (match.group(1) or match.group(3)) + HIDDEN
+    return _PASSWORDS.sub(hide, text), passwords
+
+
+def with_passwords(text, passwords):
+    left = iter(passwords)
+    return _PASSWORDS.sub(lambda match: (match.group(1) or match.group(3)) + next(left), text)
 
 
 def split_words(text):
@@ -330,14 +355,17 @@ class ServicePage(QWidget):
         self.args = QLineEdit()
         self.args.setObjectName('service:args')
         self.args.setPlaceholderText('ключі, як у консолі (напр. --listen udp:14560)')
-        self.args.setToolTip('Додаткові ключі інструмента, як у консолі. Для редагування натисніть «око».')
+        self.args.setToolTip('Додаткові ключі інструмента, як у консолі. Для редагування натисніть «око». Пароль в адресі '
+                             'після введення показано як ***, інструмент отримує справжній.')
         self._arguments = ''
         self.args.setReadOnly(True)
         self.args.textChanged.connect(self._edited)
+        self.args.editingFinished.connect(lambda: self._display_arguments(self.eye.isChecked()))
         self.eye = QToolButton()
         self.eye.setCheckable(True)
         self.eye.setText('👁 Показати')
-        self.eye.setToolTip('Відкрити справжні аргументи для редагування, включно з паролем в адресі.')
+        self.eye.setToolTip('Відкрити справжні аргументи для редагування. Пароль лишається прихованим (***); щоб змінити '
+                            'його, введіть новий замість ***.')
         self.eye.toggled.connect(self._display_arguments)
         self.start_button = QPushButton('Запустити')
         self.start_button.setObjectName('service:start')
@@ -369,7 +397,8 @@ class ServicePage(QWidget):
         layout.addLayout(sims)
 
     def _edited(self, text):
-        self._arguments = text
+        shown, passwords = hide_passwords(text, hide_passwords(self._arguments)[1])
+        self._arguments = with_passwords(shown, passwords)
         if not self.eye.isChecked():
             self._display_arguments(False)
 
@@ -377,7 +406,7 @@ class ServicePage(QWidget):
         if not show:
             privacy.register_arguments(split_words(self._arguments))
         with QSignalBlocker(self.args):
-            self.args.setText(self._arguments if show else privacy.mask(self._arguments))
+            self.args.setText(hide_passwords(self._arguments)[0] if show else privacy.mask(self._arguments))
             self.args.setReadOnly(not show)
 
     def _about(self, *_):

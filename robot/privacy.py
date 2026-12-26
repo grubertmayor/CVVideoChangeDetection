@@ -22,6 +22,8 @@ import threading
 import traceback
 from urllib.parse import urlsplit
 
+from rtsp_secrets import mask_rtsp_text
+
 PORT_MASK = '****'
 MIN_BARE_PORT = 1024              # registered ports below this are masked only next to an address or the word port
 
@@ -141,8 +143,13 @@ def register_link(settings, name=None):
 
 
 def connection_text(transport, host, port, show=False, local_port=14550):
-    """'tcp_client 100.64.*.* ****' (show=True: the real address, for the console of one run only). S9.1: a serial
-    port and its baud are not secret: 'serial COM5 57600' (baud 0: 'serial COM5', the baud is detected)."""
+    """'tcp_client 100.64.*.* ****' (show=True: the real address, for the console of one run only; it is registered, so
+    mask() finds it again whatever it looks like: S16 B3). S9.1: a serial port and its baud are not secret:
+    'serial COM5 57600' (baud 0: 'serial COM5', the baud is detected)."""
+    if show and transport != 'serial':
+        register(host, port)
+        if transport == 'udp' and local_port != 14550:
+            register('', local_port)
     if transport == 'udp':
         local = str(local_port) if show or local_port == 14550 else PORT_MASK
         remote = (host, port) if show else (mask_host(host), PORT_MASK)
@@ -159,6 +166,13 @@ def describe(settings, name=None, show=False):
     if name:
         return '{} ({})'.format(name, settings.transport)
     return connection_text(settings.transport, settings.host, settings.port, show=show, local_port=getattr(settings, 'local_port', 14550))
+
+
+def for_window(text):
+    """(masked, with its addresses) of a tool's line: the window shows the second one only while its eye is open (S16 B3).
+    A password is in neither."""
+    real = redact(mask_rtsp_text(text))
+    return mask(real), real
 
 
 def redact(text):

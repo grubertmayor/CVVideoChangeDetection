@@ -30,7 +30,7 @@ encoder profiles (read only) and suggests the main / sub profile; --mtu measures
 the tunnel to the camera (Tailscale / WireGuard / none) is shown when it can be read.
 
 Addresses are masked (robot.privacy: the camera is shown by --name); --show-addresses shows them on this
-console only. Exit codes: 0 frames received, 1 no frame, 2 open failed, 3 bad arguments.
+console only, the JSON stays masked. Exit codes: 0 frames received, 1 no frame, 2 open failed, 3 bad arguments.
 """
 import argparse
 import json
@@ -119,6 +119,16 @@ class Masker:
 
     def __call__(self, text):
         return self._privacy.mask(self._rtsp(str(text)), show=self.show)
+
+    def values(self, value):
+        """The texts of a result masked, for the JSON (never shown there); the numbers stay numbers."""
+        if isinstance(value, dict):
+            return {key: self.values(each) for key, each in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.values(each) for each in value]
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        return self._privacy.mask(self._rtsp(str(value)))
 
 
 def _fmt(value, pattern='{:.0f}', missing='н/д'):
@@ -537,13 +547,14 @@ def main(argv=None):
     def say(text):
         print(mask(text), flush=True)
 
-    say('{} · {} · {} · {:.0f} с'.format(args.url if args.show_addresses else args.name, args.backend,
-                                         args.transport.upper(), args.seconds))
+    say('{} · {} · {} · {:.0f} с'.format(args.name, args.backend, args.transport.upper(), args.seconds))
+    if args.show_addresses:
+        say('адреса: {}'.format(args.url))
     result = {'label': args.label, 'seconds': args.seconds}
     stop = threading.Event()
 
     def write(numbers):
-        write_json(args.json, mask(json.dumps({**result, **numbers}, ensure_ascii=False, default=str, indent=1)))
+        write_json(args.json, json.dumps(mask.values({**result, **numbers}), ensure_ascii=False, indent=1))
     settings = default_settings() if args.settings == 'defaults' else saved_settings()
     if args.set:
         settings = apply_overrides(settings, args.set, args.backend, args.transport)

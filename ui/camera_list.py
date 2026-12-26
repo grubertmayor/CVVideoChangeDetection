@@ -1,7 +1,8 @@
 """S11 E6: Робот → Профіль: the cameras of the robot profile (or of «без робота»): name, HD / SD URL, role,
 transport. A typed password is never kept in the list: robot.camera_secrets stores it (Windows DPAPI) and the table
 shows the URL without it. S10 U3 review: the addresses are masked (robot.privacy) until the eye button is pressed;
-that shows them on this screen only (the journal and the files stay masked) and makes them editable."""
+that shows them on this screen only (the journal and the files stay masked) and makes them editable. S16 B3: the eye
+stays as it is when the same profile is loaded again."""
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
@@ -93,6 +94,7 @@ class CameraListEditor(QWidget):
         layout.addWidget(self.error_label)
         self._shown = {}                     # row -> (stream, plate) of an existing camera: not columns of the table
         self._loaded = ()                    # the list as last set: dirty() compares with it
+        self.owner = None                    # the profile it belongs to
         self._rendering = False
         self.new_transport = 'tcp'           # the transport of the video settings
         self.table.itemChanged.connect(self._typed)
@@ -113,9 +115,12 @@ class CameraListEditor(QWidget):
         if row >= 0:
             self.menu_for(self._cell(row, 0)).exec(self.table.viewport().mapToGlobal(position))
 
-    def set_cameras(self, cameras, title='Камери'):
+    def set_cameras(self, cameras, title='Камери', owner=None):
+        """``owner``: whose list it is; another one's (or an unnamed one) starts masked."""
         self.heading.setText(title)
-        self.show_button.setChecked(False)          # a new list starts masked
+        if owner is None or owner != self.owner:
+            self.show_button.setChecked(False)
+        self.owner = owner
         self.table.setRowCount(0)
         self._shown = {}
         for camera in cameras:
