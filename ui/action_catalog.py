@@ -257,12 +257,10 @@ class ActionCatalog(QObject):
     def _preset(self, when):
         w = self.window
         name = '{}_{}'.format(w.selected_algorithm, when)
-        index = w.preset_combo.findData(name)
-        if index < 0:
+        title = w.use_preset(name)               # at once; what waits in the Детектор tab goes on waiting
+        if not title:
             return False, 'для алгоритму {} пресету «{}» немає'.format(w.selected_algorithm, when)
-        w.preset_combo.setCurrentIndex(index)
-        w._reset_to_optimal()
-        return True, 'пресет {}'.format(w.preset_combo.currentText())
+        return True, 'пресет {}'.format(title)
 
     def _screenshot(self):
         canvas = self.window.canvas

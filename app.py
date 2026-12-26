@@ -140,6 +140,8 @@ from sample_recorder import AFTER_S, BEFORE_S, SampleRecorder, samples_folder
 from ui.detector_panels import DetectorCameraChoice, EventsGallery, SampleBox, StageTable
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 from ui.video_check import Source as VideoCheckSource, VideoCheckPage, setting_words
+from ui import waiting_changes
+from ui.waiting_changes import ALGORITHM, CAMERA, WaitingChanges, mark
 from ui.video_plate import FFMPEG_TIP, MENU_TIP, STREAM_LABELS, VideoPlate, state_words, widest
 from ui.wheel import keep_wheel_for_scrolling
 
@@ -1630,11 +1632,13 @@ class CaptureWorker(QThread):
                 dict(processor.settings, **{key: latest[key] for key in keys})
             )
 
-    def set_algorithm(self, algorithm):
-        """Another detector on the same open video (S13 U7)."""
-        self._commands.put(('algorithm', algorithm))
+    def set_algorithm(self, algorithm, settings=None):
+        """Another detector on the same open video (S13 U7), with these settings: one new model, not two."""
+        self._commands.put(('algorithm', algorithm, settings))
 
-    def _other_algorithm(self, processor, algorithm):
+    def _other_algorithm(self, processor, algorithm, settings=None):
+        if settings is not None:
+            self.update_settings(settings)
         if algorithm == self.algorithm or self.display_only:
             return processor
         self.algorithm = algorithm
@@ -1658,7 +1662,7 @@ class CaptureWorker(QThread):
             if isinstance(command, tuple) and command[0] == 'switch_source':
                 self._pending_switch = (command[1], command[2])
             elif isinstance(command, tuple) and command[0] == 'algorithm':
-                processor = self._other_algorithm(processor, command[1])
+                processor = self._other_algorithm(processor, *command[1:])
             elif isinstance(command, tuple) and command[0] == 'roi_zones':
                 processor.set_roi_zones(command[1])
             elif command == 'start_detection':
@@ -3638,6 +3642,8 @@ class MainWindow(QMainWindow):
         self._form_stream = 'sd' if self.settings_values.get('weak_link_mode') else 'hd'
         self._retired_workers = set()          # captures the detector left (S13 A3), until they have ended
         self._detector_goes_to = None          # the detector's next camera, while its tile's session ends
+        self.waiting = WaitingChanges(self._value_in_force)      # S16 B5: the Детектор tab of the IP window
+        self._controls_running = False
         self._camera_zones = {}                # (profile, camera) -> its ignore zones, while the detector is elsewhere
         self._build_ui()
         self._start_gstreamer_probe()
@@ -3952,7 +3958,7 @@ class MainWindow(QMainWindow):
         setup_layout.setContentsMargins(0, 0, 0, 0)
         algorithm_row_widget = QWidget()
         algorithm_row = QHBoxLayout(algorithm_row_widget)
-        algorithm_label = QLabel(S.DETECTION_ALGORITHM)
+        algorithm_label = self._algorithm_label = QLabel(S.DETECTION_ALGORITHM)
         algorithm_row.addWidget(algorithm_label)
         self.algorithm_combo = QComboBox()
         self.algorithm_combo.addItem('MOG2', 'mog2')
@@ -4011,24 +4017,160 @@ class MainWindow(QMainWindow):
         return page
 
     def _algorithm_chosen(self, _index=None):
-        """S13 U7: another algorithm works at once: a new model and warm-up, the video stays open."""
+        """S13 U7: another algorithm is a new model and warm-up, the video stays open. In the IP window it waits."""
         algorithm = self.algorithm_combo.currentData()
-        if not algorithm or algorithm == self.selected_algorithm:
+        if not algorithm:
             return
-        self.selected_algorithm = algorithm
-        self.settings_store.setValue('algorithm', algorithm)
-        self.algorithm_summary.setText(S.ALGORITHM_SUMMARY.format(self.algorithm_combo.currentText()))
-        self._apply_param_level()
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.set_algorithm(algorithm)
-            self._set_running_controls(True)
-            self._set_status('Алгоритм {}: нова модель, прогрівання'.format(self.algorithm_combo.currentText()))
+        if self._changes_wait():
+            self._detector_tab_changed(ALGORITHM, algorithm)
+        elif algorithm != self.selected_algorithm:
+            self._apply_values({ALGORITHM: algorithm})
 
     def _select_algorithm(self, algorithm):
         index = self.algorithm_combo.findData(algorithm)
         if index >= 0:
-            self.algorithm_combo.setCurrentIndex(index)
+            self._set_control_value(self.algorithm_combo, algorithm)
             self.selected_algorithm = algorithm
+
+    # -- S16 B5: changes of the Детектор tab wait for «Застосувати зміни» --------------------------------------
+    def _changes_wait(self):
+        """Only the tab of the IP window has the button; the webcam and file window works at once, as before."""
+        return hasattr(self, 'ip_page') and self.page_stack.currentWidget() is self.ip_page
+
+    def _value_in_force(self, name):
+        if name == ALGORITHM:
+            return self.selected_algorithm
+        if name == CAMERA:
+            detector = self.cameras.setup.detector()
+            return self._detector_goes_to or (detector.name if detector is not None else '')
+        return self.settings_values.get(name)
+
+    def _in_detector_tab(self, key):
+        return key in self._param_controls or key in (ALGORITHM, CAMERA, 'processing_max_dimension')
+
+    def _detector_tab_changed(self, name, value):
+        """A field of the tab was changed by hand."""
+        if not self._changes_wait():
+            if name == CAMERA:
+                self._detector_camera_chosen(value)
+            else:
+                self._setting_changed(name, value)
+            return
+        self.waiting.put(name, value)
+        if name in (ALGORITHM, 'tracker_type'):
+            self._apply_param_level()                # the rows of what is chosen, also before it works
+            self._enable_model_fields()
+        self._show_waiting()
+
+    def _let_wait(self, values):
+        """Several values at once (a preset, a file, defaults): the tab shows them, nothing works with them yet."""
+        for name, value in values.items():
+            self.waiting.put(name, value)
+        self._restore_detector_tab()
+
+    def _restore_detector_tab(self):
+        """Every field of the tab shows its waiting value, else the one in force."""
+        self._set_control_value(self.algorithm_combo, self.waiting.shown(ALGORITHM))
+        self._set_control_value(self.processing_mode_combo, self.waiting.shown('processing_max_dimension'))
+        for key, field in self._param_controls.items():
+            self._set_control_value(field, self.waiting.shown(key))
+        self._fill_detector_cameras()
+        self._apply_param_level()
+        self._enable_model_fields()
+        self._show_waiting()
+
+    def _waiting_label(self, name):
+        if name == CAMERA:
+            return self.detector_camera_choice.label
+        if name == ALGORITHM:
+            return self._algorithm_label
+        if name == 'processing_max_dimension':
+            return self.findChild(QLabel, 'legacyLabel:processing_max_dimension')
+        return self._param_labels.get(name)
+
+    def _show_waiting(self):
+        if not hasattr(self, 'detector_apply'):      # the first cameras load before the tab is built
+            return
+        for name in (CAMERA, ALGORITHM, 'processing_max_dimension', *self._param_labels):
+            mark(self._waiting_label(name), name in self.waiting)
+        titles = {CAMERA: 'Камера для детекції', ALGORITHM: S.DETECTION_ALGORITHM,
+                  'processing_max_dimension': S.PROCESSING_DETAIL}
+        names = [titles.get(name) or PARAM_SPECS[name].label if name in titles or name in PARAM_SPECS else name
+                 for name in self.waiting.values]
+        self.detector_apply.show_waiting(names, self.detection_state.shown != detection_state.OFF)
+
+    def _apply_waiting(self, running=True):
+        """«Застосувати зміни»: everything together. running=False: the video ends anyway, only save."""
+        values = self.waiting.take()
+        if not values:
+            return
+        camera = values.pop(CAMERA, None)
+        worker, other = self.worker, self._keep_values(values)
+        if camera and not running:
+            self.cameras.set_detector(camera, connect=False)
+        elif camera:
+            self._detector_camera_chosen(camera)     # its own capture and model, with the new values
+        if running and self.worker is worker and self._detector_goes_to is None:
+            self._bring_worker_up_to_date(other)
+        self._restore_detector_tab()
+        self.journal.operator(SOURCE_SCREEN, 'детектор: зміни застосовано')
+        self._set_status('Зміни детектора застосовано')
+
+    def _cancel_waiting(self):
+        self.waiting.take()
+        self._restore_detector_tab()
+
+    def _waiting_resolved(self, running=True, cancel=True):
+        """Before the program closes or another profile opens. False: the user stays here."""
+        if not self.waiting:
+            return True
+        answer = waiting_changes.ask(self, self.detector_apply.names, cancel=cancel)
+        if answer == waiting_changes.APPLY:
+            self._apply_waiting(running)
+        elif answer == waiting_changes.DROP:
+            self._cancel_waiting()
+        return answer != waiting_changes.CANCEL
+
+    def _keep_values(self, values):
+        """These values are in force from now on and saved. True: the algorithm is another one."""
+        values = dict(values)
+        algorithm = values.pop(ALGORITHM, None) or self.selected_algorithm
+        other = algorithm != self.selected_algorithm
+        self.settings_values.update(values)
+        for key, value in values.items():
+            self.settings_store.setValue(key, value)
+        if other:
+            self.selected_algorithm = algorithm
+            self.settings_store.setValue(ALGORITHM, algorithm)
+        self.waiting.settle()
+        self._restore_controls()
+        if any(key in VIDEO_OPTIONS or key == 'rtsp_transport' for key in values):
+            self._show_camera_transport()
+        self._restore_detector_tab()
+        self.algorithm_summary.setText(S.ALGORITHM_SUMMARY.format(self._algorithm_title()))
+        for key in ('alarm_muted', 'alarm_volume_pct'):
+            if key in values:
+                self._alarm_setting_changed(key)
+        return other
+
+    def _algorithm_title(self):
+        return self.algorithm_combo.itemText(self.algorithm_combo.findData(self.selected_algorithm))
+
+    def _bring_worker_up_to_date(self, other_algorithm=True):
+        """The running detector gets the values in force; its model is built anew at most once."""
+        self._end_pending_model_settings()
+        if self.worker is None or not self.worker.isRunning():
+            return
+        if not other_algorithm:
+            self._push_worker_settings()
+            return
+        self._worker_settings = self._capture_settings()
+        self.worker.set_algorithm(self.selected_algorithm, dict(self._worker_settings))
+        self._set_running_controls(True)
+        self._set_status('Алгоритм {}: нова модель, прогрівання'.format(self._algorithm_title()))
+
+    def _apply_values(self, values):
+        self._bring_worker_up_to_date(self._keep_values(values))
 
     def _restore_algorithm_choice(self):
         """Select a saved algorithm; the removed CVVideoChange becomes SuBSENSE once (P2.1).
@@ -4202,7 +4344,10 @@ class MainWindow(QMainWindow):
         """S10 U8: Детектор → camera for detection, stage table with the budget, events gallery, advanced toggle."""
         page = self.ip_page
         self.detector_camera_choice = DetectorCameraChoice()
-        self.detector_camera_choice.chosen.connect(self._detector_camera_chosen)
+        self.detector_camera_choice.chosen.connect(lambda name: self._detector_tab_changed(CAMERA, name))
+        self.detector_apply = page.detector_apply
+        self.detector_apply.apply.clicked.connect(lambda: self._apply_waiting())
+        self.detector_apply.cancel.clicked.connect(self._cancel_waiting)
         page.detector_left.addWidget(self.detector_camera_choice)
         self.sample_box = SampleBox()
         self.sample_box.button.clicked.connect(lambda: self.action_bindings.catalog.run('record.sample', SOURCE_SCREEN))
@@ -4246,7 +4391,7 @@ class MainWindow(QMainWindow):
     def _param_applies(self, spec):
         """S13 U8: a parameter that does nothing for the chosen algorithm or tracker is not shown at all."""
         if spec.key == 'preprocessing_blur_size':
-            return self.selected_algorithm != 'subsense'
+            return self.waiting.shown(ALGORITHM) != 'subsense'
         return True                          # a model's or a tracker's own rows hide with their subsection
 
     def _apply_param_level(self, *_):
@@ -4281,6 +4426,9 @@ class MainWindow(QMainWindow):
         if waiting not in (None, name, previous) and self.cameras.connected:
             self._show_camera_again(waiting)           # another choice came first: that camera is shown again
         if name == previous:
+            if waiting is not None:                    # it stays: now with what was applied together with the move
+                self._bring_worker_up_to_date()
+            self._show_waiting()
             return
         # «Відключити відео» only asks the thread to end: a choice right after it must not connect again
         running = self.cameras.connected and self.worker is not None and self.worker.isRunning()
@@ -4291,6 +4439,8 @@ class MainWindow(QMainWindow):
                 self.journal.add(JOURNAL_WARNING, 'камери', 'детектор лишився на камері {}: у камери {} немає відео '
                                  '(перевірте її URL {})'.format(previous, name, camera.url_role.upper()))
                 self._fill_detector_cameras()
+                if waiting is not None:
+                    self._bring_worker_up_to_date()
                 return
             ending = self.cameras.extras[name].retire() if name in self.cameras.extras else None
             if ending is not None:
@@ -4353,10 +4503,12 @@ class MainWindow(QMainWindow):
     def _fill_detector_cameras(self):
         if not hasattr(self, 'detector_camera_choice'):          # the first cameras load before the Детектор tab
             return
-        setup = self.cameras.setup
-        detector = setup.detector()
-        self.detector_camera_choice.set_cameras([c.name for c in setup.cameras],
-                                                detector.name if detector is not None else '')
+        names = [c.name for c in self.cameras.setup.cameras]
+        if self.waiting.shown(CAMERA) not in names:
+            self.waiting.drop(CAMERA)                            # that camera is gone
+        self.waiting.settle()
+        self.detector_camera_choice.set_cameras(names, self.waiting.shown(CAMERA))
+        self._show_waiting()
 
     @staticmethod
     def _open_folder(path):
@@ -4814,7 +4966,7 @@ class MainWindow(QMainWindow):
     def ip_video_connected(self):
         return self.cameras.connected or (self.worker is not None and self.worker.isRunning())
 
-    def _ip_profile_chosen(self, profile):
+    def _ip_profile_chosen(self, profile, renamed=False):
         if self.robot_ui.controller.client is not None:
             # never another robot under a running control session: «Відключити робота» first
             self._show_session_profile(self.ip_profile)
@@ -4823,6 +4975,14 @@ class MainWindow(QMainWindow):
             elif not self.ip_video_connected() and self.cameras.stale():
                 self._load_cameras(profile)              # the same robot, its cameras were edited
             return
+        if profile != self.ip_profile and not renamed:
+            gone = self.ip_profile not in self._profile_names and bool(self.ip_profile)
+            if gone:
+                self.waiting.drop(CAMERA)                # its profile was deleted, there is no way back to it
+                self._show_waiting()
+            if not self._waiting_resolved(cancel=not gone):
+                self._show_session_profile(self.ip_profile)
+                return
         self.ip_profile = profile
         self._remember_start_choice('rtsp', profile)
         self._show_session_profile(profile)
@@ -4922,10 +5082,11 @@ class MainWindow(QMainWindow):
         )
 
     def _update_algorithm_controls(self):
-        is_mog2 = self.selected_algorithm == 'mog2'
-        is_gsoc = self.selected_algorithm == 'gsoc'
-        is_subsense = self.selected_algorithm == 'subsense'
-        is_ocsort = self.settings_values.get('tracker_type', 'simple') == 'ocsort'
+        algorithm = self.waiting.shown(ALGORITHM)
+        is_mog2 = algorithm == 'mog2'
+        is_gsoc = algorithm == 'gsoc'
+        is_subsense = algorithm == 'subsense'
+        is_ocsort = (self.waiting.shown('tracker_type') or 'simple') == 'ocsort'
         is_simple = not is_ocsort
 
         # Registry subsections follow the selected algorithm.
@@ -4955,7 +5116,7 @@ class MainWindow(QMainWindow):
         blocked = combo.blockSignals(True)
         combo.clear()
         for name, title in OPTIMAL_PRESETS:
-            if name.rsplit('_', 1)[0] == self.selected_algorithm:
+            if name.rsplit('_', 1)[0] == self.waiting.shown(ALGORITHM):
                 combo.addItem(title, name)
         combo.setCurrentIndex(max(0, combo.findData(chosen)))
         combo.blockSignals(blocked)
@@ -4963,7 +5124,7 @@ class MainWindow(QMainWindow):
         self.reset_optimal_button.setVisible(combo.count() > 0)
 
     def _show_selection_page(self):
-        if self._ensure_stopped():
+        if self._ensure_stopped() and self._waiting_resolved(running=False):
             self.driving.leave()               # S13 U4
             self.robot_ui.disconnect()         # S10 U4: neutral x3, no disarm (the robot's own timeout stops it)
             self.robot_pages.stop_tools()      # S10 U5: a stand test or a probe of the Робот tab: Ctrl+C
@@ -5806,7 +5967,7 @@ class MainWindow(QMainWindow):
             field.setValue(int(self.settings_values[key]))
             field.setKeyboardTracking(False)
             field.valueChanged.connect(
-                lambda value, setting=key: self._setting_changed(setting, value)
+                lambda value, setting=key: self._detector_tab_changed(setting, value)
             )
         elif spec.type == 'float':
             field = NoWheelDoubleSpinBox()
@@ -5815,13 +5976,13 @@ class MainWindow(QMainWindow):
             field.setValue(float(self.settings_values[key]))
             field.setKeyboardTracking(False)
             field.valueChanged.connect(
-                lambda value, setting=key: self._setting_changed(setting, value)
+                lambda value, setting=key: self._detector_tab_changed(setting, value)
             )
         elif spec.type == 'bool':
             field = QCheckBox()
             field.setChecked(bool(self.settings_values[key]))
             field.toggled.connect(
-                lambda checked, setting=key: self._setting_changed(setting, checked)
+                lambda checked, setting=key: self._detector_tab_changed(setting, checked)
             )
         else:
             field = QComboBox()
@@ -5829,7 +5990,7 @@ class MainWindow(QMainWindow):
                 field.addItem(option_label(key, option), option)
             field.setCurrentIndex(field.findData(self.settings_values[key]))
             field.currentIndexChanged.connect(
-                lambda _index, setting=key, widget=field: self._setting_changed(
+                lambda _index, setting=key, widget=field: self._detector_tab_changed(
                     setting, widget.currentData()
                 )
             )
@@ -6244,7 +6405,7 @@ class MainWindow(QMainWindow):
         combo.setCurrentIndex(combo.findData(self.settings_values[key]))
         combo.setToolTip(description)
         combo.currentIndexChanged.connect(
-            lambda _index, setting=key, field=combo: self._setting_changed(
+            lambda _index, setting=key, field=combo: self._detector_tab_changed(
                 setting,
                 field.currentData(),
             )
@@ -6300,7 +6461,7 @@ class MainWindow(QMainWindow):
                 field.blockSignals(True)
                 field.setValue(value)
                 field.blockSignals(False)
-                self._setting_changed(key, value)
+                self._detector_tab_changed(key, value)
 
     def _rtsp_transport_picked(self, transport):
         self._session_rtsp_transport = None        # the user's own choice replaces --transport
@@ -6326,7 +6487,7 @@ class MainWindow(QMainWindow):
         self._set_control_value(self.gst_retransmission, self.settings_values['gst_retransmission'])
         self._set_control_value(self.srt_latency, self.settings_values['srt_latency_ms'])
         for key, field in self._param_controls.items():
-            self._set_control_value(field, self.settings_values[key])
+            self._set_control_value(field, self.waiting.shown(key))
 
     def _parameter_controls(self):
         return dict(self._param_controls)
@@ -6335,13 +6496,11 @@ class MainWindow(QMainWindow):
         return dict(self._param_labels)
 
     def _reset_parameters(self):
-        self.settings_values.update(DEFAULT_SETTINGS)
-        self._restore_controls()
-        self._show_camera_transport()
-        for key, value in DEFAULT_SETTINGS.items():
-            self.settings_store.setValue(key, value)
-        self._apply_pending_model_settings()
-        self._update_algorithm_controls()
+        defaults = {key: value for key, value in DEFAULT_SETTINGS.items() if key != 'processing_max_dimension'}   # its tooltip
+        if self._changes_wait():
+            self._let_wait(defaults)
+        else:
+            self._apply_values(defaults)
 
     def _build_preset_controls(self, layout):
         row_widget = QWidget()
@@ -6376,27 +6535,28 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.reset_optimal_button)
 
     def _reset_to_optimal(self):
-        name = self.preset_combo.currentData()
+        self.use_preset(self.preset_combo.currentData(), at_once=not self._changes_wait())
+
+    def use_preset(self, name, at_once=True):
+        """The preset's title, or '' when it cannot be used. at_once: the radio's button, a key or a macro, also while
+        other changes wait in the tab."""
+        title = dict(OPTIMAL_PRESETS).get(name)
+        if title is None:
+            return ''
         try:
             algorithm, values = load_optimal_preset(name)
         except (OSError, ValueError) as error:
             self._set_status('Пресет «{}» не прочитано: {}'.format(name, error))
-            return
-        self.settings_values.update(values)
-        for key, field in self._param_controls.items():
-            if key in values:
-                self._set_control_value(field, values[key])
-        for key, value in values.items():
-            self.settings_store.setValue(key, value)
-        running = getattr(self.worker, 'algorithm', None) if self.worker is not None else None
-        if algorithm:
-            index = self.algorithm_combo.findData(algorithm)
-            if index >= 0:
-                self.algorithm_combo.setCurrentIndex(index)
-                self.selected_algorithm = algorithm
-        self._apply_pending_model_settings()
-        self._update_algorithm_controls()
-        self._set_status('Пресет «{}» застосовано.'.format(self.preset_combo.currentText()))
+            return ''
+        if self.algorithm_combo.findData(algorithm) >= 0:
+            values = dict(values, **{ALGORITHM: algorithm})
+        if at_once:
+            self._apply_values(values)
+            self._set_status('Пресет «{}» застосовано.'.format(title))
+        else:
+            self._let_wait(values)
+            self._set_status('Пресет «{}» чекає на «Застосувати зміни».'.format(title))
+        return title
 
     def _reset_section(self, section):
         keys = [
@@ -6405,16 +6565,12 @@ class MainWindow(QMainWindow):
             if spec.section == section and spec.ui
         ]
         defaults = {key: DEFAULT_SETTINGS[key] for key in keys}
-        self.settings_values.update(defaults)
-        for key, field in self._param_controls.items():
-            if key in defaults:
-                self._set_control_value(field, defaults[key])
-        for key, value in defaults.items():
-            self.settings_store.setValue(key, value)
-        self._apply_pending_model_settings()
-        if 'tracker_type' in defaults:
-            self._update_algorithm_controls()
-        self._set_status('Параметри розділу «{}» скинуто.'.format(section))
+        if self._changes_wait():
+            self._let_wait(defaults)
+            self._set_status('Типові значення розділу «{}» чекають на «Застосувати зміни».'.format(section))
+        else:
+            self._apply_values(defaults)
+            self._set_status('Параметри розділу «{}» скинуто.'.format(section))
 
     def _setting_changed(self, key, value):
         if key in video_pairs.PAIR_KEYS and hasattr(self, 'video_transport'):
@@ -6449,6 +6605,17 @@ class MainWindow(QMainWindow):
             self._push_worker_settings()
         if key == 'tracker_type':
             self._apply_param_level()
+        self._alarm_setting_changed(key)
+        if not self._in_detector_tab(key):
+            self.waiting.drop(key)                       # a file or the defaults waited with it: the last action wins
+        elif self._changes_wait():                       # changed elsewhere (a radio button): shown, unless one waits
+            self.waiting.settle()
+            if key in self._param_controls:
+                self._set_control_value(self._param_controls[key], self.waiting.shown(key))
+        self._show_waiting()
+
+    def _alarm_setting_changed(self, key):
+        value = self.settings_values.get(key)
         if key == 'alarm_muted':
             self.alarm_muted_label.setVisible(bool(value))
             if value:
@@ -6543,11 +6710,9 @@ class MainWindow(QMainWindow):
         if not loaded.get(RTSP_TIMEOUT_MIGRATION):
             migrate_rtsp_timeout(stored)
         saved_algorithm = loaded.get('algorithm') or (loaded.get('meta') or {}).get('algorithm')
-        algorithm_note = None
+        algorithm_note = algorithm = None
         if saved_algorithm:
             algorithm, algorithm_note = migrate_algorithm(str(saved_algorithm))
-            self._select_algorithm(algorithm)
-            self._update_algorithm_controls()
         if LEGACY_MIN_AREA_KEY in loaded:
             stored[LEGACY_MIN_AREA_KEY] = loaded[LEGACY_MIN_AREA_KEY]
         for key in LEGACY_SUBSENSE_MORPH_KEYS.values():
@@ -6563,14 +6728,15 @@ class MainWindow(QMainWindow):
             settings['video_pairs'] = loaded['video_pairs']          # S12 P1: each pair's own video values
         else:                                                         # a file saved before the pairs
             settings, _moved = migrate_video_pairs(dict(settings, video_pairs=''))
-        self.settings_values = settings
-        for key, value in settings.items():
-            self.settings_store.setValue(key, value)
-        self._restore_controls()
-        self._show_camera_transport()
-        self._apply_pending_model_settings()
-        self._set_status(S.PARAMETERS_LOADED.format(path)
-                         + (' · ' + algorithm_note if algorithm_note else ''))
+        if self.algorithm_combo.findData(algorithm) >= 0:
+            settings[ALGORITHM] = algorithm
+        if self._changes_wait():
+            self._let_wait(settings)
+            note = ' · чекають на «Застосувати зміни»'
+        else:
+            self._apply_values(settings)
+            note = ''
+        self._set_status(S.PARAMETERS_LOADED.format(path) + note + (' · ' + algorithm_note if algorithm_note else ''))
 
     def _settings_snapshot(self):
         return dict(self.settings_values)
@@ -7034,6 +7200,7 @@ class MainWindow(QMainWindow):
         text = {detection_state.WARMING: S.WARMING_UP, detection_state.ON: S.DETECTION_ACTIVE}.get(state, S.ENABLE_DETECTION)
         self.start_detection_button.setText(text)
         self.start_detection_button.setEnabled(state == detection_state.OFF)
+        self.detector_apply.show_detecting(state != detection_state.OFF)
 
     def _toggle_pause(self):
         if (
@@ -7133,6 +7300,7 @@ class MainWindow(QMainWindow):
         self.pause_button.setText(S.PAUSE_VIDEO)
 
     def _set_running_controls(self, running):
+        self._controls_running = running
         self.change_setup_button.setEnabled(not running)
         self.connect_camera_button.setEnabled(not running)
         self.connect_rtsp_button.setEnabled(not running)
@@ -7145,17 +7313,23 @@ class MainWindow(QMainWindow):
         self.start_detection_button.setEnabled(is_camera)
         self.stop_detection_button.setEnabled(is_camera)
         self.pause_button.setEnabled(is_video)
+        self._enable_model_fields()
+        self.output_path.setEnabled(not running)
+        self.output_browse_button.setEnabled(not running)
+
+    def _enable_model_fields(self):
+        """While the video runs only the fields of the shown algorithm can be changed."""
+        running = self._controls_running
+        algorithm = self.waiting.shown(ALGORITHM)
         fields = {'mog2': (*self._mog2_numeric_fields().values(), self.mog2_detect_shadows),
                   'gsoc': tuple(self._gsoc_fields().values()), 'subsense': tuple(self._subsense_fields().values())}
-        used = {id(field) for field in fields.get(self.selected_algorithm, ())}      # a field may belong to several
+        used = {id(field) for field in fields.get(algorithm, ())}      # a field may belong to several
         for field in {id(field): field for group in fields.values() for field in group}.values():
             field.setEnabled(not running or id(field) in used)
-        if self.selected_algorithm == 'mog2':
+        if algorithm == 'mog2':
             self.mog2_shadow_value.setEnabled(
                 self.mog2_detect_shadows.isChecked()
             )
-        self.output_path.setEnabled(not running)
-        self.output_browse_button.setEnabled(not running)
 
     def _set_status(self, message):
         from robot.privacy import mask
@@ -7750,6 +7924,9 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event):
+        if not self._waiting_resolved(running=False):
+            event.ignore()
+            return
         self._stop_display_scaler()
         self._discard_pending_model_settings()
         self.settings_store.sync()

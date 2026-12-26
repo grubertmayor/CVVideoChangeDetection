@@ -24,6 +24,7 @@ class SourceSelectionTests(WatchdogTestCase):
         self.window = MainWindow(None, None)
 
     def tearDown(self):
+        self.window.detector_apply.cancel.click()     # else closing asks about what waits in the Детектор tab (S16 B5)
         self.window.close()
 
     def test_selecting_source_shows_only_its_connection_controls(self):

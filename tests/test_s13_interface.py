@@ -456,7 +456,7 @@ class DetectorTabTests(InterfaceCase):
                 self.assertEqual(window.reset_optimal_button.isHidden(), algorithm == 'mog2')
         self.assertTrue(window.stop_source_button.isHidden())
 
-    def test_algorithm_and_size_live_in_the_detector_tab_and_work_at_once(self):
+    def test_algorithm_and_size_live_in_the_detector_tab_and_work_after_the_button(self):
         window = self.window = MainWindow(None, None)
         self.addCleanup(self.close)
         for widget in (window.algorithm_combo, window.processing_mode_combo):
@@ -467,6 +467,8 @@ class DetectorTabTests(InterfaceCase):
         window.ip_page.connect_video_button.click()
         starts, worker = list(FakeWorker.started), window.worker
         window.algorithm_combo.setCurrentIndex(window.algorithm_combo.findData('gsoc'))
+        self.assertEqual(worker.algorithm, 'subsense')                # S16 B5: it waits
+        window.detector_apply.apply.click()
         self.assertEqual((worker.algorithm, window.worker is worker, FakeWorker.started), ('gsoc', True, starts))
         self.assertEqual(window.settings_store.value('algorithm'), 'gsoc')
 
