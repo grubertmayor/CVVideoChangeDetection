@@ -1,8 +1,13 @@
 """S16 S: small people far away: a small blob that stands alone is let in, its track needs a stricter proof."""
 
 import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 import cv2
 import numpy as np
@@ -142,6 +147,20 @@ class ProofTests(WatchdogTestCase):
         self.assertLessEqual(after[0][0] - 16, alone[0][0] + 12)
 
 
+    def test_one_that_has_alerted_keeps_its_blob_among_leaves(self):
+        """A second small blob every second and a half for 8 s: the person is still one object with one alert."""
+        way = walk(1.0, 12.0, width=6)                     # 5 px are 4 in some frames, and the opening takes them
+        for start in range(48, 48 + 8 * 16, 24):
+            for index in range(start, start + 3):
+                way[index] = way[index] + [(250, 40, 255, 52)]
+        for tracker in ('simple', 'ocsort'):
+            with self.subTest(tracker=tracker):
+                alerts, blobs = run(way, tracker=tracker)
+                self.assertEqual(len(alerts), 1)
+                self.assertTrue(all(blobs[60:]))
+                self.assertFalse(any((250, 40, 255, 52) in seen for seen in blobs))       # the leaf is not let in
+
+
 class SettingTests(WatchdogTestCase):
     def test_the_setting(self):
         spec = params.PARAM_SPECS[KEY]
@@ -156,6 +175,41 @@ class SettingTests(WatchdogTestCase):
         for name, value in (('subsense_day', 25), ('gsoc_day', 25), ('subsense_night', 0), ('gsoc_night', 0)):
             preset = json.loads((ROOT / 'presets' / (name + '.json')).read_text(encoding='utf-8'))
             self.assertEqual(preset[KEY], value, name)
+
+    def test_values_saved_from_a_night_preset_before_the_rules_existed_leave_them_off(self):
+        new = {KEY: 0, 'light_switch_guard_enabled': False}
+        for name in ('subsense_night', 'gsoc_night', 'subsense_day', 'gsoc_day'):
+            with self.subTest(name=name):
+                old = json.loads((ROOT / 'presets' / (name + '.json')).read_text(encoding='utf-8'))
+                old = {key: str(value) for key, value in old.items() if key != 'meta' and key not in new}      # as QSettings gives them
+                done = params.migrate_night_settings(old)
+                self.assertEqual({key: value for key, value in done.items() if key in new}, new if 'night' in name else {})
+                self.assertEqual({key: value for key, value in done.items() if key not in new}, old)
+                self.assertEqual(params.migrate_night_settings(dict(old, **{KEY: 30}))[KEY], 30)               # his own stays
+        self.assertEqual(params.migrate_night_settings({}), {})
+        everything = {key: value for key, value in DEFAULT_SETTINGS.items() if key not in new}
+        self.assertEqual(params.migrate_night_settings(everything), everything)
+
+    def test_the_window_keeps_that_choice(self):
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        import app
+        application = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(application)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            path = str(Path(folder) / 'settings.ini')
+            old = json.loads((ROOT / 'presets' / 'gsoc_night.json').read_text(encoding='utf-8'))
+            store = QSettings(path, QSettings.Format.IniFormat)
+            for key, value in old.items():
+                if key not in ('meta', KEY, 'light_switch_guard_enabled'):
+                    store.setValue(key, value)
+            store.sync()
+            with patch.dict('os.environ', FRAMEGUARD_SETTINGS_FILE=path):
+                for _start in range(2):
+                    window = app.MainWindow()
+                    self.addCleanup(window.close)
+                    self.assertEqual((window.settings_values[KEY], window.settings_values['light_switch_guard_enabled']), (0, False))
+                    window.settings_store.sync()
 
 
 if __name__ == '__main__':

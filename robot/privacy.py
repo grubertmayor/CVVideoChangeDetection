@@ -43,6 +43,8 @@ HOSTNAME = re.compile(r'(?<![\w.@/\\*-])([A-Za-z0-9][A-Za-z0-9-]*)(?:\.[A-Za-z0-
                       r')(?![\w.-])' + _PORT, re.IGNORECASE)
 CREDENTIALS = re.compile(r'(\[\s*(?:WARN|ERROR|INFO|DEBUG|TRACE|FATAL):\d+@\d+(?:\.\d+)?\])'
                          r'|(?<![\w.-])[^\s@/:\'"(]+(?::[^\s@/]*)?@(?=[\w\[])')
+# a password with a '/' in it (user:pa/ss@host): everything up to the last @ of the word; host:554/a@b looks the same
+CREDENTIALS_SLASH = re.compile(r'(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/:?#"]*:[^\s/"]*/[^\s"]*@(?=[\w\[])')
 SECRETS = (re.compile(r'tskey-[\w-]+'),
            re.compile(r'(?i)((?:token|key|password|passphrase|passwd|pwd|secret)=)[^\s&]+'))
 # S10 U3 review: the host of any URL (rtsp://cam.local, rtsp://mycam/1: no common TLD, single label); IPv6 in []
@@ -177,7 +179,8 @@ def for_window(text):
 
 def redact(text):
     """Credentials only: user:password@ in addresses, Tailscale keys, token= values."""
-    text = CREDENTIALS.sub(lambda m: m.group(1) or '***@', str(text))
+    text = CREDENTIALS_SLASH.sub(r'\1***@', str(text))
+    text = CREDENTIALS.sub(lambda m: m.group(1) or '***@', text)
     text = SECRETS[0].sub('tskey-***', text)
     return SECRETS[1].sub(r'\1***', text)
 

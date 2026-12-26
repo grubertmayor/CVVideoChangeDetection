@@ -224,6 +224,25 @@ class ElsewhereTests(ApplyCase):
         self.assertEqual((window.settings_values['min_area_px'], window.worker.settings['tracker_max_age']), (95, 11))
         self.assertEqual((window.min_area_px.value(), self.bar.count.text()), (111, 'Не застосовано: 2'))
 
+    def test_a_newer_video_value_is_not_overwritten_by_a_waiting_file(self):
+        window = self.open()
+        window._connect_cameras()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'mine.json'
+            path.write_text(json.dumps(dict(DEFAULT_SETTINGS, capture_backend='gstreamer', rtsp_open_timeout_s=21.0,
+                                            min_area_px=111)), encoding='utf-8')
+            with patch.object(app.QFileDialog, 'getOpenFileName', return_value=(str(path), '')):
+                window.load_parameters_button.click()
+        self.assertEqual(window.waiting.shown('capture_backend'), 'gstreamer')
+        window._setting_changed('capture_backend', 'ffmpeg')
+        self.assertNotIn('capture_backend', window.waiting)
+        window._apply_video_options()                                      # it gives every video value of its page
+        self.settle()
+        self.bar.apply.click()
+        self.settle()
+        self.assertEqual((window.settings_values['capture_backend'], window.settings_values['min_area_px']), ('ffmpeg', 111))
+        self.assertNotEqual(window.settings_values['rtsp_open_timeout_s'], 21.0)
+
     def test_the_preset_of_the_radio_button_while_another_algorithm_waits(self):
         window = self.open()
         self.pick(window.algorithm_combo, 'gsoc')

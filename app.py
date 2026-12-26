@@ -95,6 +95,7 @@ from params import (
     LEGACY_SUBSENSE_MORPH_KEYS,
     migrate_min_area_settings,
     migrate_morphology_settings,
+    migrate_night_settings,
     migrate_rtsp_timeout,
     RTSP_TIMEOUT_MIGRATION,
     rtsp_open_seconds,
@@ -3877,6 +3878,10 @@ class MainWindow(QMainWindow):
         stored = migrate_warmup_settings(stored)
         stored = migrate_morphology_settings(stored)
         stored = migrate_min_area_settings(stored)
+        for key, value in migrate_night_settings(stored).items():
+            if key not in stored:                            # once: from now on the value is saved
+                stored[key] = value
+                self.settings_store.setValue(key, value)
         if self.settings_store.contains(LEGACY_MIN_AREA_KEY):
             # Converted once: store the new key and drop the old one.
             self.settings_store.setValue('min_area_px', stored.get(
@@ -4632,6 +4637,10 @@ class MainWindow(QMainWindow):
             self.journal.add(JOURNAL_WARNING, 'відео', self.video_result.text())
             return
         self._applied_video = options
+        for key in (*VIDEO_OPTIONS, 'rtsp_transport'):               # a file waited with other values: the last action wins
+            if not self._in_detector_tab(key):
+                self.waiting.drop(key)
+        self._show_waiting()
         if not session.setup.cameras and transport != self._pair_in_use()[1]:       # the session's own camera
             self._camera_menu_transport(self._detector_camera().name, transport)
         self.settings_values['rtsp_transport'] = transport           # a new camera of the list starts with it
@@ -6590,6 +6599,8 @@ class MainWindow(QMainWindow):
             self._show_pair(self._pair_shown())
         if key in VIDEO_OPTIONS:
             if self.selected_source_type == 'rtsp' and not self.cameras.cli_only:
+                self.waiting.drop(key)                       # a file waited with it: the last action wins
+                self._show_waiting()
                 self.video_result.setText('Є зміни. Натисніть «Застосувати» для HD і SD всіх камер профілю.')
                 return
             self._video_defaults[key] = value
@@ -6720,7 +6731,7 @@ class MainWindow(QMainWindow):
                 stored[key] = loaded[key]
         stored = migrate_warmup_settings(stored)
         stored = migrate_morphology_settings(stored)
-        stored = migrate_min_area_settings(stored)
+        stored = migrate_night_settings(migrate_min_area_settings(stored))
         settings = dict(DEFAULT_SETTINGS)
         settings.update(stored)
         settings = self._sanitize_settings(settings)

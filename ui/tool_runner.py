@@ -9,6 +9,7 @@ own argparse options as controls (every key, the advanced ones behind «Пока
 import argparse
 import json
 import logging
+import re
 import subprocess
 import sys
 from collections import deque
@@ -39,15 +40,18 @@ log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 KILL_AFTER_MS = 3000
+UNCLEAR = re.compile(r'://\S*:\S*@')       # maybe a password that split_password did not find
 SHUTDOWN_WAIT_MS = 1500          # the window closes: the tool gets this long for Ctrl+C
 
 
 def with_addresses(words, env):
-    """The command for an open eye: the address a tool gets by the environment, without its password (S16 B3)."""
+    """The command for an open eye: the address a tool gets by the environment, without its password (S16 B3). Where the
+    password ends cannot always be told (a '/' in it): then the word stays as it is."""
     out, before = [], ''
     for word in map(str, words):
         value = (env or {}).get(word[4:]) if word.startswith('env:') and before != '--password' else None
-        out.append(word if value is None else split_password(value)[0])
+        shown, password = (word, '') if value is None else split_password(value)
+        out.append(word if not password and UNCLEAR.search(shown) else shown)
         before = word
     return out
 

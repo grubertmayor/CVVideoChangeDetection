@@ -1062,12 +1062,13 @@ class BaseProcessor:
 
     def _drop_small_crowds(self):
         """Small blobs are let in only in a calm picture: on the real clips water, snow and leaves gave 57 false alerts more
-        (123 -> 180), with this condition none."""
+        (123 -> 180), with this condition none. An object that has alerted keeps its blob: without it, it would alert again."""
         small = [blob for blob in self.blobs if getattr(blob, 'small', False)]
         if len(small) > SMALL_AT_ONCE:
             self._small_pause_until = self.clock.now + SMALL_PAUSE_S
         if small and self.clock.now <= self._small_pause_until:
-            self.blobs[:] = [blob for blob in self.blobs if not getattr(blob, 'small', False)]
+            known = self._known_blobs()
+            self.blobs[:] = [blob for index, blob in enumerate(self.blobs) if index in known or not getattr(blob, 'small', False)]
 
     def _filter_blobs(self, bgr_frame, timer):
         max_area_pct = self.settings.get('max_area', 0)

@@ -89,19 +89,36 @@ HIDDEN = '***'
 _PASSWORDS = re.compile(r'(?i)(?<=://)([^\s/@:]*:)(\S+)(?=@)|((?:token|key|password|passphrase|passwd|pwd|secret)=)([^\s&]+)')
 
 
+def known_passwords(text):
+    """[(whose, password)] in order. Whose: the user and the host of the address, or the word before a key=."""
+    found = []
+    for match in _PASSWORDS.finditer(text):
+        if match.group(2):
+            whose = match.group(1).lower(), re.match(r'@([^\s/?#]*)', text[match.end():]).group(1).lower()
+        else:
+            whose = text[:match.start()].split(' ')[-1].lower(), match.group(3).lower()
+        found.append((whose, match.group(2) or match.group(4)))
+    return found
+
+
 def hide_passwords(text, known=()):
-    """(text with *** for every password, the passwords in order). ``known``: those of the text before an edit; a *** in
-    the new text stands for one of them, by its place or, when another address was added, in their order (S16 B3)."""
-    typed = [match.group(2) or match.group(4) for match in _PASSWORDS.finditer(text)]
-    if len(known) == len(typed):
-        passwords = [old if new == HIDDEN else new for old, new in zip(known, typed)]
-    else:
-        left = iter(known if typed.count(HIDDEN) == len(known) else ())
-        passwords = [next(left, HIDDEN) if new == HIDDEN else new for new in typed]
+    """(text with *** for every password, the passwords in order). ``known``: ``known_passwords`` before the edit; a ***
+    in the new text is the password of the same user and host. The rest belong together only when there are as many
+    of the one as of the other (a host was typed anew), else they stay ***: no password goes to a wrong address (S16 B3)."""
+    typed, left = known_passwords(text), list(known)
+    passwords = [None if new == HIDDEN else new for _whose, new in typed]
+    for index, (whose, _new) in enumerate(typed):
+        same = next((item for item in left if item[0] == whose), None)
+        if same is not None:                              # also a *** replaced by hand: its old password is of no use any more
+            left.remove(same)
+            passwords[index] = passwords[index] or same[1]
+    open_ones = [index for index, password in enumerate(passwords) if password is None]
+    for index, old in zip(open_ones, left if len(left) == len(open_ones) else ()):
+        passwords[index] = old[1]
 
     def hide(match):
         return (match.group(1) or match.group(3)) + HIDDEN
-    return _PASSWORDS.sub(hide, text), passwords
+    return _PASSWORDS.sub(hide, text), [HIDDEN if password is None else password for password in passwords]
 
 
 def with_passwords(text, passwords):
@@ -357,10 +374,10 @@ class ServicePage(QWidget):
         self.args.setPlaceholderText('ключі, як у консолі (напр. --listen udp:14560)')
         self.args.setToolTip('Додаткові ключі інструмента, як у консолі. Для редагування натисніть «око». Пароль в адресі '
                              'після введення показано як ***, інструмент отримує справжній.')
-        self._arguments = ''
+        self._arguments, self._known = '', []            # the passwords from before the edit, until it is finished
         self.args.setReadOnly(True)
         self.args.textChanged.connect(self._edited)
-        self.args.editingFinished.connect(lambda: self._display_arguments(self.eye.isChecked()))
+        self.args.editingFinished.connect(self._edit_finished)
         self.eye = QToolButton()
         self.eye.setCheckable(True)
         self.eye.setText('👁 Показати')
@@ -397,10 +414,15 @@ class ServicePage(QWidget):
         layout.addLayout(sims)
 
     def _edited(self, text):
-        shown, passwords = hide_passwords(text, hide_passwords(self._arguments)[1])
+        shown, passwords = hide_passwords(text, self._known)
         self._arguments = with_passwords(shown, passwords)
         if not self.eye.isChecked():
-            self._display_arguments(False)
+            self._edit_finished()
+
+    def _edit_finished(self):
+        if HIDDEN not in self._arguments:                    # else the user may still say whose password it is
+            self._known = known_passwords(self._arguments)
+        self._display_arguments(self.eye.isChecked())
 
     def _display_arguments(self, show):
         if not show:
@@ -423,6 +445,9 @@ class ServicePage(QWidget):
         return name, program, fixed + words, env
 
     def start(self):
+        if HIDDEN in self._arguments:
+            self.runner._line('Не запущено: незрозуміло, який пароль має бути замість ***. Введіть його в адресі ще раз.')
+            return False
         name, program, args, env = self.command()
         return self.runner.run_program(name, program, args, env=env, shown_args=split_words(self._arguments))
 

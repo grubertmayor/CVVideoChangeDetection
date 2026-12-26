@@ -6,6 +6,7 @@ tooltips and validation.  Values in ``DEFAULT_SETTINGS`` are derived from it.
 
 import importlib.util
 import logging
+import math
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Tuple
@@ -1935,6 +1936,27 @@ def migrate_morphology_settings(settings):
         legacy = result.pop(legacy_key, None)
         if result.get(key) is None and legacy is not None:
             result[key] = legacy
+    return result
+
+
+# S16: rules that are off at night, and the values only that preset has (neither the day presets nor the defaults)
+NIGHT_RULES = {'light_switch_guard_enabled': False, 'small_object_px': 0}
+NIGHT_MARKS = ({'subsense_min_color_dist_threshold': 30, 'subsense_required_bg_samples': 2},
+               {'gsoc_hits_threshold': 56, 'gsoc_learning_rate': 0.005})
+
+
+def migrate_night_settings(settings):
+    """Values saved from a night preset before ``NIGHT_RULES`` existed: these rules stay off, as the preset has them now.
+    A saved value of a rule wins."""
+    def same(key, value):
+        try:
+            return math.isclose(float(settings[key]), value)
+        except (KeyError, TypeError, ValueError):
+            return False
+    result = dict(settings)
+    if any(all(same(key, value) for key, value in marks.items()) for marks in NIGHT_MARKS):
+        for key, value in NIGHT_RULES.items():
+            result.setdefault(key, value)
     return result
 
 

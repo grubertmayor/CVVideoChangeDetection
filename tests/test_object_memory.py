@@ -208,10 +208,10 @@ class AnotherObjectTests(MemoryCase):
         self.assertLessEqual(sum(shown) / FPS, 2.6)
         self.assertEqual(self.alerts, [1])
 
-    def large(self, raw, box):
+    def large(self, raw, box, reason='large'):
         """One frame of a track that its size has confirmed; the tracker never judges it again."""
         self.now += 1.0 / FPS
-        self.memory.update([raw.state(self.now, box, len(raw.times) >= 2, reason='large')], self.now, FPS)
+        self.memory.update([raw.state(self.now, box, len(raw.times) >= 2, reason=reason)], self.now, FPS)
         self.alerts += [d['id'] for d in self.memory.alert_details if d['new'] and d['confirmed']]
 
     def test_a_large_second_object_that_goes_the_other_way_alerts(self):
@@ -232,6 +232,16 @@ class AnotherObjectTests(MemoryCase):
         self.nothing(8)
         for _ in range(int(4 * FPS)):
             self.large(second, person(168, w=62, h=50))
+        self.assertEqual(len(self.alerts), 2)
+
+    def test_a_hand_that_came_in_through_the_edge_there_and_stops_alerts(self):
+        """S16 E: its proof says no more about its way than the size does."""
+        first, second = Raw(1), Raw(2)
+        for i in range(20):
+            self.large(first, person(14 + (i % 2), w=28, h=20), 'motion')
+        self.nothing(8)
+        for _ in range(int(4 * FPS)):
+            self.large(second, person(15, w=30, h=20), 'entered')
         self.assertEqual(len(self.alerts), 2)
 
     def test_two_objects_that_cross_keep_two_ids(self):

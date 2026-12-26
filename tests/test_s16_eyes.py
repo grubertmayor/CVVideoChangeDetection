@@ -173,6 +173,17 @@ class RunnerTests(PrivacyCase):
         self.assertNotIn(PASSWORD, text)
         self.assertNotIn('topsecret', text)
 
+    def test_a_password_with_a_slash_is_not_shown_in_parts(self):
+        for password in ('QQ/ZZ', 'QQ@WW/ZZ', 'QQ/WW@ZZ', '12/ZZ'):
+            with self.subTest(password=password), patch('ui.tool_runner.QProcess.start'):
+                runner, url = ToolRunner(), 'rtsp://admin:{}@{}/1'.format(password, HOST)
+                runner.run('rtsp_check', ['env:FRAMEGUARD_TOOL_SECRET_1'], env={'FRAMEGUARD_TOOL_SECRET_1': url})
+                runner.eye.setChecked(True)
+                feed(runner, {'ev': 'say', 'text': privacy.mask('opening ' + url), 'real': 'opening ' + url})
+                text = runner.output.toPlainText() + privacy.mask('opening ' + url)
+                for part in password.replace('@', '/').split('/'):
+                    self.assertNotIn(part, text.replace('env:FRAMEGUARD_TOOL_SECRET_1', '').replace('rtsp_check', ''))
+
 
 class EveryEyeTests(PrivacyCase):
     """Walks through the window: each eye there is must be known here."""
@@ -302,6 +313,35 @@ class ServiceArgumentsTests(PrivacyCase):
         self.type('--also=rtsp://b:second@198.51.100.8/x ' + self.page.args.text())
         self.assertEqual(sorted(self.started()[1].values()), sorted(['rtsp://b:second@198.51.100.8/x', URL]))
         self.assertNotIn('second', self.page.args.text())
+
+    def test_a_deleted_address_leaves_the_password_of_the_other(self):
+        second = 'rtsp://b:second@198.51.100.8/x'
+        for kept, gone in ((URL, second), (second, URL)):
+            with self.subTest(kept=kept):
+                self.type('--a={} --b={}'.format(gone, kept))
+                self.type(self.page.args.text().split(' ')[1])
+                self.assertEqual(self.started()[1], {'FRAMEGUARD_TOOL_SECRET_1': kept})
+
+    def test_the_host_typed_anew_key_by_key_keeps_the_password(self):
+        self.type('--upstream={}'.format(URL))
+        start = self.page.args.text().split('@')[0]
+        for text in (start + '@', start, start[:-1], start, start + '@1', start + '@198.51.100.9:554/live'):
+            self.page.args.setText(text)
+        self.page.args.editingFinished.emit()
+        self.assertEqual(self.started()[1], {'FRAMEGUARD_TOOL_SECRET_1': 'rtsp://admin:{}@198.51.100.9:554/live'.format(PASSWORD)})
+
+    def test_a_password_never_goes_to_another_address(self):
+        """Which of the two passwords belongs to the new address cannot be told: nothing starts and the page says why."""
+        self.type('--a={} --b=rtsp://b:second@198.51.100.8/x'.format(URL))
+        self.type('--a=rtsp://c:***@198.51.100.9/y')
+        with patch.object(self.page.runner, 'run_program') as run:
+            self.assertFalse(self.page.start())
+        run.assert_not_called()
+        text = self.page.runner.output.toPlainText()
+        self.assertIn('пароль', text)
+        self.assertNotIn(PASSWORD, text + self.page.args.text())
+        self.type('--a=rtsp://c:third@198.51.100.9/y')
+        self.assertEqual(self.started()[1], {'FRAMEGUARD_TOOL_SECRET_1': 'rtsp://c:third@198.51.100.9/y'})
 
 
 if __name__ == '__main__':
