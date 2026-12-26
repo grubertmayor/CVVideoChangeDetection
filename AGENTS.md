@@ -153,12 +153,11 @@ Detector:
   `alert_cooldown_s` default 0.1.
 - Sound plays until the user presses the button; a new object restarts it.
 - Motion confirmation is the statistical test in `motion_confirmer.py`: windows of 0.4-2 s with real frame times, never
-  frame counts (S13 T1, T2). A box that grew by half within a window is also proven by its steady upper or lower edge: somebody
-  comes out from behind something in parts (S15 D5). The old statistic keys and `tracker_identity_reuse_frames` load and do nothing.
+  frame counts (S13 T1, T2). A box whose height changed by half within a window is also proven by its upper or lower edge
+  when it goes sideways: somebody comes out from behind something in parts (S15 D5). The old statistic keys and `tracker_identity_reuse_frames` load and do nothing.
 - A confirmed object is remembered by `object_memory.py`: a lost box comes back with the same id without a new alert
-  (`tracker_box_memory_s`, 3 s). In doubt whether it is the same object, it is a new one with its own alert (S13 T5). What
-  stands still inside the place where an object came to rest is a piece of it, unless that place is above half the picture; with
-  its own proof of motion it is measured by its own size: who gets out of a car is a new object (S15 D3).
+  (`tracker_box_memory_s`, 3 s). In doubt whether it is the same object, it is a new one with its own alert (S13 T5). Parts of
+  somebody who stands keep getting new ids: the rule against it swallowed people who came later and was removed (S15 D3).
 - «Simple» stays the default tracker; OC-SORT was brought level with it in S14 O, the user decides.
 - A large new object (`large_object_min_pct`, 4 % of the frame, three frames in a row) alerts at once, without the proof
   of motion; not during the warm-up, a second after it, or on a brightness jump (S14 H). A large one that appears

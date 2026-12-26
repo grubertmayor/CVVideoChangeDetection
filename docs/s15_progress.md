@@ -38,61 +38,64 @@ Frames with a false box / alerts on nothing (S14 → S15; every hand and person 
 | hand + shadow | 31.8 % / 9 → 0 % / 0 | → 0 % / 0 | 38.9 % / 9 → 0 % / 0 | → 0 % / 0 |
 | only a shadow | 14.4 % / 3 → 0 % / 0 | → 0 % / 0 | 15.9 % / 3 → 0 % / 0 | → 0 % / 0 |
 | person walks | 0 / 0 → 0 / 0 | → 0 / 0 | 0 / 0 → 0 / 0 | → 0 / 0 |
-| soft shade, box / person p90 | 1.51 → 1.05 | → 1.06 | 50.8 % / 4, 3.09 → 0 % / 0, 1.39 | → 0 % / 0, 1.39 |
-| stands 15 s, goes on; ids | 3.0 % / 1, 3.3 → 0.1 % / 0, 3.7 | → 0.1 % / 0, 1.7 | 0 / 0, 2.3 → 0 / 0, 3.0 | → 0 / 0, 2.3 |
-| in the picture at the start | 59.6 % / 2 → 5.7 % / 0 | → 0.2 % / 0 | 62.0 % / 2 → 1.0 % / 1 | → 1.0 % / 1 |
+| soft shade, box / person p90 | 1.51 → 1.06 | → 1.07 | 50.8 % / 4, 3.09 → 0 % / 0, 1.39 | → 0 % / 0, 1.39 |
+| stands 15 s, goes on; ids | 3.0 % / 1, 3.3 → 0.5 % / 0, 3.0 | → 0 % / 0, 1.7 | 0 / 0, 2.3 → 0 / 0, 3.3 | → 0 / 0, 3.0 |
+| in the picture at the start | 59.6 % / 2 → 3.6 % / 0 | → 0 % / 0 | 62.0 % / 2 → 0.5 % / 0 | → 0.5 % / 0 |
 
 S15 is the final code (feature/s15-rest), one recording of the model. S14 with OC-SORT was within a few tenths of S14 with Simple.
 
-- Hands: 56 / 56 in all four pairs at 16 and 30 fps, median 0.25-0.31 s. A hand exactly as gray as the wall: SuBSENSE 27 / 56
-  at 16 fps and 25 / 56 at 30 (26 and 23 before the rule of the edge, S14: 26), GSOC 56 / 56.
+- Hands: 56 / 56 in all four pairs at 16 and 30 fps, median 0.25-0.31 s. A hand exactly as gray as the wall: SuBSENSE 26 / 56
+  at 16 fps (S14: 26) and 23 / 56 at 30, GSOC 56 / 56.
 - D5, CDnet, 178 events by day and 203 by night, boxes above half the picture ignored; missed / no own alert / false:
 
 | | S13 | S14 | S15 at the merge | S15 now |
 |---|---|---|---|---|
-| SuBSENSE · Simple, day | 15 / 56 / 48 | 11 / 53 / 35 | 9 / 46 / 17 | 8 / 43 / 19 |
-| SuBSENSE · Simple, night | 3 / 94 / 9 | 2 / 99 / 7 | 2 / 93 / 7 | 1 / 89 / 6 |
-| SuBSENSE · OC-SORT, day | 34 / 68 / 36 | 11 / 45 / 32 | 9 / 41 / 17 | 8 / 38 / 18 |
-| SuBSENSE · OC-SORT, night | 62 / 136 / 3 | 1 / 105 / 7 | 1 / 102 / 4 | 1 / 102 / 4 |
-| GSOC · Simple, day | 11 / 66 / 57 | 8 / 58 / 50 | 9 / 57 / 37 | 8 / 55 / 37 |
-| GSOC · Simple, night | 70 / 151 / 9 | 74 / 149 / 6 | 58 / 138 / 4 | 58 / 139 / 2 |
-| GSOC · OC-SORT, day | 33 / 72 / 36 | 8 / 59 / 53 | 9 / 58 / 39 | 7 / 56 / 40 |
-| GSOC · OC-SORT, night | 148 / 180 / 2 | 63 / 150 / 7 | 57 / 134 / 1 | 56 / 137 / 0 |
-| sum | 376 / 823 / 200 | 178 / 718 / 197 | 154 / 669 / 126 | 147 / 659 / 126 |
+| SuBSENSE · Simple, day | 15 / 56 / 48 | 11 / 53 / 35 | 9 / 46 / 17 | 8 / 43 / 17 |
+| SuBSENSE · Simple, night | 3 / 94 / 9 | 2 / 99 / 7 | 2 / 93 / 7 | 1 / 90 / 6 |
+| SuBSENSE · OC-SORT, day | 34 / 68 / 36 | 11 / 45 / 32 | 9 / 41 / 17 | 8 / 38 / 17 |
+| SuBSENSE · OC-SORT, night | 62 / 136 / 3 | 1 / 105 / 7 | 1 / 102 / 4 | 1 / 103 / 4 |
+| GSOC · Simple, day | 11 / 66 / 57 | 8 / 58 / 50 | 9 / 57 / 37 | 8 / 53 / 37 |
+| GSOC · Simple, night | 70 / 151 / 9 | 74 / 149 / 6 | 58 / 138 / 4 | 58 / 140 / 2 |
+| GSOC · OC-SORT, day | 33 / 72 / 36 | 8 / 59 / 53 | 9 / 58 / 39 | 8 / 56 / 40 |
+| GSOC · OC-SORT, night | 148 / 180 / 2 | 63 / 150 / 7 | 57 / 134 / 1 | 56 / 136 / 0 |
+| sum | 376 / 823 / 200 | 178 / 718 / 197 | 154 / 669 / 126 | 148 / 659 / 123 |
 
   «S15 at the merge» is put together clip by clip from two whole runs: the last rule (a brighter part stays in a dark scene)
   depends only on the brightness of the clip. Checked by a run of two clips. S13 ran on the masks recorded for S14.
 - No row misses more than S14 now (at the merge GSOC by day did, 9 against 8). `motion_confirmer.py`: somebody who comes out from
   behind something appears in parts, first the head, then the legs; the centre of the box jumps with every part and the proof of
   motion failed (`shadow_cubicle`, 17 frames in the mask, nobody was told). When the height of the box changed by half within a
-  window, the same proof with the same limits is tried with the upper and the lower edge. Sum of the 8 rows on the tuning /
-  validation / held-out clips: missed 86 → 84 / 33 → 32 / 32 → 31, false 46 → 54 / 29 → 29 / 42 → 43. The gain is the same for
-  1.3 and 1.5 as the needed change of the height; it is a constant (`GREW`), not a setting.
-  The price: SuBSENSE by day 17 → 19 and 17 → 18 false alarms; synthetic changes of light, 24 clips, SuBSENSE 56 → 58 and
-  66 → 70 alerts, GSOC 17 → 17 and 24 → 25; own alerts of GSOC · OC-SORT at night 3 fewer than at the merge (13 more than in S14).
-  Still missed by GSOC by day: three cars in a blizzard that are never in the mask, five cars seen for 0.5-0.8 s in the fountain clips.
+  window, the same proof with the same limits is tried with the upper and the lower edge; the shift has to be sideways, because
+  the edge of a patch that grows or dissolves walks as well (found by the review). On the same
+  recorded blobs, before → after, sum of the 8 rows: tuning clips missed 86 → 85, false 46 → 46; validation 33 → 32, 29 → 29; held-out
+  32 → 31, 48 → 48; without an alert of their own 671 → 659.
+  It is a constant (`GREW`), not a setting. Synthetic changes of light, 24 clips: SuBSENSE 56 → 57 and 66 → 68 alerts, GSOC
+  17 → 17 and 24 → 25. One row is worse than before the rule: GSOC · OC-SORT at night
+  54 → 56 (S14: 63), two cars that both times lie under the glow of headlights; its box is now a little above half the picture.
+  Still missed by GSOC by day: three cars in a blizzard that are never in the mask, five cars seen for 0.5-0.8 s in the
+  fountain clips.
 - Whole pipeline alone on this PC, p95: SuBSENSE 39-43 ms (S14: 32-36). GSOC by day 23-29 ms (S14: 17-20).
 - GSOC at night was 35-37 ms after the merge, above the target of 30. `mask_cleaner.py` (mask, shade, learned scene and counts
   compared on all 86084 frames of the 26 CDnet clips), `library/Blob.py` (3382 recorded masks), `shadow_filter.py` (5676 blobs of
-  10 clips, live pipeline) and `ocsort.py` were made faster with the same result. p95 now, 15 fps: the first 20 s after a start in
-  fluidHighway, the hardest case, 28.4-29.8 ms in 8 of 8 runs; bridgeEntry, frames 250-550, 28.2, 29.7, 29.9 and 30.3 ms. So the
-  target is reached with no reserve; the hard limit of 40 holds. SuBSENSE at night 40.2-43.0 ms (limit 50).
+  10 clips, live pipeline) and `ocsort.py` were made faster with the same result. p95 now, 15 fps, the first 20 s after a start in
+  fluidHighway, the hardest case: 28.3-29.9 ms in 13 of 18 runs, 30.6-34.9 in five; in four of these the PC was slower on the
+  whole (20-23 ms instead of 19 without the cleaner). bridgeEntry, frames 250-550: 28.2, 29.7, 29.9 and 30.3 ms. So the target is
+  reached without a reserve and not in every run; the hard limit of 40 holds. SuBSENSE in the same runs 40.2-44.2 ms (limit 50)
+  in 17 of 18, 54.3 in one while the PC was busy (46 without the cleaner instead of 33).
   Not done: one OpenCV thread inside the cleaner (1 ms less), it is a setting of the whole process.
 - Not as in the prompt: a place cut as shade is not learned as the scene (learning it gave alerts when the shadow left: GSOC,
   hand, 9 % of the frames); step 4 acts only on what stands still for 0.15 s and judges a piece of something larger as a
   whole (else 5 of 56 gray hands were lost); shade is cut only where it fades out without an edge (a white shirt); a brighter part stays in a dark
   scene (headlights).
-- D3: the alerts of the first moments and the flicker are gone with D1, nothing was added.
-  Ids of somebody who stands long: the body dissolves into legs and trunk, each with an id. What stands still inside the place
-  where somebody came to rest is a piece of them now (`object_memory.py`). A place of more than half of the picture is the glow of
-  headlights and makes nobody its piece: without this limit GSOC · Simple lost four cars at night. A blob with its own proof of
-  motion is measured by its own size: the review found that a person who gets out of a standing car had no alert for about 3 s. On
-  the same masks, Simple / OC-SORT: GSOC 3.0 → 2.7 / 2.7 → 2.3 ids per clip, SuBSENSE 2.3 → 2.3 / 1.7 → 1.7, its frames with a
-  false box 3.8 % → 0.1 %. No miss more in any row.
-  - A longer memory (`tracker_box_memory_s` 6 and 10 s instead of 3) was tried and not kept: 2.3 → 2.3, GSOC · Simple 3.0 → 2.7.
-  - Partly done: 1-3 ids instead of one stay. The rest comes from dissolving completely and walking on after more than 3 s: in
-    doubt a new object. The number depends more on the recording of the model than on the rule: SuBSENSE · Simple gave 1.7-3.7
-    in four recordings.
+- D3: the alerts of the first moments and the flicker are gone with D1, nothing was added. Ids of somebody who stands long: tried
+  twice, not kept, so 1-3 ids instead of one stay.
+  - A longer memory (`tracker_box_memory_s` 6 and 10 s instead of 3): SuBSENSE 2.3 → 2.3, GSOC · Simple 3.0 → 2.7.
+  - «What stands still inside the place where somebody came to rest is a piece of them» (48d51b1, taken out in ae72fab): the body
+    dissolves into legs and trunk, each with an id. The reviews found three ways in which it swallowed somebody who comes later (who
+    gets out of a car, a large hand before a parked car, a place left by a wrong match). With all three closed SuBSENSE
+    gains nothing, GSOC has 0.3 ids and 5 false alarms fewer, but two real objects of the held-out clips lose their own alert. The
+    prompt allows no miss as the price. Four tests stay as guards.
+  - The number depends more on the recording of the model than on a rule: SuBSENSE · Simple gave 1.7-3.7 in several recordings.
 - D4: `camera_turned.py`. On the user's pictures the turned camera loses 74-80 % of the cells, a hand or a person at most
   21 %. Turns below about a tenth of the picture are not recognised. Runs together with `clean_mask_enabled`.
 
