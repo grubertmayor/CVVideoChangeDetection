@@ -20,7 +20,7 @@ that way. (Each side alone is too noisy: a person 12 px wide swings the legs; a 
 Somebody who comes out from behind something appears in parts, first the head, then the legs (S15 D5). The centre jumps with
 every part, so the proof fails, but one edge goes steadily. When the height changed by ``GREW`` within a window, the same
 proof is tried with the upper and with the lower edge, with the same limits. The shift has to be sideways: the edge of a
-patch that grows or dissolves at one side walks as well.
+patch that grows or dissolves at one side walks as well. ``edge_proof`` switches this rule off (S16 R).
 
 A large new object needs none of this (S14 H): a hand is in within four frames and then stands. A track not older than
 ``LARGE_MAX_AGE_S`` whose box covered at least ``large_min_pct`` of the picture in its last three sights, over at least
@@ -135,22 +135,24 @@ class MotionConfirmer:
 
     def __init__(self, min_hits=DEFAULT_MIN_HITS, max_step_bodies=DEFAULT_MAX_STEP_BODIES,
                  sigma_floor_px=DEFAULT_SIGMA_FLOOR_PX, fps=REFERENCE_FPS, frame_size=None, thresholds=None,
-                 large_min_pct=DEFAULT_LARGE_MIN_PCT):
+                 large_min_pct=DEFAULT_LARGE_MIN_PCT, edge_proof=True):
         self.quiet_since = -math.inf
         self.jump = (math.inf, -math.inf)
-        self.large_min_pct = DEFAULT_LARGE_MIN_PCT
+        self.large_min_pct, self.edge_proof = DEFAULT_LARGE_MIN_PCT, True
         self.thresholds = dict(DEFAULTS)
         self.last_metrics = {}
         self.min_hits, self.max_step_bodies = DEFAULT_MIN_HITS, DEFAULT_MAX_STEP_BODIES
         self.sigma_floor_px, self.fps, self.frame_size = DEFAULT_SIGMA_FLOOR_PX, REFERENCE_FPS, None
         self.configure(min_hits=min_hits, max_step_bodies=max_step_bodies, sigma_floor_px=sigma_floor_px, fps=fps,
-                       frame_size=frame_size, thresholds=thresholds, large_min_pct=large_min_pct)
+                       frame_size=frame_size, thresholds=thresholds, large_min_pct=large_min_pct, edge_proof=edge_proof)
 
     def configure(self, min_hits=None, max_step_bodies=None, sigma_floor_px=None, fps=None, frame_size=None,
-                  thresholds=None, large_min_pct=None):
+                  thresholds=None, large_min_pct=None, edge_proof=None):
         """Change single values; None keeps one."""
         if large_min_pct is not None:
             self.large_min_pct = max(0.0, float(large_min_pct))
+        if edge_proof is not None:
+            self.edge_proof = bool(edge_proof)
         if min_hits is not None:
             self.min_hits = max(1, int(min_hits))
         if max_step_bodies is not None:
@@ -243,7 +245,7 @@ class MotionConfirmer:
                 return result
             if best is None or sum(result['conditions'].values()) > sum(best['conditions'].values()):
                 best = result
-        result = self._steady_edge(t, x, b, h, size)
+        result = self._steady_edge(t, x, b, h, size) if self.edge_proof else None
         if result is not None:
             return result
         for window, change, t_min in self._growth:

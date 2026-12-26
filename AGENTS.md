@@ -103,7 +103,10 @@ Run the tests: `pixi run test`, i.e. `bgslibrary\.pixi\envs\default\python.exe -
 
 ## Workflow per task
 
-1. One task at a time, in the given order.
+1. One task at a time, in the given order. A task is worked through to the end of its list: no part of it is left behind in an
+   unfinished branch while the user tests `master`. A partial gain stays in the code and is reported as «частково» with its
+   numbers; what is better in one thing and worse in another stays behind a switch, off by default. Then one merge into
+   `master`, the merged branch is deleted (`git branch -d`), and only then the user tests (2026-12-26).
 2. Write the test first; it must fail on the old code. This applies to behaviour changes; for docs or measurement
    items, record the numbers or artefacts instead.
 3. Fix until green. Keep assertions at full strength.

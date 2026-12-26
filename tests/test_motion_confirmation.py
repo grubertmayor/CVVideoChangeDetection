@@ -26,8 +26,8 @@ def box(cx, cy, w=16, h=40):
     return cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0
 
 
-def make_tracker(kind, fps):
-    settings = dict(DEFAULT_SETTINGS, tracker_type=kind)
+def make_tracker(kind, fps, **settings):
+    settings = dict(DEFAULT_SETTINGS, tracker_type=kind, **settings)
     tracker = SimpleTracker() if kind == 'simple' else OCSortTracker(settings)
     tracker.update_settings(settings)
     tracker.set_frame_size(*SIZE)
@@ -35,9 +35,9 @@ def make_tracker(kind, fps):
     return tracker
 
 
-def first_proof(kind, path, seconds, fps=16.0, noise=0.4, seed=1, keep=lambda index: True):
+def first_proof(kind, path, seconds, fps=16.0, noise=0.4, seed=1, keep=lambda index: True, **settings):
     """Seconds until a track that follows ``path(t)`` is confirmed; None when it never is."""
-    rng, tracker = np.random.default_rng(seed), make_tracker(kind, fps)
+    rng, tracker = np.random.default_rng(seed), make_tracker(kind, fps, **settings)
     for index in range(int(seconds * fps) + 1):
         if not keep(index):
             continue

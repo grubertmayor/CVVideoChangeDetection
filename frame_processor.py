@@ -260,6 +260,7 @@ def motion_confirmer_from_settings(
         frame_size=frame_size,
         thresholds={key: settings.get(key) for key in MOTION_DEFAULTS},
         large_min_pct=settings.get('large_object_min_pct'),
+        edge_proof=settings.get('tracker_edge_proof_enabled'),
     )
 
 

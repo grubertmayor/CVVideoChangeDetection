@@ -1274,6 +1274,15 @@ _SPECS = (
         tracker_reason='Shared proof: a large new object.',
     ),
     _spec(
+        'tracker_edge_proof_enabled', 'Ловити об’єкти, що виходять з-за перешкоди', 'bool', True, 0, 1, 1, '',
+        'Людина, що виходить з-за стіни, дверей чи машини, з’являється частинами: спершу голова, потім ноги. Центр її рамки тоді стрибає, і звичайний доказ руху не спрацьовує. Якщо рамка за цей час виросла в півтора раза, той самий доказ пробується з верхнім і нижнім краєм рамки. Рахується лише рух убік',
+        'увімкнено: на записах на один пропущений об’єкт менше',
+        'вимкнено: рух доводиться лише центром і розміром рамки',
+        PIPELINE_ORDER[11], group='Basic', impact='accuracy', new=True, guessed=True,
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Shared proof: the edge of an object that appears in parts.',
+    ),
+    _spec(
         'tracker_shift_w040', 'Доказ руху за 0,4 с: зсув', 'float', 0.5, 0.05, 3.0, 0.02, 'довжин тіла',
         'На скільки довжин тіла має зсунутися центр бокса за вікно 0,4 с (його доводять швидкі об’єкти). Досить одного з чотирьох вікон',
         'менше хибних тривог від гілок, пізніша тривога',
@@ -1951,7 +1960,7 @@ BASIC_PARAMS = frozenset({
     'preprocessing_blur_size', 'warmup_frames', 'gsoc_replace_rate', 'gsoc_hits_threshold',
     'subsense_min_color_dist_threshold', 'subsense_color_input', 'mog2_var_threshold', 'mog2_history',
     'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',
-    'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
+    'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'tracker_edge_proof_enabled', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
 })
 for _key, _spec_of in list(PARAM_SPECS.items()):
     if _spec_of.ui:

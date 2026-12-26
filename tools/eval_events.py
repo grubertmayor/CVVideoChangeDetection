@@ -133,6 +133,7 @@ for _key in (
     'tracker_max_step_bodies',
     'tracker_box_memory_s',
     'large_object_min_pct',
+    'tracker_edge_proof_enabled',
     'shadow_filter_enabled',
     'shadow_share',
     'shadow_correlation',
