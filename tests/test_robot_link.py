@@ -203,7 +203,12 @@ class HeartbeatTimeoutTest(LinkCase):
         self.assertEqual(link.status().loss_total, 0.0)              # the restart is not counted as loss
 
     def test_tcp_reconnects_with_backoff(self):
+        """After an outage a new TCP try starts every second while the last one may still be going on (Windows reports a
+        refusal only after some 2 s). When the robot is back, two of them can connect within some 20 ms; a server for one
+        client (this one) then drops the first and a third connection follows. So 2 or 3 connections are both right; what
+        counts is: connected in time, the commands never pause, no connection is left over."""
         from robot.link import LinkState
+        from tools.mavlink_v2 import mavlink
         robot = self.robot(listen='tcp:127.0.0.1:0')
         port = robot.port
         link, rec = self.open_link('tcp_client', '127.0.0.1', port)
@@ -217,7 +222,25 @@ class HeartbeatTimeoutTest(LinkCase):
         self.assertIn('tcp_reset', rec.hint_codes())
         time.sleep(2.0)                                # backoff 0.5, 1, 2 s ...
         t_restart = time.perf_counter()
-        self.robot(listen='tcp:127.0.0.1:{}'.format(port))
+        robot = self.robot(listen='tcp:127.0.0.1:{}'.format(port))
+        arrived, handle = [], robot._handle
+
+        def heard(msg, now):
+            if msg.get_type() == 'MANUAL_CONTROL':
+                arrived.append(time.perf_counter())
+            return handle(msg, now)
+
+        robot._handle = heard
+        ended = threading.Event()
+
+        def sticks():
+            while not ended.wait(0.04):                # 25 Hz, as teleop
+                link.send(mavlink.MAVLink_manual_control_message(1, 0, 0, 0, 0, 0))
+
+        sender = threading.Thread(target=sticks, daemon=True)
+        sender.start()
+        self.addCleanup(sender.join, 2)
+        self.addCleanup(ended.set)
         self.wait_state(link, LinkState.CONNECTED, timeout=7)
         back = rec.state_time(LinkState.CONNECTED, after=t_restart) - t_restart
         self.assertLess(back, 5.0 + 1.5)               # at most one max backoff plus a heartbeat
@@ -232,9 +255,17 @@ class HeartbeatTimeoutTest(LinkCase):
         time.sleep(1.3)                                # a second heartbeat on the new connection
         status = link.status()
         self.assertLess(status.hb_interval_max_s, 1.5)  # the outage is not one long heartbeat interval
-        self.assertEqual(status.connects, 2)
+        self.assertIn(status.connects, (2, 3))
         self.assertEqual((status.target.sysid, status.target.compid), (1, 1))
         self.assertIsNone(status.hint_code)
+        self.assertGreater(len(arrived), 25)
+        self.assertLess(max(b - a for a, b in zip(arrived, arrived[1:])), 0.5)      # below the robot's own timeout
+        accepted = robot.transport.clients_accepted
+        time.sleep(1.5)                                # longer than the time between two tries: nobody else comes
+        self.assertEqual((robot.transport.clients_accepted, link.status().connects), (accepted, status.connects))
+        self.assertTrue(robot.transport.connected and link.state == LinkState.CONNECTED)
+        with self.assertRaises(BlockingIOError):       # and none waits at the door
+            robot.transport.server.accept()
 
 
 class QualityTest(LinkCase):

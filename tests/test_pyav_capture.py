@@ -121,10 +121,30 @@ class CaptureTest(WatchdogTestCase):
         self.assertEqual(got[-1], 14)
 
     def test_state_text_while_waiting(self):
-        cap, container = self.open([FakePacket(1, True), FakePacket(2, False, log='RTP: missed 1 packets')])
-        self.step(cap, container)
-        self.step(cap, container)
-        self.assertEqual(cap.state(), ('loss', 'втрата пакетів · чекаю ключовий кадр'))
+        # S16 B6: over TCP no packet is lost for us: what holds the picture is a frame that came damaged, or a hole
+        damaged = [FakePacket(1, True), FakePacket(2, False, log='RTP: missed 1 packets')]
+        hole = [FakePacket(n, n == 1) for n in range(1, 13)] + [FakePacket(15, False)]
+        for transport, packets, expected in (
+                ('tcp', damaged, ('damaged', 'пошкоджений кадр від камери · чекаю ключовий кадр')),
+                ('tcp', hole, ('late', 'затримка потоку · чекаю ключовий кадр')),
+                ('tcp', hole + damaged[1:], ('damaged', 'пошкоджений кадр від камери · чекаю ключовий кадр')),
+                ('srt', damaged, ('loss', 'втрата пакетів · чекаю ключовий кадр'))):
+            with self.subTest(transport=transport, packets=len(packets)):
+                cap, container = self.open(packets, transport=transport)
+                for _ in packets:
+                    self.step(cap, container)
+                self.assertEqual(cap.state(), expected)
+
+    def test_the_next_episode_has_its_own_reason(self):
+        packets = [FakePacket(n, n in (1, 14)) for n in range(1, 13)] + [
+            FakePacket(13, False, log='error while decoding MB 3 4, bytestream -5'), FakePacket(14, True),
+            FakePacket(17, False)]
+        cap, container = self.open(packets)
+        seen = []
+        for _ in packets:
+            self.step(cap, container)
+            seen.append(cap.state()[0])
+        self.assertEqual(seen[-3:], ['damaged', 'ok', 'late'])
 
     def test_a_decode_exception_is_damage(self):
         cap, container = self.open([FakePacket(1, True), FakePacket(2, False, raise_=ValueError('bad slice')),

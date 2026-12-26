@@ -48,7 +48,9 @@ class TextTests(WatchdogTestCase):
 
     def test_a_loss_on_udp_is_the_figure_on_tcp_the_picture_waits(self):
         self.assertEqual(video_plate.plate_text('loss', 100, numbers(), ''), '100 мс · втрати 3 % · 480 кбіт/с')
-        self.assertEqual(video_plate.plate_text('loss', 100, numbers('tcp'), ''), 'відео: втрата пакетів · TCP · 480 кбіт/с')
+        for state, words in (('damaged', 'пошкоджений кадр від камери'), ('late', 'затримка потоку')):      # S16 B6
+            self.assertEqual(video_plate.plate_text(state, 100, numbers('tcp'), ''), 'відео: {} · TCP · 480 кбіт/с'.format(words))
+        self.assertEqual(video_plate.plate_text('loss', 100, numbers('srt'), ''), 'відео: втрата пакетів · SRT · 480 кбіт/с')
 
     def test_the_width_does_not_follow_every_digit(self):
         widths = {video_plate.widest(video_plate.plate_text('ok', ms, numbers(loss=loss, kbps=kbps), 'SD'))

@@ -14,8 +14,9 @@ from video_stats import loss_text
 EVERY_S = 1.0
 STREAM_LABELS = {'hd': 'HD', 'sd': 'SD'}
 STATES = {'catchup': 'наздоганяю', 'loss': 'втрата пакетів', 'no_signal': 'немає сигналу',
+          'damaged': 'пошкоджений кадр від камери', 'late': 'затримка потоку',      # S16 B6: TCP loses nothing itself
           'dead': 'з’єднання втрачено', 'reconnect': 'перепідключення'}
-WITH_NUMBERS = ('ok', 'loss', 'catchup')          # data flows in these states
+WITH_NUMBERS = ('ok', 'loss', 'damaged', 'late', 'catchup')      # data flows in these states
 REPAIRED = {'tcp': 'TCP', 'srt': 'SRT'}           # the transport repairs a loss itself: it shows as delay
 DIGITS = (('мс', 3), ('%', 2), ('кбіт/с', 4))     # room kept for each number: the plate does not jump with every digit
 MENU_TEXT = 'Показувати дані відео'
@@ -38,7 +39,7 @@ def plate_text(state, lag_ms, numbers, stream, attempt=None):
     if state not in WITH_NUMBERS:
         return 'відео: ' + state_words(state, attempt)
     parts, loss = [], (numbers or {}).get('loss')
-    held = state == 'loss' and loss is None       # the picture waits for a key frame; on UDP it goes on, the figure tells
+    held = state in ('loss', 'damaged', 'late') and loss is None       # the picture waits for a key frame; on UDP it goes on, the figure tells
     if state == 'catchup' or held:
         parts.append('відео: ' + state_words(state))
     if lag_ms is not None and not held:
