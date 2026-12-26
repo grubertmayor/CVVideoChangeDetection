@@ -122,7 +122,7 @@ from robot.secret_arg import by_env
 from robot.cameras import Camera, Layout
 from robot.journal import INFO as JOURNAL_INFO
 from robot.robot_profiles import ProfileStore
-from ui import strings as S
+from ui import detection_state, strings as S
 from ui.actions import Actions, STOP_PAUSE
 from ui.camera_session import CameraSession
 from ui.extra_camera import ExtraCamera
@@ -380,6 +380,16 @@ def normalize_rtsp_transport(value):
 STATE_WARMING_UP = 'ПРОГРІВАННЯ'
 STATE_DETECTING = 'ДЕТЕКЦІЯ АКТИВНА'
 STATE_PREVIEW = 'ПЕРЕГЛЯД НАЖИВО'
+STATE_EXPOSURE = 'Зміна експозиції · прогрівання'
+
+
+def state_of_detection(state):
+    """off / warming / on of a frame's state text, None when it does not tell (a damaged frame)."""
+    if state.startswith((STATE_WARMING_UP, STATE_EXPOSURE)):
+        return detection_state.WARMING
+    if state.startswith(STATE_DETECTING):
+        return detection_state.ON
+    return detection_state.OFF if state == STATE_PREVIEW else None
 
 # rtsp_status accepts these internal keys (and any ready Ukrainian text).
 RTSP_STATE_TEXT = {
@@ -2967,7 +2977,7 @@ class CaptureWorker(QThread):
             result['calibrating']
             and result.get('warmup_reason') == WARMUP_REASON_EXPOSURE
         ):
-            state = 'Зміна експозиції · прогрівання {}/{}'.format(
+            state = STATE_EXPOSURE + ' {}/{}'.format(
                 result['calibration_count'],
                 result['calibration_target'],
             )
@@ -4080,6 +4090,7 @@ class MainWindow(QMainWindow):
         self._last_info_sequence = 0
         self.event_label.setText(S.READY)
         self.status_chip.setText(S.CHIP_READY)
+        self.detection_state.reset()
         self.start_detection_button.setText(S.ENABLE_DETECTION)
         self.alert_banner.setText(S.NO_ACTIVE_ALERTS)
         self.alert_banner.setProperty('alert', False)
@@ -4323,7 +4334,7 @@ class MainWindow(QMainWindow):
 
     def _move_detector(self, camera, url, transport, previous):
         """S13 A3: a running detector goes on at another camera at once (its own capture, a new warm-up)."""
-        detecting = self.start_detection_button.text() != S.ENABLE_DETECTION
+        detecting = self.detection_state.shown != detection_state.OFF
         old = self.worker
         self._keep_until_ended(old)
         self._when_ended(old, lambda: self._show_camera_again(previous))
@@ -4332,6 +4343,7 @@ class MainWindow(QMainWindow):
         self._start_worker('rtsp', url, '', None, transport, weak_link=camera.url_role == 'sd',
                            both_streams=camera.has_both(), keep_alarm=True)
         old.request('stop')
+        self.detection_state.reset()
         self.start_detection_button.setText(S.ENABLE_DETECTION)
         if detecting:
             self._start_detection()
@@ -5482,6 +5494,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(copy_selection_hint)
 
         action_card, action_layout = self._make_card(S.CARD_DETECTION)
+        self.detection_state = detection_state.DetectionState()
         self.start_detection_button = QPushButton(S.ENABLE_DETECTION)
         self.start_detection_button.setObjectName('primaryButton')
         self.start_detection_button.clicked.connect(self._start_detection)
@@ -7003,13 +7016,20 @@ class MainWindow(QMainWindow):
         # Pending model changes go first so the model is built once.
         self._apply_pending_model_settings()
         self._send_command('start_detection')
-        self.start_detection_button.setText(S.DETECTION_ACTIVE)
-        self.start_detection_button.setEnabled(False)
+        self.detection_state.ask(True)
+        self._show_detection(detection_state.ON)
 
     def _disable_detection(self):
         self._send_command('disable_detection')
-        self.start_detection_button.setText(S.ENABLE_DETECTION)
-        self.start_detection_button.setEnabled(True)
+        self.detection_state.ask(False)
+        if self.worker is not None and self.worker.isRunning():
+            self.live_status.setText(STATE_PREVIEW)
+        self._show_detection(detection_state.OFF)
+
+    def _show_detection(self, state):
+        text = {detection_state.WARMING: S.WARMING_UP, detection_state.ON: S.DETECTION_ACTIVE}.get(state, S.ENABLE_DETECTION)
+        self.start_detection_button.setText(text)
+        self.start_detection_button.setEnabled(state == detection_state.OFF)
 
     def _toggle_pause(self):
         if (
@@ -7104,6 +7124,7 @@ class MainWindow(QMainWindow):
         self._set_running_controls(False)
         self.worker_source_type = None
         self.video_record.video_stopped()       # S10 U7: camera-only mode: the ride's video ends with the video
+        self.detection_state.reset()
         self.start_detection_button.setText(S.ENABLE_DETECTION)
         self.pause_button.setText(S.PAUSE_VIDEO)
 
@@ -7420,25 +7441,19 @@ class MainWindow(QMainWindow):
             self.stage_table.update_metrics(timings, self.selected_algorithm)
 
     def _apply_frame_info(self, info):
-        self.live_status.setText(info['state'])
-        if info['state'].startswith(STATE_WARMING_UP):
+        camera = self.worker_source_type in ('camera', 'rtsp')
+        seen = state_of_detection(info['state'])
+        shown = self.detection_state.seen(seen) if seen is not None else None
+        if seen is None or shown is not None:                    # S16 B1: a frame from before the click says nothing
+            self.live_status.setText(info['state'])
+        if shown is not None and (camera or shown != detection_state.OFF):
+            self._show_detection(shown)
+        if info['state'].startswith(STATE_WARMING_UP) and shown is not None:
             self.status_chip.setText(S.CHIP_WARMING_UP)
-            self.start_detection_button.setText(S.WARMING_UP)
-            self.start_detection_button.setEnabled(False)
-        elif info['state'] == STATE_DETECTING:
+        elif info['state'] == STATE_DETECTING and shown is not None:
             self.status_chip.setText(S.CHIP_DETECTING)
-            self.start_detection_button.setText(S.DETECTION_ACTIVE)
-            self.start_detection_button.setEnabled(False)
-        elif self.worker_source_type in ('camera', 'rtsp'):
-            self.status_chip.setText(S.CHIP_LIVE)
-            if self.start_detection_button.text() not in (
-                S.WARMING_UP,
-                S.DETECTION_ACTIVE,
-            ):
-                self.start_detection_button.setText(S.ENABLE_DETECTION)
-                self.start_detection_button.setEnabled(True)
         else:
-            self.status_chip.setText(S.CHIP_PROCESSING)
+            self.status_chip.setText(S.CHIP_LIVE if camera else S.CHIP_PROCESSING)
         self._set_metric_text(self.fps_chip, S.FPS.format(info['fps']))
         min_speed = minimum_confirmed_speed_bodies_per_second(
             self._settings_snapshot(), info.get('source_fps', REFERENCE_FPS)
