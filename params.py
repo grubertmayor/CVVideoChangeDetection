@@ -1311,6 +1311,19 @@ _SPECS = (
         tracker_reason='Shared proof: a large new object.',
     ),
     _spec(
+        'edge_entry_enabled', 'Ловити об’єкти, що заходять з краю', 'bool', True, 0, 1, 1, '',
+        'Рука чи людина заходить з краю кадру й стає або ховається назад. Центр її рамки проходить замалий шлях, тому звичайний '
+        'доказ руху мовчить. Новий об’єкт, який від самого початку торкається краю, дає тривогу, коли його внутрішній бік рівно '
+        'зайшов у кадр щонайменше на 12 px, не хитнувся назад і розмір уздовж краю не стрибає (вік 0,4–1,5 с)',
+        'увімкнено: рука, що зайшла з краю і стала, дає тривогу приблизно за пів секунди',
+        'вимкнено: на краю діють лише звичайний доказ руху і правило великого об’єкта',
+        PIPELINE_ORDER[11], group='Basic', impact='accuracy', new=True, guessed=True,
+        note='Відома межа: долоня, якої видно менше ніж 14 px (при розмірі обробки 320), і об’єкт менший за 0,5 % кадру не '
+             'ловляться: так само виглядають гілки на краю.',
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Shared proof: an object that came in through the edge.',
+    ),
+    _spec(
         'tracker_edge_proof_enabled', 'Ловити об’єкти, що виходять з-за перешкоди', 'bool', True, 0, 1, 1, '',
         'Людина, що виходить з-за стіни, дверей чи машини, з’являється частинами: спершу голова, потім ноги. Центр її рамки тоді стрибає, і звичайний доказ руху не спрацьовує. Якщо рамка за цей час виросла в півтора раза, той самий доказ пробується з верхнім і нижнім краєм рамки. Рахується лише рух убік',
         'увімкнено: на записах на один пропущений об’єкт менше',
@@ -1997,7 +2010,7 @@ BASIC_PARAMS = frozenset({
     'preprocessing_blur_size', 'warmup_frames', 'gsoc_replace_rate', 'gsoc_hits_threshold',
     'subsense_min_color_dist_threshold', 'subsense_color_input', 'mog2_var_threshold', 'mog2_history',
     'morph_open_size', 'morph_close_size', 'min_area_px', 'small_object_px', 'blob_merge_distance', 'fill_ratio',
-    'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'tracker_edge_proof_enabled', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
+    'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'edge_entry_enabled', 'tracker_edge_proof_enabled', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
 })
 for _key, _spec_of in list(PARAM_SPECS.items()):
     if _spec_of.ui:

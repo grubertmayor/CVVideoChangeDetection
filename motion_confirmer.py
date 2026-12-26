@@ -30,6 +30,10 @@ A large new object needs none of this (S14 H): a hand is in within four frames a
 ``LARGE_SPAN_S`` of real time, is confirmed at once. ``quiet_since``: earlier sights do not count (the processor moves it on
 after a warm-up and after a jump of the brightness, when a large part of the picture may differ from the model). What
 was born in ``jump``, a pair of times around such a jump, was made by it and is no new object at all.
+
+A smaller one that comes in through the edge and stands, or hides again, moves its centre too shortly for any window and is
+too small for the rule above (S16 E). A new track that touched an edge from its first sight is confirmed as ``entered`` when
+its inner side went straight in by ``EDGE_WAY_PX`` (at 320 px), did not swing back and it keeps its size: ``_came_in``.
 """
 
 import bisect
@@ -70,6 +74,12 @@ DEFAULT_LARGE_MIN_PCT = 4.0
 LARGE_MAX_AGE_S = 1.5
 LARGE_SIGHTS = 3
 LARGE_SPAN_S = 0.12                   # three sights at 16 fps; at 30 fps 0.1 s of a damaged picture must not alert
+EDGE_AGE_S, EDGE_SIGHTS = (0.4, 1.5), 5
+EDGE_NEAR_PX, EDGE_WAY_PX, EDGE_DEPTH_PX, EDGE_BACK_PX = 2.5, 12.0, 14.0, 1.5     # at 320 px
+EDGE_SPEED_PX_S = 300.0               # at 320 px: an arm that is in within 0.2 s goes 200, a reflection is there at once
+EDGE_TOUCHES = 0.8                    # share of the sights at the edge
+EDGE_STAYS, EDGE_SIZE = 0.6, 0.35     # share of the way that is kept; the side along the edge changes less than this
+EDGE_MIN_SHARE = 0.005                # of the picture
 INDEPENDENT_PER_S = 16.0             # boxes nearer in time repeat the same error: they add no certainty
 
 
@@ -145,24 +155,27 @@ class MotionConfirmer:
 
     def __init__(self, min_hits=DEFAULT_MIN_HITS, max_step_bodies=DEFAULT_MAX_STEP_BODIES,
                  sigma_floor_px=DEFAULT_SIGMA_FLOOR_PX, fps=REFERENCE_FPS, frame_size=None, thresholds=None,
-                 large_min_pct=DEFAULT_LARGE_MIN_PCT, edge_proof=True):
+                 large_min_pct=DEFAULT_LARGE_MIN_PCT, edge_proof=True, edge_entry=False):
         self.quiet_since = -math.inf
         self.jump = (math.inf, -math.inf)
-        self.large_min_pct, self.edge_proof = DEFAULT_LARGE_MIN_PCT, True
+        self.large_min_pct, self.edge_proof, self.edge_entry = DEFAULT_LARGE_MIN_PCT, True, False
         self.thresholds = dict(DEFAULTS)
         self.last_metrics = {}
         self.min_hits, self.max_step_bodies = DEFAULT_MIN_HITS, DEFAULT_MAX_STEP_BODIES
         self.sigma_floor_px, self.fps, self.frame_size = DEFAULT_SIGMA_FLOOR_PX, REFERENCE_FPS, None
         self.configure(min_hits=min_hits, max_step_bodies=max_step_bodies, sigma_floor_px=sigma_floor_px, fps=fps,
-                       frame_size=frame_size, thresholds=thresholds, large_min_pct=large_min_pct, edge_proof=edge_proof)
+                       frame_size=frame_size, thresholds=thresholds, large_min_pct=large_min_pct, edge_proof=edge_proof,
+                       edge_entry=edge_entry)
 
     def configure(self, min_hits=None, max_step_bodies=None, sigma_floor_px=None, fps=None, frame_size=None,
-                  thresholds=None, large_min_pct=None, edge_proof=None):
+                  thresholds=None, large_min_pct=None, edge_proof=None, edge_entry=None):
         """Change single values; None keeps one."""
         if large_min_pct is not None:
             self.large_min_pct = max(0.0, float(large_min_pct))
         if edge_proof is not None:
             self.edge_proof = bool(edge_proof)
+        if edge_entry is not None:
+            self.edge_entry = bool(edge_entry)
         if min_hits is not None:
             self.min_hits = max(1, int(min_hits))
         if max_step_bodies is not None:
@@ -209,14 +222,54 @@ class MotionConfirmer:
         return dict(self.last_metrics)
 
     def judge(self, boxes, times, born, small=False):
-        """The decision about a track that is seen now: it moves, or it is large and new."""
+        """The decision about a track that is seen now: it moves, it is large and new, or it came in through the edge."""
         result = self.metrics(boxes, times, small) if len(times) >= self.required_observations else self._reject()
         if small:
             return result
         if not result['confirmed'] and self._large_and_new(boxes, times, born):
             result.update(confirmed=True, reason='large', body=body_size(boxes[-1]))
             self.last_metrics = dict(result)
+        if not result['confirmed'] and self.edge_entry and self._came_in(boxes, times, born):
+            result.update(confirmed=True, reason='entered', body=body_size(boxes[-1]))
+            self.last_metrics = dict(result)
         return result
+
+    def _came_in(self, boxes, times, born):
+        """A new object came in through the edge of the picture and is still there."""
+        if self.frame_size is None or len(times) < EDGE_SIGHTS or times[0] > born + 0.05:
+            return False
+        if not EDGE_AGE_S[0] - 1e-6 <= times[-1] - born <= EDGE_AGE_S[1]:
+            return False
+        if times[0] <= self.quiet_since or self.jump[0] <= born <= self.jump[1]:
+            return False
+        (width, height), first = self.frame_size, boxes[0]
+        scale = width / REFERENCE_WIDTH_PX
+        near = EDGE_NEAR_PX * scale
+        if min(first[0], width - 1 - first[2], first[1], height - 1 - first[3]) > near:
+            return False                                     # most tracks end here
+        x1, y1, x2, y2 = np.array([box[:4] for box in boxes], dtype=np.float64).T
+        times = np.array(times, dtype=np.float64)
+        if ((x2 - x1) * (y2 - y1))[-3:].min() < EDGE_MIN_SHARE * width * height:
+            return False
+        for outer, depth, along in ((x1, x2, y2 - y1), (width - 1 - x2, width - 1 - x1, y2 - y1),
+                                    (y1, y2, x2 - x1), (height - 1 - y2, height - 1 - y1, x2 - x1)):
+            if outer[0] <= near and np.mean(outer <= near) >= EDGE_TOUCHES and self._went_in(times, depth, along, scale):
+                return True
+        return False
+
+    @staticmethod
+    def _went_in(times, depth, along, scale):
+        """The inner side went straight in and stayed; the side along the edge keeps its length from then on."""
+        way = depth - depth[0]
+        far = way.max()
+        if far < EDGE_WAY_PX * scale or depth[-1] < EDGE_DEPTH_PX * scale:
+            return False
+        there = int(np.argmax(way >= 0.9 * far))
+        rest, usual = way[there:], float(np.median(along[there:]))
+        if (np.diff(way[:there + 1]) > EDGE_SPEED_PX_S * scale * np.diff(times[:there + 1])).any():
+            return False                                     # it did not go in, it was suddenly there: a reflection
+        return bool(len(rest) >= 2 and np.diff(way[:there + 1]).min() >= -EDGE_BACK_PX * scale and rest.min() >= EDGE_STAYS * far
+                    and np.abs(along[there:] - usual).max() <= EDGE_SIZE * usual)
 
     def _large_and_new(self, boxes, times, born):
         now = times[-1]
