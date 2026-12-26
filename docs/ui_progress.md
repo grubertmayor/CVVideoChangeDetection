@@ -279,4 +279,4 @@ Numbers and open limits: `docs/s15_progress.md`.
 - Branch feature/s15-green: four tests that failed by chance 3fb77a5, GSOC at night faster 938e57f, 3ae9de6. Full suite: 2602
   tests, 0 red.
 - Branch feature/s15-rest: faster blobs, shadow filter and OC-SORT ea1ac07, D3 parts of somebody who stands 48d51b1, D5 the proof
-  by an edge eff32f8. No row of D5 misses more than S14.
+  by an edge eff32f8, review fix 3bf1341. No row of D5 misses more than S14.
