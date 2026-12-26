@@ -70,7 +70,7 @@ S15 is the final code (feature/s15-rest), one recording of the model. S14 with O
   1.3 and 1.5 as the needed change of the height; it is a constant (`GREW`), not a setting.
   The price: SuBSENSE by day 17 → 19 and 17 → 18 false alarms; synthetic changes of light, 24 clips, SuBSENSE 56 → 58 and
   66 → 70 alerts, GSOC 17 → 17 and 24 → 25; own alerts of GSOC · OC-SORT at night 5 fewer than at the merge (11 more than in S14).
-  Still missed by GSOC by day: three cars in a blizzard that are never in the mask, five cars of 0.3-0.5 s behind a fountain.
+  Still missed by GSOC by day: three cars in a blizzard that are never in the mask, five cars seen for 0.5-0.8 s in the fountain clips.
 - Whole pipeline alone on this PC, p95: SuBSENSE 39-43 ms (S14: 32-36). GSOC by day 23-29 ms (S14: 17-20).
 - GSOC at night was 35-37 ms after the merge, above the target of 30. `mask_cleaner.py` (mask, shade, learned scene and counts
   compared on all 86084 frames of the 26 CDnet clips), `library/Blob.py` (3382 recorded masks), `shadow_filter.py` (5676 blobs of
