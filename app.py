@@ -141,6 +141,7 @@ from ui.detector_panels import DetectorCameraChoice, EventsGallery, SampleBox, S
 from ui.top_bar import BAD as CHIP_BAD, OFF as CHIP_OFF, OK as CHIP_OK, WARN as CHIP_WARN, set_chip
 from ui.video_check import Source as VideoCheckSource, VideoCheckPage, setting_words
 from ui.video_plate import FFMPEG_TIP, MENU_TIP, STREAM_LABELS, VideoPlate, state_words, widest
+from ui.wheel import keep_wheel_for_scrolling
 
 
 FAST_PROCESSING_MAX_DIMENSION = 320
@@ -3568,6 +3569,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, initial_args=None, session_dir=None):
         super().__init__()
+        keep_wheel_for_scrolling(QApplication.instance())
         self._gstreamer_status = None
         self.gstreamerProbed.connect(self._apply_gstreamer_status)
         self.setWindowTitle(S.APP_TITLE)
