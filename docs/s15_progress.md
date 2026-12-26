@@ -78,8 +78,8 @@ S15 is the final code (feature/s15-rest), one recording of the model. S14 with O
 - GSOC at night was 35-37 ms after the merge, above the target of 30. `mask_cleaner.py` (mask, shade, learned scene and counts
   compared on all 86084 frames of the 26 CDnet clips), `library/Blob.py` (3382 recorded masks), `shadow_filter.py` (5676 blobs of
   10 clips, live pipeline) and `ocsort.py` were made faster with the same result. p95 now, 15 fps, the first 20 s after a start in
-  fluidHighway, the hardest case: 28.3-29.9 ms in 13 of 18 runs, 30.6-34.9 in five; in four of these the PC was slower on the
-  whole (20-23 ms instead of 19 without the cleaner). bridgeEntry, frames 250-550: 28.2, 29.7, 29.9 and 30.3 ms. So the target is
+  fluidHighway, the hardest case: 28.3-29.9 ms in 13 of 18 runs, 30.6-34.9 in five; in three of these the PC was slower on the
+  whole (20.6-23.2 ms without the cleaner instead of 18-20). bridgeEntry, frames 250-550: 28.2, 29.7, 29.9 and 30.3 ms. So the target is
   reached without a reserve and not in every run; the hard limit of 40 holds. SuBSENSE in the same runs 40.2-44.2 ms (limit 50)
   in 17 of 18, 54.3 in one while the PC was busy (46 without the cleaner instead of 33).
   Not done: one OpenCV thread inside the cleaner (1 ms less), it is a setting of the whole process.
