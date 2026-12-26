@@ -21,6 +21,9 @@ The rules, in the order they are applied to one frame:
    object ends, and that blob needs its own proof.
 5. A confirmed track that overlaps a visible object and moves with it is a part of it (legs and body, a car and its
    shadow): no second box, no second id. The object's box covers both.
+6. Somebody who stands dissolves into the background in pieces, while the remembered whole size shrinks. What stands still
+   inside the place where they came to rest is a piece of them as well (S15 D3). What moves there is somebody else. A place
+   of more than half of the picture is the glow of headlights, not somebody who stands: cars in it are no pieces.
 """
 
 import math
@@ -38,6 +41,8 @@ GAP_S = 0.3                           # a shorter time without a box is not wort
 BLIND_LIMIT_S = 12.0                  # real time without a box: a prediction over a longer way means nothing
 LONG_GAP_S = 0.5                      # after a longer gap the size has to agree better
 LONG_SIZE_RATIO = 2.0
+STOOD_S, STOOD_SHARE = 1.0, 0.8       # a place counts after this time; share of a box that lies inside the place
+LARGEST_PLACE = 0.5                   # of the picture
 OTHER_WAY = 0.4                       # another object: the speeds differ by this share of the faster one ...
 OTHER_WAY_BODIES_S = 0.3              # ... and by this many bodies per second
 OTHER_START_BODIES = 0.5              # ... or, walked back to the moment of the loss, it was this far from the object then
@@ -163,7 +168,8 @@ class ObjectMemory:
         if item is None:
             return
         gap = now - item['seen']
-        if self._fits(item, state['box'], now, any_size=gap <= 2.5 / max(fps, 1e-6)) is None:
+        short = gap <= 2.5 / max(fps, 1e-6)
+        if self._fits(item, state['box'], now, any_size=short) is None and not (short and self._stands_in(item, state)):
             del self._owner[raw]                             # rule 1: the raw tracker jumped to something else
             self._since[raw] = now
             self._numbers.pop(raw, None)
@@ -176,9 +182,20 @@ class ObjectMemory:
             self.returned.append((item['id'], now - item['seen'], dict(item['why'])))
         item['full'] = _whole(item['full'], box, item['velocity'], now - item['seen'])
         item.update(raw=raw, box=box, shown=box, seen=now, aged=0.0, why={})
+        if _overlap(box, item['place']) < STOOD_SHARE:
+            item.update(place=box, place_since=now)
         times = [t for t in state['times'] if t >= self._since.get(raw, -math.inf)]
         if len(times) >= 4:
             item['velocity'] = tuple(state['velocity'])
+
+    def _stands_in(self, item, state):
+        """Rule 6: the blob stands still inside the place where the object has been standing."""
+        place, picture = item['place'], self.confirmer.frame_size
+        if item['seen'] - item['place_since'] < STOOD_S or _overlap(state['box'], place) < STOOD_SHARE:
+            return False
+        if picture and (place[2] - place[0]) * (place[3] - place[1]) > LARGEST_PLACE * picture[0] * picture[1]:
+            return False
+        return math.hypot(*state['velocity']) <= STILL_BODIES * max(body_size(place), 1.0)
 
     # -- rule 2
 
@@ -198,6 +215,8 @@ class ObjectMemory:
                 if raw in item['refused']:
                     continue
                 score = self._fits(item, state['box'], now)
+                if score is None and self._parts.get(raw) == item['id'] and self._stands_in(item, state):
+                    score = 1.0                    # the piece that is left of somebody who stands
                 if score is not None:
                     pairs.append((score, item['id'], raw))
         for _score, number, raw in sorted(pairs):
@@ -300,6 +319,8 @@ class ObjectMemory:
         for item in self.objects.values():
             if item['shown'] is None or item['raw'] == raw:
                 continue
+            if self._stands_in(item, state):
+                return item['id']
             body = max(body_size(item['full']), 1.0)
             pad = 0.15 * body
             around = item['full']
@@ -323,7 +344,8 @@ class ObjectMemory:
         box = tuple(float(v) for v in state['box'])
         item = self.objects[number] = {
             'id': number, 'raw': raw, 'box': box, 'full': box, 'shown': box, 'velocity': tuple(state['velocity']),
-            'seen': now, 'aged': 0.0, 'why': {}, 'taken': None, 'taken_box': None, 'before': None,
+            'place': box, 'place_since': now, 'seen': now, 'aged': 0.0, 'why': {},
+            'taken': None, 'taken_box': None, 'before': None,
             'refused': set()}
         self._owner[raw] = number
         self._detail(item, raw, state, frame, 'new object', True, True, metrics)

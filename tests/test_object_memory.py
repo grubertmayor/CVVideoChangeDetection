@@ -78,6 +78,48 @@ class SameObjectTests(MemoryCase):
         self.assertEqual((shown[1][1], shown[1][3]), (70.0, 116.0))
         self.assertEqual(self.alerts, [1])
 
+    def stand_and_dissolve(self, body, x):
+        """S15 D3: 3 s on the spot, then the background learns the middle and only the upper part is left for 2 s."""
+        for _ in range(int(3 * FPS)):
+            self.frame((body, person(x), True))
+        for step in range(int(2 * FPS)):
+            self.frame((body, (x - 8, 70, x + 8, max(88, 110 - step)), True))
+
+    def test_a_standing_person_who_dissolves_into_two_parts_stays_one(self):
+        body, legs = Raw(1), Raw(2)
+        x = self.walk(body, 60, 20)
+        self.stand_and_dissolve(body, x)
+        for _ in range(int(FPS)):
+            shown = self.frame((body, (x - 8, 70, x + 8, 88), True), (legs, (x - 7, 98, x + 7, 110), True))
+        self.assertEqual(self.alerts, [1])
+        self.assertEqual({number: tuple(box) for number, box in shown.items()}, {1: (x - 8, 70, x + 8, 110)})
+
+    def test_the_raw_track_may_jump_to_the_legs_of_a_standing_person(self):
+        body, upper = Raw(1), Raw(2)
+        x = self.walk(body, 60, 20)
+        self.stand_and_dissolve(body, x)
+        for _ in range(int(FPS)):
+            shown = self.frame((body, (x - 7, 103, x + 7, 110), True), (upper, (x - 8, 70, x + 8, 88), True))
+        self.assertEqual((sorted(shown), self.alerts), ([1], [1]))
+
+    def test_somebody_else_at_the_place_of_a_standing_person_is_a_new_object(self):
+        body, other = Raw(1), Raw(2)
+        x = self.walk(body, 60, 20)
+        self.stand_and_dissolve(body, x)
+        for step in range(int(FPS)):                             # comes out from behind the person, 2 px per frame
+            left = x - 6 + 2 * step
+            self.frame((body, (x - 8, 70, x + 8, 88), True), (other, (left, 92, left + 10, 110), True))
+        self.assertEqual(len(self.alerts), 2)
+
+    def test_the_glow_of_headlights_over_the_street_makes_nobody_its_piece(self):
+        """S15 D3: a «place» of more than half of the picture says nothing about where somebody stands."""
+        glow, car = Raw(1), Raw(2)
+        for _ in range(int(3 * FPS)):
+            self.frame((glow, (0, 20, 300, 180), True))
+        for _ in range(int(FPS)):
+            self.frame((glow, (60, 20, 300, 180), True), (car, (2, 90, 40, 120), True))
+        self.assertEqual(len(self.alerts), 2)
+
     def test_the_part_that_is_left_continues_the_object(self):
         head, legs = Raw(1), Raw(2)
         for i in range(20):
