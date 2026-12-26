@@ -58,22 +58,35 @@ def _some(values):
     return values[::1 + len(values) // SAMPLES]
 
 
-def _gone(labels, count, before, after):
-    """How many whole parts were in ``before`` and are not in ``after``."""
-    was, left = (np.bincount(labels[each > 0], minlength=count) for each in (before, after))
-    return int(np.count_nonzero((was[1:] > 0) & (left[1:] == 0)))
+def _percentile(values, percent):
+    """``np.percentile`` of a short row, without the 0.1 ms that it spends on every call: a night street asks 60 times."""
+    place = (len(values) - 1) * percent / 100.0
+    low = int(place)
+    high = min(low + 1, len(values) - 1)
+    ordered = np.partition(values, (low, high))
+    return float(ordered[low]) + (place - low) * (float(ordered[high]) - float(ordered[low]))
+
+
+def _present(labels, count, mask):
+    """Which of the parts 1 .. ``count`` - 1 still have a pixel in ``mask``."""
+    return np.bincount(labels[mask > 0], minlength=count)[1:] > 0
+
+
+def _below(picture, limit):
+    return cv2.compare(picture, limit, cv2.CMP_LT)
 
 
 def _sharp(light):
     """From this slope on the outline of a place is sharp for the depth of its shade."""
-    return max(NO_SLOPE, SHARP * abs(float(np.median(_some(light)))))
+    return max(NO_SLOPE, SHARP * abs(_percentile(_some(light), 50)))
 
 
-def _overlaps(box, others):
-    """Overlap (intersection / union) of ``box`` with every row of ``others``."""
-    size = np.minimum(others[:, 2:], box[2:]) - np.maximum(others[:, :2], box[:2])
-    both = np.maximum(size, 0).prod(axis=1)
-    return both / ((others[:, 2:] - others[:, :2]).prod(axis=1) + (box[2] - box[0]) * (box[3] - box[1]) - both)
+def _overlaps(boxes, others):
+    """Overlap (intersection / union) of every row of ``boxes`` with every row of ``others``."""
+    boxes = boxes[:, None]
+    size = np.minimum(others[:, 2:], boxes[..., 2:]) - np.maximum(others[:, :2], boxes[..., :2])
+    both = np.maximum(size, 0).prod(axis=2)
+    return both / ((others[:, 2:] - others[:, :2]).prod(axis=1) + (boxes[..., 2:] - boxes[..., :2]).prod(axis=2) - both)
 
 
 class _Compared:
@@ -103,27 +116,29 @@ class _Compared:
         (high, up), (low, down) = ([pick(pick(each[0], each[1]), each[2]) for each in (ratio, change)]
                                    for pick in (cv2.max, cv2.min))
         one_way = (high < ONE_WAY) | (low > -ONE_WAY) | (up < SAME_LEVELS) | (down > -SAME_LEVELS)
-        self.one_way = cv2.resize(one_way.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST) > 0
+        self.one_way_mask = cv2.resize(one_way.astype(np.uint8) * 255, (width, height), interpolation=cv2.INTER_NEAREST)
+        self.one_way = self.one_way_mask > 0
         self.colour = cv2.resize(cv2.subtract(high, low), (width, height), interpolation=cv2.INTER_NEAREST)
 
     def soft(self, mask, deepest_pct):
         """Places of ``mask`` that are darker or brighter but fade into what is around the mask without an edge."""
         reach = -math.log(1.0 - deepest_pct / 100.0)
-        soft = ((np.abs(self.light) < reach) & (self.smooth < SOFT_STEP) & self.one_way & (self.colour < SOFT_COLOUR)
-                & (mask > 0))
-        soft = cv2.morphologyEx(soft.astype(np.uint8), cv2.MORPH_OPEN, _SQUARE[5])
-        count, labels, stats, _centres = cv2.connectedComponentsWithStats(soft)
+        gentle = _below(self.smooth, SOFT_STEP)
+        soft = functools.reduce(cv2.bitwise_and, (_below(cv2.absdiff(self.light, 0.0), reach), gentle, self.one_way_mask,
+                                                  _below(self.colour, SOFT_COLOUR), mask))
+        soft = cv2.morphologyEx(soft, cv2.MORPH_OPEN, _SQUARE[5])
+        _count, labels, stats, _centres = cv2.connectedComponentsWithStats(soft, ltype=cv2.CV_16U)
         out = np.zeros_like(soft)
-        for number in range(1, count):
-            x, y, w, h, area = stats[number]
-            if area < MIN_PART_PX:
-                continue
+        open_places = cv2.bitwise_and(gentle, cv2.compare(mask, 0, cv2.CMP_EQ))
+        for number in np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= MIN_PART_PX) + 1:
+            x, y, w, h, _area = stats[number].tolist()
             at = slice(max(0, y - 3), y + h + 3), slice(max(0, x - 3), x + w + 3)
-            part = (labels[at] == number).astype(np.uint8)
-            around = cv2.subtract(cv2.dilate(part, _SQUARE[5]), part) > 0
-            fades = around & (mask[at] == 0) & (self.smooth[at] < SOFT_STEP)
-            if (fades.any() and np.count_nonzero(fades) >= SOFT_OPEN * np.count_nonzero(around)       # none: it fills the picture
-                    and np.percentile(self.step[at][fades], 75) < _sharp(self.light[at][part > 0])):
+            part = cv2.inRange(labels[at], int(number), int(number))
+            around = cv2.subtract(cv2.dilate(part, _SQUARE[5]), part)
+            fades = cv2.bitwise_and(around, open_places[at])
+            open_px = cv2.countNonZero(fades)
+            if (open_px and open_px >= SOFT_OPEN * cv2.countNonZero(around)                   # none: it fills the picture
+                    and _percentile(self.step[at][fades > 0], 75) < _sharp(self.light[at][part > 0])):
                 out[at] |= part
         return out
 
@@ -169,26 +184,25 @@ class _Compared:
         return float(((was > 2 * now) & (was > OLD_LEVELS)).mean()), float(((now > 2 * was) & (now > OLD_LEVELS)).mean())
 
 
-def _only_lit(part, inside, seen, at, edge_limit, spread_limit, dark_scene=False):
-    rows, columns = (_some(each) for each in np.nonzero(inside))          # a sample of the part, the cheap questions first
+def _only_lit(part, seen, at, edge_limit, spread_limit, dark_scene=False):
+    columns, rows = _some(cv2.findNonZero(part)[:, 0]).T                  # a sample of the part, the cheap questions first
     light = seen.light[at][rows, columns]
-    if dark_scene and np.median(light) >= 0:
+    if dark_scene and _percentile(light, 50) >= 0:
         return False
     if light.std() >= spread_limit:
         return False
-    levels, one_way, colour, step = (each[at][rows, columns] for each in (
-        seen.gray_change, seen.one_way, seen.colour, seen.step))
-    if one_way.mean() <= 0.95 or np.median(colour) >= LIT_COLOUR:
+    if seen.one_way[at][rows, columns].mean() <= 0.95 or _percentile(seen.colour[at][rows, columns], 50) >= LIT_COLOUR:
         return False
+    levels = seen.gray_change[at][rows, columns]
     low, high = math.log(FACTORS[0]), math.log(FACTORS[1])
     if ((light > low) & (light < high)).mean() <= 0.97 or max(
             ((light < 0.02) | (levels < SAME_LEVELS)).mean(), ((light > -0.02) | (levels > -SAME_LEVELS)).mean()) <= 0.95:
         return False
-    if np.percentile(step, 90) >= edge_limit:
+    if _percentile(seen.step[at][rows, columns], 90) >= edge_limit:
         return False
     padded = cv2.copyMakeBorder(part, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=0)
     ring = cv2.subtract(cv2.dilate(padded, _SQUARE[9]), cv2.erode(padded, _SQUARE[3]))[4:-4, 4:-4] > 0
-    return np.percentile(_some(seen.step[at][ring]), 75) < min(edge_limit * OUTLINE_SHARE, _sharp(light))
+    return _percentile(_some(seen.step[at][ring]), 75) < min(edge_limit * OUTLINE_SHARE, _sharp(light))
 
 
 class MaskCleaner:
@@ -198,15 +212,17 @@ class MaskCleaner:
         self.reset()
 
     def reset(self):
-        self._still = []                         # (box, seconds in the same place) of the parts of the last frame
-        self._places = None                      # the same boxes, one row each
+        self._still = []                         # seconds in the same place of the parts of the last frame
+        self._places = None                      # their boxes, one row each
         self.shade = None                        # what the last frame lost as mere light: a passing shadow is not the scene
 
-    def _stands_since(self, box, seconds):
-        if not self._still:
-            return 0.0
-        same = np.flatnonzero(_overlaps(np.array(box), self._places) >= STILL_OVERLAP)
-        return self._still[same[0]][1] + seconds if len(same) else 0.0
+    def _stands_since(self, boxes, seconds):
+        """Seconds that each of ``boxes`` has been in its place."""
+        if not self._still or not len(boxes):
+            return [0.0] * len(boxes)
+        same = _overlaps(boxes, self._places) >= STILL_OVERLAP
+        return [self._still[first] + seconds if any_ else 0.0
+                for first, any_ in zip(same.argmax(axis=1).tolist(), same.any(axis=1).tolist())]
 
     def clean(self, frame, mask, scene, settings=None, unseen=None, seconds=0.0):
         """(mask without what is not an object, {step: parts it removed}).
@@ -229,32 +245,32 @@ class MaskCleaner:
         keep = None if unseen is None else cv2.bitwise_and(unseen[region], found)
         seen = _Compared(frame, scene)
         count, labels = cv2.connectedComponents(found, connectivity=8, ltype=cv2.CV_16U)
-        same = found.copy()
-        same[cv2.boxFilter(seen.difference, cv2.CV_32F, (5, 5)) < limits['clean_same_level']] = 0
-        counts['same'] = _gone(labels, count, found, same)
-        left = same.copy()
+        differs = cv2.compare(cv2.boxFilter(seen.difference, cv2.CV_32F, (5, 5)), limits['clean_same_level'], cv2.CMP_GE)
+        left = cv2.bitwise_and(found, differs)
+        present = _present(labels, count, left)
+        counts['same'] = count - 1 - int(np.count_nonzero(present))
         shade = np.zeros_like(found)
         if limits['clean_soft_pct'] > 0:
-            shade = seen.soft(left, limits['clean_soft_pct']) * 255
-            left[shade > 0] = 0
+            shade = seen.soft(left * 255, limits['clean_soft_pct'])
+            left = cv2.subtract(left, shade)
         left = self._trimmed(left, found, labels, count)
-        counts['soft'] = _gone(labels, count, same, left)
+        counts['soft'] = int(np.count_nonzero(present & ~_present(labels, count, left)))
         still = []
-        count, labels, stats, _centres = cv2.connectedComponentsWithStats(left)
-        for number in range(1, count):
-            x, y, w, h, area = stats[number]
-            if area < MIN_PART_PX:
-                continue
-            at = slice(max(0, y - 5), y + h + 5), slice(max(0, x - 5), x + w + 5)
-            part = (labels[at] == number).astype(np.uint8)
+        _count, labels, stats, _centres = cv2.connectedComponentsWithStats(left, ltype=cv2.CV_16U)
+        numbers = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= MIN_PART_PX) + 1
+        boxes = stats[numbers, :4].astype(np.int64)
+        boxes[:, 2:] += boxes[:, :2]
+        for number, (x, y, right, bottom), since in zip(numbers.tolist(), boxes.tolist(), self._stands_since(
+                boxes + (left_side, top, left_side, top), seconds)):
+            at = slice(max(0, y - 5), bottom + 5), slice(max(0, x - 5), right + 5)
+            part = cv2.min(cv2.inRange(labels[at], number, number), 1)
             inside = part > 0
-            if _only_lit(part, inside, seen, at, limits['clean_edge_limit'], limits['clean_spread_limit'], dark):
+            if _only_lit(part, seen, at, limits['clean_edge_limit'], limits['clean_spread_limit'], dark):
                 left[at][inside] = 0
                 shade[at][inside] = 255
                 counts['lit'] += 1
                 continue
-            box = left_side + x, top + y, left_side + x + w, top + y + h
-            since = self._stands_since(box, seconds)
+            box = left_side + x, top + y, left_side + right, top + bottom
             due = since >= SURE_S and int(since / SURE_S) != int((since - seconds) / SURE_S)      # not on every frame
             if due and self._uncovered(seen, part, at, since, limits['clean_uncovered_ratio']):
                 larger, place = seen.whole(part, found, at, limits['clean_same_level'])
@@ -267,7 +283,7 @@ class MaskCleaner:
                 counts['uncovered'] += 1
                 continue
             still.append((box, since))
-        self._still = still
+        self._still = [since for _box, since in still]
         self._places = np.array([box for box, _since in still])
         if shade.any():
             self.shade = np.zeros_like(mask)
