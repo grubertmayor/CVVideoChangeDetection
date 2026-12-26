@@ -33,6 +33,7 @@ import cv2
 import numpy as np
 
 import frame_processor
+from stabilizer import FrameStabilizer
 from tools import eval_events, missed, track_scenes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,9 +68,25 @@ def small(frame):
 
 
 def _process(processor, frame, index, stamp):
+    """One frame the way the app gives it to the detector: steadied first when ``wind_stabilization`` is on, the boxes are put
+    back onto the frame as it came."""
+    shift = (0.0, 0.0)
+    if getattr(processor, 'settings', {}).get('wind_stabilization'):
+        steady = getattr(processor, 'bench_stabilizer', None)
+        if steady is None:
+            steady = processor.bench_stabilizer = FrameStabilizer(processor.settings)
+        done = steady.process(frame, processor.roi_zones)
+        frame, shift = done.frame, done.shift
+        if done.rereferenced:
+            processor.reset_for_scene_change()
     if 'timestamp' in inspect.signature(processor.process_frame).parameters:
-        return processor.process_frame(frame, frame_idx=index, timestamp=stamp)
-    return processor.process_frame(frame, frame_idx=index)          # before S13 T1
+        result = processor.process_frame(frame, frame_idx=index, timestamp=stamp)
+    else:
+        result = processor.process_frame(frame, frame_idx=index)          # before S13 T1
+    if shift != (0.0, 0.0):
+        result['confirmed_boxes'] = [(x1 + shift[0], y1 + shift[1], x2 + shift[0], y2 + shift[1])
+                                     for x1, y1, x2, y2 in (box[:4] for box in result['confirmed_boxes'])]
+    return result
 
 
 def keep_blobs(processor, sink):
