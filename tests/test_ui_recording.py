@@ -220,12 +220,48 @@ class WindowRecordingTests(WatchdogTestCase):
         writer.stop()
         self.assertTrue(wait_until(lambda: not self.control.recording.recording, 5))
         self.assertFalse(button.isChecked())
-        self.assertEqual(button.text(), 'Запис відео')
+        self.assertEqual(button.text(), 'Почати запис відео')
         self.assertIn('Програма: запис відео зупинився: No space left on device', self.journal())
         button.click()                                           # a new recording: a new file, not the old one
         self.assertTrue(self.control.recording.recording)
         self.assertNotEqual(self.control.recording.writer.path, writer.path)
         button.click()
+
+    def test_the_button_says_what_a_click_will_do_and_how_long_it_records(self):
+        # S16 B2
+        self.settings.controls['enabled'].setChecked(True)
+        button, chip = self.window.ip_page.record_video_button, self.window.ip_page.top_bar.record_chip
+        self.assertEqual(button.text(), 'Почати запис відео')
+        button.click()
+        self.assertEqual(button.text(), '■ Зупинити запис · 00:00')
+        self.assertIn('#ff5a5a', button.styleSheet())
+        self.assertFalse(chip.isHidden())
+        for seconds, shown in ((135, '02:15'), (59.9, '00:59'), (3725, '1:02:05')):
+            self.control.started = time.monotonic() - seconds
+            self.control.tick()
+            self.assertEqual((button.text(), chip.text()), ('■ Зупинити запис · ' + shown, '● ЗАПИС ВІДЕО ' + shown))
+        self.window.robot_ui.controller.status.emit({'armed': False})             # a robot status keeps the chip
+        self.assertEqual(chip.text(), '● ЗАПИС ВІДЕО 1:02:05')
+        self.assertTrue(wait_until(lambda: button.text().endswith(('1:02:06', '1:02:07')), 5))      # it runs by itself
+        width = button.minimumWidth()
+        button.click()
+        self.assertEqual((button.text(), button.styleSheet(), chip.isHidden()), ('Почати запис відео', '', True))
+        self.assertEqual(button.minimumWidth(), width)                            # the row does not jump
+        self.assertFalse(self.control.clock.isActive())
+
+    def test_the_button_follows_a_recording_that_starts_and_ends_by_itself(self):
+        self.settings.controls['enabled'].setChecked(True)
+        self.settings.controls['on_arm'].setChecked(True)
+        button, chip = self.window.ip_page.record_video_button, self.window.ip_page.top_bar.record_chip
+        status = self.window.robot_ui.controller.status
+        status.emit({'armed': True, 'journal_path': os.path.join(self.folder, 'ride.jsonl')})
+        self.assertTrue(button.text().startswith('■ Зупинити запис · '))
+        self.assertTrue(chip.text().startswith('● ЗАПИС ВІДЕО'))
+        status.emit(None)                                                         # the robot was disconnected
+        self.assertEqual((button.text(), chip.isHidden()), ('Почати запис відео', True))
+        button.click()
+        self.window.video_record.video_stopped()                                  # cameras only: the video ended
+        self.assertEqual((button.text(), chip.isHidden()), ('Почати запис відео', True))
 
     def test_the_catalog_action_toggles_and_refuses_while_off(self):
         catalog = self.window.action_bindings.catalog

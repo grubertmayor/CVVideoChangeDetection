@@ -78,15 +78,17 @@ def battery_chip(status):
     return text, BAD if level == 'critical' else WARN if level == 'low' else OK
 
 
-def record_chip(status, video_recording=False):
-    if status is not None and status.get('recording') or video_recording:
-        return '● ЗАПИС', BAD
-    return '', OFF
+def record_chip(status, video_time=''):
+    """``video_time``: how long «Запис відео» runs, '' when it does not."""
+    ride = status is not None and bool(status.get('recording'))
+    if video_time:
+        return '● ЗАПИС {}ВІДЕО {}'.format('ПОЇЗДКИ Й ' if ride else '', video_time), BAD
+    return ('● ЗАПИС', BAD) if ride else ('', OFF)
 
 
-def robot_chips(status, video_recording=False):
+def robot_chips(status, video_time=''):
     return {'link': link_chip(status), 'remote': remote_chip(status), 'arm': arm_chip(status),
-            'battery': battery_chip(status), 'record': record_chip(status, video_recording)}
+            'battery': battery_chip(status), 'record': record_chip(status, video_time)}
 
 
 def needs_redetect(status):

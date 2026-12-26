@@ -310,7 +310,7 @@ class IpPage(QWidget):
         self.record_ride_button.setToolTip('CSV кожні 50 мс (вхід пульта, надіслане, ARM, режим, швидкість, RTT…) '
                                            'у logs/robot/{дата}_{час}_{робот}.csv, як --record у консолі. «Звіт '
                                            'поїздки» з нього — у вкладці «Журнал».')
-        self.record_video_button = QPushButton('Запис відео')
+        self.record_video_button = QPushButton('Почати запис відео')
         self.record_video_button.setObjectName('recordVideoButton')
         self.record_video_button.setEnabled(False)          # ui.recording.VideoRecordControl drives it
         self.readiness_button = QPushButton('Готовність')

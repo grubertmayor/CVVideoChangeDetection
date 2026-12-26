@@ -125,7 +125,8 @@ class RobotControl(QObject):
     def _status(self, status):
         self.status = status
         bar = self.page.top_bar
-        chips = view.robot_chips(status)
+        video = getattr(self.window, 'video_record', None)          # built after this one
+        chips = view.robot_chips(status, video.time_text() if video is not None else '')
         for name, label in (('link', bar.link_chip), ('remote', bar.remote_chip), ('arm', bar.arm_chip),
                             ('battery', bar.battery_chip), ('record', bar.record_chip)):
             text, state = chips[name]
