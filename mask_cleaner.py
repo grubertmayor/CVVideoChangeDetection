@@ -47,6 +47,7 @@ OLD_LEVELS = 10.0
 AROUND_SHADE = 0.2                               # log ratio of the shade beside a place that somebody left
 SAMPLES = 1500                                   # a percentile does not need every pixel
 
+_LOGARITHM = np.log(np.arange(256, dtype=np.float32) + 4.0)              # of a gray level; + 4: noise in the dark is no change
 _SQUARE = {size: np.ones((size, size), np.uint8) for size in (3, 5, 9, 11)}
 
 
@@ -69,7 +70,16 @@ def _percentile(values, percent):
 
 def _present(labels, count, mask):
     """Which of the parts 1 .. ``count`` - 1 still have a pixel in ``mask``."""
-    return np.bincount(labels[mask > 0], minlength=count)[1:] > 0
+    return cv2.calcHist([labels], [0], mask, [count], [0, count])[1:, 0] > 0
+
+
+def _share(answers):
+    return np.count_nonzero(answers) / len(answers)
+
+
+def _spread(values):
+    values = values - values.mean()
+    return math.sqrt(float(np.dot(values, values)) / len(values))
 
 
 def _below(picture, limit):
@@ -104,15 +114,15 @@ class _Compared:
         self.step = _slope(self.light)
         self.smooth = cv2.blur(self.step, (7, 7))
         self._colours()
-        self._edges = self._differs = None
+        self._differs = self._edges = self._exact = None
 
     def _colours(self):
         """``one_way`` and ``colour``, found at half the size: colour has no fine detail anyway."""
         height, width = self.now.shape[:2]
         half = max(1, width // 2), max(1, height // 2)
-        now, was = (cv2.resize(each, half, interpolation=cv2.INTER_AREA).astype(np.float32) for each in (self.now, self.was))
-        ratio = cv2.split(cv2.log(cv2.divide(cv2.add(now, (4.0,) * 4), cv2.add(was, (4.0,) * 4))))
-        change = cv2.split(cv2.subtract(now, was))                     # a dark channel jumps in the ratio by noise alone
+        now, was = (cv2.resize(each, half, interpolation=cv2.INTER_AREA) for each in (self.now, self.was))
+        ratio = cv2.split(cv2.subtract(*(cv2.LUT(each, _LOGARITHM) for each in (now, was))))
+        change = cv2.split(cv2.subtract(now, was, dtype=cv2.CV_16S))   # a dark channel jumps in the ratio by noise alone
         (high, up), (low, down) = ([pick(pick(each[0], each[1]), each[2]) for each in (ratio, change)]
                                    for pick in (cv2.max, cv2.min))
         one_way = (high < ONE_WAY) | (low > -ONE_WAY) | (up < SAME_LEVELS) | (down > -SAME_LEVELS)
@@ -127,7 +137,7 @@ class _Compared:
         soft = functools.reduce(cv2.bitwise_and, (_below(cv2.absdiff(self.light, 0.0), reach), gentle, self.one_way_mask,
                                                   _below(self.colour, SOFT_COLOUR), mask))
         soft = cv2.morphologyEx(soft, cv2.MORPH_OPEN, _SQUARE[5])
-        _count, labels, stats, _centres = cv2.connectedComponentsWithStats(soft, ltype=cv2.CV_16U)
+        _count, labels, stats, _centres = cv2.connectedComponentsWithStats(soft)
         out = np.zeros_like(soft)
         open_places = cv2.bitwise_and(gentle, cv2.compare(mask, 0, cv2.CMP_EQ))
         for number in np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= MIN_PART_PX) + 1:
@@ -142,12 +152,32 @@ class _Compared:
                 out[at] |= part
         return out
 
-    def edges(self):
-        if self._edges is None:
-            # the steepest channel: a hand as bright as the wall still has an outline in colour
-            self._edges = tuple(functools.reduce(cv2.max, (_slope(cv2.blur(channel, (3, 3))) for channel in cv2.split(each)))
-                                for each in (self.now, self.was))
-        return self._edges
+    def edges(self, at):
+        """The slope now and in the scene at one place, in the steepest channel: a hand as bright as the wall still has an
+        outline in colour. Large places come several to a frame and lie over each other: then the whole picture, once."""
+        if self._edges is None and self.light[at].size * 4 > self.light.size:
+            self._edges = self._steepest(slice(None), slice(None))
+        if self._edges is not None:
+            return tuple(each[at] for each in self._edges)
+        top, left = (each.start for each in at)
+        above, before = min(top, 2), min(left, 2)                                                    # what the filters reach
+        height, width = self.light[at].shape
+        inner = slice(above, above + height), slice(before, before + width)
+        around = slice(top - above, at[0].stop + 2), slice(left - before, at[1].stop + 2)
+        return tuple(each[inner] for each in self._steepest(*around))
+
+    def _steepest(self, rows, columns):
+        out = []
+        across = down = slope = None                                   # one memory for all channels: a third less time
+        for picture in (self.now, self.was):
+            steepest = None
+            for channel in cv2.split(cv2.blur(picture[rows, columns], (3, 3))):
+                across = cv2.Sobel(channel, cv2.CV_32F, 1, 0, dst=across, scale=0.125)
+                down = cv2.Sobel(channel, cv2.CV_32F, 0, 1, dst=down, scale=0.125)
+                slope = cv2.magnitude(across, down, slope)
+                steepest = slope.copy() if steepest is None else cv2.max(steepest, slope, steepest)
+            out.append(steepest)
+        return tuple(out)
 
     def whole(self, part, found, at, same_level):
         """(the larger thing that ``part`` is a piece of, where it is); ``part`` itself when the frame around it is as the
@@ -178,9 +208,11 @@ class _Compared:
         whole = (x - across >= 0) & (y - down >= 0) & (x - across <= width - 1) & (y - down <= height - 1)
         if np.count_nonzero(whole) < 10:
             return 0.0, 1.0
-        places = [((x + sign * across).astype(np.float32)[None], (y + sign * down).astype(np.float32)[None]) for sign in (1, -1)]
-        now, was = (np.abs(np.subtract(*(cv2.remap(picture[at].astype(np.float32), *place, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
-                                         for place in places))).max(axis=1)[whole] for picture in (self.now, self.was))
+        places = [np.stack((middle + way, middle - way)).astype(np.float32) for middle, way in ((x, across), (y, down))]
+        if self._exact is None:
+            self._exact = self.now.astype(np.float32), self.was.astype(np.float32)
+        now, was = (np.abs(np.subtract(*cv2.remap(picture[at], *places, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                                       )).max(axis=1)[whole] for picture in self._exact)
         return float(((was > 2 * now) & (was > OLD_LEVELS)).mean()), float(((now > 2 * was) & (now > OLD_LEVELS)).mean())
 
 
@@ -189,14 +221,14 @@ def _only_lit(part, seen, at, edge_limit, spread_limit, dark_scene=False):
     light = seen.light[at][rows, columns]
     if dark_scene and _percentile(light, 50) >= 0:
         return False
-    if light.std() >= spread_limit:
+    if _spread(light) >= spread_limit:
         return False
-    if seen.one_way[at][rows, columns].mean() <= 0.95 or _percentile(seen.colour[at][rows, columns], 50) >= LIT_COLOUR:
+    if _share(seen.one_way[at][rows, columns]) <= 0.95 or _percentile(seen.colour[at][rows, columns], 50) >= LIT_COLOUR:
         return False
     levels = seen.gray_change[at][rows, columns]
     low, high = math.log(FACTORS[0]), math.log(FACTORS[1])
-    if ((light > low) & (light < high)).mean() <= 0.97 or max(
-            ((light < 0.02) | (levels < SAME_LEVELS)).mean(), ((light > -0.02) | (levels > -SAME_LEVELS)).mean()) <= 0.95:
+    if _share((light > low) & (light < high)) <= 0.97 or max(
+            _share((light < 0.02) | (levels < SAME_LEVELS)), _share((light > -0.02) | (levels > -SAME_LEVELS))) <= 0.95:
         return False
     if _percentile(seen.step[at][rows, columns], 90) >= edge_limit:
         return False
@@ -245,7 +277,8 @@ class MaskCleaner:
         keep = None if unseen is None else cv2.bitwise_and(unseen[region], found)
         seen = _Compared(frame, scene)
         count, labels = cv2.connectedComponents(found, connectivity=8, ltype=cv2.CV_16U)
-        differs = cv2.compare(cv2.boxFilter(seen.difference, cv2.CV_32F, (5, 5)), limits['clean_same_level'], cv2.CMP_GE)
+        differs = cv2.compare(cv2.boxFilter(seen.difference, cv2.CV_16U, (5, 5), normalize=False),
+                              math.ceil(25 * limits['clean_same_level']), cv2.CMP_GE)
         left = cv2.bitwise_and(found, differs)
         present = _present(labels, count, left)
         counts['same'] = count - 1 - int(np.count_nonzero(present))
@@ -256,7 +289,7 @@ class MaskCleaner:
         left = self._trimmed(left, found, labels, count)
         counts['soft'] = int(np.count_nonzero(present & ~_present(labels, count, left)))
         still = []
-        _count, labels, stats, _centres = cv2.connectedComponentsWithStats(left, ltype=cv2.CV_16U)
+        _count, labels, stats, _centres = cv2.connectedComponentsWithStats(left)
         numbers = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= MIN_PART_PX) + 1
         boxes = stats[numbers, :4].astype(np.int64)
         boxes[:, 2:] += boxes[:, :2]
@@ -297,18 +330,17 @@ class MaskCleaner:
     @staticmethod
     def _trimmed(left, found, labels, count):
         """Threads that the cuts left behind go; a part nothing was cut from stays as it was, to the pixel."""
-        cut = labels[cv2.subtract(found, left) > 0]
-        if not len(cut):
+        cut = _present(labels, count, cv2.subtract(found, left))
+        if not cut.any():
             return left
-        whole = np.ones(count, np.uint8)
-        whole[cut] = 0
-        whole[0] = 0
-        return cv2.max(cv2.morphologyEx(left, cv2.MORPH_OPEN, _SQUARE[3]), cv2.min(whole[labels], left))
+        whole = np.concatenate(([False], ~cut)).astype(np.uint8)
+        untouched = (cv2.LUT(cv2.convertScaleAbs(labels), np.resize(whole, 256)) if count <= 256 else whole.take(labels))
+        return cv2.max(cv2.morphologyEx(left, cv2.MORPH_OPEN, _SQUARE[3]), cv2.min(untouched, left))
 
     @staticmethod
     def _uncovered(seen, part, at, since, ratio):
-        border = cv2.subtract(cv2.dilate(part, _SQUARE[5]), cv2.erode(part, _SQUARE[5])) > 0
-        now, was = (float(each[at][border].mean()) for each in seen.edges())
+        border = cv2.subtract(cv2.dilate(part, _SQUARE[5]), cv2.erode(part, _SQUARE[5]))
+        now, was = (cv2.mean(each, border)[0] for each in seen.edges(at))
         if was > ratio * now and was - now > UNCOVERED_LEVELS:
             return True
         if since < STILL_S:
