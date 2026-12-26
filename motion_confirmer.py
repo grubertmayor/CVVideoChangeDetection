@@ -19,7 +19,8 @@ that way. (Each side alone is too noisy: a person 12 px wide swings the legs; a 
 
 Somebody who comes out from behind something appears in parts, first the head, then the legs (S15 D5). The centre jumps with
 every part, so the proof fails, but one edge goes steadily. When the height changed by ``GREW`` within a window, the same
-proof is tried with the upper and with the lower edge, with the same limits.
+proof is tried with the upper and with the lower edge, with the same limits. The shift has to be sideways: the edge of a
+patch that grows or dissolves at one side walks as well.
 
 A large new object needs none of this (S14 H): a hand is in within four frames and then stands. A track not older than
 ``LARGE_MAX_AGE_S`` whose box covered at least ``large_min_pct`` of the picture in its last three sights, over at least
@@ -265,10 +266,11 @@ class MotionConfirmer:
                 continue
             if sides is None:
                 sides = [(edge, edge.tolist()) for edge in (b[:, 1], b[:, 3])]
-            needed = shift * sum(body[first:]) / n
+            if abs(xs[-1] - xs[first]) < shift * sum(body[first:]) / n:
+                continue                                     # a patch that grows or dissolves at one side goes nowhere
             for edge, ys in sides:
                 net = math.hypot(xs[-1] - xs[first], ys[-1] - ys[first])
-                if net < needed or net < straight * _way(xs, ys, first, max(1, n // 5)):
+                if net < straight * _way(xs, ys, first, max(1, n // 5)):
                     continue
                 result = self._moves(window, shift, t_min, straight, t, x, edge, size, _jumps(t, x, edge, size))
                 if result is not None and result['confirmed']:

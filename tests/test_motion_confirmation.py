@@ -2,7 +2,7 @@
 
 import math
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -97,6 +97,21 @@ class HiddenPartTests(WatchdogTestCase):
         for kind in TRACKERS:
             with self.subTest(tracker=kind):
                 self.assertIsNotNone(first_proof(kind, lambda t: [self.SEEN[round(t * 15)]], 16 / 15, fps=15.0, noise=0.0))
+
+    def test_the_edge_of_a_patch_that_grows_or_dissolves_proves_nothing(self):
+        """Uncovered background, a light patch: the edge walks steadily, but nothing goes sideways."""
+        confirmer, times = MotionConfirmer(frame_size=SIZE), [index / 16.0 for index in range(33)]
+        for name, box in (('dissolves', lambda gone: (100, 60, 120, 110 - gone)),
+                          ('sinks', lambda gone: (100, 60 + gone, 120, 110)),
+                          ('grows', lambda gone: (100, 60, 120, 72 + gone))):
+            for seed in range(8):
+                rng = np.random.default_rng(seed)
+                boxes = [tuple(np.array(box(10 * t)) + rng.normal(0, 0.4, 4)) for t in times]
+                with self.subTest(patch=name, seed=seed):
+                    proofs = [[confirmer.metrics(boxes[:n], times[:n])['confirmed'] for n in range(4, 34)]]
+                    with patch('motion_confirmer.GREW', math.inf):                       # only the centre and the size
+                        proofs.append([confirmer.metrics(boxes[:n], times[:n])['confirmed'] for n in range(4, 34)])
+                    self.assertEqual(*proofs)
 
     def test_a_person_who_stands_while_the_legs_come_and_go_does_not_move(self):
         shown = np.random.default_rng(4).random(200) > 0.5
