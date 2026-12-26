@@ -22,6 +22,9 @@ every part, so the proof fails, but one edge goes steadily. When the height chan
 proof is tried with the upper and with the lower edge, with the same limits. The shift has to be sideways: the edge of a
 patch that grows or dissolves at one side walks as well. ``edge_proof`` switches this rule off (S16 R).
 
+A track that was mostly a small blob far away (S16 S) is more often a scrap of leaves: ``small`` asks for more, see
+``SMALL_SHIFT``, and neither the edges, nor the size, nor the rule for large objects count.
+
 A large new object needs none of this (S14 H): a hand is in within four frames and then stands. A track not older than
 ``LARGE_MAX_AGE_S`` whose box covered at least ``large_min_pct`` of the picture in its last three sights, over at least
 ``LARGE_SPAN_S`` of real time, is confirmed at once. ``quiet_since``: earlier sights do not count (the processor moves it on
@@ -59,6 +62,8 @@ DEFAULT_MIN_HITS = 3
 DEFAULT_MAX_STEP_BODIES = 0.45
 DEFAULT_SIGMA_FLOOR_PX = 0.4
 GREW = 1.5                            # highest / lowest box in the window: a part of the object was hidden
+SMALL_FROM_S, SMALL_SHIFT, SMALL_STRAIGHT = 0.65, 1.0, 0.8     # windows, body lengths and way of a small one, at least
+SMALL_SIGHTS = 12                     # a track is small when most of its last sights were
 MIN_POINTS = 4                        # observations in a window; the size test needs 6
 MIN_GROWTH_POINTS = 6
 DEFAULT_LARGE_MIN_PCT = 4.0
@@ -66,6 +71,11 @@ LARGE_MAX_AGE_S = 1.5
 LARGE_SIGHTS = 3
 LARGE_SPAN_S = 0.12                   # three sights at 16 fps; at 30 fps 0.1 s of a damaged picture must not alert
 INDEPENDENT_PER_S = 16.0             # boxes nearer in time repeat the same error: they add no certainty
+
+
+def mostly_small(marks):
+    """``marks`` of the last sights of a track: more than half of them were small blobs."""
+    return 2 * sum(marks) > len(marks)
 
 
 def center(box):
@@ -170,6 +180,8 @@ class MotionConfirmer:
         self.effective_sigma_floor = max(1e-6, self.sigma_floor_px * width / REFERENCE_WIDTH_PX)
         self._motion = tuple(zip(WINDOWS_S, *([self.thresholds[k] for k in keys]
                                               for keys in (SHIFT_KEYS, T_KEYS, STRAIGHT_KEYS))))
+        self._motion_small = tuple((window, max(shift, SMALL_SHIFT), t_min, max(straight, SMALL_STRAIGHT))
+                                   for window, shift, t_min, straight in self._motion if window >= SMALL_FROM_S)
         self._growth = tuple(zip(GROWTH_WINDOWS_S, *([self.thresholds[k] for k in keys]
                                                      for keys in (GROWTH_KEYS, GROWTH_T_KEYS))))
         return self
@@ -191,14 +203,16 @@ class MotionConfirmer:
     def is_confirmed(self, boxes, times=None):
         return bool(self.metrics(boxes, times)['confirmed'])
 
-    def metrics(self, boxes, times=None):
+    def metrics(self, boxes, times=None, small=False):
         """The decision and the numbers of the window that proved it (else of the window nearest to a proof)."""
-        self.last_metrics = self._decide(boxes, times)
+        self.last_metrics = self._decide(boxes, times, small)
         return dict(self.last_metrics)
 
-    def judge(self, boxes, times, born):
+    def judge(self, boxes, times, born, small=False):
         """The decision about a track that is seen now: it moves, or it is large and new."""
-        result = self.metrics(boxes, times) if len(times) >= self.required_observations else self._reject()
+        result = self.metrics(boxes, times, small) if len(times) >= self.required_observations else self._reject()
+        if small:
+            return result
         if not result['confirmed'] and self._large_and_new(boxes, times, born):
             result.update(confirmed=True, reason='large', body=body_size(boxes[-1]))
             self.last_metrics = dict(result)
@@ -220,7 +234,7 @@ class MotionConfirmer:
                 return True
         return False
 
-    def _decide(self, boxes, times):
+    def _decide(self, boxes, times, small=False):
         if times is None:
             times = [index / self.fps for index in range(len(boxes))]
         seen = [(t, b) for t, b in zip(times, boxes) if b is not None]
@@ -237,7 +251,7 @@ class MotionConfirmer:
         size = np.maximum(w, h)
         jump = _jumps(t, x, y, size)
         best = None
-        for window, shift, t_min, straight in self._motion:
+        for window, shift, t_min, straight in self._motion_small if small else self._motion:
             result = self._moves(window, shift, t_min, straight, t, x, y, size, jump)
             if result is None:
                 continue
@@ -245,6 +259,8 @@ class MotionConfirmer:
                 return result
             if best is None or sum(result['conditions'].values()) > sum(best['conditions'].values()):
                 best = result
+        if small:
+            return best if best is not None else self._reject('window_too_short')
         result = self._steady_edge(t, x, b, h, size) if self.edge_proof else None
         if result is not None:
             return result

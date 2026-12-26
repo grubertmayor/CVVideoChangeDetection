@@ -77,7 +77,7 @@ def keep_blobs(processor, sink):
     shadow filter drops also depends on the objects known by then, so that is decided in the replay."""
     def keep(_frame, _index, *_rest, **_named):
         sink.append([(b.minX, b.minY, b.maxX, b.maxY, float(getattr(b, 'area', 0)), float(getattr(b, 'fill', 1)),
-                      getattr(b, 'light', None)) for b in processor.blobs])
+                      getattr(b, 'light', None), bool(getattr(b, 'small', False))) for b in processor.blobs])
         return False, False, 0, [], []
     processor._update_tracking = keep
     processor._without_light = list
@@ -110,9 +110,11 @@ class Replay(frame_processor.BaseProcessor):
 
     def feed(self, blobs, index, stamp):
         if not self._fed:                                # blobs begin where the warm-up ended
-            self._fed, self._quiet_since = True, stamp + getattr(frame_processor, 'LARGE_AFTER_WARMUP_S', 0.0)
+            self._fed = True                             # its own clock begins here too, not at the first frame of the clip
+            self._quiet_since = self.clock.now + getattr(frame_processor, 'LARGE_AFTER_WARMUP_S', 0.0)
         self.blobs[:] = [SimpleNamespace(minX=b[0], minY=b[1], maxX=b[2], maxY=b[3], area=b[4], fill=b[5], id=i,
-                                         light=b[6] if len(b) > 6 else None) for i, b in enumerate(blobs)]
+                                         light=b[6] if len(b) > 6 else None, small=len(b) > 7 and b[7])
+                         for i, b in enumerate(blobs)]
         if getattr(self, '_shadow_setting', dict().get)('shadow_filter_enabled'):
             for known in self._known_blobs():
                 self.blobs[known].light = None

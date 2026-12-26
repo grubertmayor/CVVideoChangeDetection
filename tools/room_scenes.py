@@ -1,13 +1,16 @@
-"""Clips made from the user's own frames of 2026-12-26 (S16): the light switched on and off, arms at the edge of the picture.
+"""Clips made from the user's own pictures of 2026-12-26 (S16): the light switched on and off, arms at the edge of the picture,
+small people far away on the street.
 
     folder = room_folder()                          # screenshots/session20, None when it is not there (never committed)
     frames, truth, info = clip('light', 0, folder)  # BGR 704x576 at 16 fps; truth: the object's box per frame or None
 
-The pictures show the user's room: they are read from that folder, kept in memory and written nowhere. Noise (sigma 2.5) and
+The street is a recording in logs/robot (its last part of the name in ``STREET``), the people are datasets/sprites. The pictures
+show the user's room and street: they are read from those folders, kept in memory and written nowhere. Noise (sigma 2.5) and
 H.264 at 512 kbit/s as in tools.session_scenes. The clock of the camera is painted over.
 """
 
 import functools
+import json
 import os
 from pathlib import Path
 
@@ -19,14 +22,95 @@ from tools.session_scenes import FPS, HEIGHT, WIDTH, frame
 
 FOLDER_ENV = 'FRAMEGUARD_SESSION20'
 NEEDED = ('131402', '131444', '131534', '131718', '131837', '131937')
-KINDS = {'light': 20, 'edge': 24}
+KINDS = {'light': 20, 'edge': 24, 'small': 18}
 START_S = 4.0                                       # empty: the detector learns the scene
 SWITCH_FRAMES = (1, 2, 4)
 ARMS = {'131402': (90, 160), '131444': (90, 160), '131534': (110, 230)}        # rows the arm is in; below it its shadow
 
 
+ROOT = Path(__file__).resolve().parents[1]
+STREET = '2026-12-26_12-13-25_*.mkv'                                          # logs/robot, 58 min of one camera
+STREET_PART = np.s_[:, 216:1064]                                              # the picture without the black sides
+WALKERS = ('validation/baseline_PETS2006_3', 'validation/baseline_PETS2006_7', 'tune/shadow_backdoor_37')
+ROAD = ((0, 382), (110, 396), (236, 416), (402, 424), (526, 416), (704, 392))      # the feet, at 704x576
+BUSH, VAN = 153, 540                                                          # its right side, its left side
+
+
+def ready(kind):
+    """The pictures this kind of clip is made of are on this PC."""
+    if kind == 'small':
+        return street() is not None and all((ROOT / 'datasets' / 'sprites' / name).is_dir() for name in WALKERS)
+    return room_folder() is not None
+
+
+def street():
+    return next(iter((ROOT / 'logs' / 'robot').glob(STREET)), None)
+
+
+def street_frames(start_s, count, step=1):
+    """``count`` pictures of the empty street, 704x576; the program's plate and the camera's clock are painted over."""
+    import av
+    out = []
+    with av.open(str(street())) as video:
+        stream = video.streams.video[0]
+        video.seek(int(start_s / stream.time_base), stream=stream)
+        for number, picture in enumerate(video.decode(stream)):
+            if number % step:
+                continue
+            picture = cv2.resize(picture.to_ndarray(format='bgr24')[STREET_PART], (WIDTH, HEIGHT), interpolation=cv2.INTER_AREA)
+            picture[498:568, 6:556] = (60, 70, 60)
+            picture[20:44, 520:690] = (230, 230, 210)
+            out.append(picture)
+            if len(out) == count:
+                break
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def _walker(name):
+    """([(BGR, alpha), ...] of one gait cycle, walks to the right)."""
+    folder = ROOT / 'datasets' / 'sprites' / name
+    steps = [cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_UNCHANGED) for path in sorted(folder.glob('f*.png'))]
+    return [(step[..., :3], step[..., 3]) for step in steps], json.loads((folder / 'meta.json').read_text('utf-8'))['dx'] > 0
+
+
+def _small(number, _source, _rng):
+    """Somebody 12 or 16 px high (at 320 px) walks over the street: from the edge, from behind the bush, from behind the van."""
+    steps, to_right = _walker(WALKERS[number % 3])
+    begins, height = ('edge', 'bush', 'van')[number // 3 % 3], (12, 16)[number // 9]
+    tall = height * WIDTH / 320.0
+    way = -1 if begins == 'van' else 1
+    start = {'edge': -4.0, 'bush': BUSH - 10.0, 'van': VAN + 10.0}[begins]
+    begin, speed = int(START_S * FPS), 0.8 * tall                              # 1.4 m/s of somebody 1.75 m high
+    pictures, truth = [], []
+    for index, picture in enumerate(street_frames(90 + 170 * number, begin + 13 * FPS)):
+        if index < begin:
+            pictures.append(picture)
+            truth.append(None)
+            continue
+        colour, alpha = steps[(index - begin) % len(steps)]
+        if to_right != (way > 0):
+            colour, alpha = colour[:, ::-1], alpha[:, ::-1]
+        size = max(3, int(round(colour.shape[1] * tall / colour.shape[0]))), int(round(tall))
+        alpha = cv2.resize(alpha.astype(np.float32) / 255.0, size, interpolation=cv2.INTER_AREA)
+        colour = cv2.resize(colour.astype(np.float32), size, interpolation=cv2.INTER_AREA)
+        middle = start + way * speed * (index - begin) / FPS
+        x, y = int(round(middle - size[0] / 2)), int(round(np.interp(middle, *zip(*ROAD)))) - size[1]
+        left = max(0, x, BUSH if begins == 'bush' else 0)
+        right = min(WIDTH, x + size[0], VAN if begins == 'van' else WIDTH)
+        if right - left >= 0.5 * size[0]:
+            at, part = np.s_[y:y + size[1], left:right], np.s_[:, left - x:right - x]
+            share = alpha[part][..., None]
+            picture[at] = np.clip(picture[at] * (1.0 - share) + colour[part] * share, 0, 255).astype(np.uint8)
+            truth.append((float(left), float(y), float(right), float(y + size[1])))
+        else:
+            truth.append(None)
+        pictures.append(picture)
+    return pictures, truth, {'walker': number % 3, 'from': begins, 'height': height}
+
+
 def room_folder():
-    folder = Path(os.environ.get(FOLDER_ENV) or Path(__file__).resolve().parents[1] / 'screenshots' / 'session20')
+    folder = Path(os.environ.get(FOLDER_ENV) or ROOT / 'screenshots' / 'session20')
     return folder if all(list(folder.glob('*_{}_*_full.jpg'.format(name))) for name in NEEDED) else None
 
 
@@ -133,6 +217,7 @@ def _edge(number, source, rng):
 
 
 def clip(kind, number, folder):
-    rng = np.random.default_rng([number, sorted(KINDS).index(kind), 16])
-    pictures, truth, info = (_light if kind == 'light' else _edge)(number, parts(str(folder)), rng)
+    rng = np.random.default_rng([number, {'edge': 0, 'light': 1, 'small': 2}[kind], 16])
+    make = {'light': _light, 'edge': _edge, 'small': _small}[kind]
+    pictures, truth, info = make(number, None if kind == 'small' else parts(str(folder)), rng)
     return session_scenes._encoded(pictures), truth, dict(info, name='{}_{}'.format(kind, number), kind=kind, seed=number, fps=FPS)

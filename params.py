@@ -971,6 +971,21 @@ _SPECS = (
         ),
     ),
     _spec(
+        'small_object_px', 'Ловити дрібні об’єкти (від, px)', 'int', 25, 0, 200, 1, 'px',
+        'Людина далеко на вулиці займає менше пікселів, ніж «Мінімальна площа», і її пляма відкидалася. Тепер пляма від цієї '
+        'площі до мінімальної теж іде до трекера, але лише коли стоїть сама: у рамці до 160 px², без більших плям поруч '
+        '(«Відстань злиття блобів») і одна на весь кадр. Дві й більше дрібних плям одразу — це листя, вода чи сніг: тоді '
+        'правило мовчить 2 с. Доказ руху для неї суворіший: не менше 0,65 с і шлях на повну довжину тіла, рівно в один бік. '
+        'Плями від «Мінімальної площі» обробляються як раніше',
+        'дрібніші об’єкти знову відкидаються, менше тривог від листя, дощу й снігу',
+        'ловляться ще дрібніші об’єкти, більше шуму; 0 вимикає правило, усе працює точно як раніше',
+        PIPELINE_ORDER[8], impact='accuracy', new=True,
+        note='Площа рахується для розміру обробки 320 px і перераховується для іншого. Людина нижча за 12 px не '
+             'обіцяється: для неї збільште «Розмір обробки». Двоє далеких людей окремо одна від одної ловляться, як раніше. '
+             'Пресети «ніч» вимикають правило: вночі воно користі не дало. Коли «Мінімальна площа» не більша за це '
+             'значення, налаштування нічого не змінює.',
+    ),
+    _spec(
         'blob_merge_distance', 'Відстань злиття блобів', 'int', 16, 0, 40, 1, 'px',
         'Зливає фрагменти маски, розділені невеликим проміжком, в один блоб.',
         'Більше: розірвані частини одного об’єкта і листя зливаються, менше '
@@ -1981,7 +1996,7 @@ BASIC_PARAMS = frozenset({
     'corruption_filter_enabled', 'wind_stabilization', 'exposure_guard_enabled', 'light_switch_guard_enabled', 'brightness_compensation_enabled',
     'preprocessing_blur_size', 'warmup_frames', 'gsoc_replace_rate', 'gsoc_hits_threshold',
     'subsense_min_color_dist_threshold', 'subsense_color_input', 'mog2_var_threshold', 'mog2_history',
-    'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',
+    'morph_open_size', 'morph_close_size', 'min_area_px', 'small_object_px', 'blob_merge_distance', 'fill_ratio',
     'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'tracker_edge_proof_enabled', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
 })
 for _key, _spec_of in list(PARAM_SPECS.items()):

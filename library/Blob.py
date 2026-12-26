@@ -39,6 +39,7 @@ def _make_blob(area, x0, x1, y0, y1, fill):
     blob.fill = fill
     blob.id = 0
     blob.light = None
+    blob.small = False
     return blob
 
 
@@ -62,6 +63,18 @@ def _few_blobs(mask, connectivity, min_area):
         blob.id = len(blobs)
         blobs.append(blob)
     return blobs
+
+
+def with_lone_small(blobs, min_area, distance, box_limit):
+    """The blobs from ``min_area`` px on; behind them, marked ``small``, the smaller ones that stand alone: in a box below
+    ``box_limit`` px², none of the others nearer than ``distance``. A scrap next to something larger is a part of it (S16 S)."""
+    kept = [blob for blob in blobs if blob.area >= min_area]
+    lone = [blob for blob in blobs if blob.area < min_area and blob.width * blob.height < box_limit
+            and not any(blob.minX < other.maxX + distance and blob.maxX > other.minX - distance
+                        and blob.minY < other.maxY + distance and blob.maxY > other.minY - distance for other in kept)]
+    for blob in lone:
+        blob.small = True
+    return kept + lone
 
 
 def extract_blobs(mask, min_distance=8, min_area=None, contours=None):
@@ -171,7 +184,7 @@ def extract_blobs(mask, min_distance=8, min_area=None, contours=None):
 class Blob:
     __slots__ = (
         'contours', 'minX', 'minY', 'maxX', 'maxY',
-        'width', 'height', 'area', 'fill', 'id', 'light',
+        'width', 'height', 'area', 'fill', 'id', 'light', 'small',
     )
 
     @classmethod
@@ -191,6 +204,7 @@ class Blob:
         blob.fill = fill
         blob.id = 0
         blob.light = None
+        blob.small = False
         return blob
 
     def __init__(self, contours):
@@ -210,6 +224,7 @@ class Blob:
         self.fill = self.area / float(box_area) if box_area > 0 else 0.0
         self.id = 0
         self.light = None         # share that is only sun or shadow (shadow_filter), None: not known
+        self.small = False        # below the usual limit of the area, let in because it stands alone
 
     def drawRect(self, image, color=(100, 255, 100), thickness=1):
         return image.rect(

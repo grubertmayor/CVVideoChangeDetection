@@ -15,10 +15,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from library.Blob import extract_blobs
+from library.Blob import extract_blobs, with_lone_small
 from library.DynamicData import DynamicData
 from library.utils import StageTimer, filter_blobs, _get_morph_kernels
-from motion_confirmer import DEFAULTS as MOTION_DEFAULTS, MotionConfirmer, REFERENCE_FPS, velocity
+from motion_confirmer import DEFAULTS as MOTION_DEFAULTS, MotionConfirmer, REFERENCE_FPS, REFERENCE_WIDTH_PX, SMALL_SIGHTS, \
+    mostly_small, velocity
 from brightness import SIZE as BRIGHTNESS_SIZE
 from brightness import BrightnessCompensation
 from object_memory import ObjectMemory
@@ -58,6 +59,8 @@ def _log_rate_limited(key, message, *args):
 LARGE_AFTER_WARMUP_S = 1.0       # what stood there while the model learned uncovers its background when it leaves
 LARGE_GAIN_STEP = 0.05           # the camera's exposure changed by this share from one frame to the next
 
+SMALL_BOX_PX = 160.0             # px² at 320 px: a small blob that is let in alone has a smaller box (S16 S)
+SMALL_AT_ONCE, SMALL_PAUSE_S = 1, 2.0       # more of them in one frame are leaves, water or snow: none is let in for so long
 KNOWN_OBJECT_SHARE = 0.3         # the blob of an alerted object covers at least this share of its box (S14 S)
 
 # SuBSENSE model errors closer together than this are one burst: one status message.
@@ -336,15 +339,16 @@ class SimpleTracker:
         area2 = (second[2] - second[0]) * (second[3] - second[1])
         return inter / max(area1 + area2 - inter, 1e-9), inter / max(min(area1, area2), 1e-9)
 
-    def _new_track(self, box, now):
+    def _new_track(self, box, now, small=False):
         track = {'id': self.next_id, 'box': tuple(box), 'times': deque(), 'positions': deque(), 'missed': 0,
-                 'confirmed': False, 'metrics': {}, 'velocity': (0.0, 0.0), 'born': now}
+                 'confirmed': False, 'metrics': {}, 'velocity': (0.0, 0.0), 'born': now, 'small': deque(maxlen=SMALL_SIGHTS)}
         self.next_id += 1
-        self._record_hit(track, box, now)
+        self._record_hit(track, box, now, small)
         return track
 
-    def _record_hit(self, track, box, now):
+    def _record_hit(self, track, box, now, small=False):
         track['box'] = tuple(box)
+        track['small'].append(bool(small))
         track['times'].append(now)
         track['positions'].append(tuple(box))
         while track['times'][0] < now - self.motion_confirmer.history_s or len(track['times']) > 256:
@@ -383,8 +387,10 @@ class SimpleTracker:
             found.append((score + 1.0 - distance[t, b] / gate[t, b], int(t), int(b)))
         return sorted(found, reverse=True)
 
-    def update(self, boxes, frame_idx=None, now=None):
-        """``now``: seconds of this frame; without it frame numbers divided by the frame rate."""
+    def update(self, boxes, frame_idx=None, now=None, small=None):
+        """``now``: seconds of this frame; without it frame numbers divided by the frame rate. ``small``: which of the boxes
+        are small blobs let in although they are below the usual limit."""
+        small = small or [False] * len(boxes)
         self._frame_idx = self._frame_idx + 1 if frame_idx is None else int(frame_idx)
         if now is None:
             now = self._frame_idx / self.motion_confirmer.fps
@@ -395,19 +401,21 @@ class SimpleTracker:
         matched_tracks, matched_boxes = set(), set()
         for _score, t, b in self._candidates(boxes, now):
             if t not in matched_tracks and b not in matched_boxes:
-                self._record_hit(self.tracks[t], boxes[b], now)
+                self._record_hit(self.tracks[t], boxes[b], now, small[b])
                 matched_tracks.add(t)
                 matched_boxes.add(b)
         for index, track in enumerate(self.tracks):
             if index not in matched_tracks:
                 track['missed'] += 1              # analysed frames: a pause without frames does not age a track
         self.tracks = [track for track in self.tracks if track['missed'] < self.max_age]
-        self.tracks.extend(self._new_track(box, now) for index, box in enumerate(boxes) if index not in matched_boxes)
+        self.tracks.extend(self._new_track(box, now, small[index]) for index, box in enumerate(boxes)
+                           if index not in matched_boxes)
         self._newly_confirmed_ids = []
         for track in self.tracks:
             if track['confirmed'] or track['missed']:
                 continue
-            track['metrics'] = self.motion_confirmer.judge(track['positions'], track['times'], track['born'])
+            track['metrics'] = self.motion_confirmer.judge(
+                track['positions'], track['times'], track['born'], mostly_small(track['small']))
             if track['metrics']['confirmed']:
                 track['confirmed'] = True
                 self._newly_confirmed_ids.append(track['id'])
@@ -568,7 +576,7 @@ class OCSortTracker:
         self._newly_confirmed_ids = []
         self._previous_ids = set()
 
-    def update(self, boxes, frame_idx=None, now=None):
+    def update(self, boxes, frame_idx=None, now=None, small=None):
         if frame_idx is None:
             self.frame_idx += 1
         else:
@@ -581,7 +589,7 @@ class OCSortTracker:
             now = self.frame_idx / (self.motion_confirmer.fps if self.motion_confirmer else REFERENCE_FPS)
 
         try:
-            result = self.tracker.update(dets, now)
+            result = self.tracker.update(dets, now, small)
             ids = [int(track_id) for track_id in result[:, 4]]
             alive = None
             if hasattr(self.tracker, 'get_alive_confirmed_tracks'):
@@ -704,6 +712,7 @@ class BaseProcessor:
         self.box_gaps = []               # (id, seconds, reason) of boxes that came back on this frame (S13 T7)
         self._light_error_at = float('-inf')
         self._gain_seen = 1.0            # brightness gain of the last frame
+        self._small_pause_until = float('-inf')         # no small blobs are let in before (S16 S)
         self._quiet_since = float('-inf')   # large new objects count only from here on (S14 H)
         self._jump = (float('inf'), float('-inf'))      # the last jump of the brightness, first and last moment
         self.light_ms = 0.0              # compensation + exposure guard on the last frame, for the stage table
@@ -1036,14 +1045,28 @@ class BaseProcessor:
         timer.lap('clean')
         return mask
 
+    def _smallest_px(self, mask):
+        """(area, box) in px² of the smallest blob that is let in alone (S16 S), at this size of the picture; (0, 0): none."""
+        smallest = float(self.settings.get('small_object_px', 0) or 0)
+        scale = (max(mask.shape[:2]) / REFERENCE_WIDTH_PX) ** 2
+        return (smallest * scale, SMALL_BOX_PX * scale) if 0 < smallest * scale < self.settings['min_area_px'] else (0, 0)
+
     def _extract_blobs(self, mask, timer):
         self._mask = mask
-        self.blobs[:] = extract_blobs(
-            mask,
-            min_distance=int(self.settings.get('blob_merge_distance', 16)),
-            min_area=self.settings['min_area_px'],
-        )
+        distance, usual = int(self.settings.get('blob_merge_distance', 16)), self.settings['min_area_px']
+        smallest, box_limit = self._smallest_px(mask)
+        blobs = extract_blobs(mask, min_distance=distance, min_area=smallest or usual)
+        self.blobs[:] = with_lone_small(blobs, usual, distance, box_limit) if smallest else blobs
         timer.lap('blobs')
+
+    def _drop_small_crowds(self):
+        """Small blobs are let in only in a calm picture: on the real clips water, snow and leaves gave 57 false alerts more
+        (123 -> 180), with this condition none."""
+        small = [blob for blob in self.blobs if getattr(blob, 'small', False)]
+        if len(small) > SMALL_AT_ONCE:
+            self._small_pause_until = self.clock.now + SMALL_PAUSE_S
+        if small and self.clock.now <= self._small_pause_until:
+            self.blobs[:] = [blob for blob in self.blobs if not getattr(blob, 'small', False)]
 
     def _filter_blobs(self, bgr_frame, timer):
         max_area_pct = self.settings.get('max_area', 0)
@@ -1055,6 +1078,7 @@ class BaseProcessor:
             max_area_px,
             self.settings.get('fill_ratio', 0.0),
         )
+        self._drop_small_crowds()
         timer.lap('filter')
         self._drop_light(bgr_frame, timer)
         self.data.nblobs = len(self.blobs)
@@ -1087,12 +1111,13 @@ class BaseProcessor:
         """``light`` of every blob: its share of mere light, None when it cannot be told (it stays) or is a known object."""
         known = self._known_blobs()
         unknown = [blob for index, blob in enumerate(self.blobs) if index not in known]
+        smallest, _box = self._smallest_px(bgr_frame)            # what is solid is measured by the size that lets a blob in
         for index in known:
             self.blobs[index].light = None
         shares = self._light.light_shares(
             bgr_frame, self._mask, [(blob.minX, blob.minY, blob.maxX, blob.maxY) for blob in unknown],
             float(self._shadow_setting('shadow_correlation')), float(self._shadow_setting('shadow_color_limit')),
-            solid_px=int(self.settings['min_area_px']))
+            solid_px=[int(smallest if getattr(blob, 'small', False) else self.settings['min_area_px']) for blob in unknown])
         for blob, share in zip(unknown, shares):
             blob.light = share
             self.light_counts['doubt'] += share is None          # no texture to compare
@@ -1241,7 +1266,8 @@ class BaseProcessor:
         confirmer = getattr(self.tracker, 'motion_confirmer', None)
         if isinstance(confirmer, MotionConfirmer):               # a settings change makes a new one
             confirmer.quiet_since, confirmer.jump = self._quiet_since, self._jump
-        self.tracker.update(boxes, frame_idx, now)
+        small = [getattr(b, 'small', False) for b in self.blobs]
+        self.tracker.update(boxes, frame_idx, now, **({'small': small} if any(small) else {}))
         elapsed = 0.0 if self._tracked_at is None else now - self._tracked_at
         self._tracked_at = now
         blind_reason, self._blind_reason = self._blind_reason or 'frames', None

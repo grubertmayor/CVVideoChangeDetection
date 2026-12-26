@@ -1,6 +1,6 @@
-"""The light switched on and off, arms at the edge of the picture: alerts on the clips of tools.room_scenes (S16 L, E).
+"""The light switched on and off, arms at the edge, small people far away: alerts on the clips of tools.room_scenes (S16 L, E, S).
 
-    python -m tools.room_bench                                                     # 44 clips, 2 algorithms, 2 trackers
+    python -m tools.room_bench                                                     # 62 clips, 2 algorithms, 2 trackers
     python -m tools.room_bench --kinds light --trackers simple --set light_switch_guard_enabled=false
 
 The clips show the user's room: they are made in memory and written nowhere (``--cache`` keeps them in a folder outside the
@@ -93,8 +93,11 @@ def main(argv=None):
     args = p.parse_args(argv)
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(errors='replace')
-    if room_scenes.room_folder() is None:
-        print('The pictures are not here (screenshots/session20): nothing to measure.')
+    kinds = [kind for kind in args.kinds.split(',') if room_scenes.ready(kind)]
+    if len(kinds) < len(args.kinds.split(',')):
+        print('Not here (screenshots/session20, the recording of the street): {}'.format(
+            ', '.join(sorted(set(args.kinds.split(',')) - set(kinds)))))
+    if not kinds:
         return 2
     if args.cache:
         if track_real.ROOT in Path(args.cache).resolve().parents:
@@ -102,7 +105,7 @@ def main(argv=None):
         Path(args.cache).mkdir(parents=True, exist_ok=True)
     extra = {k: eval_events._parse_override(v) for k, v in (item.split('=', 1) for item in args.set)}
     begin = time.perf_counter()
-    tasks = [(kind, number, algorithm, tracker, extra, args.cache) for kind in args.kinds.split(',')
+    tasks = [(kind, number, algorithm, tracker, extra, args.cache) for kind in kinds
              for number in range(room_scenes.KINDS[kind]) for algorithm in args.algorithms.split(',')
              for tracker in args.trackers.split(',')]
     rows = track_bench.pooled(run_clip, tasks, args.workers)

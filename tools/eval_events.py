@@ -147,6 +147,7 @@ for _key in (
     'brightness_compensation_enabled',
     'light_switch_guard_enabled',
     'light_switch_warmup_s',
+    'small_object_px',
     'tracker_max_age',
     'alert_dedup_iou',
     'ocsort_center_gate_bodies',

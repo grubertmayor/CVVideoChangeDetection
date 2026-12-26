@@ -169,12 +169,14 @@ class ShadowFilter:
     def light_shares(self, frame, mask, boxes, min_correlation=DEFAULTS['shadow_correlation'],
                      color_limit=DEFAULTS['shadow_color_limit'], solid_px=0):
         """For every blob the share of its textured pixels that are only lit differently, None without enough texture to
-        tell. 0.0 when something solid of ``solid_px`` pixels or more stands in it: a person together with a long shadow."""
+        tell. 0.0 when something solid of ``solid_px`` pixels or more (one value, or one for each blob) stands in it: a person
+        together with a long shadow."""
+        solid = list(solid_px) if isinstance(solid_px, (list, tuple)) else [solid_px] * len(boxes)
         fitted = _fit(frame)
         if fitted is not frame:
             across, down = fitted.shape[1] / frame.shape[1], fitted.shape[0] / frame.shape[0]
             boxes = [(x1 * across, y1 * down, x2 * across, y2 * down) for x1, y1, x2, y2 in boxes]
-            frame, mask, solid_px = fitted, _fit(mask, cv2.INTER_NEAREST), solid_px * across * down
+            frame, mask, solid = fitted, _fit(mask, cv2.INTER_NEAREST), [each * across * down for each in solid]
         if self.background is None or self.background.shape != frame.shape:
             return [None] * len(boxes)
         height, width = mask.shape[:2]
@@ -188,14 +190,14 @@ class ShadowFilter:
             whole = min(left), min(top), max(right), max(bottom)
             maps = _Maps(frame, self.background, self._unseen, whole, min_correlation, color_limit)
         shares = []
-        for (x1, y1, x2, y2), place in zip(inner, around):
+        for (x1, y1, x2, y2), place, least in zip(inner, around, solid):
             if x2 <= x1 or y2 <= y1:
                 shares.append(None)
                 continue
             region = whole or place
             found = maps if whole else _Maps(frame, self.background, self._unseen, region, min_correlation, color_limit)
             part = slice(y1 - region[1], y2 - region[1]), slice(x1 - region[0], x2 - region[0])
-            shares.append(self._share(mask[y1:y2, x1:x2], found, part, solid_px))
+            shares.append(self._share(mask[y1:y2, x1:x2], found, part, least))
         return shares
 
     def _share(self, blob, maps, part, solid_px):

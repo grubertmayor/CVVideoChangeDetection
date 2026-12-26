@@ -153,6 +153,7 @@
  "subsense_morph_open_size": 5,
  "subsense_morph_close_size": 0,
  "min_area_px": 80,
+ "small_object_px": 25,
  "blob_merge_distance": 12,
  "max_area": 0,
  "fill_ratio": 0.3,
