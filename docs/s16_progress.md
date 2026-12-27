@@ -130,6 +130,14 @@ The final code: SuBSENSE 22 / 24 with Simple, 24 / 24 with OC-SORT, GSOC 24 / 24
 - E: «entered» does not prove a way. A hand that comes in where another object was lost within 3 s and stands gets its own alert after
   2.5 s (as with «large»), before it was taken for the old object.
 
+Second review, of the last commits, four findings, repaired in 4658e46:
+
+- While something large hid the scene the stabiliser gave the model the frame without the shift it had held: a jump of 5 px. The proven
+  shift stays now.
+- An ignore zone had a say in whether a shift is right: water in a zone could move the picture. It is left out.
+- A password with a «/» typed in «Сервіс» was not recognised and stood on the command line of the tool. It goes by the environment now.
+- Settings with the old daytime defaults of SuBSENSE were taken for the night preset and would have lost the two new rules.
+
 ## N. The camera was nudged: `wind_stabilization` works better, but stays off by default
 
 - The benches never used the stabiliser, even with the setting on: `tools.track_bench._process` does now, as the app does.
@@ -141,7 +149,7 @@ The final code: SuBSENSE 22 / 24 with Simple, 24 / 24 with OC-SORT, GSOC 24 / 24
 | on the same code | off | on |
 |---|---|---|
 | 8 rows, missed / no own / false | 146 / 649 / 124 | 144 / 647 / 126 |
-| the five clips it moves, five beginnings each, missed / false | 28 / 2 | 24 / 11 |
+| the five clips it moves, five beginnings each, missed / false | 28 / 2 | 24 / 12 |
 | street, nudge 4–5 px, 4 shifts × 2 algorithms, false | 54 | 0 |
 | 13 px, 2 × 2 | 29 | 0 |
 | 26 px, 2 × 2 | 11 | 5 |
@@ -154,6 +162,8 @@ The final code: SuBSENSE 22 / 24 with Simple, 24 / 24 with OC-SORT, GSOC 24 / 24
 - Cost on this PC: 4 ms (p95 5.8) for a camera that stands, 5 ms (p95 8) while it shakes; before 4 (5.8) and 4.3 (6.4). The task's goal of
   3 ms is not reached, it was not reached before either.
 - After a shift of 26 px and more the false alerts lie in the strip beyond the old edge of the picture that nobody sees.
+- The five clips, the nudges and the trees were measured again after the second review (24 / 11 before, the others the same). The 8 rows
+  with it on were not: 20 of 3500 frames at most differ from before, by 3 px at most.
 
 ## Everything together
 
@@ -186,3 +196,19 @@ The final code: SuBSENSE 22 / 24 with Simple, 24 / 24 with OC-SORT, GSOC 24 / 24
 
   SuBSENSE is below its limit of 50. GSOC by day misses the target of 30 by up to 2 ms in the waterfall, the hard limit of 40 holds. The
   new rules together cost less than the difference between two runs; the stabiliser adds 2–4 ms where it is on.
+
+## The full run
+
+One run of 254 modules, a process each: 2718 tests in 69 min on 0e59f1c. Seven modules were not clean:
+
+| module | what it was | what was done |
+|---|---|---|
+| test_subsense_cleanup, 1 test | an OpenCV error in the light rule left `process_frame` (fault of S16) | caught, logged, the frame goes on |
+| test_min_area_units, 1 test, both trackers | at 160 px the small-people limit let in specks of 6 px (fault of S16) | the limit is not scaled down below 320 px |
+| test_s13_gst_decoder, 1 test | red now and then, on the code of S15 too: the bench counted its own colour conversion | measured at the end of the decoder, 10 of 10 |
+| test_link_sources, 1 test | no heartbeat within 5 s while other work was running on the PC | unchanged, green 3 of 3 alone |
+| test_u3_review_fixes, test_ui_journal, test_ui_settings_pages | every test OK, then the process dies while it closes | not repaired, see below |
+
+- After the repairs 91 modules ran again: the red ones and all that use a changed file. Every test is green.
+- **Open:** some window modules (these three, `test_ui_robot_pages`, `test_s16_eyes`) end with code 3 or an access violation after «OK», when
+  Python is already closing and no Python code runs. The code of S15 does the same in the same modules, so S16 did not bring it. The cause was not looked for.
