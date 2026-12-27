@@ -131,7 +131,9 @@ class VehicleLossTest(WatchdogTestCase):
         self.addCleanup(robot.stop)
         gcs = Gcs('udpout:127.0.0.1:{}'.format(robot.port))
         self.addCleanup(gcs.close)
-        gcs.wait('HEARTBEAT', timeout=5)
+        # with this seed our first three packets are lost, so the robot knows us only after 3 s; its first heartbeat that
+        # is not lost comes after 3, 4 or 6 s, by the order of its first messages in this process: 5 s were too short
+        gcs.wait('HEARTBEAT', timeout=15)
         for _attempt in range(8):               # ~60 msg/s of ATTITUDE; the command may be lost
             try:
                 gcs.set_interval(mavlink.MAVLINK_MSG_ID_ATTITUDE, 50, timeout=0.5)

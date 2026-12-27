@@ -11,6 +11,7 @@ import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import unittest  # noqa: E402
 
 import mkl_compat  # noqa: E402,F401  (must precede numpy import in test modules)
@@ -133,6 +134,34 @@ def arm_watchdog(seconds):
 def disarm_watchdog():
     faulthandler.cancel_dump_traceback_later()
     _watchdog_send('off')
+
+
+def _end_qt():
+    """Windows that tests left alive go in an orderly way, the application last. Without it PySide destroys what is left when
+    Python closes, in the order of a hash table, and the process died after «OK» now and then."""
+    widgets = sys.modules.get('PySide6.QtWidgets')
+    if widgets is None or widgets.QApplication.instance() is None:
+        return
+    import gc
+    import shiboken6
+    arm_watchdog(WatchdogTestCase.WATCHDOG_SECONDS)
+    try:
+        for thread in threading.enumerate():
+            if thread.name == 'gstreamer-probe':     # in the middle of an import: Python must not close under it
+                thread.join(20)
+        gc.collect()                                 # windows held only by their own lambdas
+        for window in widgets.QApplication.topLevelWidgets():
+            if shiboken6.isValid(window) and window.parent() is None:
+                shiboken6.delete(window)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        widgets.QApplication.instance().shutdown()
+    finally:
+        disarm_watchdog()
+
+
+# atexit runs the last one first: this one has to be registered after PySide's own, which its import registers
+from PySide6.QtCore import QCoreApplication, QEvent  # noqa: E402
+atexit.register(_end_qt)
 
 
 def open_real_store():
