@@ -82,6 +82,7 @@ def _hint(text):
 def has_credentials(word):
     """A URL with a user / password in it (rtsp://user:pass@host/...)."""
     return '://' in word and ('@' in word.split('://', 1)[1].split('/', 1)[0]
+                              or privacy.CREDENTIALS_SLASH.search(word) is not None
                               or any(pattern.search(word) for pattern in privacy.SECRETS))
 
 

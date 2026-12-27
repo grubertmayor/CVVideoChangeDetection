@@ -107,6 +107,38 @@ class LightsAtNightTests(WatchdogTestCase):
         self.assertGreaterEqual(right.mean(), 0.95)
 
 
+class NeverJumpsTests(WatchdogTestCase):
+    """What the model sees must not jump: every edge would be new to it."""
+
+    def steady(self, count, thing=lambda index, picture: None, camera=(5, 3), zones=None):
+        steady, rng, out = FrameStabilizer({KEY: True}), np.random.default_rng(6), []
+        for index in range(count):
+            dx, dy = camera if index >= 10 else (0, 0)
+            picture = YARD[40 + dy:40 + dy + HEIGHT, 40 + dx:40 + dx + WIDTH].copy()
+            thing(index, picture)
+            picture = np.clip(picture + rng.normal(0.0, 2.0, picture.shape), 0, 255).astype(np.uint8)
+            out.append(steady.process(picture, zones).shift)
+        return np.array(out)
+
+    def test_a_nudged_camera_stays_put_back_while_something_large_hides_the_scene(self):
+        noise = np.random.default_rng(8).uniform(0, 255, (60, HEIGHT, WIDTH, 3)).astype(np.float32)
+
+        def lorry(index, picture):
+            if 20 <= index < 80:                                             # longer than the 30 frames for a new reference
+                picture[:, :300] = noise[index - 20][:, :300]
+        found = self.steady(110, lorry)
+        self.assertLessEqual(np.abs(found[10:] - (-5, -3)).max(), 1.0)
+
+    def test_water_in_an_ignore_zone_has_no_say(self):
+        noise = np.random.default_rng(9).uniform(0, 255, (60, HEIGHT, WIDTH, 3)).astype(np.float32)
+
+        def water(index, picture):
+            picture[:] = 110 + 0.35 * (picture - 110)                        # a dull day: the water differs more than the rest
+            picture[:, :220] = noise[index][:, :220]
+        found = self.steady(60, water, zones=[(0.0, 0.0, 220.0 / WIDTH, 1.0)])
+        self.assertLessEqual(np.abs(found[12:] - (-5, -3)).max(), 1.0)
+
+
 class DefaultTests(WatchdogTestCase):
     def test_it_stays_off_by_default_and_in_the_presets(self):
         """One false alert more on the 26 clips (snowFall, in every one of ten runs): the condition of the task is not met."""

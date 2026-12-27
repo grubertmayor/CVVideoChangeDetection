@@ -1941,9 +1941,9 @@ def migrate_morphology_settings(settings):
     return result
 
 
-# S16: rules that are off at night, and the values only that preset has (neither the day presets nor the defaults)
+# S16: rules that are off at night, and the values only that preset has (not the day presets, the defaults or the older defaults)
 NIGHT_RULES = {'light_switch_guard_enabled': False, 'small_object_px': 0}
-NIGHT_MARKS = ({'subsense_min_color_dist_threshold': 30, 'subsense_required_bg_samples': 2},
+NIGHT_MARKS = ({'subsense_min_color_dist_threshold': 30, 'subsense_required_bg_samples': 2, 'tracker_max_step_bodies': 0.45},
                {'gsoc_hits_threshold': 56, 'gsoc_learning_rate': 0.005})
 
 

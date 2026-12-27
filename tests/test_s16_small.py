@@ -187,6 +187,9 @@ class SettingTests(WatchdogTestCase):
                 self.assertEqual({key: value for key, value in done.items() if key not in new}, old)
                 self.assertEqual(params.migrate_night_settings(dict(old, **{KEY: 30}))[KEY], 30)               # his own stays
         self.assertEqual(params.migrate_night_settings({}), {})
+        before = json.loads((ROOT / 'presets' / 'pre_optimization.json').read_text(encoding='utf-8'))      # the defaults of long ago
+        before = {key: value for key, value in params.migrate_min_area_settings(before).items() if key != 'meta'}
+        self.assertEqual(params.migrate_night_settings(before), before)
         everything = {key: value for key, value in DEFAULT_SETTINGS.items() if key not in new}
         self.assertEqual(params.migrate_night_settings(everything), everything)
 

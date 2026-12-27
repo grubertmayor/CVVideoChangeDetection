@@ -314,6 +314,15 @@ class ServiceArgumentsTests(PrivacyCase):
         self.assertEqual(sorted(self.started()[1].values()), sorted(['rtsp://b:second@198.51.100.8/x', URL]))
         self.assertNotIn('second', self.page.args.text())
 
+    def test_a_password_with_a_slash_never_stands_on_the_command_line(self):
+        for url in ('rtsp://admin:pa/ss@{}/live'.format(HOST), 'rtsp://admin:p@a/ss@{}/live'.format(HOST)):
+            for word in (url, '--upstream=' + url):
+                with self.subTest(word=word):
+                    self.type(word)
+                    args, env = self.started()
+                    self.assertEqual(env, {'FRAMEGUARD_TOOL_SECRET_1': url})
+                    self.assertNotIn('ss@', ' '.join(args))
+
     def test_a_deleted_address_leaves_the_password_of_the_other(self):
         second = 'rtsp://b:second@198.51.100.8/x'
         for kept, gone in ((URL, second), (second, URL)):

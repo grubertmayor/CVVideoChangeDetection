@@ -200,6 +200,13 @@ def run(units, decoder, compliance=None, paced=True, reorder=None, measure=False
         pipeline.add(element)
     if not all(a.link(b) for a, b in zip(elements, elements[1:])):
         raise RuntimeError('cannot link {}'.format(decoder))
+    came = {}
+
+    def out_of_the_decoder(_pad, info):
+        came[info.get_buffer().pts] = time.perf_counter()
+        return Gst.PadProbeReturn.OK
+    # the conversion behind it belongs to the bench: 2 ms, 14 on an idle PC with a slow clock
+    convert.get_static_pad('sink').add_probe(Gst.PadProbeType.BUFFER, out_of_the_decoder)
     pipeline.set_state(Gst.State.PLAYING)
     pushed = {}
 
@@ -226,8 +233,8 @@ def run(units, decoder, compliance=None, paced=True, reorder=None, measure=False
                 if sink.is_eos():
                     break
                 continue
-            now = time.perf_counter()
             buffer = sample.get_buffer()
+            now = came.pop(buffer.pts, None) or time.perf_counter()
             order = round(buffer.pts * FPS / Gst.SECOND)
             orders.append(order)
             if order in pushed:

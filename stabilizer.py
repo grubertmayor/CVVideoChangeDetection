@@ -86,7 +86,7 @@ class FrameStabilizer:
         self._held = (0.0, 0.0)               # the last shift that was right, at the size of the estimate
         self._window = None
         self._window_key = None
-        self._roi_cache = RoiMaskCache()
+        self._roi_cache, self._half_roi_cache = RoiMaskCache(), RoiMaskCache()
         self._last_error_log = float('-inf')
         self.update_settings(settings or {})
 
@@ -139,11 +139,10 @@ class FrameStabilizer:
         )
 
         found = (float(small_dx), float(small_dy))
-        if not clear or magnitude >= float(self.settings['stabilization_min_shift_px']) and not self._agrees(small, found):
+        if not clear or magnitude >= float(self.settings['stabilization_min_shift_px']) and not self._agrees(small, found, roi_zones):
             found, magnitude = self._held, 0.0                 # a camera that was nudged stays there
-            if found == (0.0, 0.0) or not self._agrees(small, found):
-                return self._unsure(frame, small, response) if clear else StabilizationResult(
-                    frame, status=STATUS_LOW_RESPONSE, response=response)
+            if found == (0.0, 0.0) or not self._agrees(small, found, roi_zones):
+                return self._unsure(frame, small, scale, response, STATUS_UNSURE if clear else STATUS_LOW_RESPONSE)
         if magnitude > max_shift:
             self._frames_above_max += 1
             limit = max(1, int(self.settings['stabilization_rereference_frames']))
@@ -184,13 +183,19 @@ class FrameStabilizer:
 
     # -- internals ---------------------------------------------------------
 
-    def _unsure(self, frame, small, response):
-        """Something else than the camera moves: the picture stays where it is. When that lasts, the reference is what is old;
-        the model got these frames as they are, so nothing moves for it."""
-        self._frames_unsure += 1
-        if self._frames_unsure >= max(1, int(self.settings['stabilization_rereference_frames'])):
-            self._take_reference(small)
-        return StabilizationResult(frame, status=STATUS_UNSURE, response=response)
+    def _unsure(self, frame, small, scale, response, status):
+        """Something else than the camera moves: the picture stays where it was put last. When that lasts, the reference is what
+        is old: the new one is what the model gets, so nothing moves for it."""
+        held = self._held
+        if status == STATUS_UNSURE:
+            self._frames_unsure += 1
+            if self._frames_unsure >= max(1, int(self.settings['stabilization_rereference_frames'])):
+                self._take_reference(small if held == (0.0, 0.0) else self._warp(small, held))
+                self._held = held
+        if held == (0.0, 0.0):
+            return StabilizationResult(frame, status=status, response=response)
+        shift = held[0] / scale, held[1] / scale
+        return StabilizationResult(self._warp(frame, shift), shift=shift, status=status, response=response)
 
     def _log_error(self, error):
         now = time.monotonic()
@@ -212,20 +217,25 @@ class FrameStabilizer:
             scale = gray.shape[1] / float(width)
         return gray.astype(np.float32), scale
 
-    def _agrees(self, small, shift):
+    def _agrees(self, small, shift, roi_zones=None):
         """The picture moved by ``shift`` lies on the reference. The opposite shift blurs it just as much, so noise alone never
-        looks like an improvement; a light or an object counts only up to a limit."""
+        looks like an improvement; a light or an object counts only up to a limit, an ignore zone not at all."""
         half = small.shape[1] // 2, small.shape[0] // 2                         # as good for this, with a quarter of the work
         picture, reference = (cv2.resize(image, half, interpolation=cv2.INTER_AREA) for image in (small, self._reference))
         dx, dy = shift[0] / 2.0, shift[1] / 2.0
         x, y = int(np.ceil(abs(dx))) + 1, int(np.ceil(abs(dy))) + 1
         if 2 * x >= half[0] or 2 * y >= half[1]:
             return False
-        reference += float(np.median(picture[::2, ::2] - reference[::2, ::2]))   # the exposure; a lamp does not shift the median
+        seen = np.zeros(half[::-1], np.uint8)
+        seen[y:half[1] - y, x:half[0] - x] = 1
+        if roi_zones:
+            open_part = seen * (self._half_roi_cache.get(roi_zones, *half) == 0)
+            seen = open_part if open_part.any() else seen
+        apart = (picture - reference)[::2, ::2]
+        reference += float(np.median(apart[seen[::2, ::2] > 0]))                 # the exposure; a lamp does not shift the median
 
         def difference(image):
-            apart = cv2.min(cv2.absdiff(image, reference), REFERENCE_UPDATE_MAX_DIFF)
-            return float(apart[y:half[1] - y, x:half[0] - x].mean())
+            return cv2.mean(cv2.min(cv2.absdiff(image, reference), REFERENCE_UPDATE_MAX_DIFF), seen)[0]
 
         moved = difference(self._warp(picture, (dx, dy)))
         return moved < difference(picture) and moved < AGREES_SHARE * difference(self._warp(picture, (-dx, -dy)))

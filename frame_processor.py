@@ -869,15 +869,17 @@ class BaseProcessor:
         try:
             steady = self._steady_light(bgr_frame)
         except cv2.error as error:                            # the detector goes on with the frame as it is
-            if started - self._light_error_at >= 10.0:
-                self._light_error_at = started
-                logging.getLogger(__name__).warning('brightness compensation failed: %s', error)
+            self._light_failed('brightness compensation', error)
             self.brightness.reset()
             steady = bgr_frame
         resets = self.scene_resets
         self._guard_exposure(steady)
         if self._light_rule_on():
-            self._watch_light_switch(steady, looked=self.scene_resets != resets)
+            try:
+                self._watch_light_switch(steady, looked=self.scene_resets != resets)
+            except cv2.error as error:                        # no answer to the light in this frame
+                self._light_failed('light switch rule', error)
+                self._light_switched.reset()
         if self.scene_resets != resets and steady is not bgr_frame:
             self.exposure_guard.forget_level()                # it has seen the scaled frame
             steady = self._steady_light(bgr_frame)
@@ -891,6 +893,12 @@ class BaseProcessor:
         self.light_ms = (time.perf_counter() - started) * 1000.0 if (
             self.brightness.enabled or self.exposure_guard.enabled or self._light_rule_on()) else 0.0
         return steady
+
+    def _light_failed(self, what, error):
+        now = time.perf_counter()
+        if now - self._light_error_at >= 10.0:
+            self._light_error_at = now
+            logging.getLogger(__name__).warning('%s failed: %s', what, error)
 
     def _light_rule_on(self):
         return bool(self.settings.get(LIGHT_KEY, PARAM_SPECS[LIGHT_KEY].default))
@@ -1047,9 +1055,10 @@ class BaseProcessor:
         return mask
 
     def _smallest_px(self, mask):
-        """(area, box) in px² of the smallest blob that is let in alone (S16 S), at this size of the picture; (0, 0): none."""
+        """(area, box) in px² of the smallest blob that is let in alone (S16 S), at this size of the picture; (0, 0): none.
+        In a picture below 320 px the limit stays: a few px are a speck there, not a person."""
         smallest = float(self.settings.get('small_object_px', 0) or 0)
-        scale = (max(mask.shape[:2]) / REFERENCE_WIDTH_PX) ** 2
+        scale = max(1.0, max(mask.shape[:2]) / REFERENCE_WIDTH_PX) ** 2
         return (smallest * scale, SMALL_BOX_PX * scale) if 0 < smallest * scale < self.settings['min_area_px'] else (0, 0)
 
     def _extract_blobs(self, mask, timer):
