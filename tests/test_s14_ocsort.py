@@ -48,10 +48,13 @@ class SmallerShareTests(WatchdogTestCase):
         # SuBSENSE, a hand from the left: two pieces, then the whole for four frames, then gone
         frames = [[(5, 115, 26, 126)], [(32, 81, 43, 91), (6, 115, 56, 129)], [(2, 73, 85, 139), (56, 84, 73, 92)],
                   [(2, 73, 112, 139)], [(2, 73, 117, 139)], [(2, 73, 90, 138)]]
-        made, seen = run(frames)
+        made, seen = run(frames[:5])
         big = [owner(seen, 2, (2, 73, 85, 139)), owner(seen, 3, (2, 73, 112, 139)), owner(seen, 4, (2, 73, 117, 139))]
         self.assertEqual(len(set(big)), 1)
-        self.assertEqual([s['metrics']['reason'] for s in made.get_track_states() if s['confirmed']], ['large'])
+        # confirmed by the fifth frame at the latest: by its size there, or by the edge rule (S16 R) one frame earlier
+        confirmed = [s for s in made.get_track_states() if s['confirmed']]
+        self.assertEqual([s['id'] for s in confirmed], big[:1])
+        self.assertIn(confirmed[0]['metrics']['reason'], ('large', 'motion'))
 
     def test_a_real_overlap_wins_over_a_near_centre(self):
         # a wide car, a person in front of it: the person's blob is nearer to the car's centre than the car's own next blob

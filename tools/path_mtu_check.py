@@ -127,10 +127,18 @@ def targets(words, store=None):
     return out
 
 
+def shown_name(host, name):
+    """The name of a target with its address (--show-addresses): instead of the masked one, or after a profile's name."""
+    from robot.privacy import mask_host
+    masked = mask_host(host)
+    return name.replace(masked, host) if masked in name else '{} ({})'.format(name, host)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='MTU шляху до камери або робота (лише читання).')
     parser.add_argument('targets', nargs='+', help='rtsp:// URL камери, адреса або назва профілю робота '
                                                    '(або env:ЗМІННА: адреса з цієї змінної оточення)')
+    parser.add_argument('--show-addresses', action='store_true', help='показати адреси в цій консолі')
     args = parser.parse_args(argv)
     from robot.secret_arg import from_env
     try:
@@ -142,7 +150,7 @@ def main(argv=None):
         sys.stdout.reconfigure(errors='replace')
     worst = 0
     for host, name in targets(args.targets):
-        result = measure(host, name)
+        result = measure(host, shown_name(host, name) if args.show_addresses else name)
         print(result.text(), flush=True)
         worst = max(worst, 0 if result.mtu else 1)
     return worst

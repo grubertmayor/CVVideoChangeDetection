@@ -8,8 +8,9 @@ gives the packets, the key-frame flags and FFmpeg's messages (on the thread that
 - a reader thread demuxes and decodes; FFmpeg's messages of that thread ('RTP: missed N packets', 'error while
   decoding MB ...', late packets) are counted by video_stats.FfmpegLogCounters through LogRouter, never printed;
 - after any such damage the capture holds back every frame until a key frame decodes with no new damage:
-  grab() reports nothing new and state() says 'loss' («втрата пакетів · чекаю ключовий кадр»); the caller keeps
-  showing the last good frame. The detector never gets a damaged frame either;
+  grab() reports nothing new and state() says 'loss' («втрата пакетів · чекаю ключовий кадр»; over TCP, which loses
+  nothing on the way to us, 'damaged' or 'late'); the caller keeps showing the last good frame. The detector never
+  gets a damaged frame either;
 - grab() waits at most read_timeout_ms for a new clean frame (the caller's loop never blocks for seconds);
 - silence (no packet) does not close the connection: UDP packets may resume. Only after silence_timeout_ms with
   no data at all does PyAV's I/O timeout end the session (state 'dead', `error` says why), and the caller
@@ -40,12 +41,16 @@ DEBUG_ENV = 'FRAMEGUARD_FFMPEG_LOG'   # =1: FFmpeg's messages also go to the 'ff
 
 STATE_OK = 'ok'
 STATE_LOSS = 'loss'
+STATE_DAMAGED = 'damaged'             # S16 B6: the same on TCP, where no packet is lost for us: a frame came damaged
+STATE_LATE = 'late'                   # ... or the camera left frames out because the stream is behind
 STATE_NO_SIGNAL = 'no_signal'
 STATE_CATCHUP = 'catchup'
 STATE_DEAD = 'dead'
 STATE_TEXT = {
     STATE_OK: '',
     STATE_LOSS: 'втрата пакетів · чекаю ключовий кадр',
+    STATE_DAMAGED: 'пошкоджений кадр від камери · чекаю ключовий кадр',
+    STATE_LATE: 'затримка потоку · чекаю ключовий кадр',
     STATE_NO_SIGNAL: 'немає сигналу {:.0f} с',
     STATE_CATCHUP: 'наздоганяю',
     STATE_DEAD: 'з’єднання втрачено',
@@ -174,6 +179,7 @@ class PyAvRtspCapture:
         self._retrieved_pts_ms = 0.0
         self._state = STATE_OK
         self._waiting_since = None        # damage seen: no clean key frame yet since then
+        self._only_gap = False            # ... and all of it was a hole between two whole frames
         self._need_key = True             # a new session: nothing before its first clean key frame (no reference)
         # S12 U1: on UDP the picture keeps moving: damaged frames are shown as they are, marked (never analysed)
         self.show_damage = transport == 'udp'
@@ -279,7 +285,7 @@ class PyAvRtspCapture:
                     # the frame's own key flag: with B-frames the frame out is not the packet in
                     if self._frame_gap(frame.pts, getattr(frame, 'key_frame', packet.is_keyframe)):
                         self._stats['pts_gaps'] += 1
-                        self._damage(now, 'a frame is missing (PTS gap)')
+                        self._damage(now, 'a frame is missing (PTS gap)', gap=True)
                         damaged = True
                     if self._waiting_since is not None or self._need_key:
                         if packet.is_keyframe and not damaged:
@@ -384,7 +390,8 @@ class PyAvRtspCapture:
         since = self._catchup_since
         return 0.0 if since is None else max(0.0, (self._clock() if now is None else now) - since)
 
-    def _damage(self, now, why=None):
+    def _damage(self, now, why=None, gap=False):
+        self._only_gap = gap and (self._waiting_since is None or self._only_gap)
         if self._waiting_since is None:
             self._waiting_since = now
             self._stats['episodes'] += 1
@@ -483,7 +490,7 @@ class PyAvRtspCapture:
         return max(0.0, (self._clock() if now is None else now) - self._last_packet_at)
 
     def state(self, now=None):
-        """(state, text) for the overlay / HUD: ok, loss, no_signal, dead."""
+        """(state, text) for the overlay / HUD: ok, loss (TCP: damaged, late), no_signal, catchup, dead."""
         age = self.packet_age_s(now)
         with self._cond:
             state = self._state
@@ -491,6 +498,8 @@ class PyAvRtspCapture:
             return STATE_NO_SIGNAL, STATE_TEXT[STATE_NO_SIGNAL].format(age)
         if state == STATE_LOSS and self.show_damage:
             return state, LOSS_SHOWN_TEXT        # S12 U1: the picture moves on, damage and all
+        if state == STATE_LOSS and self.transport == 'tcp':
+            state = STATE_LATE if self._only_gap else STATE_DAMAGED
         return state, STATE_TEXT[state]
 
     def stall_reason(self):

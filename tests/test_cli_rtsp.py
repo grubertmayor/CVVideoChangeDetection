@@ -89,7 +89,10 @@ class CliRtspTests(WatchdogTestCase):
 
     def test_reset_keeps_the_command_line_transport(self):
         window = self.rtsp_session_window('udp')
+        window.settings_values['min_area_px'] = 90
         window._reset_parameters()
+        window.detector_apply.apply.click()                          # S16 B5
+        self.assertEqual(window.settings_values['min_area_px'], app.DEFAULT_SETTINGS['min_area_px'])
         self.assertEqual(window.rtsp_transport.currentData(), 'udp')
         # the command-line transport is never saved
         self.assertEqual(window.settings_store.value('rtsp_transport'), app.DEFAULT_SETTINGS['rtsp_transport'])
@@ -101,6 +104,8 @@ class CliRtspTests(WatchdogTestCase):
             path.write_text(json.dumps({'rtsp_transport': 'tcp', 'min_area_px': 90}), encoding='utf-8')
             with patch.object(app.QFileDialog, 'getOpenFileName', return_value=(str(path), '')):
                 window._load_parameters()
+                self.assertNotEqual(window.settings_values['min_area_px'], 90)
+                window.detector_apply.apply.click()
         self.assertEqual(window.settings_values['min_area_px'], 90)
         self.assertEqual(window.rtsp_transport.currentData(), 'udp')
         self.assertEqual(window.settings_store.value('rtsp_transport'), 'tcp')      # the file's value

@@ -31,7 +31,7 @@ LOST_AFTER_S = 3.0                 # S7 C1 default (robot.settings.LinkSettings.
 ARMED_SILENT_WARN_S = 0.5          # armed and not sending longer than this: the robot's RC failsafe may start
 GUIDE = 'docs/weak_link_setup.md'
 VIDEO_PATTERNS = {                 # app log lines -> counters (approximate: the log is rate-limited)
-    'freezes': re.compile(r'втрата пакетів|чекаю ключовий кадр|немає сигналу', re.IGNORECASE),
+    'freezes': re.compile(r'втрата пакетів|пошкоджений кадр|затримка потоку|чекаю ключовий кадр|немає сигналу', re.IGNORECASE),
     'catchups': re.compile(r'наздоганяю|catch-?up', re.IGNORECASE),
     'reopens': re.compile(r'перепідключення|reopen', re.IGNORECASE),
 }

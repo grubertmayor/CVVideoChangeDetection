@@ -38,6 +38,7 @@ from ui.journal_tab import JournalTab, LastLines
 from ui.robot_panel import FunctionsBar, ReadinessPanel
 from ui.robot_view import STEP_TITLES, STEPS
 from ui.top_bar import TopBar
+from ui.waiting_changes import ApplyBar
 
 TAB_CONTROL, TAB_ROBOT, TAB_DETECTOR, TAB_SETTINGS, TAB_JOURNAL = range(5)
 TAB_TITLES = ('Керування', 'Робот', 'Детектор', 'Налаштування', 'Журнал')
@@ -310,7 +311,7 @@ class IpPage(QWidget):
         self.record_ride_button.setToolTip('CSV кожні 50 мс (вхід пульта, надіслане, ARM, режим, швидкість, RTT…) '
                                            'у logs/robot/{дата}_{час}_{робот}.csv, як --record у консолі. «Звіт '
                                            'поїздки» з нього — у вкладці «Журнал».')
-        self.record_video_button = QPushButton('Запис відео')
+        self.record_video_button = QPushButton('Почати запис відео')
         self.record_video_button.setObjectName('recordVideoButton')
         self.record_video_button.setEnabled(False)          # ui.recording.VideoRecordControl drives it
         self.readiness_button = QPushButton('Готовність')
@@ -390,6 +391,8 @@ class IpPage(QWidget):
         body.addWidget(_scroll(left, 380))
         body.addWidget(_scroll(right), 1)
         layout.addLayout(body, 1)
+        self.detector_apply = ApplyBar()                 # S16 B5: under the columns, never scrolled away
+        layout.addWidget(self.detector_apply)
         return tab
 
     def _build_settings_tab(self):

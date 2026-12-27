@@ -311,6 +311,7 @@ def main(argv=None):
                                        '(або env:ЗМІННА: адреса з пароля в змінній оточення)')
     parser.add_argument('--user', default=None)
     parser.add_argument('--password', default=None, help='пароль (або env:ЗМІННА — не в командному рядку)')
+    parser.add_argument('--show-addresses', action='store_true', help='показати адреси в цій консолі')
     args = parser.parse_args(argv)
     from robot import privacy
     from robot.secret_arg import from_env
@@ -329,7 +330,7 @@ def main(argv=None):
         sys.stdout.reconfigure(errors='replace')
 
     def mask(text):
-        return privacy.mask(mask_rtsp_text(text))
+        return privacy.mask(mask_rtsp_text(text), show=args.show_addresses)
     try:
         profiles, mtu = OnvifReader(url, user, password).read_all()
     except OnvifError as exc:

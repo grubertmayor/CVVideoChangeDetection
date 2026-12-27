@@ -5,7 +5,8 @@ pybgs holds the GIL there, and a tool's pulses and timers must keep their time).
 
 The tool's own main() runs as on the console; only its say / out (printed lines) and ask (questions) go over a
 JSON-lines channel:
-  stdout -> the window: {"ev": "say", "text"}, {"ev": "ask", "prompt"}, {"ev": "exit", "code"}
+  stdout -> the window: {"ev": "say", "text"}, {"ev": "ask", "prompt"}, {"ev": "exit", "code"}; "real" next to a masked
+            text or prompt: the same line with its addresses, for the window's eye only (S16 B3), never a password
   stdin  <- the window: {"answer": "так"} for each ask; {"stop": true} = the console's Ctrl+C (KeyboardInterrupt in
             the tool: neutral / trim, then silence, as each tool does on Ctrl+C); the end of stdin is a stop too.
 """
@@ -22,6 +23,9 @@ from robot import privacy
 
 TOOLS = ('robot_profile', 'robot_setup', 'robot_audit', 'robot_aux', 'joy_probe', 'mav_probe', 'path_mtu_check',
          'ride_report', 'video_link_check', 'onvif_read', 'rtsp_check')
+# these mask their own lines unless --show-addresses: the window gets both kinds (journals and files stay masked)
+SHOWS_ADDRESSES = ('robot_profile', 'robot_setup', 'robot_audit', 'robot_aux', 'mav_probe', 'path_mtu_check',
+                   'video_link_check', 'onvif_read')
 
 
 class Channel:
@@ -38,6 +42,29 @@ class Channel:
                 pass
 
 
+def _both(key, text):
+    masked, real = privacy.for_window(text)
+    return {key: masked, 'real': real} if real != masked else {key: masked}
+
+
+class Printed:
+    """sys.stdout of a tool without say=: the lines it prints, on the channel too."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self._buffer = ''
+
+    def write(self, text):
+        self._buffer += text
+        while '\n' in self._buffer:
+            line, self._buffer = self._buffer.split('\n', 1)
+            self.emit({'ev': 'say', **_both('text', line)})
+        return len(text)
+
+    def flush(self):
+        pass
+
+
 def run(tool, argv, emit, answers):
     """tools.<tool>.main(argv) with say / out / ask on the channel; returns its exit code."""
     if tool not in TOOLS:
@@ -47,7 +74,7 @@ def run(tool, argv, emit, answers):
     parameters = inspect.signature(module.main).parameters
 
     def say(*parts, **_kwargs):
-        emit({'ev': 'say', 'text': privacy.redact(' '.join(str(p) for p in parts))})
+        emit({'ev': 'say', **_both('text', ' '.join(str(p) for p in parts))})
 
     def rows(values):
         # Only the child knows every endpoint registered during discovery.
@@ -55,7 +82,7 @@ def run(tool, argv, emit, answers):
         emit({'ev': 'rows', 'masked': [[privacy.mask(cell) for cell in row] for row in clean], 'rows': clean})
 
     def ask(prompt=''):
-        emit({'ev': 'ask', 'prompt': privacy.redact(str(prompt))})
+        emit({'ev': 'ask', **_both('prompt', str(prompt))})
         while True:                           # a timeout: Ctrl+C (interrupt_main) reaches a waiting tool
             try:
                 return answers.get(timeout=0.2)
@@ -69,6 +96,8 @@ def run(tool, argv, emit, answers):
         kwargs['ask'] = ask
     if 'rows' in parameters:
         kwargs['rows'] = rows
+    if tool in SHOWS_ADDRESSES:
+        argv = ['--show-addresses'] + list(argv)
     try:
         code = module.main(argv, **kwargs)
     except SystemExit as exc:
@@ -104,21 +133,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     channel_stream = os.fdopen(os.dup(sys.stdout.fileno()), 'w', encoding='utf-8', newline='\n')
     emit = Channel(channel_stream)
-
-    class Printed:                         # print() of a tool without say=: its lines on the channel too
-        def __init__(self):
-            self._buffer = ''
-
-        def write(self, text):
-            self._buffer += text
-            while '\n' in self._buffer:
-                line, self._buffer = self._buffer.split('\n', 1)
-                emit({'ev': 'say', 'text': privacy.redact(line)})
-            return len(text)
-
-        def flush(self):
-            pass
-    sys.stdout = Printed()
+    sys.stdout = Printed(emit)
     if not argv:
         emit({'ev': 'exit', 'code': 6})
         return 6
@@ -132,7 +147,7 @@ def main(argv=None):
         emit({'ev': 'say', 'text': 'зупинено'})
         code = 1
     except Exception as error:              # the window shows why the tool stopped
-        emit({'ev': 'say', 'text': privacy.mask('помилка: {}: {}'.format(type(error).__name__, error))})
+        emit({'ev': 'say', **_both('text', 'помилка: {}: {}'.format(type(error).__name__, error))})
         code = 1
     finally:
         emit({'ev': 'exit', 'code': code})

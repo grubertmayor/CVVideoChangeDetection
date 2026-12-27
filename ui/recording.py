@@ -379,6 +379,17 @@ class RecordingSettings(QWidget):
         self.changed.emit(key, value)
 
 
+START_TEXT, STOP_TEXT = 'Почати запис відео', '■ Зупинити запис · {}'
+STOP_STYLE = 'QPushButton#recordVideoButton { color: #ff5a5a; font-weight: 700; }'
+
+
+def running_time(seconds):
+    """02:15, from an hour on 1:02:15."""
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return '{}:{:02d}:{:02d}'.format(hours, minutes, seconds) if hours else '{:02d}:{:02d}'.format(minutes, seconds)
+
+
 class VideoRecordControl(QObject):
     """The window's «Запис відео»: the button of Керування, the catalog action, start on the first ARM, stop on
     the button, the robot's disconnect, the video's stop or the window's close. Journal lines say where it came from."""
@@ -392,6 +403,11 @@ class VideoRecordControl(QObject):
         self.settings_widget.changed.connect(lambda *_: self.update_button())
         self.recording = VideoRecording(self._layers, lambda: self.settings_widget.values, self)
         self._armed_seen = False             # start on ARM: once per robot connection
+        self.started = None                  # time.monotonic() of the running recording
+        self.clock = QTimer(self)
+        self.clock.setInterval(500)
+        self.clock.timeout.connect(self.tick)
+        self.recording.changed.connect(self._changed)
         button = self.page.record_video_button
         button.setCheckable(True)
         button.setToolTip('[NEW] Запис відео, як бачить оператор: основна камера (з HUD або без), за бажанням — '
@@ -411,12 +427,37 @@ class VideoRecordControl(QObject):
         button.setEnabled(bool(self.values['enabled']) or self.recording.recording)
         self._show(self.recording.recording)
 
+    def _changed(self, on):
+        self.started = time.monotonic() if on else None
+        if on:
+            self.clock.start()
+        else:
+            self.clock.stop()
+        self._show(on)
+
+    def time_text(self):
+        return running_time(time.monotonic() - self.started) if self.started is not None else ''
+
+    def tick(self):
+        self._show(self.recording.recording)
+
     def _show(self, on):
-        button = self.page.record_video_button
+        """S16 B2: the button says what a click will do; the chip above shows the same recording."""
+        from ui.robot_view import record_chip
+        from ui.top_bar import set_chip
+        button, shown = self.page.record_video_button, self.time_text()
         blocked = button.blockSignals(True)
         button.setChecked(on)
         button.blockSignals(blocked)
-        button.setText('● Запис відео' if on else 'Запис відео')
+        text, style = (STOP_TEXT.format(shown), STOP_STYLE) if on else (START_TEXT, '')
+        if button.styleSheet() != style:
+            button.setStyleSheet(style)
+        if button.text() != text:
+            button.setText(text)
+            button.setMinimumWidth(max(button.minimumWidth(), button.sizeHint().width()))      # the row must not jump
+        text, state = record_chip(self.window.robot_ui.status, shown)
+        set_chip(self.page.top_bar.record_chip, text, state)
+        self.page.top_bar.record_chip.setVisible(bool(text))
 
     # -- start / stop ---------------------------------------------------------------------------------------
     def toggle(self, origin):

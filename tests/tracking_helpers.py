@@ -12,7 +12,7 @@ class ByHits(MotionConfirmer):
     def required_observations(self):
         return max(2, self.min_hits)
 
-    def _decide(self, boxes, times):
+    def _decide(self, boxes, times, small=False):
         seen = [box for box in boxes if box is not None]
         if len(seen) < self.required_observations:
             return self._reject()

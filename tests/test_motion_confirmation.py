@@ -2,7 +2,7 @@
 
 import math
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -26,8 +26,8 @@ def box(cx, cy, w=16, h=40):
     return cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0
 
 
-def make_tracker(kind, fps):
-    settings = dict(DEFAULT_SETTINGS, tracker_type=kind)
+def make_tracker(kind, fps, **settings):
+    settings = dict(DEFAULT_SETTINGS, tracker_type=kind, **settings)
     tracker = SimpleTracker() if kind == 'simple' else OCSortTracker(settings)
     tracker.update_settings(settings)
     tracker.set_frame_size(*SIZE)
@@ -35,9 +35,9 @@ def make_tracker(kind, fps):
     return tracker
 
 
-def first_proof(kind, path, seconds, fps=16.0, noise=0.4, seed=1, keep=lambda index: True):
+def first_proof(kind, path, seconds, fps=16.0, noise=0.4, seed=1, keep=lambda index: True, **settings):
     """Seconds until a track that follows ``path(t)`` is confirmed; None when it never is."""
-    rng, tracker = np.random.default_rng(seed), make_tracker(kind, fps)
+    rng, tracker = np.random.default_rng(seed), make_tracker(kind, fps, **settings)
     for index in range(int(seconds * fps) + 1):
         if not keep(index):
             continue
@@ -82,6 +82,44 @@ class WhatMovesTests(WatchdogTestCase):
         whole = max(first_proof(kind, across(0.8), 6.0) for kind in TRACKERS)
         self.assertProven(across(0.8), whole + 0.4, keep=lambda i: i % 8 not in (3, 4, 6))
         self.assertProven(across(0.8), whole + 1.1, keep=lambda i: not 5 <= i < 21)      # one second without frames
+
+
+class HiddenPartTests(WatchdogTestCase):
+    """S15 D5: somebody who is seen for a second between two walls, first the upper half, then also the legs."""
+
+    # the blobs of GSOC in CDnet shadow_cubicle, frames 1634-1650, 15 fps: nobody was told about this person
+    SEEN = ((162, 71, 173, 92), (162, 63, 175, 92), (162, 63, 176, 93), (163, 63, 178, 93), (165, 63, 180, 115),
+            (166, 63, 181, 115), (163, 63, 183, 115), (170, 63, 184, 115), (172, 67, 186, 115), (173, 67, 187, 115),
+            (173, 67, 189, 116), (173, 67, 190, 115), (173, 68, 191, 115), (174, 70, 192, 115), (175, 71, 193, 115),
+            (183, 72, 193, 85), (185, 72, 193, 85))
+
+    def test_who_comes_out_from_behind_something_is_proven_by_the_steady_edge(self):
+        for kind in TRACKERS:
+            with self.subTest(tracker=kind):
+                self.assertIsNotNone(first_proof(kind, lambda t: [self.SEEN[round(t * 15)]], 16 / 15, fps=15.0, noise=0.0))
+
+    def test_the_edge_of_a_patch_that_grows_or_dissolves_proves_nothing(self):
+        """Uncovered background, a light patch: the edge walks steadily, but nothing goes sideways."""
+        confirmer, times = MotionConfirmer(frame_size=SIZE), [index / 16.0 for index in range(33)]
+        for name, box in (('dissolves', lambda gone: (100, 60, 120, 110 - gone)),
+                          ('sinks', lambda gone: (100, 60 + gone, 120, 110)),
+                          ('grows', lambda gone: (100, 60, 120, 72 + gone))):
+            for seed in range(8):
+                rng = np.random.default_rng(seed)
+                boxes = [tuple(np.array(box(10 * t)) + rng.normal(0, 0.4, 4)) for t in times]
+                with self.subTest(patch=name, seed=seed):
+                    proofs = [[confirmer.metrics(boxes[:n], times[:n])['confirmed'] for n in range(4, 34)]]
+                    with patch('motion_confirmer.GREW', math.inf):                       # only the centre and the size
+                        proofs.append([confirmer.metrics(boxes[:n], times[:n])['confirmed'] for n in range(4, 34)])
+                    self.assertEqual(*proofs)
+
+    def test_a_person_who_stands_while_the_legs_come_and_go_does_not_move(self):
+        shown = np.random.default_rng(4).random(200) > 0.5
+        for kind in TRACKERS:
+            for seed in (1, 2, 3):
+                with self.subTest(tracker=kind, seed=seed):
+                    self.assertIsNone(first_proof(
+                        kind, lambda t: [(92, 60, 108, 104 if shown[int(t / 0.3)] else 82)], 6.0, seed=seed))
 
 
 class WhatOnlySwaysTests(WatchdogTestCase):

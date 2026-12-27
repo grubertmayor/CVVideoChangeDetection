@@ -28,6 +28,7 @@ Ukrainian.
   analysis stride.
 - `object_memory.py`, `brightness.py`: a confirmed object keeps its id and box over gaps (both trackers); camera exposure
   steps are evened out before the model, `exposure_guard.py` stays behind it.
+- `light_switched.py`: a lamp switched on or off changes the picture unevenly: the background is learned anew, objects are kept.
 - `shadow_filter.py`: blobs that are only sun or shadow are dropped before the tracker (own picture of the empty scene).
 - `mask_cleaner.py`: before the blobs are built, trails, soft shade, smooth shadows and the old place of somebody who left
   leave the mask, against that same picture. `camera_turned.py`: a turned camera makes the detector learn the scene anew.
@@ -39,11 +40,13 @@ Ukrainian.
 - `robot/`: Qt-free robot core: MAVLink link, autodetect, profiles, teleop (runs as a separate process because pybgs
   holds the GIL), readiness, run lock, journal, privacy masking, camera list.
 - `ui/`: window tabs Керування / Робот / Детектор / Налаштування / Журнал, `camera_layout.py` (camera tiles and layouts),
-  `video_plate.py` (delay, loss and bitrate on the picture), `driving_mode.py`, `video_check.py` («Перевірка відео» by the profile's cameras), the tool runner, `coverage.py` (every console
+  `waiting_changes.py` («Застосувати зміни» in the Детектор tab), `detection_state.py` (the one-click detection button),
+  `wheel.py` (the mouse wheel only scrolls the page), `video_plate.py` (delay, loss and bitrate on the picture), `driving_mode.py`, `video_check.py` («Перевірка відео» by the profile's cameras), the tool runner, `coverage.py` (every console
   tool is reachable from the window; a test keeps it at 100 %).
 - `tools/`: console programs (detector evaluation, `track_bench.py` + `track_scenes.py` the tracker test bench, `track_real.py` + `missed.py` the same on real clips with an
   honest count of missed objects, `obvious_bench.py` + `obvious_scenes.py` hands and light changes, `session_bench.py` + `session_scenes.py`
-  clips cut from the user's own pictures (local only, skipped where they are missing), robot setup, video checks). `tools/sim/` holds simulators and benches
+  clips cut from the user's own pictures (local only, skipped where they are missing), `room_bench.py` + `room_scenes.py` the light
+  switched, arms at the edge and small people far away, also from his pictures, robot setup, video checks). `tools/sim/` holds simulators and benches
   (fake robot, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
   the Starlink link model, `tcp_model.py` TCP with congestion control over it, `link_bench.py` video + control);
   `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
@@ -103,7 +106,10 @@ Run the tests: `pixi run test`, i.e. `bgslibrary\.pixi\envs\default\python.exe -
 
 ## Workflow per task
 
-1. One task at a time, in the given order.
+1. One task at a time, in the given order. A task is worked through to the end of its list: no part of it is left behind in an
+   unfinished branch while the user tests `master`. A partial gain stays in the code and is reported as «частково» with its
+   numbers; what is better in one thing and worse in another stays behind a switch, off by default. Then one merge into
+   `master`, the merged branch is deleted (`git branch -d`), and only then the user tests (2026-12-26).
 2. Write the test first; it must fail on the old code. This applies to behaviour changes; for docs or measurement
    items, record the numbers or artefacts instead.
 3. Fix until green. Keep assertions at full strength.
@@ -153,9 +159,11 @@ Detector:
   `alert_cooldown_s` default 0.1.
 - Sound plays until the user presses the button; a new object restarts it.
 - Motion confirmation is the statistical test in `motion_confirmer.py`: windows of 0.4-2 s with real frame times, never
-  frame counts (S13 T1, T2). The old statistic keys and `tracker_identity_reuse_frames` load and do nothing.
+  frame counts (S13 T1, T2). A box whose height changed by half within a window is also proven by its upper or lower edge
+  when it goes sideways: somebody comes out from behind something in parts (S15 D5). The old statistic keys and `tracker_identity_reuse_frames` load and do nothing.
 - A confirmed object is remembered by `object_memory.py`: a lost box comes back with the same id without a new alert
-  (`tracker_box_memory_s`, 3 s). In doubt whether it is the same object, it is a new one with its own alert (S13 T5).
+  (`tracker_box_memory_s`, 3 s). In doubt whether it is the same object, it is a new one with its own alert (S13 T5). Parts of
+  somebody who stands keep getting new ids: the rule against it swallowed people who came later and was removed (S15 D3).
 - «Simple» stays the default tracker; OC-SORT was brought level with it in S14 O, the user decides.
 - A large new object (`large_object_min_pct`, 4 % of the frame, three frames in a row) alerts at once, without the proof
   of motion; not during the warm-up, a second after it, or on a brightness jump (S14 H). A large one that appears
@@ -163,6 +171,15 @@ Detector:
 - Blobs that are only sun or shadow are dropped before the tracker (`shadow_filter_enabled`, on); in doubt the blob
   stays, so swaying shade of leaves still alerts at times; an object that has alerted is never judged, a person with
   their shadow is one object (S14 S).
+- The light switched on or off is no alert (`light_switch_guard_enabled`, S16 L): on by default and by day, off in the night presets,
+  where headlights would start it. Its restarts and those of the exposure guard share one limit, 3 in 60 s.
+- Small people far away (`small_object_px`, 25 px at 320, S16 S): a blob below `min_area_px` is let in only when it is the only
+  small one and nothing larger is near; two and more are leaves or water, an object that has alerted keeps its blob. Its track needs
+  a stricter proof. Off in the night presets.
+- A new object that came in through the edge and stands is confirmed by its inner side (`edge_entry_enabled`, on, S16 E). The limits
+  stay: looser ones alert on branches.
+- `wind_stabilization` stays off by default and in the presets: one false alert more on the clips (S16 N). It accepts a shift only when
+  the shifted picture lies better on the reference, so headlights do not move the picture of a standing camera.
 - The mask is cleaned against the empty scene before the blobs are built (`clean_mask_enabled`, on; S15 D1). In doubt a part
   stays an object: looser limits lost hands before a plain wall. In a dark scene a brighter part stays, it may be
   headlights. What was cut as shade is not learned as the scene.
@@ -175,8 +192,14 @@ Detector:
   then only to a box of a similar size (S14 O).
 - `blob_merge_distance` default 16; `min_area_px` is in PROCESSING pixels (no source scaling; default 80). Old saved
   `min_area` (source pixels) is converted once on load.
-- The detector works on the stream that is shown; it never opens its own stream. «Камера для детекції» moves it at once,
-  also while the video runs; ignore zones belong to the camera they were drawn on (S13 A3).
+- The detector works on the stream that is shown; it never opens its own stream. «Камера для детекції» moves it without a
+  reconnect, also while the video runs; ignore zones belong to the camera they were drawn on (S13 A3).
+- In the Детектор tab of the IP window camera, algorithm, processing size, preset and every parameter wait for «Застосувати
+  зміни» and then act together, with one new model at most; only applied values are saved. Closing the program, another profile and
+  «⟵ Старт» ask. Everything changed elsewhere (right-click, radio button, macro) and the webcam and file window act at once
+  (S16 B5).
+- Detection is switched by one click: the button follows the click, a frame of the detector confirms it (S16 B1). The button of the
+  video recording shows «■ Зупинити запис» with the time while it records (S16 B2).
 - Cameras belong to profiles, including the connectionless «без робота» profile. «Застосувати» in Налаштування -> Відео
   keeps each camera's identity, URLs, role and credentials and sets backend, transport and values for every camera (one
   reconnect each); `srt://` cameras keep SRT. A right-click changes one camera; the last action wins (S13 U6).
@@ -187,7 +210,7 @@ Detector:
   typed only with «Інша адреса» (S14 C3).
 - «Режим їзди» is the same window with everything else hidden: entering and leaving never touches video, detection or
   control, and STOP works in it (S13 U4).
-- Algorithm and processing size belong to the Детектор tab and act at once on the open video (S13 U7). Parameters that do
+- Algorithm and processing size belong to the Детектор tab and act on the open video without a reconnect (S13 U7). Parameters that do
   nothing for the chosen algorithm, tracker or video pair are not shown (S13 U6, U8).
 - GStreamer «авто» is the software decoder; a slow decoder is named next to its choice and once in the journal, never
   switched silently (S13 A7).
@@ -216,7 +239,7 @@ Robot safety:
 
 Privacy:
 - IP addresses and ports are masked in journals, logs, CSV, tool output and the UI; an «око» button reveals them on
-  screen only. Keep localhost, 127.0.0.1, the default bind address and standalone local 14550 visible. Remote ports
+  screen only, in every place that has one: also the output of the tools, never the journal, logs or files (S16 B3). Keep localhost, 127.0.0.1, the default bind address and standalone local 14550 visible. Remote ports
   (including 14550), non-default local ports and credentials stay masked. The eye never reveals logged passwords.
 - Camera passwords are encrypted with DPAPI. Secrets never go on a child-process command line (`env:FRAMEGUARD_TOOL_SECRET_n`).
 

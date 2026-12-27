@@ -148,7 +148,7 @@ def _add(args, store, say, ask):
         from robot.cameras import cameras_from_json
         profile = dataclasses.replace(profile, notes=details['notes'], cameras=cameras_from_json(details['cameras']))
     store.add(profile, overwrite=args.force)
-    say('Профіль «{}» збережено: {}{}{}'.format(profile.name, profile.connection(),
+    say('Профіль «{}» збережено: {}{}{}'.format(profile.name, profile.connection(show=_SHOW[0]),
                                                ', sysid {}'.format(profile.sysid) if profile.sysid else '',
                                                ' ({})'.format(profile.detected_text(show=_SHOW[0])) if profile.detected else ''))
     say('Тепер: pixi run teleop {0}  (або mav_probe / robot_setup / robot_audit {0})'.format(profile.name))
@@ -171,7 +171,7 @@ def _detect(args, store, say, ask):
                               stream_options=old.stream_options)
     if new.settings() == old.settings():
         store.add(new, overwrite=True)
-        say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection()))
+        say('Підключення профілю «{}» те саме: {} (час визначення оновлено)'.format(old.name, new.connection(show=_SHOW[0])))
         return EXIT_OK
     say('Було: {}{}'.format(old.connection(show=_SHOW[0]), ' ({})'.format(old.detected_text(show=_SHOW[0])) if old.detected else ''))
     say('Стане: {}'.format(new.connection(show=_SHOW[0])))
@@ -179,7 +179,7 @@ def _detect(args, store, say, ask):
         say('Не замінено: профіль лишився як був')
         return EXIT_NOT_DONE
     store.add(new, overwrite=True)
-    say('Профіль «{}» оновлено: {}'.format(old.name, new.connection()))
+    say('Профіль «{}» оновлено: {}'.format(old.name, new.connection(show=_SHOW[0])))
     return EXIT_OK
 
 

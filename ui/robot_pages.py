@@ -442,7 +442,7 @@ class ProfilePage(Page):
                 return
             store.add(profile, previous=original)
             window._fill_start_choices()
-            window._ip_profile_chosen(profile.name)
+            window._ip_profile_chosen(profile.name, renamed=original.name == window.ip_profile)
         except (OSError, KeyError, ValueError) as error:
             self.runner._line('Профіль не збережено: {}'.format(error))
         finally:

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
 
-from ui import strings as S
+from ui import detection_state, strings as S
 from ui.bindings import Macro, macros_from_json
 from ui.journal_model import INFO, OPERATOR, WARNING
 
@@ -246,7 +246,7 @@ class ActionCatalog(QObject):
         running = w.worker is not None and w.worker.isRunning()
         if not running:
             return False, 'відео не підключене'
-        on = w.start_detection_button.text() != S.ENABLE_DETECTION
+        on = w.detection_state.shown != detection_state.OFF
         want = {'detector.on': True, 'detector.off': False}.get(action, not on)
         if want and not on:
             w._start_detection()
@@ -257,12 +257,10 @@ class ActionCatalog(QObject):
     def _preset(self, when):
         w = self.window
         name = '{}_{}'.format(w.selected_algorithm, when)
-        index = w.preset_combo.findData(name)
-        if index < 0:
+        title = w.use_preset(name)               # at once; what waits in the Детектор tab goes on waiting
+        if not title:
             return False, 'для алгоритму {} пресету «{}» немає'.format(w.selected_algorithm, when)
-        w.preset_combo.setCurrentIndex(index)
-        w._reset_to_optimal()
-        return True, 'пресет {}'.format(w.preset_combo.currentText())
+        return True, 'пресет {}'.format(title)
 
     def _screenshot(self):
         canvas = self.window.canvas

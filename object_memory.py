@@ -228,7 +228,7 @@ class ObjectMemory:
         return metrics if metrics['confirmed'] else None
 
     def _moves(self, raw, state):
-        """The proof that a track confirmed by its size really goes somewhere: the tracker does not judge it again."""
+        """The proof that a track confirmed by its size or at the edge really goes somewhere: the tracker does not judge it again."""
         metrics = self._since_reset(raw, state)
         return metrics if metrics['confirmed'] and metrics['reason'] == 'motion' else None
 
@@ -244,9 +244,9 @@ class ObjectMemory:
             return
         proof = self._proof(raw, state)
         if item is not None:
-            large = proof if proof is not None and proof.get('reason') == 'large' else None
+            large = proof if proof is not None and proof.get('reason') in ('large', 'entered') else None
             if large is not None:
-                proof = self._moves(raw, state)              # its size says nothing about its way
+                proof = self._moves(raw, state)              # its size or its coming in says nothing about its way
             if proof is not None:
                 if self._other_way(item, state):
                     self._give_back(item, raw, now)

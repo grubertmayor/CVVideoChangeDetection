@@ -19,7 +19,12 @@ import mkl_compat  # noqa: F401  (must precede numpy import)
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from motion_confirmer import MotionConfirmer, velocity
+try:                              # once: a failed import searches the disk again every time, 1 ms per frame
+    import lap
+except ImportError:
+    lap = None
+
+from motion_confirmer import SMALL_SIGHTS, MotionConfirmer, mostly_small, velocity
 
 
 def iou_batch(bboxes1, bboxes2):
@@ -243,14 +248,11 @@ def speed_direction(bbox1, bbox2):
 
 
 def linear_assignment(cost_matrix):
-    try:
-        import lap
+    if lap is not None:
         _, x, y = lap.lapjv(cost_matrix, extend_cost=True)
         return np.array([[y[i], i] for i in x if i >= 0])
-    except ImportError:
-        from scipy.optimize import linear_sum_assignment
-        x, y = linear_sum_assignment(cost_matrix)
-        return np.array(list(zip(x, y)))
+    x, y = linear_sum_assignment(cost_matrix)
+    return np.array(list(zip(x, y)))
 
 
 def speed_direction_batch(dets, tracks):
@@ -349,7 +351,7 @@ class KalmanBoxTracker:
     count = 0
     ORU_STEPS = 24                       # virtual frames of the longest way that is rebuilt
 
-    def __init__(self, bbox, delta_t=3, now=0.0, fps=25.0, history_s=2.1):
+    def __init__(self, bbox, delta_t=3, now=0.0, fps=25.0, history_s=2.1, small=False):
         self.kf = KalmanFilterNew(dim_x=7, dim_z=4)
         self.kf.R[2:, 2:] *= 10.
         self.kf.P[4:, 4:] *= 1000.
@@ -370,6 +372,7 @@ class KalmanBoxTracker:
         self.last_observation = box
         self.born = now
         self.times, self.boxes = collections.deque([now]), collections.deque([tuple(box)])
+        self.small = collections.deque([bool(small)], maxlen=SMALL_SIGHTS)
         self.velocity = None             # unit direction (dy, dx) over the last delta_t frames
         self._predicted_at = now
 
@@ -381,7 +384,7 @@ class KalmanBoxTracker:
                 return box
         return self.boxes[-1]
 
-    def update(self, bbox, now):
+    def update(self, bbox, now, small=False):
         if bbox is None:
             if self.missed == 0:
                 self.kf.freeze(self._last_state)
@@ -404,6 +407,7 @@ class KalmanBoxTracker:
         self.last_observation = box
         self.times.append(now)
         self.boxes.append(tuple(box))
+        self.small.append(bool(small))
         while self.times[0] < now - self.history_s or len(self.times) > 256:
             self.times.popleft()
             self.boxes.popleft()
@@ -501,8 +505,9 @@ class OCSort:
         inside = (share >= self.ioumin_threshold) if self.ioumin_threshold > 0 else np.zeros_like(share, dtype=bool)
         return overlap + share, ((overlap > self.iou_threshold) & (share > 0)) | inside
 
-    def update(self, dets, now=None):
-        """``dets``: [[x1, y1, x2, y2], ...] of this frame, ``now`` its time in seconds. Returns
+    def update(self, dets, now=None, small=None):
+        """``dets``: [[x1, y1, x2, y2], ...] of this frame, ``now`` its time in seconds, ``small``: which of them are small
+        blobs let in although they are below the usual limit. Returns
         [[x1, y1, x2, y2, id], ...] of the confirmed tracks, coasting ones too."""
         if dets is None:
             return np.empty((0, 5))
@@ -523,7 +528,7 @@ class OCSort:
         trks = np.array([predicted[i] for i in alive]).reshape(-1, 4)
         unmatched_dets, unmatched_trks = set(range(len(dets))), set(range(len(trks)))
         for d, t in self._associate(dets, trks, now):
-            self.trackers[t].update(dets[d], now)
+            self.trackers[t].update(dets[d], now, small is not None and small[d])
             unmatched_dets.discard(d)
             unmatched_trks.discard(t)
         for t in unmatched_trks:
@@ -532,11 +537,11 @@ class OCSort:
         confirmer = self.motion_confirmer
         for d in sorted(unmatched_dets):
             self.trackers.append(KalmanBoxTracker(dets[d], delta_t=self.delta_t, now=now, fps=fps,
-                                                  history_s=confirmer.history_s))
+                                                  history_s=confirmer.history_s, small=small is not None and small[d]))
         for track in self.trackers:
             if track.confirmed or track.missed:
                 continue
-            track.metrics = confirmer.judge(track.boxes, track.times, track.born)
+            track.metrics = confirmer.judge(track.boxes, track.times, track.born, mostly_small(track.small))
             track.confirmed = track.metrics['confirmed']
         self.trackers = [t for t in self.trackers if t.missed < self.max_age]
         rows = [np.append(t.last_observation, t.id + 1) for t in self.trackers if t.confirmed]

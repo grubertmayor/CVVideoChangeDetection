@@ -22,6 +22,8 @@ import threading
 import traceback
 from urllib.parse import urlsplit
 
+from rtsp_secrets import mask_rtsp_text
+
 PORT_MASK = '****'
 MIN_BARE_PORT = 1024              # registered ports below this are masked only next to an address or the word port
 
@@ -41,6 +43,8 @@ HOSTNAME = re.compile(r'(?<![\w.@/\\*-])([A-Za-z0-9][A-Za-z0-9-]*)(?:\.[A-Za-z0-
                       r')(?![\w.-])' + _PORT, re.IGNORECASE)
 CREDENTIALS = re.compile(r'(\[\s*(?:WARN|ERROR|INFO|DEBUG|TRACE|FATAL):\d+@\d+(?:\.\d+)?\])'
                          r'|(?<![\w.-])[^\s@/:\'"(]+(?::[^\s@/]*)?@(?=[\w\[])')
+# a password with a '/' in it (user:pa/ss@host): everything up to the last @ of the word; host:554/a@b looks the same
+CREDENTIALS_SLASH = re.compile(r'(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/:?#"]*:[^\s/"]*/[^\s"]*@(?=[\w\[])')
 SECRETS = (re.compile(r'tskey-[\w-]+'),
            re.compile(r'(?i)((?:token|key|password|passphrase|passwd|pwd|secret)=)[^\s&]+'))
 # S10 U3 review: the host of any URL (rtsp://cam.local, rtsp://mycam/1: no common TLD, single label); IPv6 in []
@@ -141,8 +145,13 @@ def register_link(settings, name=None):
 
 
 def connection_text(transport, host, port, show=False, local_port=14550):
-    """'tcp_client 100.64.*.* ****' (show=True: the real address, for the console of one run only). S9.1: a serial
-    port and its baud are not secret: 'serial COM5 57600' (baud 0: 'serial COM5', the baud is detected)."""
+    """'tcp_client 100.64.*.* ****' (show=True: the real address, for the console of one run only; it is registered, so
+    mask() finds it again whatever it looks like: S16 B3). S9.1: a serial port and its baud are not secret:
+    'serial COM5 57600' (baud 0: 'serial COM5', the baud is detected)."""
+    if show and transport != 'serial':
+        register(host, port)
+        if transport == 'udp' and local_port != 14550:
+            register('', local_port)
     if transport == 'udp':
         local = str(local_port) if show or local_port == 14550 else PORT_MASK
         remote = (host, port) if show else (mask_host(host), PORT_MASK)
@@ -161,9 +170,17 @@ def describe(settings, name=None, show=False):
     return connection_text(settings.transport, settings.host, settings.port, show=show, local_port=getattr(settings, 'local_port', 14550))
 
 
+def for_window(text):
+    """(masked, with its addresses) of a tool's line: the window shows the second one only while its eye is open (S16 B3).
+    A password is in neither."""
+    real = redact(mask_rtsp_text(text))
+    return mask(real), real
+
+
 def redact(text):
     """Credentials only: user:password@ in addresses, Tailscale keys, token= values."""
-    text = CREDENTIALS.sub(lambda m: m.group(1) or '***@', str(text))
+    text = CREDENTIALS_SLASH.sub(r'\1***@', str(text))
+    text = CREDENTIALS.sub(lambda m: m.group(1) or '***@', text)
     text = SECRETS[0].sub('tskey-***', text)
     return SECRETS[1].sub(r'\1***', text)
 

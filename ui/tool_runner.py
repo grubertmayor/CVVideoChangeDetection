@@ -9,6 +9,7 @@ own argparse options as controls (every key, the advanced ones behind «Пока
 import argparse
 import json
 import logging
+import re
 import subprocess
 import sys
 from collections import deque
@@ -32,13 +33,27 @@ from PySide6.QtWidgets import (
 )
 
 from robot import privacy
+from robot.camera_secrets import split_password
 from robot.link_loss_audit import confirmed
 
 log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 KILL_AFTER_MS = 3000
+UNCLEAR = re.compile(r'://\S*:\S*@')       # maybe a password that split_password did not find
 SHUTDOWN_WAIT_MS = 1500          # the window closes: the tool gets this long for Ctrl+C
+
+
+def with_addresses(words, env):
+    """The command for an open eye: the address a tool gets by the environment, without its password (S16 B3). Where the
+    password ends cannot always be told (a '/' in it): then the word stays as it is."""
+    out, before = [], ''
+    for word in map(str, words):
+        value = (env or {}).get(word[4:]) if word.startswith('env:') and before != '--password' else None
+        shown, password = (word, '') if value is None else split_password(value)
+        out.append(word if not password and UNCLEAR.search(shown) else shown)
+        before = word
+    return out
 
 
 def yes_no(prompt):
@@ -62,8 +77,8 @@ class ToolRunner(QFrame):
         self.output.setObjectName('toolOutput')
         self.output.setReadOnly(True)
         self.output.setMaximumBlockCount(3000)
-        self._history = deque(maxlen=self.output.maximumBlockCount())
-        self._question = ''
+        self._history = deque(maxlen=self.output.maximumBlockCount())       # (masked, with its addresses) of each line
+        self._question = ('', '')
         self._rows = None
         self.output.setMinimumHeight(140)
         layout.addWidget(self.output, 1)
@@ -121,7 +136,8 @@ class ToolRunner(QFrame):
         """A console tool through robot.tool_host (its questions answered here). ``env``: variables for the child
         only (a camera URL with a password goes there, never on the command line: robot.secret_arg)."""
         return self._start(tool, sys.executable, ['-m', 'robot.tool_host', tool] + [str(a) for a in argv],
-                           ' '.join([tool] + [str(a) for a in argv]), env, plain=False)
+                           ' '.join([tool] + [str(a) for a in argv]), env, plain=False,
+                           real=' '.join([tool] + with_addresses(argv, env)))
 
     def run_program(self, title, program, args, env=None, shown_args=None):
         """Налаштування → Сервіс: a simulator or a test server as it is (plain output; STOP ends its whole process
@@ -129,7 +145,7 @@ class ToolRunner(QFrame):
         shown = ' '.join([title] + [str(a) for a in (args if shown_args is None else shown_args)])
         return self._start(title, program, [str(a) for a in args], shown, env, plain=True)
 
-    def _start(self, tool, program, args, shown, env, plain):
+    def _start(self, tool, program, args, shown, env, plain, real=None):
         if self.running:
             return False
         self.plain = plain
@@ -152,14 +168,14 @@ class ToolRunner(QFrame):
         self._pending = bytearray()
         privacy.register_arguments([(env or {}).get(word[4:], word) if word.startswith('env:') else word
                                     for word in args])
-        self._line('▶ pixi run {}'.format(shown))
+        self._line('▶ pixi run {}'.format(shown), real and '▶ pixi run {}'.format(real))
         self.state.setText('виконується…')
         self.stop_button.setEnabled(True)
         process.start(program, args)
         return True
 
-    def _display(self, text):
-        return privacy.mask(text, show=self.eye.isChecked())
+    def _display(self, pair):
+        return pair[1] if self.eye.isChecked() else privacy.mask(pair[0])
 
     def _redisplay(self):
         self.output.setPlainText('\n'.join(self._display(line) for line in self._history))
@@ -169,13 +185,19 @@ class ToolRunner(QFrame):
 
     def _display_rows(self):
         values = self._rows['rows' if self.eye.isChecked() else 'masked']
-        self.rowsReceived.emit([[self._display(cell) for cell in row] for row in values])
+        self.rowsReceived.emit([[privacy.mask(cell, show=self.eye.isChecked()) for cell in row] for row in values])
 
-    def _line(self, text):
-        text = privacy.redact(text)
-        self._history.extend(text.split('\n'))
-        self.output.appendPlainText(self._display(text))
-        self.lineAdded.emit(privacy.mask(text))
+    @staticmethod
+    def _pair(text, real=None):
+        """``real``: the same text with its addresses when the tool masked it itself (robot.tool_host)."""
+        masked, own = privacy.for_window(text)
+        return masked, own if real is None else privacy.for_window(real)[1]
+
+    def _line(self, text, real=None):
+        masked, shown = self._pair(text, real)
+        self._history.extend(zip(masked.split('\n'), shown.split('\n')))
+        self.output.appendPlainText(self._display((masked, shown)))
+        self.lineAdded.emit(masked)
 
     def _read(self, final=False):
         self._pending.extend(bytes(self.process.readAll()))
@@ -199,23 +221,23 @@ class ToolRunner(QFrame):
                 continue
             kind = event.get('ev')
             if kind == 'say':
-                self._line(event.get('text', ''))
+                self._line(event.get('text', ''), event.get('real'))
             elif kind == 'rows' and isinstance(event.get('masked'), list) and isinstance(event.get('rows'), list):
                 self._rows = event
                 self._display_rows()
             elif kind == 'ask':
-                self._ask(event.get('prompt', ''))
+                self._ask(event.get('prompt', ''), event.get('real'))
             elif kind == 'exit':
                 self.exit_code = event.get('code')
 
-    def _ask(self, prompt):
-        self._line('? ' + prompt)
-        self._question = privacy.redact(prompt)
+    def _ask(self, prompt, real=None):
+        self._line('? ' + prompt, real and '? ' + real)
+        self._question = self._pair(prompt, real)
         self.prompt.setText(self._display(self._question))
         if self._rows and self.tool == 'robot_setup':
             # The wheel form confirms a particular numbered candidate. Keep Cancel available.
-            self._question = 'Прийміть варіант вище й натисніть «Зберегти» або скасуйте вибір.'
-            self.prompt.setText(self._question)
+            self._question = self._pair('Прийміть варіант вище й натисніть «Зберегти» або скасуйте вибір.')
+            self.prompt.setText(self._question[0])
             for widget in (self.yes, self.answer, self.send):
                 widget.hide()
             self.ask_row.show()

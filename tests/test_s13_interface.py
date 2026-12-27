@@ -424,7 +424,9 @@ class DetectorTabTests(InterfaceCase):
     COMMON = {'corruption_filter_enabled', 'wind_stabilization', 'exposure_guard_enabled', 'brightness_compensation_enabled',
               'warmup_frames', 'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',
               'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted',
-              'analysis_max_stride', 'large_object_min_pct', 'shadow_filter_enabled', 'clean_mask_enabled'}
+              'analysis_max_stride', 'large_object_min_pct', 'shadow_filter_enabled', 'clean_mask_enabled',
+              'tracker_edge_proof_enabled', 'light_switch_guard_enabled',
+              'small_object_px', 'edge_entry_enabled'}
     OWN = {'subsense': {'subsense_min_color_dist_threshold', 'subsense_color_input'},
            'gsoc': {'gsoc_replace_rate', 'gsoc_hits_threshold', 'preprocessing_blur_size'},
            'mog2': {'mog2_var_threshold', 'mog2_history', 'preprocessing_blur_size'}}
@@ -455,7 +457,7 @@ class DetectorTabTests(InterfaceCase):
                 self.assertEqual(window.reset_optimal_button.isHidden(), algorithm == 'mog2')
         self.assertTrue(window.stop_source_button.isHidden())
 
-    def test_algorithm_and_size_live_in_the_detector_tab_and_work_at_once(self):
+    def test_algorithm_and_size_live_in_the_detector_tab_and_work_after_the_button(self):
         window = self.window = MainWindow(None, None)
         self.addCleanup(self.close)
         for widget in (window.algorithm_combo, window.processing_mode_combo):
@@ -466,6 +468,8 @@ class DetectorTabTests(InterfaceCase):
         window.ip_page.connect_video_button.click()
         starts, worker = list(FakeWorker.started), window.worker
         window.algorithm_combo.setCurrentIndex(window.algorithm_combo.findData('gsoc'))
+        self.assertEqual(worker.algorithm, 'subsense')                # S16 B5: it waits
+        window.detector_apply.apply.click()
         self.assertEqual((worker.algorithm, window.worker is worker, FakeWorker.started), ('gsoc', True, starts))
         self.assertEqual(window.settings_store.value('algorithm'), 'gsoc')
 

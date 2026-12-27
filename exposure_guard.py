@@ -36,6 +36,7 @@ EXPOSURE_KEYS = (
     'exposure_ema_rate',
     'exposure_warmup_frames',
 )
+LIGHT_KEY = 'light_switch_guard_enabled'      # S16 L: its restarts count against the same flicker limit
 EXPOSURE_DEFAULTS = {key: PARAM_SPECS[key].default for key in EXPOSURE_KEYS}
 
 JUMP_LOOKBACK_FRAMES = 3
@@ -56,19 +57,51 @@ ABSORBED = 'absorbed'        # jump inside a guard warm-up: re-baseline only
 SUSPENDED = 'suspended'      # jump while paused after repeated flicker
 
 
+class FlickerLimit:
+    """Counts the restarts of the exposure guard and of the light rule (light_switched) together."""
+
+    def __init__(self):
+        self.fps = DEFAULT_FPS
+        self.reset()
+
+    def reset(self):
+        self._frame = 0
+        self._restart_frames = deque()
+        self._paused_until = -1
+
+    def tick(self):
+        self._frame += 1
+
+    @property
+    def suspended(self):
+        return self._frame < self._paused_until
+
+    def restart(self):
+        """False: paused after repeated flicker, no restart now."""
+        if self.suspended:
+            return False
+        window = FLICKER_WINDOW_S * self.fps
+        while self._restart_frames and self._frame - self._restart_frames[0] >= window:
+            self._restart_frames.popleft()
+        self._restart_frames.append(self._frame)
+        if len(self._restart_frames) >= FLICKER_MAX_RESTARTS:
+            # This restart still happens; the pause starts with it.
+            self._paused_until = self._frame + int(FLICKER_PAUSE_S * self.fps)
+            self._restart_frames.clear()
+        return True
+
+
 class ExposureGuard:
     def __init__(self, settings=None):
         self.settings = dict(EXPOSURE_DEFAULTS)
-        self._fps = DEFAULT_FPS
+        self.limit = FlickerLimit()
         self.reset()
         self.update_settings(settings or {})
 
     def reset(self):
         self._ema = None
         self._recent = deque(maxlen=JUMP_LOOKBACK_FRAMES)
-        self._frame = 0
-        self._restart_frames = deque()
-        self._paused_until = -1
+        self.limit.reset()
 
     def forget_level(self):
         """Drop the brightness baseline but keep the flicker history."""
@@ -80,9 +113,11 @@ class ExposureGuard:
             self.settings[key] = settings.get(key, self.settings.get(key, default))
         fps = settings.get('_capture_fps')
         if fps:
-            self._fps = max(1.0, float(fps))
+            self.limit.fps = max(1.0, float(fps))
         if not self.enabled:
-            self.reset()
+            self.forget_level()
+            if not settings.get(LIGHT_KEY, PARAM_SPECS[LIGHT_KEY].default):
+                self.limit.reset()               # nobody counts restarts
 
     @property
     def enabled(self):
@@ -90,7 +125,7 @@ class ExposureGuard:
 
     @property
     def suspended(self):
-        return self._frame < self._paused_until
+        return self.limit.suspended
 
     @property
     def warmup_frames(self):
@@ -102,7 +137,7 @@ class ExposureGuard:
         """Feed one frame's per-cell mean brightness (NaN = excluded cell)."""
         if not self.enabled:
             return NO_JUMP
-        self._frame += 1
+        self.limit.tick()
         means = np.asarray(cell_means, dtype=np.float64).ravel()
         if self._ema is None or self._ema.shape != means.shape:
             self._rebaseline(means)
@@ -119,17 +154,7 @@ class ExposureGuard:
         self._rebaseline(means)
         if in_guard_warmup:
             return ABSORBED
-        if self.suspended:
-            return SUSPENDED
-        window = FLICKER_WINDOW_S * self._fps
-        while self._restart_frames and self._frame - self._restart_frames[0] >= window:
-            self._restart_frames.popleft()
-        self._restart_frames.append(self._frame)
-        if len(self._restart_frames) >= FLICKER_MAX_RESTARTS:
-            # This restart still happens; the pause starts with it.
-            self._paused_until = self._frame + int(FLICKER_PAUSE_S * self._fps)
-            self._restart_frames.clear()
-        return JUMP
+        return JUMP if self.limit.restart() else SUSPENDED
 
     def _is_jump(self, means):
         threshold = float(self.settings['exposure_jump_threshold_pct']) / 100.0

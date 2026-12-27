@@ -244,11 +244,11 @@ class DetectorCameraChoice(QWidget):
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        label = QLabel('Камера для детекції:')
+        label = self.label = QLabel('Камера для детекції:')
         self.combo = QComboBox()
         self.combo.setObjectName('detectorCamera')
         tip = ('Камера профілю, на якій працює детектор (одна; детектор прив’язаний до неї й не йде за «основною»). '
-               'Під час відео детектор переходить на неї одразу і знову прогрівається; зони ігнорування в кожної '
+               'Діє після «Застосувати зміни»: детектор переходить на неї і знову прогрівається; зони ігнорування в кожної '
                'камери свої. Зберігається в профілі.')
         self.combo.setToolTip(tip)
         label.setToolTip(tip)

@@ -6,6 +6,7 @@ tooltips and validation.  Values in ``DEFAULT_SETTINGS`` are derived from it.
 
 import importlib.util
 import logging
+import math
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Tuple
@@ -307,7 +308,8 @@ _SPECS = (
         'capture_backend', 'Бекенд захоплення RTSP', 'choice', DEFAULT_CAPTURE_BACKEND, 0, 2, 1, '',
         'Чим читати RTSP: PyAV (FFmpeg з контролем втрат), FFmpeg (вбудований в OpenCV) або '
         'GStreamer (PyGObject, appsink). PyAV бачить втрачені пакети й помилки декодера: після втрати '
-        'показує останній цілий кадр, затемнений, з написом «втрата пакетів · чекаю ключовий кадр», '
+        'показує останній цілий кадр, затемнений, з написом «втрата пакетів · чекаю ключовий кадр» '
+        '(через TCP: «пошкоджений кадр від камери» або «затримка потоку»), '
         'доки не прийде цілий ключовий кадр; розмазаний кадр не потрапляє ні на екран, ні в детектор. '
         'FFmpeg з OpenCV битих кадрів не розрізняє. Вибраний бекенд використовується строго, без '
         'автоматичного переходу на інший',
@@ -477,9 +479,11 @@ _SPECS = (
     # 5. Стабілізація та захист від засвітлення
     _spec(
         'wind_stabilization', 'Стабілізація від коливань', 'bool', False, 0, 1, 1, '',
-        'Компенсує невеликі зсуви камери від вітру.',
-        'Краще пригнічує хитання, але може згладжувати реальний рух.',
-        'Менше згладжування: краще бачить швидкий рух, але більше хибних тривог.',
+        'Камеру хитає вітер або її трохи зачепили (до десятої частини ширини кадру): картинка ставиться на старе місце, '
+        'і хибних тривог немає. Зсув враховується, лише коли з ним картинка справді краще збігається з еталоном, тому '
+        'фари чи люди перед нерухомою камерою нічого не зсувають',
+        'увімкнено: зачеплена камера не дає хибних тривог; коштує 4–6 мс на кадр. Увімкніть, якщо камеру хитає або можуть зачепити',
+        'вимкнено: після поштовху кожен край предмета, що зсунувся, може стати тривогою; для закріпленої камери цього досить',
         PIPELINE_ORDER[4], group='Advanced', impact='both', guessed=True,
     ),
     _spec(
@@ -554,6 +558,27 @@ _SPECS = (
         'прогрівання після стрибка тривоги вимкнені',
         'Вимкнено: тривоги не призупиняються, але стрибок яскравості може дати '
         'хибні тривоги',
+        PIPELINE_ORDER[4], group='Advanced', impact='both',
+        subsection='Захист від засвітлення', new=True, guessed=True,
+    ),
+    _spec(
+        'light_switch_guard_enabled', 'Захист від вмикання світла', 'bool', True, 0, 1, 1, '',
+        'Удень і в кімнаті — увімкнути: увімкнене світло не дає тривоги. Вночі надворі — вимкнути: інакше фари '
+        'машини чи ліхтарик можуть на секунду засліпити детектор. Правило: за пів секунди щонайменше половина '
+        'картинки стала іншої яскравості або кольору, а речі на ній ті самі. Працює окремо від «Захист від зміни '
+        'експозиції». Пресети «день» його вмикають, «ніч» — вимикають',
+        'Увімкнено: лампу ввімкнули чи вимкнули — детектор близько секунди вивчає картинку заново, без тривог; '
+        'знайдені об’єкти пам’ятає',
+        'Вимкнено: правило не працює зовсім; увімкнене світло може дати рамку на всю картинку і тривогу',
+        PIPELINE_ORDER[4], group='Advanced', impact='both',
+        subsection='Захист від засвітлення', new=True, guessed=True,
+    ),
+    _spec(
+        'light_switch_warmup_s', 'Світло: прогрівання після вмикання', 'float', 0.9, 0.2, 5.0, 0.1, 'с',
+        'Скільки секунд після ввімкненого чи вимкненого світла фон вивчається заново без тривог. Камера за цей час '
+        'встигає підлаштувати експозицію (близько 0.3 с).',
+        'Надійніше з повільною автоекспозицією, але довше без тривог',
+        'Швидше повертаються тривоги, але фон може ще не встигнути вивчитися',
         PIPELINE_ORDER[4], group='Advanced', impact='both',
         subsection='Захист від засвітлення', new=True, guessed=True,
     ),
@@ -949,6 +974,21 @@ _SPECS = (
         ),
     ),
     _spec(
+        'small_object_px', 'Ловити дрібні об’єкти (від, px)', 'int', 25, 0, 200, 1, 'px',
+        'Людина далеко на вулиці займає менше пікселів, ніж «Мінімальна площа», і її пляма відкидалася. Тепер пляма від цієї '
+        'площі до мінімальної теж іде до трекера, але лише коли стоїть сама: у рамці до 160 px², без більших плям поруч '
+        '(«Відстань злиття блобів») і одна на весь кадр. Дві й більше дрібних плям одразу — це листя, вода чи сніг: тоді '
+        'правило мовчить 2 с. Доказ руху для неї суворіший: не менше 0,65 с і шлях на повну довжину тіла, рівно в один бік. '
+        'Плями від «Мінімальної площі» обробляються як раніше',
+        'дрібніші об’єкти знову відкидаються, менше тривог від листя, дощу й снігу',
+        'ловляться ще дрібніші об’єкти, більше шуму; 0 вимикає правило, усе працює точно як раніше',
+        PIPELINE_ORDER[8], impact='accuracy', new=True,
+        note='Площа рахується для розміру обробки 320 px і перераховується для іншого. Людина нижча за 12 px не '
+             'обіцяється: для неї збільште «Розмір обробки». Двоє далеких людей окремо одна від одної ловляться, як раніше. '
+             'Пресети «ніч» вимикають правило: вночі воно користі не дало. Коли «Мінімальна площа» не більша за це '
+             'значення, налаштування нічого не змінює.',
+    ),
+    _spec(
         'blob_merge_distance', 'Відстань злиття блобів', 'int', 16, 0, 40, 1, 'px',
         'Зливає фрагменти маски, розділені невеликим проміжком, в один блоб.',
         'Більше: розірвані частини одного об’єкта і листя зливаються, менше '
@@ -1272,6 +1312,28 @@ _SPECS = (
         PIPELINE_ORDER[11], group='Basic', impact='accuracy', new=True, guessed=True,
         tracker_class=TRACKER_COMMON,
         tracker_reason='Shared proof: a large new object.',
+    ),
+    _spec(
+        'edge_entry_enabled', 'Ловити об’єкти, що заходять з краю', 'bool', True, 0, 1, 1, '',
+        'Рука чи людина заходить з краю кадру й стає або ховається назад. Центр її рамки проходить замалий шлях, тому звичайний '
+        'доказ руху мовчить. Новий об’єкт, який від самого початку торкається краю, дає тривогу, коли його внутрішній бік рівно '
+        'зайшов у кадр щонайменше на 12 px, не хитнувся назад і розмір уздовж краю не стрибає (вік 0,4–1,5 с)',
+        'увімкнено: рука, що зайшла з краю і стала, дає тривогу приблизно за пів секунди',
+        'вимкнено: на краю діють лише звичайний доказ руху і правило великого об’єкта',
+        PIPELINE_ORDER[11], group='Basic', impact='accuracy', new=True, guessed=True,
+        note='Відома межа: долоня, якої видно менше ніж 14 px (при розмірі обробки 320), і об’єкт менший за 0,5 % кадру не '
+             'ловляться: так само виглядають гілки на краю.',
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Shared proof: an object that came in through the edge.',
+    ),
+    _spec(
+        'tracker_edge_proof_enabled', 'Ловити об’єкти, що виходять з-за перешкоди', 'bool', True, 0, 1, 1, '',
+        'Людина, що виходить з-за стіни, дверей чи машини, з’являється частинами: спершу голова, потім ноги. Центр її рамки тоді стрибає, і звичайний доказ руху не спрацьовує. Якщо рамка за цей час виросла в півтора раза, той самий доказ пробується з верхнім і нижнім краєм рамки. Рахується лише рух убік',
+        'увімкнено: на записах на один пропущений об’єкт менше',
+        'вимкнено: рух доводиться лише центром і розміром рамки',
+        PIPELINE_ORDER[11], group='Basic', impact='accuracy', new=True, guessed=True,
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Shared proof: the edge of an object that appears in parts.',
     ),
     _spec(
         'tracker_shift_w040', 'Доказ руху за 0,4 с: зсув', 'float', 0.5, 0.05, 3.0, 0.02, 'довжин тіла',
@@ -1879,6 +1941,27 @@ def migrate_morphology_settings(settings):
     return result
 
 
+# S16: rules that are off at night, and the values only that preset has (not the day presets, the defaults or the older defaults)
+NIGHT_RULES = {'light_switch_guard_enabled': False, 'small_object_px': 0}
+NIGHT_MARKS = ({'subsense_min_color_dist_threshold': 30, 'subsense_required_bg_samples': 2, 'tracker_max_step_bodies': 0.45},
+               {'gsoc_hits_threshold': 56, 'gsoc_learning_rate': 0.005})
+
+
+def migrate_night_settings(settings):
+    """Values saved from a night preset before ``NIGHT_RULES`` existed: these rules stay off, as the preset has them now.
+    A saved value of a rule wins."""
+    def same(key, value):
+        try:
+            return math.isclose(float(settings[key]), value)
+        except (KeyError, TypeError, ValueError):
+            return False
+    result = dict(settings)
+    if any(all(same(key, value) for key, value in marks.items()) for marks in NIGHT_MARKS):
+        for key, value in NIGHT_RULES.items():
+            result.setdefault(key, value)
+    return result
+
+
 def _coerce(spec, value):
     if spec.type == 'bool':
         if isinstance(value, str):
@@ -1947,11 +2030,11 @@ def sanitize_settings(settings):
 
 # S13 U8: what the Детектор tab shows without «Показати всі параметри»; the rest is 'Advanced'
 BASIC_PARAMS = frozenset({
-    'corruption_filter_enabled', 'wind_stabilization', 'exposure_guard_enabled', 'brightness_compensation_enabled',
+    'corruption_filter_enabled', 'wind_stabilization', 'exposure_guard_enabled', 'light_switch_guard_enabled', 'brightness_compensation_enabled',
     'preprocessing_blur_size', 'warmup_frames', 'gsoc_replace_rate', 'gsoc_hits_threshold',
     'subsense_min_color_dist_threshold', 'subsense_color_input', 'mog2_var_threshold', 'mog2_history',
-    'morph_open_size', 'morph_close_size', 'min_area_px', 'blob_merge_distance', 'fill_ratio',
-    'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
+    'morph_open_size', 'morph_close_size', 'min_area_px', 'small_object_px', 'blob_merge_distance', 'fill_ratio',
+    'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'edge_entry_enabled', 'tracker_edge_proof_enabled', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
 })
 for _key, _spec_of in list(PARAM_SPECS.items()):
     if _spec_of.ui:

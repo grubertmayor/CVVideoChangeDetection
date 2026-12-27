@@ -64,7 +64,7 @@ class FakeWorker(QObject):
     def switch_transport(self, transport):
         self.transport = transport
 
-    def set_algorithm(self, algorithm):
+    def set_algorithm(self, algorithm, _settings=None):
         self.algorithm = algorithm
 
     def update_settings(self, *_args, **_kwargs):
@@ -115,6 +115,7 @@ class WindowCase(WatchdogTestCase):
         return window
 
     def close(self):
+        self.window.detector_apply.cancel.click()     # else closing asks about what waits in the Детектор tab (S16 B5)
         self.window.close()
         QApplication.processEvents()
 
@@ -215,6 +216,7 @@ class DetectorCameraTests(WindowCase):
         combo = self.window.detector_camera_choice.combo
         combo.setCurrentIndex(combo.findData(name))
         combo.activated.emit(combo.currentIndex())
+        self.window.detector_apply.apply.click()
         self.settle()
 
     def test_the_list_follows_every_change_of_the_cameras(self):

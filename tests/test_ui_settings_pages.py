@@ -253,8 +253,8 @@ class FilesAndServiceTests(WatchdogTestCase):
             page.start()
             self.assertEqual(run.call_args.args[2][-3:], ['--upstream=env:FRAMEGUARD_TOOL_SECRET_1', '--listen', '18654'])
             self.assertEqual(run.call_args.kwargs['env'], {'FRAMEGUARD_TOOL_SECRET_1': url})
-        page.eye.click()
-        self.assertEqual(page.args.text(), words)
+        page.eye.click()                                       # S16 B3: the eye never shows a password
+        self.assertEqual(page.args.text(), words.replace(':example@', ':***@'))
 
     def test_a_simulator_runs_as_a_process_and_stop_ends_it(self):
         page = ServicePage()

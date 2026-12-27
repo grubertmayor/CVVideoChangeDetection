@@ -131,6 +131,8 @@ class DetectorTabWindowTests(WatchdogTestCase):
         self.assertEqual(choice.combo.currentData(), 'front')
         choice.combo.setCurrentIndex(1)
         choice.combo.activated.emit(1)
+        self.assertEqual(ProfileStore().get('det8').detector_camera, '')        # S16 B5: it waits for the button
+        self.window.detector_apply.apply.click()
         self.assertEqual(ProfileStore().get('det8').detector_camera, 'rear')
         self.assertEqual(self.window._detector_camera().name, 'rear')
         self.assertEqual(sorted(self.window.cameras.extras), ['front'])         # rebuilt: never the detector twice
