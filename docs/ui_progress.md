@@ -285,7 +285,8 @@ Numbers and open limits: `docs/s15_progress.md`.
 
 Numbers and open limits: `docs/s16_progress.md`.
 - R 0b85c74, 59665ee; B1 ccffcc9, B2 8a1e46c, B3 2110dad, B4 71997f2, B5 868c1d7, B6 24da2c7; L d709c31; S 6465689; E b60ccc8;
-  review 409ea77; N 150606b; docs 0e59f1c; red tests and second review 4658e46.
+  review 409ea77; N 150606b; docs 0e59f1c; red tests and second review 4658e46;
+  the crash of test processes after «OK»: branch fix/s16-exit-crash.
 
 ## Test of 100 DISARM toggles (branch feature/disarm-test)
 

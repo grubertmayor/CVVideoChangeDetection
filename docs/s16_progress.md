@@ -206,9 +206,22 @@ One run of 254 modules, a process each: 2718 tests in 69 min on 0e59f1c. Seven m
 | test_subsense_cleanup, 1 test | an OpenCV error in the light rule left `process_frame` (fault of S16) | caught, logged, the frame goes on |
 | test_min_area_units, 1 test, both trackers | at 160 px the small-people limit let in specks of 6 px (fault of S16) | the limit is not scaled down below 320 px |
 | test_s13_gst_decoder, 1 test | red now and then, on the code of S15 too: the bench counted its own colour conversion | measured at the end of the decoder, 10 of 10 |
-| test_link_sources, 1 test | no heartbeat within 5 s while other work was running on the PC | unchanged, green 3 of 3 alone |
-| test_u3_review_fixes, test_ui_journal, test_ui_settings_pages | every test OK, then the process dies while it closes | not repaired, see below |
+| test_link_sources, 1 test | red in 8 of 34 runs here and 2 of 20 with the code of S15: with its fixed seed the first three packets to the robot are lost, the first heartbeat comes after 3, 4 or 6 s and the test waited 5 | it waits up to 15 s, the loss it demands is the same; 40 of 40 |
+| test_u3_review_fixes, test_ui_journal, test_ui_settings_pages | every test OK, then the process died while it closed | repaired after the merge, see below |
 
-- After the repairs 91 modules ran again: the red ones and all that use a changed file. Every test is green.
-- **Open:** some window modules (these three, `test_ui_robot_pages`, `test_s16_eyes`) end with code 3 or an access violation after «OK», when
-  Python is already closing and no Python code runs. The code of S15 does the same in the same modules, so S16 did not bring it. The cause was not looked for.
+- After the repairs 91 modules ran again: the red ones and all that use a changed file. Every test was green, but test_s16_eyes,
+  test_ui_journal and test_ui_settings_pages still ended with an error code, and S16 was merged (839970f) with that. It should not have been.
+- **The crash at the end** (branch fix/s16-exit-crash): windows that a test left alive lived until Python closed, and PySide destroyed them in
+  the order of a hash table: 0xc0000005 or 0xc0000409 after «OK», with the code of S15 as well. `tests/__init__.py` now ends Qt in order:
+  it waits for the GStreamer probe, frees the windows, then the application. `tests/test_s16_qt_end.py` was red before.
+  The program itself is not concerned: started and closed after 0.1, 0.6 and 4 s it ended with code 0 in 18 of 18 runs.
+
+| clean ends | before | after |
+|---|---|---|
+| test_u3_review_fixes | 0 / 5 | 12 / 12 |
+| test_ui_settings_pages | 1 / 5 | 12 / 12 |
+| test_s16_eyes | 0 / 5 | 12 / 12 |
+| test_ui_journal | 5 / 8 | 12 / 12 |
+| test_ui_robot_pages (now and then) | 5 / 5 | 12 / 12 |
+
+- With it all 105 modules that open windows ran once: 1249 tests, every process ended with code 0. The full run was not repeated.
