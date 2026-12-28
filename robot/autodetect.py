@@ -34,7 +34,7 @@ import threading
 import time
 
 from robot import heard as heard_robots
-from robot import privacy, reasons
+from robot import firewall, privacy, reasons
 from robot.link import HINTS, _RateLimitedLog, enum_name, is_vehicle_heartbeat
 from robot.mavlink_v2 import mavlink
 from robot.search import PREFER_UDP_S, RobotSearch
@@ -477,8 +477,11 @@ def check_connection(link, settings=None, on_progress=None, tunnel_watch=None, s
                     run.done(probe, FAILED if verdict.kind == 'several_same' else OK, text)
             if search.refusal is not None or first is not None and _settled(search, probes, now - first, s.settle_s):
                 break
-        end = time.perf_counter() + HOLDER_WAIT_S
-        while search.naming and time.perf_counter() < end and not run.stop.is_set():
+        failed = first is None and search.refusal is None and not run.stop.is_set()
+        ended = time.perf_counter()
+        search.evidence(ended, ended=failed)          # who holds the port and the firewall's rules are looked up aside
+        while not run.stop.is_set() and (search.naming and time.perf_counter() < ended + HOLDER_WAIT_S
+                                         or search.looking and time.perf_counter() < ended + firewall.TIMEOUT_S):
             time.sleep(0.02)
         evidence = search.evidence(time.perf_counter())
         for method, probe in probes.items():

@@ -14,6 +14,11 @@ Reason = collections.namedtuple('Reason', 'code certain text')
 NO_ROUTE = frozenset(getattr(errno, name, -1) for name in (
     'ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'WSAENETUNREACH', 'WSAEHOSTUNREACH', 'WSAENETDOWN'))
 
+FIREWALL = {'blocked': 'Брандмауер Windows блокує вхідні дані для цієї програми (python.exe)',
+            'no_rule': 'У брандмауері Windows немає дозволу для цієї програми (python.exe)'}
+ALLOW = ('. Дозвольте: Безпека Windows → Брандмауер → «Дозволити програмі доступ через брандмауер», python.exe, обидві '
+         'мережі')
+
 
 @dataclasses.dataclass
 class Evidence:
@@ -29,6 +34,8 @@ class Evidence:
     closed: bool = False              # ICMP «port unreachable» for our UDP packets
     others: int = 0                   # other robots heard on our port
     anything: bool = False            # anything at all arrived on our port or connection
+    connected: bool = False           # TCP is connected now
+    firewall: str = ''                # robot.firewall: 'blocked', 'no_rule', 'allowed'; '' not known
     waited: float = 0.0
 
 
@@ -70,14 +77,22 @@ def reasons(e):
         add('station', True, 'За цією адресою лише наземна станція, робота немає: перевірте IP')
     elif e.frames:
         add('no_heartbeat', True, 'Дані MAVLink є, але без HEARTBEAT автопілота: перевірте, що автопілот увімкнено')
+    elif e.connected:
+        add('mute', True, 'TCP з’єднано, але ніхто нічого не надсилає: перевірте порт і чи ввімкнено автопілот')
     if codes.get('tcp_client') == 'tcp_reset' and not e.received:
         add('taken', False, 'Можливо, до робота вже під’єднана інша програма (з’єднання TCP одразу закрито)')
-    if e.received or 'no_route' in out:
+    if e.received or e.connected or 'no_route' in out:
         return list(out.values())
-    if e.host and not (e.closed and codes.get('tcp_client') == 'tcp_refused'):
+    begins_outside = any(m != 'tcp_client' for m in e.methods)
+    if begins_outside and not e.others and e.firewall in FIREWALL:      # others are heard: it lets robots through
+        add('firewall', True, FIREWALL[e.firewall] + ALLOW)
+    refused = codes.get('tcp_client') == 'tcp_refused'
+    if e.host and not (e.closed and refused):
         add('off', False, 'Можливо, робот вимкнений або не в мережі: перевірте живлення та IP')
-        if any(m != 'tcp_client' for m in e.methods) and not e.closed:
+        if begins_outside and not e.closed:
             add('port', False, 'Можливо, не той порт: перевірте його на роботі')
+    if e.host and not (e.anything or e.closed or refused or 'firewall' in out or 'taken' in out):
+        add('antivirus', False, 'Можливо, блокує антивірус: дозвольте в ньому python.exe цієї програми')
     if e.others:
         add('others', True, 'На порт {} пишуть інші роботи ({}), але не цей: перевірте IP або натисніть «Показати '
                             'роботів»'.format(e.local_port, e.others))

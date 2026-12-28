@@ -392,7 +392,7 @@ class QuestionDialog(QDialog):
         self.text = None
         buttons = QHBoxLayout()
         if event.get('yes_no', True) and self.prompt != WRITE_PROMPT:
-            self.yes = QPushButton('Так')
+            self.yes = QPushButton(event.get('yes') or 'Так')
             self.yes.setObjectName('primaryButton')
             self.yes.clicked.connect(lambda: self._answer('так'))
         else:

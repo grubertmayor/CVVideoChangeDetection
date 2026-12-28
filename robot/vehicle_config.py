@@ -92,6 +92,7 @@ ATTEMPTS = 3
 PROBE_TIMEOUT_S = 0.4             # not ArduPilot: a short probe (most have no such parameters)
 PROBE_ATTEMPTS = 2
 RETRY_S = 5.0                     # ArduPilot that did not answer the probe: ask again after this long
+BOARD_AGAIN_S = 2.0                # S17: a known board that did not say its uid is asked again this often
 REREAD_AFTER_S = 5.0              # S12 R2 [ПРИПУЩЕННЯ]: the same board after an outage: key parameters this much later
 CACHE_FILE = 'vehicle_config_cache.json'
 IDENTITY_FILE = 'robot_identity.json'
@@ -444,6 +445,9 @@ class VehicleConfigWatch:
         self._version = None
         self._same_listeners = []        # S6.8.4: fn(key) when a reconnect finds the same board
         self._other_listeners = []       # S12 B2: fn(key, old_key) when a reconnect finds another board
+        self._board_listeners = []       # S17: fn(uid) for every answer of the target, link thread
+        self.wants_board = lambda: False   # S17: True while the profile's known board has not answered yet
+        self._board_at = 0.0
         self._retry_at = None
         self._kept_once = False           # S7 C3: «лишаю попередні» journaled once per outage
         self._outage = False              # S7 C1: LOST seen since the last CONNECTED
@@ -500,9 +504,18 @@ class VehicleConfigWatch:
 
     def _on_message(self, msg, _t):
         if msg.get_type() == 'AUTOPILOT_VERSION':
+            uid = board_uid(msg)
             with self._lock:
                 self._version = msg.flight_sw_version
-                self._board = board_uid(msg)
+                self._board = uid
+                listeners = list(self._board_listeners)
+            target = self.link.status().target if uid and listeners else None
+            if target is not None and (msg.get_srcSystem(), msg.get_srcComponent()) == (target.sysid, target.compid):
+                for fn in listeners:
+                    try:
+                        fn(uid)
+                    except Exception as exc:      # a consumer's bug must not stop the link
+                        self._errors('listener', 'robot board listener failed: %s', exc)
 
     def _on_text(self, severity, text, src):
         hint = prearm_hint(text)
@@ -526,6 +539,10 @@ class VehicleConfigWatch:
             if reason is None and self._retry_at is not None and time.perf_counter() >= self._retry_at:
                 reason = 'retry'
             if reason is None:
+                if self.link.state == LinkState.CONNECTED and self.wants_board() \
+                        and time.perf_counter() >= self._board_at:
+                    self._ask_version(attempts=1)
+                    self._board_at = time.perf_counter() + BOARD_AGAIN_S
                 continue
             self._retry_at = None
             try:
@@ -555,10 +572,10 @@ class VehicleConfigWatch:
             return 'sysid{}-{}'.format(target.sysid, known), 'remembered'
         return 'sysid{}-{}'.format(target.sysid, address), 'address'
 
-    def _ask_version(self):
+    def _ask_version(self, attempts=VERSION_ATTEMPTS):
         try:
             self.link.command(mavlink.MAV_CMD_REQUEST_MESSAGE, mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION,
-                              timeout=VERSION_TIMEOUT_S, attempts=VERSION_ATTEMPTS)
+                              timeout=VERSION_TIMEOUT_S, attempts=attempts)
         except Exception as exc:              # CommandTimeout / a robot without it: the key uses the address
             self._errors('version', 'AUTOPILOT_VERSION not available: %s', exc)
         deadline = time.perf_counter() + 1.0
@@ -717,6 +734,11 @@ class VehicleConfigWatch:
         a weak link). Never without a uid (an address alone may be another robot)."""
         with self._lock:
             self._same_listeners.append(fn)
+
+    def on_board(self, fn):
+        """S17: fn(uid) each time the robot we drive says which board it is, at once (link thread: be quick)."""
+        with self._lock:
+            self._board_listeners.append(fn)
 
     def on_other_robot(self, fn):
         """S12 B2: fn(key, old_key) right after a reconnect whose board uid (read now) differs from the one of the

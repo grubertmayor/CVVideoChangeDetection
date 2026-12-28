@@ -24,6 +24,7 @@ File: {"version": 2, "profiles": {"robot1": {"transport": ..., "host": ..., "por
 robot_profiles.json.bad-<time> before the next save, never silently overwritten).
 """
 import dataclasses
+import hashlib
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ import time
 
 from robot import heard, privacy
 from robot.cameras import LEGACY_ROLES, Camera, CameraSetup, Layout, cameras_from_json  # noqa: F401 (Camera re-exported)
+from robot.known_board import KnownRobots, new_ident
 from robot.privacy import connection_text
 from robot.settings import (LISTEN_TRANSPORTS, PYMAVLINK_PREFIXES, TRANSPORTS, default_robot_settings_dir,
                             parse_connection, settings_for)
@@ -68,6 +70,7 @@ class RobotProfile:
     local_port: int = 14550
     bind_host: str = '0.0.0.0'
     stream_options: tuple = ()       # shared by every camera and both streams, never endpoints
+    ident: str = dataclasses.field(default='', compare=False)     # S17: robot.known_board keeps what it learned under it
 
     def __post_init__(self):
         # Normalize v1 entries and older callers, keeping the built-in simulator ephemeral.
@@ -98,6 +101,11 @@ class RobotProfile:
             overrides.setdefault('bind_host', self.bind_host)
         return settings_for(self.transport, self.host, self.port, **overrides)
 
+    @property
+    def endpoint(self):
+        """What makes it this robot: another type, IP or port is another robot (its board is learned anew)."""
+        return self.transport, self.host.lower(), self.port, self.local_port, self.bind_host
+
     def connection(self, show=False):
         """'tcp_client 100.64.*.* ****' (masked unless show)."""
         return connection_text(self.transport, self.host, self.port, show=show, local_port=self.local_port)
@@ -109,6 +117,8 @@ class RobotProfile:
             data['stream_options'] = dict(self.stream_options)
         if self.transport == 'udp':
             data.update(local_port=self.local_port, bind_host=self.bind_host)
+        if self.ident:
+            data['id'] = self.ident
         if self.layout != Layout():       # S10 U3 keys only when used
             data['layout'] = self.layout.to_json()
         if self.detector_camera:
@@ -144,7 +154,11 @@ class RobotProfile:
                       Layout.from_json(data.get('layout')), str(data.get('detector_camera', '') or ''),
                       bool(data.get('extra_paused', False)), _control_from_json(data.get('control')),
                       _macros_from_json(data.get('macros')), int(data.get('local_port', 14550)),
-                      str(data.get('bind_host', '0.0.0.0')), tuple(data.get('stream_options', {}).items()))
+                      str(data.get('bind_host', '0.0.0.0')), tuple(data.get('stream_options', {}).items()),
+                      str(data.get('id') or ''))
+        if name and not profile.ident:    # an old file: the same id in every process, kept once it is written
+            text = '|'.join(str(x) for x in (name, *profile.endpoint))
+            profile = dataclasses.replace(profile, ident=hashlib.sha256(text.encode('utf-8')).hexdigest()[:32])
         profile.validate()
         return profile
 
@@ -195,6 +209,7 @@ class ProfileStore:
 
     def __init__(self, directory=None):
         self.path = os.path.join(directory or default_robot_settings_dir(), PROFILES_FILE)
+        self.known = KnownRobots(os.path.dirname(self.path))
         self.warning = None               # the last read problem in words (for the tools to print), or None
         self._lock = threading.Lock()
 
@@ -323,6 +338,12 @@ class ProfileStore:
                 del profiles[previous.name]
             if profile.name in profiles and not overwrite:
                 raise ValueError('профіль «{}» уже є; щоб замінити: --force'.format(profile.name))
+            if profile.name:
+                old = previous or profiles.get(profile.name)
+                same = old is not None and old.endpoint == profile.endpoint
+                profile = dataclasses.replace(profile, ident=old.ident if same else new_ident())
+                if old is not None and not same:
+                    self.known.forget(old.ident)      # S17: another type, IP or port: from zero
             profiles[profile.name] = profile
             self._write(profiles, ok)
         return profile
@@ -345,7 +366,7 @@ class ProfileStore:
             profiles, ok = self._read()
             if name not in profiles:
                 raise ValueError('профіль «{}» не знайдено'.format(name))
-            del profiles[name]
+            self.known.forget(profiles.pop(name).ident)
             self._write(profiles, ok)
 
 
@@ -386,6 +407,16 @@ class Resolved:
     hint: str = None                  # raw connection that no profile has: how to save one
     detection: object = None          # S9.2: robot.autodetect.Detection when the words asked for one
     detected: bool = False            # S9.2: a profile whose connection was detected (ConnectWatch hint)
+    ident: str = ''                   # S17: the profile's id for robot.known_board
+
+
+def remembered(settings, known):
+    """S17: what the program learned about this robot: its number if several answer behind the address, the method that
+    worked last time (type Auto)."""
+    if known is None:
+        return settings
+    return dataclasses.replace(settings, expected_sysid=settings.expected_sysid or known.sysid,
+                               first_method=known.method if settings.transport == 'auto' else '')
 
 
 def _register_words(words):
@@ -464,7 +495,8 @@ def _resolve(words, store=None, detector=None, **overrides):
         typed = profile.typed.split()
         if profile.detected and len(typed) >= 2 and typed[-1].isdigit() and typed[-2] != 'serial':
             privacy.register(typed[-2], typed[-1])       # S9.2: the typed server address is masked too
-        return Resolved(profile.settings(**overrides), profile.name, detected=profile.detected)
+        return Resolved(remembered(profile.settings(**overrides), store.known.get(profile.ident)), profile.name,
+                        detected=profile.detected, ident=profile.ident)
     settings = parse_connection(' '.join(words), **overrides)
     store = store if store is not None else ProfileStore()
     names = store.find(settings.transport, settings.host, settings.port, settings.local_port, settings.bind_host)

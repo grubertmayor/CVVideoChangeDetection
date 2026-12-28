@@ -22,6 +22,7 @@ import socket
 import threading
 import time
 
+from robot import firewall
 from robot.chosen_robot import LISTEN_S, RobotCheck, Verdict, same_autopilot
 from robot.mavlink_v2 import UdpParsers, mavlink
 from robot.reasons import Evidence
@@ -440,6 +441,7 @@ class RobotSearch:
         self._holders = {}                             # (proto, port) -> text with the program that holds it, or None
         self.address = None                            # the typed address as an IP
         self._lookup = None
+        self._firewall = None                          # FirewallLook, once the search has failed
         self._look_at = self.opened
         self._tcp_since = self._udp_since = None
         if first in ('udp_client', 'udp_listen') and first not in methods and 'udp_client' in methods:
@@ -484,33 +486,41 @@ class RobotSearch:
         """Other robots (or callers) heard on our port."""
         return max([path.strangers(now) for path, _at, opened in self.paths.values() if opened] or [0])
 
-    def evidence(self, now):
-        """What is known about the silence (robot.reasons.reasons makes sentences of it)."""
+    @property
+    def looking(self):
+        """The rules of the Windows firewall are still read."""
+        return self._firewall is not None and self._firewall.pending
+
+    def evidence(self, now, ended=False):
+        """What is known about the silence (robot.reasons.reasons makes sentences of it). ended: the search is over."""
         paths = [path for path, _at, opened in self.paths.values() if opened]
         failures = {}
         for method, (code, fmt, _when) in self.failures.items():
             failures[method] = (code, dict(fmt, text=self.busy_text(fmt)) if code == 'listen_busy' else fmt)
         others = self.strangers(now)
         received = sum(p.received for p in paths)
+        anything = bool(received or others or any(getattr(p.check, 'dropped', 0) for p in paths if p.check))
+        if self._firewall is None and not anything and (ended or now - self.opened >= NOT_FOUND_S):
+            self._firewall = firewall.Look(self.settings, self.paths)
         return Evidence(
             host=self.settings.host, port=self.settings.port, local_port=self.settings.local_port,
             methods=tuple(self.paths), failures=failures, received=received, frames=sum(p.frames for p in paths),
             stations=len(set().union(*(p.stations for p in paths))), others=others,
             closed=any(p.kind.startswith('udp') and p.silent_for_sure for p in paths),
-            anything=bool(received or others or any(getattr(p.check, 'dropped', 0) for p in paths if p.check)),
-            waited=now - self.opened)
+            anything=anything, connected=any(getattr(p, 'probe', None) is not None for p in paths),
+            firewall=self._firewall.verdict if self._firewall is not None else '', waited=now - self.opened)
 
     # -- the address ------------------------------------------------------------------------------------
     def _find_address(self, now):
         host = self.settings.host
         if not host:
             return
-        try:
+        if is_ip(host):
             self.address = str(ipaddress.ip_address(host))
-        except ValueError:                             # a name: looked up aside, the search can be cancelled
+        else:                                          # a name: looked up aside, the search can be cancelled
             self._look_at = now + RESOLVE_AGAIN_S
             self._lookup = {}
-            threading.Thread(target=_look_up, args=(host, self._lookup), name='robot-search-name', daemon=True).start()
+            threading.Thread(target=look_up, args=(host, self._lookup), name='robot-search-name', daemon=True).start()
 
     def _name(self, now):
         if self.address is not None or self._lookup is None:
@@ -622,7 +632,15 @@ class RobotSearch:
             path.close()
 
 
-def _look_up(host, out):
+def is_ip(host):
+    try:
+        return bool(ipaddress.ip_address(host))
+    except ValueError:
+        return False
+
+
+def look_up(host, out):
+    """For a thread: the IP of a name in out['ip'], or out['error']."""
     try:
         out['ip'] = socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
     except (OSError, IndexError, UnicodeError) as exc:

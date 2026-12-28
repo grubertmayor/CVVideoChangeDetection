@@ -56,11 +56,12 @@ import struct
 import threading
 import time
 
-from robot import privacy, profiles, reasons
+from robot import firewall, privacy, profiles, reasons
 from robot.chosen_robot import (LISTEN_S, NON_VEHICLE_TYPES, RobotCheck, Verdict, is_vehicle_heartbeat,  # noqa: F401
                                 same_autopilot)
 from robot.mavlink_v2 import UdpParsers, board_uid, mavlink
-from robot.search import BOTH_LIVE, GIVE_UP_S, NOT_FOUND_S, RobotSearch, accept_probes, serve_probes
+from robot.search import (BOTH_LIVE, GIVE_UP_S, NOT_FOUND_S, RobotSearch, accept_probes, is_ip, look_up,
+                          serve_probes)
 from robot.settings import LinkSettings
 from robot.transports import (DSCP_EF_TOS, TICK_S, _Closed, _OpenError, _TcpClient, _TcpSide,  # noqa: F401
                               _TcpStream, _Udp)
@@ -310,15 +311,13 @@ class LinkStatus:
 
 # --- hints (Ukrainian, shown to the operator) ----------------------------------------------------
 HINTS = {
-    'udp_no_heartbeat': 'Немає HEARTBEAT від робота {s:.0f} с на {addr} (UDP): перевірте IP і порт робота, що '
-                        'робот слухає UDP на цьому порту, брандмауер (Windows і робота); через Tailscale: '
-                        'tailscale ping {host}.',
+    # {why}: robot.reasons, the same sentences as the search of type Auto
+    'udp_no_heartbeat': 'Робот мовчить {s:.0f} с на {addr} (UDP). {why} Через Tailscale: tailscale ping {host}.',
     'udp_listen_silent': 'Жодного пакета на UDP-порту {addr} за {s:.0f} с: робот має надсилати на IP цього '
-                         "комп'ютера і цей порт; перевірте брандмауер Windows.",
-    'tcp_no_heartbeat': "TCP {addr} з'єднано, але немає HEARTBEAT {s:.0f} с: на цьому порту не MAVLink "
-                        'або робот не надсилає телеметрію.',
-    'tcp_refused': "TCP {addr}: з'єднання відхилено (на порту ніхто не слухає): перевірте, що робот / SITL "
-                   'запущено і порт правильний. Повтор кожні до {backoff:.0f} с.',
+                         "комп'ютера і цей порт; перевірте брандмауер Windows. {why}",
+    'tcp_no_heartbeat': "TCP {addr} з'єднано, але немає HEARTBEAT {s:.0f} с. {why}",
+    'tcp_refused': "TCP {addr}: з'єднання відхилено: порт {port} закритий: перевірте порт і чи запущено робота / SITL. "
+                   'Повтор кожні до {backoff:.0f} с.',
     'tcp_timeout': "TCP {addr}: немає відповіді за {timeout:.0f} с: перевірте IP, мережу, брандмауер; через "
                    'Tailscale: tailscale ping {host}.',
     'tcp_reset': "TCP {addr}: з'єднання розірвано віддаленою стороною; перепідключення.",
@@ -326,7 +325,7 @@ HINTS = {
                  "і перепідключаюсь. Якщо так повторюється — сервер робота «завис»: див. docs/robot_params.md, "
                  "«Зв'язок не повертається».",
     'tcp_listen_silent': 'Робот ще не під’єднався до TCP-порту {addr} на цьому ПК ({s:.0f} с): він має сам дзвонити на IP '
-                         'цього комп’ютера і цей порт; перевірте IP робота, порт і брандмауер Windows.',
+                         'цього комп’ютера і цей порт; перевірте IP робота, порт і брандмауер Windows. {why}',
     'resolve_failed': "Не вдається знайти адресу '{host}': перевірте ім'я або IP (для імені Tailscale — що "
                       'Tailscale запущено).',
     'socket_error': 'Помилка сокета для {addr}: {error}.',
@@ -498,6 +497,7 @@ class MavLink:
         self._refusal = None
         self._others_told = False
         self._search = None                    # S17: RobotSearch while the robot is looked for
+        self._firewall = None                  # robot.firewall.Look, once the robot has been silent
         self._server = None                    # S17 B: our listening TCP port, as long as the link lives
         self._dials = []                       # connections of the robot's address waiting beside the one in use
         self._foreign_hb = set()               # (sysid, compid) of bad HEARTBEATs journaled once
@@ -911,13 +911,28 @@ class MavLink:
             self._tick()
 
     def _open(self):
-        if self.method == 'tcp_client':
-            return _TcpClient(self.settings, self._stop, tick=self._tick)
         if self.method == 'serial':
             return _Serial(self.settings)
         if self.method in ('auto', 'tcp_listen'):
             return self._find()
-        return _Udp(self.settings)
+        settings = self._with_ip()
+        return _TcpClient(settings, self._stop, tick=self._tick) if self.method == 'tcp_client' else _Udp(settings)
+
+    def _with_ip(self):
+        """The settings for a socket. S17: a name is looked up aside: a slow name server holds neither the state nor a
+        stop."""
+        s = self.settings
+        if not s.host or is_ip(s.host):
+            return s
+        found = {}
+        threading.Thread(target=look_up, args=(s.host, found), name='mavlink-link-name', daemon=True).start()
+        while not found:
+            if self._stop.wait(TICK_S / 5):
+                raise _OpenError('stopped')
+            self._tick()
+        if 'error' in found:
+            raise _OpenError('resolve_failed', error=found['error'])
+        return dataclasses.replace(s, host=found['ip'], local_port=s.local_port)
 
     def _find(self):
         """S17: look for the robot behind the address (robot.search); the transport it was found on, open."""
@@ -979,7 +994,9 @@ class MavLink:
             if not s.host:
                 self._set_hint('no_address', HINTS['no_address'].format(n=search.strangers(now)))
             else:
-                self._set_hint('tcp_listen_silent', HINTS['tcp_listen_silent'].format(addr=s.local_port, s=waited))
+                why = [r for r in reasons.reasons(search.evidence(now)) if r.certain]
+                self._set_hint('tcp_listen_silent', HINTS['tcp_listen_silent'].format(
+                    addr=s.local_port, s=waited, why=reasons.text(why)).rstrip())
 
     def _pack(self, msg):
         with self._send_lock:
@@ -1681,6 +1698,18 @@ class MavLink:
             last = max(last, self._last_target_rx)
         return now - last
 
+    def _why_silent(self, now, transport, certain=False):
+        """The reasons of robot.reasons for a link with an explicit type (lock held)."""
+        s, check, packets = self.settings, self._check, transport.rx_packets
+        dropped = getattr(check, 'dropped', 0) if self.is_udp else 0
+        if self._firewall is None and not packets:
+            self._firewall = firewall.Look(s, (self.method,))
+        found = reasons.reasons(reasons.Evidence(
+            host=s.host, port=s.port, local_port=s.local_port, methods=(self.method,), received=max(0, packets - dropped),
+            closed=getattr(check, 'closed_at', None) is not None, others=self._others(now), anything=bool(packets),
+            connected=self.is_tcp, firewall=self._firewall.verdict if self._firewall is not None else ''))
+        return reasons.text(r for r in found if r.certain or not certain)
+
     def _update_hint(self, now, transport):
         s = self.settings
         if self._state == LinkState.CONNECTED:
@@ -1702,14 +1731,17 @@ class MavLink:
         elif self.is_udp and not s.host:
             self._set_hint('no_address', HINTS['no_address'].format(n=self._check.strangers(now)))
         elif self.method == 'udp_client':
-            self._set_hint('udp_no_heartbeat', HINTS['udp_no_heartbeat'].format(**fmt))
+            self._set_hint('udp_no_heartbeat', HINTS['udp_no_heartbeat'].format(
+                why=self._why_silent(now, transport), **fmt))
         elif self.is_udp:
             if not transport.rx_packets:
-                self._set_hint('udp_listen_silent', HINTS['udp_listen_silent'].format(**fmt))
+                self._set_hint('udp_listen_silent', HINTS['udp_listen_silent'].format(
+                    why=self._why_silent(now, transport, certain=True), **fmt).rstrip())
         elif self.method == 'serial':
             self._set_hint('serial_no_heartbeat', HINTS['serial_no_heartbeat'].format(**fmt))
         else:
-            self._set_hint('tcp_no_heartbeat', HINTS['tcp_no_heartbeat'].format(**fmt))
+            self._set_hint('tcp_no_heartbeat', HINTS['tcp_no_heartbeat'].format(
+                why=self._why_silent(now, transport), **fmt))
 
     def _set_hint(self, code, text):
         """The current hint; an event when its code changes (the text of one may update, e.g. seconds)."""
@@ -1724,7 +1756,7 @@ class MavLink:
         s = self.settings
         values = dict(addr=s.address, host=s.host, backoff=s.reconnect_max_s, timeout=s.tcp_connect_timeout_s,
                       error=fmt.get('error', ''), device=s.host, baud=s.port, text=fmt.get('text', ''),
-                      proto=fmt.get('proto', 'UDP'))
+                      proto=fmt.get('proto', 'UDP'), port=s.port)
         with self._lock:
             self._set_hint(code, HINTS[code].format(**values))
         self._deliver()

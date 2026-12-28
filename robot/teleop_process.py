@@ -11,7 +11,7 @@ readiness, stand test, P, records), with the console swapped for a JSON-lines ch
     {"ev": "camera_swap", "source"}  one per mapped press, independent of ARM
     {"ev": "journal", "level", "source", "text", "time"}
     {"ev": "line", "text"}           a console line that is not a journal entry («пульт підключено», results)
-    {"ev": "question", "prompt", "lines", "label", "yes_no", "hold"} / {"ev": "question_closed", "result"}
+    {"ev": "question", "prompt", "lines", "label", "yes_no", "hold", "yes" (the button's text)} / {"ev": "question_closed", "result"}
     {"ev": "readiness", "lines": [[mark, name, text], ...], "reason": "connect" / "first_arm" / "asked"}
     {"ev": "exit", "code", "summary": [...]}
   stdin <- the window: {"cmd": "stop", "source": "Екран: кнопка СТОП"}, {"cmd": "answer", "prompt", "text"},
@@ -48,6 +48,8 @@ def why_not_moving(status, link_state, joystick_connected):
     """S10 U4: one line for the HUD: why the robot does not move now, '' when nothing stops it (pure)."""
     if link_state not in ('CONNECTED', 'DEGRADED'):
         return 'немає зв’язку з роботом'
+    if status.get('board'):                      # S17: another board than last time, or not checked yet
+        return 'ARM заборонено: ' + status['board']
     if not status.get('sending'):
         return status.get('not_sending') or 'керування не надсилається'
     if status.get('output_note'):
@@ -119,9 +121,9 @@ class EventConsole:
 
     def ask_open(self, lines, label):
         self._asking = True
-        prompt, own, hold = self.tool._asking
+        prompt, own, hold, yes = self.tool._asking
         self.emit({'ev': 'question', 'prompt': prompt, 'lines': [privacy.mask(x) for x in own],
-                   'label': label, 'yes_no': label == self.tool.YES_NO_LABEL, 'hold': hold})
+                   'label': label, 'yes_no': label == self.tool.YES_NO_LABEL, 'hold': hold, 'yes': yes})
 
     def ask_typed(self, _typed):
         pass
@@ -145,7 +147,7 @@ def _tool_class():
         YES_NO_LABEL = link_loss_audit.PROMPT_LABEL
 
         def __init__(self, args, emit, joystick_factory=None, **kwargs):
-            self._asking = (None, [], True)
+            self._asking = (None, [], True, None)
             super().__init__(args, write=lambda _text: None, keys=lambda: None, joystick_factory=joystick_factory,
                              in_place=False, **kwargs)
             self.emit = emit
@@ -295,6 +297,7 @@ def _tool_class():
                 'unverified': tp.unverified, 'sending': tp.sending, 'not_sending': tp.not_sending,
                 'output_note': tp.output_note, 'robot_blocked': tp.robot_blocked, 'arm_refused': tp.arm_refused,
                 'method': tp.control_method, 'software_arm': tp.software_arm,
+                'board': self.board.refused(time.perf_counter()),
                 'neutral_until_arm': tp.neutral_until_arm, 'software_armed': tp.software_armed,
                 'rate_hz': _num(tp.rate_hz),
                 'p95_ms': _num(tp.interval_p95_s * 1000 if tp.interval_p95_s is not None else None, 0),

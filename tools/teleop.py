@@ -47,6 +47,7 @@ from robot.journal import INFO, WARNING, Journal  # noqa: E402
 from robot.link import FATAL_HINTS, LinkState, MavLink  # noqa: E402
 from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, RC_ARM_MODES, TRANSPORTS, JournalSettings,  # noqa: E402
                             JoystickSettings, LinkSettings, TelemetrySettings, TeleopSettings, parse_expo_levels)
+from robot.known_board import OTHER_BOARD, PROMPTS, YES_LABEL, BoardGuard, KnownRobots  # noqa: E402
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
 from robot.autodetect import watch_profile  # noqa: E402
 from robot.streams import Streams  # noqa: E402
@@ -274,6 +275,8 @@ def fmt_signed(value):
 
 
 class TeleopTool:
+    _ident = ''                              # S17: the profile's id; '' (a typed connection): no board is remembered
+
     def __init__(self, args, write=None, keys=None, joystick_factory=None, in_place=None, tailscale_cli='auto',
                  wg_cli='auto'):
         self.args = args
@@ -348,10 +351,22 @@ class TeleopTool:
         self._last_rc_snap = None            # S11 A3: keep last known receiver answer across reconnect/monitor gaps
         self._unverified_told = set()        # S8.0: robots whose unchecked mapping was told on the console
         self._arms_seen = None               # S8.0: the arm request count at the last readiness tick
-        self.teleop.set_plan(ControlPlan('manual_control') if args.control == 'manual_control' else WAIT_CONFIG)
         self.vehicle.subscribe(self._on_vehicle_config)
         self.vehicle.on_same_robot(self._on_same_robot)
         self.vehicle.on_other_robot(self._on_other_robot)
+        # S17 D: the board this profile's robot had last time (a COM port has no address to be mistaken in)
+        self.known = KnownRobots(args.mapping_dir or None)
+        self._ident = getattr(args, 'profile_ident', '') if args.settings.method != 'serial' else ''
+        known = self.known.get(self._ident) if self._ident else None
+        self.board = BoardGuard(known.uid if known else '')
+        self._learned = None                 # what is stored about the robot of this session
+        self._board_seen = None              # the refusal the operator was told about
+        self._board_in_plan = None           # the refusal the plan in use was made with
+        self._plan_lock = threading.RLock()  # a plan and its board check are one step
+        self._board_arms = None
+        self.vehicle.on_board(self._on_board)
+        self.vehicle.wants_board = lambda: self.board.wanted
+        self._set_plan(self._first_plan())
         if args.settings.transport == 'auto' and getattr(args, 'rate_by_method', False):
             self.link.subscribe('target', lambda _target: self.teleop.set_rate(rate_for(self.link.method)))     # S17
         self._last_connection = None         # S12 B2: (transport, address, sysid, compid, autopilot, type) last live
@@ -485,6 +500,88 @@ class TeleopTool:
                                              'нейтраль; керування — після читання її налаштувань і нового ARM'.format(
                                                  key, old_key))
 
+    # -- the board of this profile's robot (S17 D) ---------------------------------------------------------
+    def _first_plan(self):
+        return ControlPlan('manual_control') if self.args.control == 'manual_control' else WAIT_CONFIG
+
+    def _set_plan(self, plan, config=None):
+        """teleop.set_plan with ARM refused (neutral meanwhile) while the board is another one or not checked yet, or
+        while the configuration in use is not the one of the board that answers."""
+        robot = config.key if config is not None else None
+        if not self._ident:
+            self.teleop.set_plan(plan, robot=robot)
+            return
+        with self._plan_lock:
+            why = self._board_in_plan = self.board.refused(time.perf_counter())
+            if (why is None and self.board.read and config is not None and config.identity in ('read', 'remembered')
+                    and config.key.split('-', 1)[-1] != self.board.read):
+                why = WAIT_CONFIG.why
+            if why is not None and plan.method in WORKING_METHODS:
+                plan = dataclasses.replace(plan, arm_refused=why)
+            self.teleop.set_plan(plan, robot=robot)
+
+    def _on_board(self, uid):
+        """Link thread: the robot said which board it is. Another one: neutral at once; the rest in _board_tick."""
+        if not self._ident:
+            return                                   # a connection typed on the console: the rules of S12 alone
+        before = self.board.refused(time.perf_counter())
+        self.board.board(uid, time.perf_counter())
+        if self.board.refused(time.perf_counter()) == OTHER_BOARD and before != OTHER_BOARD:
+            self.teleop.other_robot()
+
+    def _board_tick(self):
+        """What a change of the board means: store it, plan again, ask the operator (the tool's own loop)."""
+        if not self._ident:
+            return
+        now = time.perf_counter()
+        status = self.link.status()
+        if status.target is not None and self.link.state in CONNECTED[:2]:
+            self.board.connected(now)
+            self._learn(status.target)
+        why = self.board.refused(now)
+        if why != self._board_seen:
+            if why == OTHER_BOARD:
+                self.teleop.other_robot()            # again: a plan made meanwhile must not wait for DISARM
+                self.journal.add(WARNING, 'vehicle', 'За адресою профілю інша плата, ніж минулого разу: нейтраль, ARM '
+                                                     'заборонено, доки оператор не підтвердить робота')
+            self._board_seen = why
+            with self._lock:
+                if self._line is not None and self._line[0] in PROMPTS.values() and self._line[0] != PROMPTS.get(why):
+                    self._close_locked('{} питання закрито: плату робота перевірено'.format(stamp())
+                                       if why is None else None)
+        if why != self._board_in_plan:
+            self._replan()
+        arms = self.mapper.snapshot().arm_requests
+        if self._board_arms is not None and arms != self._board_arms:
+            self.board.asked_to_arm()                # declined, but the operator wants to drive: ask again
+        self._board_arms = arms
+        question = self.board.question(now)
+        if question is not None:
+            self._ask(PROMPTS[question], self._on_board_answer, replace=True, defer=False, yes=YES_LABEL)
+
+    def _learn(self, target):
+        """The first connection of a profile is remembered without a question: the board, its number and type, the way it
+        was reached. Never while another board answers."""
+        if not self._ident or self.board.refused(time.perf_counter()):
+            return
+        found = {'sysid': target.sysid, 'mav_type': target.mav_type, 'method': self.link.method or ''}
+        if self.board.verified:
+            found['uid'] = self.board.known
+        if found != self._learned:
+            self._learned = found
+            self.known.update(self._ident, **found)
+
+    def _on_board_answer(self, answer):
+        if loss_audit.confirmed(answer):
+            uid = self.board.confirmed()
+            self.journal.add(WARNING, 'operator', 'Оператор підтвердив: це мій робот ({})'.format(
+                'нову плату збережено' if uid else 'плату не вдалося перевірити'))
+        else:
+            self.board.declined()
+            self.console.line('{} робота не підтверджено: ARM заборонено; перевірте IP або ввімкніть ARM, щоб відповісти '
+                              'знову'.format(stamp()))
+        self._board_tick()
+
     def _on_same_robot(self, key):
         """S6.8.4: the reconnect reached the same board (uid): RC override goes on at once, no trim while the
         parameters are read again (seconds on a weak link: SITL, 1.6-7.5 s of our own trim per reconnect)."""
@@ -555,6 +652,8 @@ class TeleopTool:
         with self._lock:
             config, audit, stand = self._config, self._audit, self._stand
         if config is None:
+            if self._ident:
+                self._set_plan(self._first_plan())
             return
         if stand is not None:
             self.teleop.set_plan(ControlPlan('blocked', why='перевірка на підставці'))
@@ -562,6 +661,9 @@ class TeleopTool:
         aux_rc = {o.number for o in self.aux_store.load(config.key).values() if o.type == 'rc'}
         plan = choose_plan(self.args.control, config, self.rc_store.load(config.key), rc_arm=self.args.rc_arm,
                            robot=self._robot_name(), aux_rc=aux_rc)
+        if self._ident and self.board.refused(time.perf_counter()) is not None:      # S17: first of all: is it this robot at all?
+            self._set_plan(plan, config)
+            return
         with self._lock:
             plan, change = self.guard.check(config.key, plan)
             if change is None and plan.method not in ('manual_control', 'rc_override'):
@@ -578,7 +680,7 @@ class TeleopTool:
         if resolved:
             self.journal.add(INFO, 'teleop', 'Робота впізнано: мапінг каналів RC той самий, що й у використанні')
         if change is not None and plan.method == 'rc_override':
-            self.teleop.set_plan(plan, robot=config.key)
+            self._set_plan(plan, config)
             return
         need_ack = (audit is not None and audit.level == 'critical' and plan.method in ('manual_control', 'rc_override')
                     and not self.ack_store.acked(config.key))
@@ -610,7 +712,7 @@ class TeleopTool:
                 self._close_locked('{} питання закрито: підтвердження більше не потрібне'.format(stamp()))
         if wanted is not None and not rereading:     # not while the parameters P wrote are read again
             self._ask(*wanted, hold=wanted_hold)
-        self.teleop.set_plan(plan, robot=config.key)     # S9.0: the uid, for the neutral while blocked
+        self._set_plan(plan, config)     # S9.0: with the uid, for the neutral while blocked
 
     def _on_mapping_ack(self, answer):
         """S6.9.1: «так» accepts the changed mapping (a guess still refuses ARM on its own)."""
@@ -699,15 +801,15 @@ class TeleopTool:
 
     # -- typed lines (S6.7.4; S6.10.3: a visible input line, the status redraw paused, control held) ----------
     def _ask(self, prompt, on_answer, lines=(), replace=False, label=loss_audit.PROMPT_LABEL, hold=True,
-             defer=True):
-        """Open a question: `lines` and the prompt printed once, then the input line `label + typed`. Another open
+             defer=True, yes=None):
+        """yes: another text for the window's «Так» button. Open a question: `lines` and the prompt printed once, then the input line `label + typed`. Another open
         question is kept unless replace (the P key, the stand test): the one not asked now is asked again by the
         next _replan, which every answer runs. While it is open teleop sends neutral and refuses ARM (hold).
         S12 B3: a question never stops a robot that is being driven: while the operator drives it waits for DISARM
         (one journal line, a note in the status) unless defer=False (the operator's own key: asked without hold)."""
         if hold and self.teleop.driving():
             if defer:
-                self._defer(prompt, (prompt, on_answer, lines, replace, label, hold))
+                self._defer(prompt, (prompt, on_answer, lines, replace, label, hold, True, yes))
                 return
             hold = False
         text = [stamp() + ' ' + prompt] + ([loss_audit.HOLD_TEXT] if hold else [])
@@ -718,7 +820,7 @@ class TeleopTool:
             self._deferred.pop(prompt, None)
             note = self._deferred_note_locked()
             self.teleop.hold(QUESTION_HOLD if hold else None)
-            self._asking = (prompt, list(lines), hold)       # the window's dialog reads it in ask_open
+            self._asking = (prompt, list(lines), hold, yes)  # the window's dialog reads it in ask_open
             self.console.ask_open(list(lines) + text, label)
         self.teleop.set_deferred_question(note)
 
@@ -1308,6 +1410,7 @@ class TeleopTool:
                 try:
                     if self.link.status().hint_code in FATAL_HINTS and self.link.state == LinkState.DISCONNECTED:
                         break
+                    self._board_tick()
                     self._readiness_tick()
                     self._foreign_tick()
                 except Exception as exc:                     # information only: never stops control
@@ -1509,6 +1612,7 @@ def parse_args(argv=None):
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), **overrides)   # S6.10.1
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
         args.detected = resolved.detected                              # S9.2
+        args.profile_ident = resolved.ident                            # S17: robot.known_board
         args.rate_by_method = args.rate is None                        # S17 Auto: known once the robot is found
         if args.rate is None:
             args.rate = rate_for(args.settings.transport)

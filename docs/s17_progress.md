@@ -128,6 +128,40 @@ Choices:
 - A busy port in Auto is one of the reasons, not the end: the other ways go on. Who holds it is looked up aside (netstat takes time).
 - Several robots with different numbers are refused only once each has sent a HEARTBEAT (at most 2 s), so both can be named.
 
+## D. Known board, and what the program says
+
+**Known board** (`robot/known_board.py`). What the teleop process learns about a profile's robot (board uid, sysid, type, method) is
+one small file per profile, `robot_known/<profile id>.json`; cameras, layout and control values stay in `robot_profiles.json`, which only
+the window writes. A profile has an id: renaming, cameras, notes and control values keep it, another type, IP or port gets a new one and
+the old file is removed. Old profiles get a steady id from their content, nothing is written for it.
+
+| what happens | result (tests/test_s17_board.py, simulated board) |
+|---|---|
+| first connection | stored without a question, ARM as before |
+| the same board again | as before, no question |
+| another board at the start | neutral, ARM refused, question with «Так, це мій робот»; confirmed: stored, ARM works |
+| declined | stays refused; the next ARM of the operator brings the question back |
+| another board after an outage in a session | neutral at once, ARM refused, question; the known board stays stored |
+| known board does not answer | asked again every 2 s; after 10 s the question, once per session; a later answer closes it |
+| robot without a uid | no block, no question |
+
+Choices:
+- COM port: no known board. It has no address that could lead to another robot, and it must stay as it was.
+- A connection typed on the console (no profile) keeps the rules of S12 alone.
+- After «Так» on another board ARM still waits until the configuration of that board is read: never the old wheels' channels.
+- The question replaces any other open one; while it waits the robot gets neutral by the plan, not only by the question.
+
+**Causes** (`robot/reasons.py`, one short sentence each, certain ones as facts, others with «Можливо»): the search, the check of the form and
+the hints of the explicit types use the same sentences. New ones: TCP connected but silent, Windows firewall, antivirus. The firewall is
+read once per failed search, in a thread, through PowerShell and `HNetCfg.FwPolicy2`: 2.1-2.9 s here, 5 s at most, never for an address
+of this PC. The rule of a tunnel (Tailscale-In) counts for the tunnel's own address only. «Antivirus» appears only when nothing at all
+arrived and the firewall is not the reason.
+
+Cancelling: «Відключити» while the robot is looked for: 0.02-0.07 s for every type, also with an unknown name; with a name server that
+takes 3 s: under 0.5 s (was 1.0 s for UDP and TCP client).
+
+Tests: `tests.test_s17_board` 17, `tests.test_s17_reasons` 20, red before (no such modules; the hints without the causes; the slow stop).
+
 ## Old tests that were changed, and why
 
 | test | why |
