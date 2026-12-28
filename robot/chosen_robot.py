@@ -177,6 +177,7 @@ class RobotCheck:
         self._candidates = UdpParsers()
         self._strangers = {}          # (ip, sysid) -> last HEARTBEAT
         self.dropped = 0              # datagrams of strangers thrown away
+        self._clock_seen = {}         # (sysid, compid) -> its last known clock offset: the numbers themselves expire
         self._verdict = None
         self._decided_at = None
         self._decide_at = now         # not worked out again before
@@ -502,7 +503,6 @@ class RobotCheck:
         """(do two autopilots answer under this one name, when a first hint of a second one came or None). See the
         module text."""
         twice, hint = 0, None
-        groups = []                       # [low, high, numbers, first came, last came]: one clock each
         answers = []
         for number, found in self.answers.items():
             own = sorted((a for a in found if a.key == key), key=lambda a: a.clock)
@@ -512,6 +512,19 @@ class RobotCheck:
                 hint = max(hint or 0.0, own[-1].came)
         if twice >= TWICE:
             return True, hint
+        groups = self._clocks(answers)
+        for i, one in enumerate(groups):
+            for two in groups[i + 1:]:
+                hint = max(hint or 0.0, two[4] if len(two[2]) < len(one[2]) else two[3])
+                together = one[4] > two[3]          # the first clock still answers after the second one appeared
+                if together and len(one[2]) >= 2 and len(two[2]) >= 2 and len(one[2] | two[2]) >= TWICE:
+                    return True, hint
+        return False, hint
+
+    @staticmethod
+    def _clocks(answers):
+        """[low, high, numbers, first came, last came] of every clock in the answers: one autopilot has one."""
+        groups = []
         for number, a in sorted(answers, key=lambda na: na[1].came):
             low, high = a.clock - a.came, a.clock - a.sent
             for group in groups:
@@ -522,13 +535,25 @@ class RobotCheck:
                     break
             else:
                 groups.append([low, high, {number}, a.came, a.came])
-        for i, one in enumerate(groups):
-            for two in groups[i + 1:]:
-                hint = max(hint or 0.0, two[4] if len(two[2]) < len(one[2]) else two[3])
-                together = one[4] > two[3]          # the first clock still answers after the second one appeared
-                if together and len(one[2]) >= 2 and len(two[2]) >= 2 and len(one[2] | two[2]) >= TWICE:
-                    return True, hint
-        return False, hint
+        return groups
+
+    def clock(self, key):
+        """(low, high, when): the offset between the clock of this autopilot and ours, None before two numbers gave it.
+        Two paths to one autopilot have one offset, whatever the paths do to the packets."""
+        groups = self._clocks([(n, a) for n, found in self.answers.items() for a in found if a.key == key])
+        known = [g for g in groups if len(g[2]) >= 2]
+        if known:
+            last = max(known, key=lambda g: g[4])
+            self._clock_seen[key] = (last[0], last[1], last[4])
+        return self._clock_seen.get(key)
+
+    def look_again(self, now):
+        """Something new showed up (another connection): ask the chosen robot for its clock again for a while."""
+        self._decided_at = max(self._decided_at or now, now)
+
+    def rtt(self):
+        """The shortest round trip of our numbers, s, or None."""
+        return min((a.came - a.sent for found in self.answers.values() for a in found), default=None)
 
     @staticmethod
     def _doubled(first, second):
@@ -585,3 +610,16 @@ class RobotCheck:
             u = (low + high) / 2
             low, high = (u, high) if u * u * (2 - u) < share else (low, u)
         return 1.0 - high ** (3 if odd else 2) / share
+
+
+CLOCK_SLACK_S = 0.02
+CLOCK_DRIFT = 1e-4           # two clocks drift apart by up to this share (100 ppm) since the offset was measured
+
+
+def same_autopilot(one, two, key):
+    """Do two paths (their RobotChecks) lead to one autopilot of this name? None: at least one of them does not answer
+    numbers, nobody can tell."""
+    a, b = one.clock(key), two.clock(key)
+    if a is None or b is None:
+        return None
+    return max(a[0], b[0]) <= min(a[1], b[1]) + CLOCK_SLACK_S + CLOCK_DRIFT * abs(a[2] - b[2])

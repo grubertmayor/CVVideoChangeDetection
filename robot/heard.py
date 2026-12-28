@@ -11,7 +11,6 @@ Rows are one per address and system id: a robot that restarts comes back from an
 import dataclasses
 import itertools
 import logging
-import select
 import time
 
 from robot import profiles
@@ -139,26 +138,17 @@ class HeardRobots:
 
 
 def listen_port(settings, seconds=LISTEN_S):
-    """The robots heard on our UDP port for some seconds; nothing is sent. ValueError: the port cannot be opened."""
-    from robot import autodetect
-    try:
-        sock = autodetect._udp_socket(settings.local_port, settings.bind_host)
-    except OSError as exc:
-        raise ValueError(autodetect.bind_text(exc, settings.bind_host, settings.local_port)) from None
-    with sock:
-        return _listen(sock, seconds)
-
-
-def _listen(sock, seconds):
+    """The robots heard on our port for some seconds (UDP listen or TCP listen); nothing is sent. ValueError: the port
+    cannot be opened."""
+    from robot.search import RobotSearch          # lazy: the search feeds a HeardRobots, no cycle
     heard = HeardRobots()
-    end = time.perf_counter() + seconds
-    while True:
-        left = end - time.perf_counter()
-        if left <= 0:
-            return heard.rows(time.perf_counter())
-        if select.select([sock], [], [], min(left, 0.1))[0]:
-            try:
-                data, addr = sock.recvfrom(65535)
-            except (BlockingIOError, ConnectionResetError):
-                continue
-            heard.feed(data, addr, time.perf_counter())
+    search = RobotSearch(settings, [settings.method], heard=heard)
+    try:
+        while time.perf_counter() - search.opened < seconds:
+            search.step(0.05)
+            if settings.method in search.failures:
+                code, fmt, _when = search.failures[settings.method]
+                raise ValueError(fmt.get('text') or str(fmt.get('error', code)))
+        return heard.rows(time.perf_counter())
+    finally:
+        search.close()

@@ -35,7 +35,8 @@ import time
 from robot import heard, privacy
 from robot.cameras import LEGACY_ROLES, Camera, CameraSetup, Layout, cameras_from_json  # noqa: F401 (Camera re-exported)
 from robot.privacy import connection_text
-from robot.settings import PYMAVLINK_PREFIXES, TRANSPORTS, default_robot_settings_dir, parse_connection, settings_for
+from robot.settings import (LISTEN_TRANSPORTS, PYMAVLINK_PREFIXES, TRANSPORTS, default_robot_settings_dir,
+                            parse_connection, settings_for)
 
 log = logging.getLogger(__name__)
 
@@ -415,7 +416,7 @@ def name_robot(resolved, listener=None, ask=None):
     """S17: a connection without an address never picks a robot by itself. Listen a little, name who is heard (masked)
     and stop with a ValueError; with exactly one robot a console may answer «так»."""
     s = resolved.settings
-    if s.method != 'udp_listen' or s.host:
+    if s.method not in LISTEN_TRANSPORTS or s.host:
         return resolved
     rows = (listener or heard.listen_port)(s)
     start = 'не вказано IP робота: програма сама нікого не вибирає. '
@@ -431,7 +432,7 @@ def name_robot(resolved, listener=None, ask=None):
         if answer.strip().lower() == 'так':
             privacy.register(rows[0].ip)
             return dataclasses.replace(resolved, settings=dataclasses.replace(
-                s, transport='udp_listen', host=rows[0].ip, port=s.local_port, target_sysid=rows[0].sysid))
+                s, transport=s.method, host=rows[0].ip, port=s.local_port, target_sysid=rows[0].sysid))
     raise ValueError(start + 'На цьому порту чути: {}. Впишіть IP свого робота'.format(names))
 
 

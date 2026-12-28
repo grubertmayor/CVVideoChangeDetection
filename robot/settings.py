@@ -10,12 +10,15 @@ import os
 #   udp        - we write to HOST:PORT from local_port; 'udp_client' is the same with local_port = PORT (one number)
 #   udp_listen - PORT is ours; the robot HOST sends to it; we never write first. No HOST: nobody is picked
 #   tcp_client - we connect to HOST:PORT (ArduPilot SITL, mavlink-router TCP server)
+#   tcp_listen - S17: PORT is ours; the robot HOST dials it, everybody else is closed at once
 #   serial     - S9.1: a serial port: HOST = the device (COM5, /dev/ttyACM0), PORT = the baud (0 = not known yet:
 #                detected first, robot.autodetect); USB to the autopilot, SiK / RFD telemetry radios
 # 'udp' without HOST (an old profile) = udp_listen without an address.
-TRANSPORTS = ('udp', 'udp_client', 'udp_listen', 'tcp_client', 'serial')
+TRANSPORTS = ('udp', 'udp_client', 'udp_listen', 'tcp_client', 'tcp_listen', 'serial')
 UDP_TRANSPORTS = ('udp', 'udp_client', 'udp_listen')
+LISTEN_TRANSPORTS = ('udp_listen', 'tcp_listen')
 METHOD_TITLES = {'udp_client': 'UDP client', 'udp_listen': 'UDP listen', 'tcp_client': 'TCP client',
+                 'tcp_listen': 'TCP listen',
                  'serial': 'COM-порт'}          # LinkSettings.method as the window and the journal name it
 SERIAL_BAUD_RANGE = (1200, 4000000)
 CONTROL_METHODS = ('auto', 'manual_control', 'rc_override')      # S6.7.2
@@ -72,12 +75,12 @@ class LinkSettings:
         udp = self.transport == 'udp'
         if self.host is None:
             self.host = '' if udp else '127.0.0.1'
-        if self.transport == 'udp_listen' and self.host in ('0.0.0.0', '*'):
+        if self.transport in LISTEN_TRANSPORTS and self.host in ('0.0.0.0', '*'):
             self.host = ''
         if self.port is None:
             self.port = 0 if udp and not self.host else 14550
         if self.local_port is None:
-            if self.transport == 'udp_listen':
+            if self.transport in LISTEN_TRANSPORTS:
                 self.local_port = self.port
             elif self.transport == 'udp_client':        # one number; a simulator on this PC already holds it
                 self.local_port = 0 if is_loopback(self.host) else self.port
@@ -98,7 +101,7 @@ class LinkSettings:
         if self.transport == 'udp' and (not self.local_port and not is_loopback(self.host)
                                         or bool(self.host) != bool(self.port)):
             raise ValueError('UDP: вкажіть локальний порт і, за потреби, адресу разом з портом')
-        if not self.host and self.transport not in ('udp', 'udp_listen'):
+        if not self.host and self.transport not in ('udp', *LISTEN_TRANSPORTS):
             raise ValueError('host is empty' if self.transport != 'serial' else 'serial: the port name is empty')
         if self.transport == 'serial' and self.host.isdigit():
             raise ValueError('serial: the port name first (COM5, /dev/ttyACM0), then the baud; got {!r}'.format(self.host))
@@ -140,16 +143,25 @@ class LinkSettings:
     @property
     def address(self):
         # Preserve v1 address keys for cached identities and wheel mappings.
-        if self.transport in UDP_TRANSPORTS and not self.host:
+        if self.transport in (*UDP_TRANSPORTS, *LISTEN_TRANSPORTS) and not self.host:
             return '{}:{}'.format(self.bind_host, self.local_port)
         return '{}:{}'.format(self.host, self.port)
 
     @property
     def method(self):
-        """How the link works: 'udp_client' (we write to the robot), 'udp_listen', 'tcp_client' or 'serial'."""
+        """How the link works: 'udp_client' (we write to the robot), 'udp_listen', 'tcp_client', 'tcp_listen' or
+        'serial'."""
         if self.transport == 'udp':
             return 'udp_client' if self.host else 'udp_listen'
         return self.transport
+
+    def for_method(self, method):
+        """S17: these settings as the explicit type `method` (Auto tries several; a found one is then fixed)."""
+        listen = method in LISTEN_TRANSPORTS
+        local = self.local_port if self.transport != 'tcp_client' else self.port
+        return dataclasses.replace(self, transport='udp' if method == 'udp_client' else method,
+                                   port=(local or self.port) if listen else self.port,
+                                   local_port=local if listen or method == 'udp_client' else 0)
 
     @property
     def device(self):
@@ -589,7 +601,7 @@ def parse_connection(spec, **overrides):
         prefix, _, rest = spec.partition(':')
         transport = PYMAVLINK_PREFIXES.get(prefix)
         if transport is None:
-            raise ValueError('unknown connection {!r}: use udp_client|udp_listen|tcp_client HOST PORT or '
+            raise ValueError('unknown connection {!r}: use udp_client|udp_listen|tcp_client|tcp_listen HOST PORT or '
                              'tcp:HOST:PORT, udpout:HOST:PORT, udpin:[HOST:]PORT'.format(spec))
         host, _, port_text = rest.rpartition(':')
         if not host:

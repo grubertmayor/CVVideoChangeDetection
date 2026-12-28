@@ -1,4 +1,5 @@
 """S17 A8 / F: who is heard on our port, and a connection without an address."""
+import socket
 import tempfile
 import time
 
@@ -74,14 +75,14 @@ class NoAddressTest(WatchdogTestCase):
         self.net = self.enterContext(Net(seed=3))
         self.store = ProfileStore(self.enterContext(tempfile.TemporaryDirectory()))
 
-    def resolve(self, answer=''):
+    def resolve(self, answer='', kind='udp_listen'):
         self.asked = []
 
         def ask(prompt):
             self.asked.append(prompt)
             return answer
-        return resolve(['udpin:{}:{}'.format('0.0.0.0', self.net.port)], self.store, ask=ask,
-                       listener=lambda s: listen_port(self.net.settings('udp_listen', ''), 1.5))
+        return resolve([kind, '0.0.0.0', str(self.net.port)], self.store, ask=ask,
+                       listener=lambda s: listen_port(self.net.settings(s.method, ''), 1.5))
 
     def refused(self, answer=''):
         with self.assertRaises(ValueError) as caught:
@@ -106,3 +107,21 @@ class NoAddressTest(WatchdogTestCase):
         time.sleep(0.3)
         self.assertEqual(self.refused('так').count('№1'), 3)
         self.assertEqual(self.asked, [])
+
+    def test_a_robot_that_dials_us_is_named_too(self):
+        robot = self.net.robot('tcp_dial', again_s=(0.1, 0.2))
+        with self.assertRaises(ValueError) as caught:
+            self.resolve(kind='tcp_listen')
+        self.assertIn('№1, DISARM', str(caught.exception))
+        self.net.check()                                   # nothing was said to it
+        got = self.resolve('так', kind='tcp_listen').settings
+        self.assertEqual((got.method, got.host, got.port, got.local_port, got.target_sysid),
+                         ('tcp_listen', robot.typed[0], self.net.port, self.net.port, 1))
+
+    def test_a_busy_port_is_said(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+            busy.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            busy.bind((PC, self.net.port))
+            busy.listen()
+            with self.assertRaisesRegex(ValueError, 'зайнят'):
+                self.resolve(kind='tcp_listen')

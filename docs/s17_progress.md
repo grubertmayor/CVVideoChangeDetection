@@ -70,6 +70,30 @@ Now 9 of 9 returns take one connection.
 
 Old tests changed because they demanded the old behaviour: see the list at the end.
 
+## B. TCP listen
+
+The sockets moved out of `robot/link.py` into `robot/transports.py`: `_TcpStream` is one connected TCP socket whoever opened
+it (client, side connection, or one the robot dialled), so NODELAY, the 4 KB send buffer, droppable sticks, the hold and the
+stale rules are the same code. `robot/search.py` looks for the robot before the link drives; Auto will use the same.
+
+| robot that dials us | to connect (0, 1, 5, 20 others) | sticks to the right robot | packets to others |
+|---|---|---|---|
+| TCP listen | 0.71, 0.70, 0.68, 0.67 s | 25 / s | 0 |
+
+Proven in `tests/test_s17_tcp_listen.py` (14 tests): 4 other dialers closed and counted, nothing sent to them; the robot closes (RST and
+normally) and dials again; a connection the router forgot is replaced by the new one; a second live connection (a twin, or
+another number) gets no stick; 7 s outage: no old command; 2 s outage: at most 15 old ones, then the newest; the port is
+free at once after a disconnect, a cancel and an error.
+
+Choices:
+- After a refusal or a normal close the listening port stays open: it belongs to the link until «Відключити робота».
+- Two live connections from one address: their clocks (TIMESYNC) tell whether they lead to one autopilot. Two clocks: ARM is
+  refused, control of our robot goes on. A robot without TIMESYNC with two live connections: nobody can tell, ARM is refused too.
+- A connection of the robot's address that says nothing useful waits; at most 4 at a time.
+
+`test_journal.LossyRobotFlapTest` counts state changes at 35 % loss and fails at times when other tests load the PC (2 of 4);
+alone or three at a time 6 of 6 on the old and on the new code.
+
 ## Old tests that were changed, and why
 
 | test | why |

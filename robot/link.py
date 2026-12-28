@@ -47,21 +47,23 @@ No TCP-only logic (hold, stale reconnect) runs on serial.
 import collections
 import dataclasses
 import enum
-import errno
 import logging
 import re
 import select
 import socket
 import statistics
 import struct
-import sys
 import threading
 import time
 
 from robot import privacy, profiles
-from robot.chosen_robot import LISTEN_S, NON_VEHICLE_TYPES, RobotCheck, is_vehicle_heartbeat  # noqa: F401 (used by others)
-from robot.mavlink_v2 import UdpParsers, board_uid, disable_udp_connreset, mavlink
+from robot.chosen_robot import (LISTEN_S, NON_VEHICLE_TYPES, RobotCheck, Verdict, is_vehicle_heartbeat,  # noqa: F401
+                                same_autopilot)
+from robot.mavlink_v2 import UdpParsers, board_uid, mavlink
+from robot.search import BOTH_LIVE, RobotSearch, accept_probes, serve_probes
 from robot.settings import LinkSettings
+from robot.transports import (DSCP_EF_TOS, TICK_S, _Closed, _OpenError, _TcpClient, _TcpSide,  # noqa: F401
+                              _TcpStream, _Udp)
 
 log = logging.getLogger(__name__)
 
@@ -79,21 +81,13 @@ OTHERS_AFTER_S = 1.5         # their HEARTBEATs come once a second: count them t
 FOREIGN_CONTROL = {mavlink.MAVLINK_MSG_ID_RC_CHANNELS_OVERRIDE: 'RC_CHANNELS_OVERRIDE',
                    mavlink.MAVLINK_MSG_ID_MANUAL_CONTROL: 'MANUAL_CONTROL'}
 BAD_DATA_EVENT_S = 30.0       # S6.7.6: 'bad_data' (count, reason, source) at most once per this, the first at once
-_TICK_S = 0.05
-UDP_CANDIDATE_LIMIT = 32       # bound outstanding probes and session exclusions, fail closed when full
-UDP_PROBE_INTERVAL_S = 1.0     # a board that may match gets this long to answer before it is called unknown
-UDP_PROBE_REPEAT_S = 0.4       # S12 B2: the board request to a new UDP source repeats this often (was 1 s)
 HOLD_GAP_FACTOR = 2.0        # S6.9.2: control_hold waits at least this many usual gaps between vehicle messages
 SIDE_EVERY_S = 1.0           # S12 R2 [ПРИПУЩЕННЯ]: a new side TCP connection this often while the current one is silent
 SIDE_LIFE_S = 2.0            # S12 R2 [ПРИПУЩЕННЯ]: a side connection without data is given up after this long (one
                              # still connecting: tcp_connect_timeout_s); a fresh SYN goes out at most SIDE_EVERY_S after
                              # the link is back
+TAKE_OVER_S = 1.0            # S17 B: TCP listen: the robot's new connection takes over once the old one is silent this long
 SIDE_STAYS_S = 0.04          # S17: the first of several side connections must stay open this long to be taken
-TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
-# struct linger {l_onoff, l_linger}: u_short pair on Windows, int pair elsewhere; (1, 0) = close with RST
-LINGER_RESET = struct.pack('HH', 1, 0) if sys.platform == 'win32' else struct.pack('ii', 1, 0)
-TCP_SNDBUF = 4096            # S6.9.2: the kernel's send buffer for our TCP socket (Windows' default grows to 64 KB+:
-                             # 15 s of commands); full -> MANUAL_CONTROL / RC override dropped, the newest goes next
 DROPPABLE = frozenset({'MANUAL_CONTROL', 'RC_CHANNELS_OVERRIDE'})   # only the newest matters: dropped (S6.2, S6.7.2)
 RATE_WINDOW_S = 1.0          # rx/tx rates: the last second, ending now
 SERIAL_READ_TIMEOUT_S = 0.05  # S9.1: the reader thread checks for close() at least this often
@@ -330,6 +324,8 @@ HINTS = {
     'tcp_stale': "TCP {addr}: {error} на відкритому з'єднанні: закриваю його (старі команди в ньому відкидаються) "
                  "і перепідключаюсь. Якщо так повторюється — сервер робота «завис»: див. docs/robot_params.md, "
                  "«Зв'язок не повертається».",
+    'tcp_listen_silent': 'Робот ще не під’єднався до TCP-порту {addr} на цьому ПК ({s:.0f} с): він має сам дзвонити на IP '
+                         'цього комп’ютера і цей порт; перевірте IP робота, порт і брандмауер Windows.',
     'resolve_failed': "Не вдається знайти адресу '{host}': перевірте ім'я або IP (для імені Tailscale — що "
                       'Tailscale запущено).',
     'socket_error': 'Помилка сокета для {addr}: {error}.',
@@ -343,8 +339,8 @@ HINTS = {
     'several': 'За цією адресою кілька роботів (номери {ids}): виберіть свого у «Показати роботів».',
     # S9.1 serial: the port name is not secret (shown as is)
     # S9.6: udp_listen bind errors in words (robot.autodetect texts); the backoff retries as for any open error
-    'listen_not_local': 'UDP: {text}.',
-    'listen_busy': 'UDP: {text}; закрийте її або виберіть інший порт.',
+    'listen_not_local': '{proto}: {text}.',
+    'listen_busy': '{proto}: {text}; закрийте її або виберіть інший порт.',
     'serial_open': 'Порт {device} не відкривається ({error}): перевірте, що кабель USB / радіомодем під’єднано, порт '
                    'правильний (pixi run mav_probe serial — список портів) і його не тримає інша програма '
                    '(Mission Planner, QGroundControl). Повтор кожні до {backoff:.0f} с.',
@@ -362,321 +358,6 @@ HINTS = {
 REFUSALS = {'several_same': HINTS['several_same'].rstrip('.'),
             'several': 'За цією адресою кілька роботів: виберіть свого у «Показати роботів»'}
 FATAL_HINTS = ('listen_busy', 'several', 'several_same')   # the link gave up (thread ended): the user must act
-
-
-class _OpenError(Exception):
-    def __init__(self, code, **fmt):
-        super().__init__(code)
-        self.code, self.fmt = code, fmt
-
-
-class _Closed(Exception):
-    """The TCP peer closed the connection."""
-
-
-# --- transports ------------------------------------------------------------------------------------
-def _resolve(host, port, socktype):
-    try:
-        info = socket.getaddrinfo(host, port, socket.AF_INET, socktype)
-    except socket.gaierror as exc:
-        raise _OpenError('resolve_failed', error=exc) from None
-    return info[0][4]
-
-
-DSCP_EF_TOS = 46 << 2              # S7 C5: DSCP EF in the IP TOS byte
-
-
-def mark_dscp(sock, settings):
-    """S7 C5: DSCP EF on the MAVLink socket when asked. Helps only on routers that honour DSCP; Windows may need a
-    QoS policy to let it through (the option is accepted but not applied): logged, never fatal."""
-    if not getattr(settings, 'dscp_ef', False):
-        return
-    try:
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, DSCP_EF_TOS)
-    except OSError as exc:
-        log.warning('MAVLink link: DSCP EF not set: %s', exc)
-
-
-class _Udp:
-    """The one UDP socket, on a fixed local port. peer: where the robot's packets come from; destination: where ours
-    go (S17: the typed address when the robot answers from another one, else the peer)."""
-
-    def __init__(self, settings):
-        self.remote = self.peer = self.destination = None
-        self.last_vehicle = None
-        self.uid = None
-        self.probes = {}
-        self.rejected = set()
-        self.arm_unconfirmed = False
-        self.lost_after_s = settings.lost_after_s
-        self.last_from = None
-        self.rx_packets = 0
-        self.unreachable = False                  # ICMP «port unreachable» came for something we sent
-        bind = (settings.bind_host, settings.local_port)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        mark_dscp(sock, settings)
-        try:
-            if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            sock.bind(bind)
-            self.opened = time.perf_counter()
-            sock.setblocking(False)
-            disable_udp_connreset(sock)
-        except OSError as exc:
-            sock.close()
-            from robot import autodetect             # S9.6: plain words for the two usual bind errors (lazy: no cycle)
-            if autodetect.not_local_address(exc):
-                raise _OpenError('listen_not_local', text=autodetect.not_local_text(bind[0], bind[1])) from None
-            if autodetect.port_in_use(exc) or isinstance(exc, PermissionError):
-                raise _OpenError('listen_busy', text=autodetect.busy_text(bind[1])) from None
-            raise _OpenError('socket_error', error=exc) from None
-        self.sock = sock
-        self.address = None                       # (ip, port) of the robot; None: nobody is named
-        try:
-            if settings.host:
-                self.address = _resolve(settings.host, settings.port or settings.local_port, socket.SOCK_DGRAM)
-        except _OpenError:
-            sock.close()
-            raise
-        if settings.method == 'udp_client':       # UDP listen never writes to the address by itself
-            self.remote = self.address
-
-    def receive(self):
-        chunks = []
-        while True:
-            try:
-                data, addr = self.sock.recvfrom(65535)
-            except (BlockingIOError, InterruptedError):
-                return chunks
-            except ConnectionResetError:          # Windows: ICMP port unreachable of an earlier send
-                self.unreachable = True
-                continue
-            self.rx_packets += 1
-            chunks.append((data, addr))
-
-    def choose(self, source, destination, now):
-        self.peer, self.destination, self.last_vehicle = source, destination, now
-        self.probes.clear()
-
-    def accept_vehicle(self, now, uid):
-        if self.last_from != self.peer:           # the robot moved to another port of the typed address
-            self.peer = self.destination = self.last_from
-        self.last_vehicle = now
-        self.uid = uid or self.uid
-        self.probes.clear()            # a reply from a previous outage is no longer proof
-
-    def candidate(self, addr, now, uid, probe):
-        """True for a matching board, False while pending or refused, None for an unknown board."""
-        if addr in self.rejected or len(self.rejected) >= UDP_CANDIDATE_LIMIT:
-            return False
-        # Even an unsolicited mismatch rules out this address. Only a solicited match can authorize it.
-        if uid and self.uid and uid != self.uid:
-            self.rejected.add(addr)
-            self.probes.pop(addr, None)
-            return False
-        if now - self.last_vehicle <= 1:
-            return False
-        asked = self.probes.get(addr)
-        if asked and uid and self.uid:
-            return True
-        if not asked or now - asked[1] >= UDP_PROBE_REPEAT_S:
-            if not asked and len(self.probes) >= UDP_CANDIDATE_LIMIT:
-                del self.probes[min(self.probes, key=lambda a: self.probes[a][1])]
-            self.probes[addr] = (asked[0] if asked else now, now)
-            probe()
-        # Give a board that may match time to answer, even if it appeared after LOST.
-        if self.uid and (not asked or now - asked[0] < UDP_PROBE_INTERVAL_S):
-            return False
-        return None
-
-    def send(self, data, droppable=False, heartbeat=False):
-        destination = self.destination or self.remote
-        if destination is None:
-            return False                          # nobody was chosen: nothing is sent
-        self.sock.sendto(data, destination)
-        if heartbeat and self.remote not in (None, destination):
-            if time.perf_counter() - (self.last_vehicle or self.opened) >= self.lost_after_s:
-                self.sock.sendto(data, self.remote)
-        return True
-
-    def send_to(self, data, addr):
-        self.sock.sendto(data, addr)
-
-    def flush(self):
-        return None
-
-    def close(self):
-        self.sock.close()
-
-
-class _TcpClient:
-    def __init__(self, settings, stop, tick=None):
-        addr = _resolve(settings.host, settings.port, socket.SOCK_STREAM)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        mark_dscp(sock, settings)
-        try:                                      # S6.9.2: before connect, so the window is set from the start
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, TCP_SNDBUF)
-        except OSError as exc:                    # not fatal: the hold (tcp_hold_silence_s) still bounds the backlog
-            log.warning('MAVLink link: SO_SNDBUF %d not set: %s', TCP_SNDBUF, exc)
-        sock.setblocking(False)
-        err = sock.connect_ex(addr)
-        if err not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, 'WSAEWOULDBLOCK', -1)):
-            sock.close()
-            raise _OpenError(self._code(err), error=errno.errorcode.get(err, err))
-        deadline = time.perf_counter() + settings.tcp_connect_timeout_s
-        while err != 0:
-            if stop.is_set():
-                sock.close()
-                raise _OpenError('stopped')
-            _r, writable, failed = select.select([], [sock], [sock], _TICK_S)
-            if tick is not None:
-                tick()
-            if writable or failed:
-                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                if err:
-                    sock.close()
-                    raise _OpenError(self._code(err), error=errno.errorcode.get(err, err))
-                break
-            if time.perf_counter() > deadline:
-                sock.close()
-                raise _OpenError('tcp_timeout')
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.sock = sock
-        self.listen = False
-        self.rx_packets = 0
-        self._out = bytearray()                   # the rest of a packet the socket did not take whole
-        self.blocked = 0                          # droppable packets not sent: the socket was full
-
-    @classmethod
-    def adopt(cls, side):
-        """S12 R2: the side connection that brought data becomes the link's socket; what it brought is parsed
-        first (pending)."""
-        self = cls.__new__(cls)
-        self.sock = side.sock
-        self.listen = False
-        self.rx_packets = len(side.chunks)
-        self._out = bytearray()
-        self.blocked = 0
-        self.pending = list(side.chunks)
-        return self
-
-    @staticmethod
-    def _code(err):
-        refused = {errno.ECONNREFUSED, getattr(errno, 'WSAECONNREFUSED', -1)}
-        timed_out = {errno.ETIMEDOUT, getattr(errno, 'WSAETIMEDOUT', -1)}
-        return 'tcp_refused' if err in refused else 'tcp_timeout' if err in timed_out else 'socket_error'
-
-    def receive(self):
-        chunks = []
-        while True:
-            try:
-                data = self.sock.recv(65535)
-            except (BlockingIOError, InterruptedError):
-                return chunks
-            except OSError as exc:
-                raise _Closed(exc) from None
-            if not data:
-                if chunks:
-                    return chunks + [None]        # deliver what came, then report the close
-                raise _Closed('closed by peer')
-            self.rx_packets += 1
-            chunks.append(data)
-
-    def send(self, data, droppable=False):
-        """S6.2: never a half packet on the stream (a non-blocking sendall can stop in the middle of one),
-        and a droppable packet (MANUAL_CONTROL: only the newest matters) is dropped, never queued, while the
-        socket would block; others wait in a small outbox (TCP_OUTBOX_MAX) and go first when it drains."""
-        self.flush()
-        if self._out:
-            if droppable or len(self._out) + len(data) > TCP_OUTBOX_MAX:
-                self.blocked += 1
-                return False
-            self._out += data
-            return True
-        try:
-            sent = self.sock.send(data)
-        except (BlockingIOError, InterruptedError):
-            sent = 0
-        if sent == 0 and droppable:
-            self.blocked += 1
-            return False
-        if sent < len(data):
-            self._out += data[sent:]
-        return True
-
-    def flush(self):
-        """Send what waits in the outbox, as far as the socket takes it; True when something is left."""
-        if self._out:
-            try:
-                sent = self.sock.send(self._out)
-            except (BlockingIOError, InterruptedError):
-                sent = 0
-            del self._out[:sent]
-        return bool(self._out)
-
-    def close(self, abort=False):
-        """S6.9.2: shutdown + close; abort=True resets the connection (RST): what still waits in our send buffer
-        (old commands after an outage) is thrown away, and a robot server stuck writing to us gets an error."""
-        try:
-            if abort:
-                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RESET)
-            else:
-                self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:                           # already reset / not connected: close() below still frees it
-            pass
-        self.sock.close()
-
-
-class _TcpSide:
-    """S12 R2: a TCP connection tried next to a silent one. It never sends: the first one that brings data from the
-    robot becomes the link's socket (_TcpClient.adopt), the others are reset."""
-
-    def __init__(self, settings, now):
-        addr = _resolve(settings.host, settings.port, socket.SOCK_STREAM)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        mark_dscp(sock, settings)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, TCP_SNDBUF)
-        except OSError as exc:                    # not fatal, as for the main socket
-            log.debug('MAVLink link: side SO_SNDBUF not set: %s', exc)
-        sock.setblocking(False)
-        err = sock.connect_ex(addr)
-        if err not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, 'WSAEWOULDBLOCK', -1)):
-            sock.close()
-            raise _OpenError(_TcpClient._code(err), error=errno.errorcode.get(err, err))
-        self.sock = sock
-        self.started_at = now
-        self.connected = err == 0
-        self.chunks = []
-
-    def on_connect_ready(self):
-        """The socket became writable or failed: True when connected; raises _OpenError on failure."""
-        err = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-        if err:
-            raise _OpenError(_TcpClient._code(err), error=errno.errorcode.get(err, err))
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.connected = True
-        return True
-
-    def receive(self):
-        """Read what came; raises _Closed when the robot closed it."""
-        try:
-            data = self.sock.recv(65535)
-        except (BlockingIOError, InterruptedError):
-            return False
-        except OSError as exc:
-            raise _Closed(exc) from None
-        if not data:
-            raise _Closed('closed by peer')
-        self.chunks.append(data)
-        return True
-
-    def close(self):
-        try:
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RESET)
-        except OSError:                           # never connected: close() below still frees it
-            pass
-        self.sock.close()
 
 
 def open_serial_port(device, baud):
@@ -811,6 +492,9 @@ class MavLink:
         self._chosen = None                    # (sysid, compid) the check (or a verified replacement) allows as target
         self._refusal = None
         self._others_told = False
+        self._search = None                    # S17: RobotSearch while the robot is looked for
+        self._server = None                    # S17 B: our listening TCP port, as long as the link lives
+        self._dials = []                       # connections of the robot's address waiting beside the one in use
         self._foreign_hb = set()               # (sysid, compid) of bad HEARTBEATs journaled once
         self._foreign_control = set()          # S6.9.3: (sysid, compid, kind) of another program's commands, once
         self._foreign_seen = {}                # S6.10.6: (sysid, compid, kind) -> perf_counter it was last seen
@@ -852,6 +536,7 @@ class MavLink:
         with self._lock:
             self._close_transport()
             self._set_state(LinkState.DISCONNECTED, time.perf_counter())
+        self._close_dials()
         self._deliver()
 
     def __enter__(self):
@@ -878,7 +563,7 @@ class MavLink:
 
     @property
     def is_tcp(self):
-        return self.method == 'tcp_client'
+        return self.method in ('tcp_client', 'tcp_listen')
 
     @property
     def choosing(self):
@@ -1089,10 +774,28 @@ class MavLink:
                 connects=self._connects, reconnecting=self._reconnecting,
                 reconnect_attempts=self._reconnect_attempts, reconnect_in_s=reconnect_in,
                 tx_packets=self._tx_packets, source=self._source_text(), method=self.method,
-                others_heard=self._check.strangers(now) if self._check is not None else 0, refusal=self._refusal)
+                others_heard=self._others(now), refusal=self._refusal)
+
+    def _others(self, now):
+        """Other robots heard on our port (dropped, never written to)."""
+        if self._search is not None:
+            return self._search.strangers(now)
+        if self._server is not None:
+            return self._server.others(now)
+        return self._check.strangers(now) if self._check is not None else 0
 
     # -- the link thread --------------------------------------------------------------------------
     def _run(self):
+        try:
+            self._connect_and_serve()
+        finally:                                       # also on an error: every port is free again
+            with self._lock:
+                self._close_transport()
+                self._set_state(LinkState.DISCONNECTED, time.perf_counter())
+            self._close_dials()
+            self._deliver()
+
+    def _connect_and_serve(self):
         backoff = self.settings.reconnect_min_s
         adopted = None                                 # S12 R2: a side TCP connection that won
         while not self._stop.is_set():
@@ -1114,7 +817,7 @@ class MavLink:
                         self._events.append(('reconnect', (self._reconnect_attempts,
                                                            str(exc.fmt.get('error', exc.code)))))
                 self._deliver()
-                if self.is_udp and exc.code == 'listen_busy':
+                if exc.code in FATAL_HINTS and self.method != 'serial':
                     break
                 if self._wait(backoff):
                     break
@@ -1122,7 +825,7 @@ class MavLink:
                 continue
             with self._lock:
                 if self._target is None:                     # a reconnect of a chosen robot keeps the choice
-                    self._check = self._new_check(transport, time.perf_counter())
+                    self._check = getattr(transport, 'check', None) or self._new_check(transport, time.perf_counter())
                 self._transport = transport
                 self._connected_at = time.perf_counter()
                 self._connects += 1
@@ -1150,7 +853,7 @@ class MavLink:
             if self._stop.is_set() or failure is None:
                 break
             if failure[0] == 'tcp_side':                 # S12 R2: a new connection took over: no backoff, no hint
-                adopted = _TcpClient.adopt(failure[1])
+                adopted = self._taken(failure[1])
                 self._errors('tcp_side', '%s %s: a new connection took over a silent one', self.settings.transport,
                              self.settings.address)
                 continue
@@ -1164,20 +867,22 @@ class MavLink:
                     backoff = self.settings.reconnect_min_s
             self._tick()                               # DEGRADED at once once heard, else CONNECTING
             self._set_hint_from(code, {'error': reason}, backoff)
+            if self.method == 'tcp_listen':
+                adopted = self._redial()                 # S17 B: the robot dials again
+                if adopted is None:
+                    break
+                adopted = self._taken(adopted)
+                continue
             if heard and self._side_connect_on():
                 # S12 R2: no blocking connect with its own SYN backoff: a fresh try every SIDE_EVERY_S
                 adopted = self._side_reconnect()
                 if adopted is None:
                     break
-                adopted = _TcpClient.adopt(adopted)
+                adopted = _TcpStream(adopted.sock, adopted.chunks)
                 continue
             if self._wait(backoff):
                 break
             backoff = min(backoff * 2, self.settings.reconnect_max_s)
-        with self._lock:
-            self._close_transport()
-            self._set_state(LinkState.DISCONNECTED, time.perf_counter())
-        self._deliver()
 
     def _tick(self):
         """Move the state by the HEARTBEAT age while there is no socket to serve."""
@@ -1204,7 +909,120 @@ class MavLink:
             return _TcpClient(self.settings, self._stop, tick=self._tick)
         if self.method == 'serial':
             return _Serial(self.settings)
+        if self.method == 'tcp_listen':
+            return self._find()
         return _Udp(self.settings)
+
+    def _find(self):
+        """S17: look for the robot behind the address (robot.search); the transport it was found on, open."""
+        search = self._search = RobotSearch(self.settings, [self.method], pack=self._pack)
+        try:
+            while not self._stop.is_set():
+                search.step(TICK_S)
+                now = time.perf_counter()
+                self._tick()
+                for code, fmt, _when in search.failures.values():
+                    if code in FATAL_HINTS or code == 'listen_not_local':
+                        raise _OpenError(code, **fmt)
+                if search.refusal is not None:
+                    with self._lock:
+                        self._refuse(search.refusal)
+                    raise _OpenError(search.refusal.kind)
+                if search.found is not None:
+                    found = search.found
+                    found.transport.check = found.check
+                    self._server, self._dials = found.server, found.waiting
+                    return found.transport
+                self._waiting_hint(now, search)
+            raise _OpenError('stopped')
+        finally:
+            with self._lock:
+                self._search = None
+            search.close()
+
+    def _waiting_hint(self, now, search):
+        s = self.settings
+        waited = now - search.opened
+        if waited < s.no_heartbeat_hint_s:
+            return
+        with self._lock:
+            if not s.host:
+                self._set_hint('no_address', HINTS['no_address'].format(n=search.strangers(now)))
+            else:
+                self._set_hint('tcp_listen_silent', HINTS['tcp_listen_silent'].format(addr=s.local_port, s=waited))
+
+    def _pack(self, msg):
+        with self._send_lock:
+            data = msg.pack(self._tx)
+            self._tx.seq = (self._tx.seq + 1) % 256
+        return data
+
+    def _close_dials(self):
+        dials, self._dials = self._dials, []
+        for probe in dials:
+            probe.close()
+        server, self._server = self._server, None
+        if server is not None:
+            server.close()
+
+    def _taken(self, side):
+        """The connection that takes over, ready for the link: a side connection we opened, or one the robot dialled."""
+        if self.method != 'tcp_listen':
+            return _TcpStream(side.sock, side.chunks)
+        with self._lock:
+            side.check.look_again(time.perf_counter())
+            self._check = side.check
+        return side.take(self._chosen)
+
+    def _serve_dials(self, ready, now, silent):
+        """S17 B: the connections the robot dialled while one is in use. The one that brought a HEARTBEAT of our robot takes
+        over when the old one is silent (or closed); a second live one never does. Two robots behind one address: ARM is
+        refused, control goes on."""
+        if self._server.sock in ready:
+            before = len(self._dials)
+            accept_probes(self._server, self._dials, self.settings, now)
+            if len(self._dials) > before:
+                with self._lock:
+                    self._check.look_again(now)          # its clock tells our robot from another one
+        serve_probes(self._dials, ready, now, self._pack)
+        for probe in list(self._dials):
+            beat = probe.beats.get(self._chosen)
+            if beat is None:
+                if probe.beats and now - min(b[0] for b in probe.beats.values()) > SIDE_LIFE_S:
+                    self._dials.remove(probe)            # another robot number: it can never take over
+                    probe.close()
+                continue
+            with self._lock:
+                heard = self._target_rx_on_socket
+            both = heard is not None and heard > beat[0] + TAKE_OVER_S and beat[2] >= 2
+            same = same_autopilot(self._check, probe.check, self._chosen)
+            if both and (same is False or same is None and beat[2] >= BOTH_LIVE):
+                with self._lock:
+                    if self._refusal is None:
+                        self._refuse(Verdict('several_same', vehicles=((self._chosen, beat[3]),)))
+                if same is False:
+                    self._dials.remove(probe)
+                    probe.close()
+                continue
+            if silent and (self._refusal is None or same):
+                self._dials.remove(probe)
+                return probe
+        return None
+
+    def _redial(self):
+        """S17 B: the connection is gone; wait until the robot's new one brings its HEARTBEAT. None when stopped."""
+        while not self._stop.is_set():
+            self._tick()
+            try:
+                ready = select.select([self._server.sock] + [p.sock for p in self._dials], [], [], TICK_S)[0]
+            except (OSError, ValueError) as exc:
+                self._errors('select', 'select failed: %s', exc)
+                self._stop.wait(TICK_S)
+                ready = [self._server.sock] + [p.sock for p in self._dials]
+            won = self._serve_dials(ready, time.perf_counter(), silent=True)
+            if won is not None:
+                return won
+        return None
 
     def _close_transport(self, abort=False):
         if self._transport is not None:
@@ -1220,9 +1038,10 @@ class MavLink:
 
     def _serve(self, transport):
         """Receive and run the timers until stopped (None) or the socket fails: (hint code, reason)."""
-        if self.is_udp:
+        parser = getattr(transport, 'parser', None)     # S17: found by the search: go on with its parser
+        if parser is None and self.is_udp:
             parser = UdpParsers()
-        else:
+        elif parser is None:
             parser = mavlink.MAVLink(None)
             parser.robust_parsing = True
         with self._lock:
@@ -1231,6 +1050,8 @@ class MavLink:
         if pending:                                   # S12 R2: what the side connection brought before it won
             transport.pending = []
             self._parse(parser, pending, time.perf_counter())
+        for msg in getattr(transport, 'messages', ()):
+            self._handle(msg, time.perf_counter())    # S17: the HEARTBEAT this connection was taken for
         sides = []                                    # S12 R2: side TCP connections (never send)
         try:
             return self._serve_loop(transport, parser, sides)
@@ -1279,8 +1100,7 @@ class MavLink:
                 privacy.register(*verdict.source)
                 self._events.append(('choice', ('other_address', self._choice_info(now))))
             if not self._others_told and self._chosen is not None and now - check.opened >= OTHERS_AFTER_S:
-                others = check.strangers(now)
-                if others:
+                if self._others(now):
                     self._others_told = True
                     self._events.append(('choice', ('others', self._choice_info(now))))
         return False
@@ -1314,7 +1134,7 @@ class MavLink:
         self._events.append(('choice', (verdict.kind, self._choice_info(time.perf_counter()))))
 
     def _choice_info(self, now):
-        return {'how': self.method, 'others': self._check.strangers(now), 'vehicles': tuple(self._vehicles.values())}
+        return {'how': self.method, 'others': self._others(now), 'vehicles': tuple(self._vehicles.values())}
 
     @staticmethod
     def _our_heartbeat():
@@ -1344,11 +1164,12 @@ class MavLink:
         next_sync = next_hb + 0.2
         while not self._stop.is_set():
             now = time.perf_counter()
-            wait = max(0.0, min(_TICK_S, next_hb - now, next_sync - now))
+            wait = max(0.0, min(TICK_S, next_hb - now, next_sync - now))
             connecting = [x.sock for x in sides if not x.connected]
+            dials = [self._server.sock] + [x.sock for x in self._dials] if self._server is not None else []
             try:
                 ready, writable, failed = select.select(
-                    [transport.sock] + [x.sock for x in sides if x.connected], connecting, connecting, wait)
+                    [transport.sock] + [x.sock for x in sides if x.connected] + dials, connecting, connecting, wait)
             except (OSError, ValueError) as exc:
                 if self._stop.is_set():
                     return None
@@ -1359,7 +1180,7 @@ class MavLink:
                 if won is not None:
                     return 'tcp_side', won
             closed = None
-            if ready:
+            if ready and (self.method != 'tcp_listen' or transport.sock in ready):
                 try:
                     chunks = transport.receive()
                 except _Closed as exc:
@@ -1390,6 +1211,12 @@ class MavLink:
                 self._update_state(now)
                 self._update_hint(now, transport)
             self._deliver()
+            if self._server is not None:
+                with self._lock:
+                    quiet = now - (self._target_rx_on_socket or self._connected_at)
+                won = self._serve_dials(ready, now, silent=closed is not None or quiet > TAKE_OVER_S)
+                if won is not None:
+                    return 'tcp_side', won
             if closed is not None:
                 connected = [x for x in sides if x.connected]
                 if connected:                          # S12 R2: a one-client server took the new one: use it
@@ -1430,13 +1257,13 @@ class MavLink:
                 connecting = [x.sock for x in sides if not x.connected]
                 reading = [x.sock for x in sides if x.connected]
                 if not sides:
-                    self._stop.wait(_TICK_S)
+                    self._stop.wait(TICK_S)
                     continue
                 try:
-                    ready, writable, failed = select.select(reading, connecting, connecting, _TICK_S)
+                    ready, writable, failed = select.select(reading, connecting, connecting, TICK_S)
                 except (OSError, ValueError) as exc:
                     self._errors('select', 'select failed: %s', exc)
-                    self._stop.wait(_TICK_S)
+                    self._stop.wait(TICK_S)
                     continue
                 won = self._serve_sides(sides, ready, writable, failed, on_error=self._side_failed)
                 if won is not None and (not sides or self._side_stays(won)):
@@ -1478,7 +1305,7 @@ class MavLink:
         self._deliver()
 
     def _side_connect_on(self):
-        return self.is_tcp and self.settings.tcp_side_connect_s > 0
+        return self.method == 'tcp_client' and self.settings.tcp_side_connect_s > 0
 
     def _keep_sides(self, sides, now):
         """S12 R2: while the vehicle, once heard on this socket, is silent for tcp_side_connect_s, try a new
@@ -1866,7 +1693,8 @@ class MavLink:
     def _set_hint_from(self, code, fmt, backoff):
         s = self.settings
         values = dict(addr=s.address, host=s.host, backoff=s.reconnect_max_s, timeout=s.tcp_connect_timeout_s,
-                      error=fmt.get('error', ''), device=s.host, baud=s.port, text=fmt.get('text', ''))
+                      error=fmt.get('error', ''), device=s.host, baud=s.port, text=fmt.get('text', ''),
+                      proto=fmt.get('proto', 'UDP'))
         with self._lock:
             self._set_hint(code, HINTS[code].format(**values))
         self._deliver()

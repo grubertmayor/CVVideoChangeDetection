@@ -260,6 +260,7 @@ class TcpDial:
         self._idle = _udp(ip, 0)                # select() on Windows needs at least one socket
         self._next, self._started, self._new, self._paused = 0.0, 0.0, False, False
         self.dials = 0
+        self.left = []                          # half-open connections: the robot forgot them, the PC does not know
 
     @property
     def connected(self):
@@ -341,8 +342,15 @@ class TcpDial:
     def rebind(self):
         self.drop(True)
 
+    def leave(self):
+        """The router between us forgot the connection: nothing more comes on it and nobody closes it; dial again."""
+        if self.client is not None:
+            self.left.append(self.client)
+            self.client = None
+            self._next = 0.0
+
     def close(self):
-        for sock in (self.client, self._dialing, self._idle):
+        for sock in (self.client, self._dialing, self._idle, *self.left):
             if sock is not None:
                 sock.close()
 
@@ -437,10 +445,12 @@ class NetRobot(fake_robot.FakeRobot):
         super().__init__(args, transport)
         self.typed, self.types = typed, types
         self.sticks = []                      # perf_counter of every MANUAL_CONTROL / RC override handled
+        self.stick_x = []                     # ... and its x (None for an override)
         self._restart = None
 
     def _handle(self, msg, now):
         if msg.get_type() in CONTROL:
+            self.stick_x.append(getattr(msg, 'x', None))
             self.sticks.append(now)
         super()._handle(msg, now)
 
@@ -830,10 +840,10 @@ class Net:
         self.closers += [stop.set, lambda: thread.join(2), light.close]
         return light
 
-    def others(self, n, sysid=1, rate_hz=10.0, mode='push', **options):
+    def others(self, n, sysid=1, rate_hz=10.0, mode='push', ip=None, **options):
         """n other robots with this sysid; mode push (UDP, to our port), dial (TCP, to our port) or wait (silent: any
         packet they get is a fault)."""
-        return [self.crowd.add(LightRobot(self.address(), self.port, self.pc, sysid=sysid, mode=mode, rate_hz=rate_hz,
+        return [self.crowd.add(LightRobot(ip or self.address(), self.port, self.pc, sysid=sysid, mode=mode, rate_hz=rate_hz,
                                           **options)) for _i in range(n)]
 
     def noise(self, kind, ip=None, **options):
