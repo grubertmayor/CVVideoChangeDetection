@@ -1,0 +1,540 @@
+"""S17: which sender is the robot behind the typed address. One rule for the link (robot.link) and the search
+(robot.autodetect); no sockets here, the caller sends what due() asks for and hands over what came.
+
+    check = RobotCheck(('100.64.0.12', 14550), now)
+    for kind, value, addr in check.due(now): ...      # 'heartbeat' or 'number' (a TIMESYNC request) to send to addr
+    if check.admits(addr, data, now):                 # False: a stranger, the datagram is thrown away unread
+        for msg in parse(data): check.feed(msg, addr, now)
+    verdict = check.verdict(now)                      # None = not decided yet
+
+**The robot is the device behind the typed address; a sysid never decides which robot it is.**
+
+- Packets whose source IP is the typed one are the robot's. The typed IP:port goes before other ports of that IP: one
+  server may forward several robots on several ports.
+- Another source IP must prove itself. We send secret random numbers (TIMESYNC, tc1 = 0) to the typed address ONLY; who
+  returns one of them received it there, so it is that device. Commands then go to the typed address, the proven path.
+- Everybody else is dropped before any parser of the link and is never written to, no HEARTBEAT either: a robot that
+  has heard a ground station and loses it may start its failsafe.
+- Several autopilots behind the address: two system ids alive at once -> 'several' (the user picks one); one system id
+  with two clocks -> 'several_same', refused, nobody can tell them apart. A robot's answer carries its own clock: every
+  number fixes the clock's offset between «sent» and «received», so answers of one autopilot have one offset in common
+  and those of two do not, whatever the network loses or delays. A doubled request (two answers of one clock, one right
+  after the other) is no second robot, and three numbers must speak for two before anything is refused.
+
+TCP (stream=True): the connection itself is the typed address; only the several-robots rule applies, with numbers of its
+own: a number goes out once, on one path, or one robot reachable both ways would look like two.
+"""
+import collections
+import dataclasses
+import logging
+import random
+import secrets
+
+from robot.mavlink_v2 import UdpParsers, mavlink
+
+log = logging.getLogger(__name__)
+
+LISTEN_S = 0.5               # a fixed local port: listen this long before our first packet
+ASK_EVERY_S = 0.4            # HEARTBEAT and number to the typed address until the robot is found
+NUMBER_EVERY_S = 0.05        # numbers once something is heard behind the address: the decision needs a few
+NUMBER_LIFE_S = 10.0         # an answer may come late: 60 % loss and an RTT over 1 s are normal here
+EXACT_WAIT_S = 1.0           # another port of the typed IP is heard: this long the typed port may still answer
+QUIET_S = 0.85               # no answer to any number (no TIMESYNC): how long a second robot may still show itself
+MAX_CHECK_S = 10.0           # decide with what there is this long after the first contact
+MAX_QUIET_S = 6.0            # the same for a robot that answers no number at all
+MISS = 0.0003                # the accepted chance that a second robot stayed unseen because its packets were lost
+WATCH_S = 10.0               # after the choice: keep looking for a second robot this long
+WATCH_EVERY_S = 0.5
+AGAIN_S = 10.0               # after a refusal: one robot alone this long before it is taken after all
+TWICE = 3                    # different numbers that must speak for a second autopilot
+DOUBLED_S = 1.0              # a doubled request: the second answer comes at most this much later on the same clock ...
+STREAM_HZ = 400.0            # ... and follows the first within the packets one autopilot sends in that time
+SLACK_S = 0.06               # answers of two autopilots to one number come this close together
+GROUP_GAP = 64               # sequence steps above this are no loss (another stream, a restart)
+LATE_SEQ = 40                # a packet the network delayed is at most this far behind
+
+# HEARTBEAT types that are never the vehicle we drive, even with an autopilot field set
+NON_VEHICLE_TYPES = frozenset(
+    getattr(mavlink, name) for name in (
+        'MAV_TYPE_GCS', 'MAV_TYPE_ADSB', 'MAV_TYPE_ONBOARD_CONTROLLER', 'MAV_TYPE_GIMBAL', 'MAV_TYPE_CAMERA',
+        'MAV_TYPE_ANTENNA_TRACKER', 'MAV_TYPE_FLARM', 'MAV_TYPE_SERVO', 'MAV_TYPE_ODID', 'MAV_TYPE_BATTERY',
+        'MAV_TYPE_CHARGING_STATION', 'MAV_TYPE_LOG', 'MAV_TYPE_OSD', 'MAV_TYPE_IMU', 'MAV_TYPE_GPS',
+        'MAV_TYPE_WINCH')
+    if hasattr(mavlink, name))
+
+
+def is_vehicle_heartbeat(msg):
+    """A HEARTBEAT from an autopilot of a vehicle (not a GCS, companion, camera, gimbal, ...)."""
+    return msg.autopilot != mavlink.MAV_AUTOPILOT_INVALID and msg.type not in NON_VEHICLE_TYPES
+
+
+def vehicle_in(data):
+    """The sysid of a vehicle HEARTBEAT in a raw datagram, else None. Only frame headers are read (no parser, no CRC):
+    enough to count the strangers, cheap enough for a thousand packets a second."""
+    i, end = 0, len(data)
+    while i + 8 <= end:
+        if data[i] == 0xFD and i + 12 <= end:
+            size, payload = 12 + data[i + 1] + (13 if data[i + 2] & 1 else 0), i + 10
+            heartbeat, sysid = data[i + 7] == 0 and data[i + 8] == 0 and data[i + 9] == 0, data[i + 5]
+        elif data[i] == 0xFE:
+            size, payload, heartbeat, sysid = 8 + data[i + 1], i + 6, data[i + 5] == 0, data[i + 3]
+        else:
+            return None
+        if heartbeat and data[i + 1] == 9 and payload + 6 <= end:
+            if data[payload + 5] != mavlink.MAV_AUTOPILOT_INVALID and data[payload + 4] not in NON_VEHICLE_TYPES:
+                return sysid
+        i += size
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class Verdict:
+    kind: str                         # 'one', 'several' (different system ids), 'several_same'
+    key: tuple = None                 # (sysid, compid) of the robot
+    source: tuple = None              # where its packets come from (None on TCP)
+    destination: tuple = None         # where the commands go
+    proven: bool = False              # another address than the typed one, proven by our numbers
+    heartbeat: object = None          # its last HEARTBEAT and when it came
+    heartbeat_at: float = None
+    vehicles: tuple = ()              # ((sysid, compid), HEARTBEAT or None) of every autopilot behind the address
+
+
+@dataclasses.dataclass
+class _Answer:
+    sent: float
+    came: float
+    clock: float                      # the autopilot's clock, s
+    seq: int
+    addr: tuple
+    key: tuple
+
+
+class _Source:
+    """What came from one address:port behind the typed address."""
+
+    def __init__(self, now):
+        self.first = self.last = now
+        self.times = collections.deque(maxlen=64)
+        self.keys = {}                # (sysid, compid) -> [first, last, count] of autopilots
+        self.heartbeats = {}          # (sysid, compid) -> (time, message)
+        self.seqs = {}                # (sysid, compid) -> last sequence number
+        self.recent = {}              # (key, sequence number) -> (time, the packet)
+        self.received = self.lost = 0
+        self.odd = 0                  # packets that do not fit one stream: a number used twice, far jumps back
+
+    def count(self, msg, key, now):
+        self.last = now
+        self.times.append(now)
+        self.received += 1
+        last = self.seqs.get(key)
+        self.seqs[key] = msg.get_seq()
+        if last is not None:
+            gap = (msg.get_seq() - last - 1) % 256
+            if gap < GROUP_GAP:
+                self.lost += gap
+            data = bytes(msg.get_msgbuf() or b'')
+            old = self.recent.get((key, msg.get_seq()))
+            if old is not None and now - old[0] < 3.0:
+                self.odd += old[1] != data
+            elif 128 <= gap < 255 - LATE_SEQ:
+                self.odd += 1
+            self.recent[(key, msg.get_seq())] = (now, data)
+
+    @property
+    def loss(self):
+        total = self.lost + self.received
+        return self.lost / total if total else 0.0
+
+
+class RobotCheck:
+    def __init__(self, address, now, listen_s=LISTEN_S, sysid=0, expected=0, write=True, stream=False, seed=None):
+        """address: (ip, port) typed. write=False (UDP listen): never write first, so every port of the typed IP is
+        equal and nobody else can prove itself. sysid: only this one is taken (picked by the user); expected: which one
+        of several behind the address (an old profile), it filters nothing else."""
+        self.address, self.write, self.stream = address, write, stream
+        self.sysid, self.expected = sysid, expected
+        self.opened = now
+        self.ask_from = now + (listen_s if write else 0.0)
+        self._random = (random.Random(seed) if seed is not None else secrets.SystemRandom())
+        self.asked_at = None          # our first packet to the typed address
+        self._next_ask = self.ask_from
+        self._next_number = now
+        self.closed_at = None         # ICMP: nobody listens on the typed port
+        self.numbers = collections.OrderedDict()     # number -> (sent, addr)
+        self.answers = {}             # number -> [_Answer]
+        self.sources = {}             # address -> _Source behind the typed address
+        self.proven = {}              # ip -> address a number came back from
+        self.neighbours = set()       # other ports of the typed IP that are other robots
+        self._typed_answered = False  # a number sent to the typed address came back
+        self._found = {}              # strangers' HEARTBEATs that may turn out to be the robot's: addr -> [(t, msg)]
+        self._candidates = UdpParsers()
+        self._strangers = {}          # (ip, sysid) -> last HEARTBEAT
+        self.dropped = 0              # datagrams of strangers thrown away
+        self._verdict = None
+        self._decided_at = None
+        self._refused_at = None
+
+    # -- UDP: who may come in ---------------------------------------------------------------------------
+    @property
+    def deciding(self):
+        return self._verdict is None or self._verdict.kind != 'one'
+
+    def admits(self, addr, data, now):
+        """True: this datagram is from behind the typed address, parse it and feed() it. False: a stranger."""
+        if addr[0] == self.address[0]:
+            return not self._neighbour(addr, now)
+        if addr[0] in self.proven:
+            return True
+        self.dropped += 1
+        sysid = vehicle_in(data)
+        if sysid is not None:
+            self._strangers[(addr[0], sysid)] = now
+            if len(self._strangers) > 4096:                       # never grows without end
+                self._strangers = {k: t for k, t in self._strangers.items() if now - t < 5.0}
+        if self.numbers and self.write and self.deciding:
+            return self._candidate(addr, data, now)
+        return False
+
+    def _neighbour(self, addr, now):
+        """Another port of the typed IP that is another robot: heard while the chosen one was still speaking. (A robot
+        that restarts or whose router renumbers it comes from a new port only once the old one is silent.)"""
+        if addr in self.neighbours:
+            return True
+        verdict = self._verdict
+        if verdict is None or verdict.kind != 'one' or verdict.source is None or addr == verdict.source \
+                or verdict.source[0] != addr[0]:
+            return False
+        main = self.sources.get(verdict.source)
+        other = self.sources.get(addr)
+        if main is not None and other is not None and main.last > other.first + 1.0:
+            self.neighbours.add(addr)
+            return True
+        return False
+
+    def _candidate(self, addr, data, now):
+        """A stranger during the search: only a number of ours sent to the typed address makes it the robot."""
+        proof = False
+        try:
+            messages = self._candidates.feed(addr, data, now)
+        except mavlink.MAVError as exc:
+            log.debug('not MAVLink from a stranger: %s', exc)
+            return False
+        for msg in messages:
+            kind = msg.get_type()
+            if kind == 'HEARTBEAT' and is_vehicle_heartbeat(msg):
+                self._found.setdefault(addr, collections.deque(maxlen=4)).append((now, msg))
+                if len(self._found) > 256:
+                    del self._found[next(iter(self._found))]
+            elif kind == 'TIMESYNC' and self._known(msg, now):
+                proof = True
+                self._answer(msg, addr, now)
+        if proof:
+            self.proven[addr[0]] = addr
+            source = self.sources.setdefault(addr, _Source(now))
+            for when, msg in self._found.pop(addr, ()):
+                self._vehicle(source, msg, when)
+        return False                      # what this datagram held was read here
+
+    def reprove(self, now):
+        """The robot is silent: its second address may have changed. The old proof stays, a new address may prove itself
+        with fresh numbers (feed() and admits() as in the search)."""
+        if self._verdict is not None and self._verdict.kind == 'one' and self.write:
+            self._reproving = now
+
+    def strangers(self, now, within_s=5.0):
+        """How many other robots (address and system id) were heard in the last seconds."""
+        return sum(1 for t in self._strangers.values() if now - t <= within_s)
+
+    # -- what came from behind the address ----------------------------------------------------------------
+    def feed(self, msg, addr, now):
+        """One parsed message of an admitted sender (addr None on TCP)."""
+        if msg.get_type() == 'BAD_DATA' or msg.get_type().startswith('UNKNOWN'):
+            return
+        key = (msg.get_srcSystem(), msg.get_srcComponent())
+        source = self.sources.get(addr)
+        if source is None:
+            if len(self.sources) >= 64:                           # noise from many ports: forget the oldest
+                del self.sources[min(self.sources, key=lambda a: self.sources[a].last)]
+            source = self.sources[addr] = _Source(now)
+        source.count(msg, key, now)
+        kind = msg.get_type()
+        if kind == 'HEARTBEAT':
+            if is_vehicle_heartbeat(msg):
+                self._vehicle(source, msg, now)
+            return
+        if kind == 'TIMESYNC' and self._known(msg, now):
+            self._answer(msg, addr, now)
+        if key[1] == mavlink.MAV_COMP_ID_AUTOPILOT1:
+            self._seen(source, key, now)
+
+    @staticmethod
+    def _seen(source, key, now):
+        seen = source.keys.setdefault(key, [now, now, 0])
+        seen[1], seen[2] = now, seen[2] + 1
+
+    def _vehicle(self, source, msg, now):
+        key = (msg.get_srcSystem(), msg.get_srcComponent())
+        source.heartbeats[key] = (now, msg)
+        self._seen(source, key, now)
+
+    def _known(self, msg, now):
+        """An answer (tc1 not 0) to a number of ours that is not too old."""
+        sent = self.numbers.get(msg.ts1)
+        return msg.tc1 != 0 and sent is not None and now - sent[0] <= NUMBER_LIFE_S
+
+    def _answer(self, msg, addr, now):
+        answers = self.answers.setdefault(msg.ts1, [])
+        clock = msg.tc1 / 1e9
+        if any(a.clock == clock for a in answers) or len(answers) >= 8:
+            return                        # the same answer once more: the network doubled it
+        if self.numbers[msg.ts1][1] == self.address:
+            self._typed_answered = True
+        answers.append(_Answer(self.numbers[msg.ts1][0], now, clock, msg.get_seq(), addr,
+                               (msg.get_srcSystem(), msg.get_srcComponent())))
+
+    def unreachable(self, now):
+        """ICMP «port unreachable» came: until another port is written to, it can only mean the typed one."""
+        if self.asked_at is not None and self.closed_at is None and all(
+                addr == self.address for _t, addr in self.numbers.values()):
+            self.closed_at = now
+
+    # -- what to send -------------------------------------------------------------------------------------
+    def due(self, now):
+        """[('heartbeat' | 'number', number or None, address)] to send now; address None on TCP."""
+        out = []
+        if self._verdict is not None and self._verdict.kind == 'one':
+            if now - self._decided_at < WATCH_S and now >= self._next_number:
+                self._next_number = now + WATCH_EVERY_S
+                out.append(self._number(self._verdict.destination, now))
+            return out
+        contact = self._contact(now)
+        exact = self.sources.get(self.address)
+        heard_first = exact is not None and self.asked_at is None
+        if self.write and not self.stream and now >= self._next_ask and not heard_first:
+            self._next_ask = now + ASK_EVERY_S
+            self._next_number = now + NUMBER_EVERY_S
+            if self.asked_at is None:
+                self.asked_at = now
+            out.append(('heartbeat', None, self.address))
+            out.append(self._number(self.address, now))
+        elif contact is not None and now >= self._next_number:
+            self._next_number = now + NUMBER_EVERY_S
+            out.append(self._number(contact, now))
+        return out
+
+    def _number(self, addr, now):
+        number = self._random.getrandbits(62) | 1
+        self.numbers[number] = (now, addr)
+        while self.numbers and now - next(iter(self.numbers.values()))[0] > 2 * NUMBER_LIFE_S:
+            old, _sent = self.numbers.popitem(last=False)
+            self.answers.pop(old, None)
+        return 'number', number, addr
+
+    def _contact(self, now):
+        """The address numbers go to, None before anything was heard (or while the typed port may still answer).
+        On TCP: () once anything was heard, sent without an address."""
+        if self.stream:
+            return () if self.sources else None
+        if self.address in self.sources and self.write:
+            return self.address
+        if self._typed_answered:
+            return self.address
+        ports = self._ports(now)
+        return ports[0] if len(ports) == 1 else None
+
+    def _ports(self, now):
+        """The other ports of the typed IP a vehicle sends from, once the typed port has had its chance."""
+        ports = [a for a, s in self.sources.items() if a[0] == self.address[0] and s.keys and now - s.last < 3.0]
+        if self.write:
+            if self.asked_at is None:
+                return []
+            if self.closed_at is None and now - self.asked_at < EXACT_WAIT_S:
+                return []
+        return sorted(ports, key=lambda a: self.sources[a].first)
+
+    # -- the decision -------------------------------------------------------------------------------------
+    def verdict(self, now):
+        if self._verdict is not None and self._verdict.kind == 'one' and now - self._decided_at >= WATCH_S:
+            return self._verdict
+        new = self._decide(now)
+        if new is None:
+            return self._verdict
+        if new.kind == 'one' and self._refused_at is not None and now - self._refused_at < AGAIN_S:
+            return self._verdict
+        if new.kind != 'one':
+            self._refused_at = now
+        if self._verdict is None or self._verdict.kind != new.kind:
+            self._verdict, self._decided_at = new, now
+        return self._verdict
+
+    def _decide(self, now):
+        if self.stream:
+            main = [s for s in self.sources.values()]
+            contact = None
+        else:
+            contact = self._contact(now)
+            if contact is None:
+                return self._two_ports(now)
+            main = [self.sources[a] for a in self._behind(contact) if a in self.sources]
+        if not main:
+            return None
+        heartbeats = {}
+        for source in main:
+            for key, (when, msg) in source.heartbeats.items():
+                if key not in heartbeats or heartbeats[key][0] < when:
+                    heartbeats[key] = (when, msg)
+        alive = self._alive(main, now)
+        names = {k: heartbeats.get(k, (None, None))[1] for k in alive}
+        vehicles = tuple(sorted(names.items(), key=lambda kv: kv[0]))
+        hint = None
+        for key in alive:
+            two, seen = self._two_clocks(key)
+            if two:
+                return Verdict('several_same', vehicles=vehicles)
+            hint = max(hint or 0.0, seen) if seen is not None else hint
+        wanted = self._wanted(alive)
+        if wanted is None and len(alive) > 1:
+            return Verdict('several', vehicles=vehicles)
+        if self.deciding and not self._enough(main, now, hint):
+            return None
+        if wanted is None or wanted not in heartbeats:
+            return None
+        when, msg = heartbeats[wanted]
+        if now - when > 5.0:
+            return None
+        source = next((a for a in self._behind(contact) if a in self.sources
+                       and wanted in self.sources[a].heartbeats), None) if not self.stream else None
+        return Verdict('one', wanted, source, contact or None, source is not None and source[0] != self.address[0],
+                       msg, when, vehicles)
+
+    def _behind(self, contact):
+        """The addresses whose packets count for the robot reached through `contact`."""
+        if contact != self.address:
+            return [contact]
+        out = [self.address] if self.address in self.sources else []
+        answered = {a.addr for answers in self.answers.values() for a in answers}
+        return out or [a for a in self.sources if a in answered or a[0] in self.proven and a[0] != self.address[0]]
+
+    def _two_ports(self, now):
+        """No answer from the typed port, but two others of that IP speak at the same time: two robots."""
+        ports = self._ports(now)
+        if len(ports) < 2:
+            return None
+        for i, a in enumerate(ports):
+            for b in ports[i + 1:]:
+                first, second = self.sources[a], self.sources[b]
+                if first.last < now - 1.5 or second.last < now - 1.5:
+                    continue
+                if sum(1 for t in first.times if t > second.first) < 3:
+                    continue                                       # one robot that changed its port: late packets
+                vehicles = {}
+                for source in (first, second):
+                    vehicles.update({k: source.heartbeats.get(k, (None, None))[1] for k in source.keys})
+                listed = tuple(sorted(vehicles.items(), key=lambda kv: kv[0]))
+                return Verdict('several' if set(first.keys) != set(second.keys) else 'several_same', vehicles=listed)
+        return None
+
+    @staticmethod
+    def _alive(main, now):
+        """The autopilots heard at the same time: one that was replaced by another (a changed system id) is not."""
+        keys = {}
+        for source in main:
+            for key, (first, last, count) in source.keys.items():
+                old = keys.get(key)
+                keys[key] = (min(first, old[0]), max(last, old[1]), count + old[2]) if old else (first, last, count)
+        newest = max((last for _f, last, _c in keys.values()), default=0.0)
+        return sorted(k for k, (_f, last, _c) in keys.items() if last >= newest - 3.0)
+
+    def _wanted(self, alive):
+        if self.sysid:
+            return next((k for k in alive if k[0] == self.sysid), None) or (None if len(alive) > 1 else ())
+        if len(alive) == 1:
+            return alive[0]
+        return next((k for k in alive if k[0] == self.expected), None) if self.expected else None
+
+    def _two_clocks(self, key):
+        """(do two autopilots answer under this one name, when a first hint of a second one came or None). See the
+        module text."""
+        twice, hint = 0, None
+        groups = []                       # [low, high, numbers, first came, last came]: one clock each
+        answers = [(n, a) for n, found in self.answers.items() for a in found if a.key == key]
+        for number in {n for n, _a in answers}:
+            own = sorted((a for n, a in answers if n == number), key=lambda a: a.clock)
+            if any(not self._doubled(x, y) for x, y in zip(own, own[1:])):
+                twice += 1
+                hint = max(hint or 0.0, own[-1].came)
+        if twice >= TWICE:
+            return True, hint
+        for number, a in sorted(answers, key=lambda na: na[1].came):
+            low, high = a.clock - a.came, a.clock - a.sent
+            for group in groups:
+                if max(low, group[0]) <= min(high, group[1]) + 0.001:
+                    group[0], group[1] = max(low, group[0]), min(high, group[1])
+                    group[2].add(number)
+                    group[4] = a.came
+                    break
+            else:
+                groups.append([low, high, {number}, a.came, a.came])
+        for i, one in enumerate(groups):
+            for two in groups[i + 1:]:
+                hint = max(hint or 0.0, two[4] if len(two[2]) < len(one[2]) else two[3])
+                together = one[4] > two[3]          # the first clock still answers after the second one appeared
+                if together and len(one[2]) >= 2 and len(two[2]) >= 2 and len(one[2] | two[2]) >= TWICE:
+                    return True, hint
+        return False, hint
+
+    @staticmethod
+    def _doubled(first, second):
+        """Two answers of one autopilot to a request the network doubled: its next packets, its own clock."""
+        later = second.clock - first.clock
+        return (first.addr == second.addr and 0 <= later <= DOUBLED_S
+                and 1 <= (second.seq - first.seq) % 256 <= 2 + later * STREAM_HZ)
+
+    def _enough(self, main, now, hint=None):
+        """Has a second robot had a fair chance to show itself, with the loss this link has? hint: when something
+        looked like a second one: it gets a whole new chance from then on."""
+        contact = min(s.first for s in main)
+        since = max(contact - 2.0, hint or 0.0)
+        odd = any(s.odd for s in main)
+        sent = [(n, t) for n, (t, _a) in self.numbers.items() if t >= since]
+        delays = [min(a.came for a in self.answers[n]) - t for n, t in sent if self.answers.get(n)]
+        if delays:
+            old = [n for n, t in sent if now - t >= max(delays) + SLACK_S]
+            answered = sum(1 for n in old if self.answers.get(n))
+            if answered < TWICE:
+                return False
+            if now - max(contact, hint or 0.0) > MAX_CHECK_S:
+                return True
+            # + 2: a few lucky answers prove no lossless link
+            return self._unseen(answered / (len(old) + 2.0), odd) ** answered <= MISS
+        if hint is not None or now - contact < QUIET_S or odd and now - contact < MAX_QUIET_S:
+            return False
+        first = min((t for _n, t in sent), default=None)
+        if first is None:
+            return False
+        if now - contact > MAX_QUIET_S:
+            return True
+        lost, received = sum(s.lost for s in main), sum(s.received for s in main)
+        if self.stream:
+            wait = 0.5
+        elif contact > first:                                     # we wrote first: the first packet took an RTT
+            wait = min(2.0, contact - first + 0.3)
+        else:                                                     # it sends by itself: its RTT is not known
+            wait = 0.9 if not lost and received >= 5 else 2.0
+        old = [n for n, t in sent if now - t >= wait]
+        loss = (lost + 1.0) / (lost + received + 2.0) if lost or received < 5 else 0.0
+        return len(old) >= TWICE and (1.0 - (1.0 - loss) ** 2) ** len(old) <= MISS
+
+    @staticmethod
+    def _unseen(share, odd):
+        """If two autopilots were there and `share` of the numbers got any answer: the chance that an answered number
+        does not give the second one away. With u = the chance one way, share = u * (1 - (1 - u) ** 2) and each of them
+        answers u ** 2 of the numbers; odd: a stream that looks like two, maybe with clocks started together: only a
+        number both answered (u ** 3) tells."""
+        if share >= 1.0:
+            return 0.0
+        low, high = 0.0, 1.0
+        for _i in range(12):
+            u = (low + high) / 2
+            low, high = (u, high) if u * u * (2 - u) < share else (low, u)
+        return 1.0 - high ** (3 if odd else 2) / share

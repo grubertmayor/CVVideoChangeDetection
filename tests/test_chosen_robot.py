@@ -1,0 +1,314 @@
+"""S17 A: robot.chosen_robot.RobotCheck, the one rule «which sender is the robot behind the typed address», with a
+simulated clock and network: no sockets, no waiting. The link and the search both use it."""
+import random
+import unittest
+
+from robot.mavlink_v2 import mavlink
+from robot.chosen_robot import RobotCheck
+
+TYPED = ('100.64.0.12', 14550)
+
+
+class Autopilot:
+    """What a real one does with a number: its own clock in tc1, its own sequence counter."""
+
+    def __init__(self, boot, sysid=1, compid=1, timesync=True, mav_type=mavlink.MAV_TYPE_GROUND_ROVER,
+                 autopilot=mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, seq=0):
+        self.boot, self.timesync = boot, timesync
+        self.mav_type, self.autopilot = mav_type, autopilot
+        self.tx = mavlink.MAVLink(None, srcSystem=sysid, srcComponent=compid)
+        self.tx.seq = seq
+
+    def pack(self, msg):
+        data = msg.pack(self.tx)
+        self.tx.seq = (self.tx.seq + 1) % 256
+        return data
+
+    def heartbeat(self):
+        return self.pack(mavlink.MAVLink_heartbeat_message(self.mav_type, self.autopilot, 0, 0, 4, 3))
+
+    def attitude(self):
+        return self.pack(mavlink.MAVLink_attitude_message(int(-self.boot * 1000) & 0xFFFFFFFF, 0, 0, 0, 0, 0, 0))
+
+    def answer(self, now, ts1):
+        return self.pack(mavlink.MAVLink_timesync_message(int((now - self.boot) * 1e9), ts1))
+
+
+class World:
+    """The network between RobotCheck and some places. A place: address -> autopilots; pushes: it sends by itself;
+    answers_from: another source address."""
+
+    def __init__(self, check, rtt=0.02, loss=0.0, double=0.0, jitter=0.0, seed=1):
+        self.check, self.rtt, self.loss, self.double, self.jitter = check, rtt, loss, double, jitter
+        self.rng = random.Random(seed)
+        self.places, self.flying, self.sent, self.now, self.n = {}, [], [], 0.0, 0
+
+    def place(self, addr, *autopilots, pushes=False, answers_from=None, tail=None):
+        self.places[addr] = dict(pilots=autopilots, on=pushes, source=answers_from or addr, next_hb=0.13, next_tm=0.0)
+        return self.places[addr]
+
+    def fly(self, what, when):
+        for _i in range(2 if self.rng.random() < self.double else 1):
+            if self.rng.random() >= self.loss:
+                self.n += 1
+                self.flying.append((when + self.rtt / 2 + self.rng.random() * self.jitter, self.n, what))
+
+    def run(self, until, stop=True):
+        """Simulated time to `until`, or to the verdict; returns the verdict."""
+        while self.now < until:
+            self.now = round(self.now + 0.01, 4)
+            for kind, value, addr in self.check.due(self.now):
+                self.sent.append((self.now, kind, addr))
+                self.fly(('up', kind, value, addr), self.now)
+            due = sorted(x for x in self.flying if x[0] <= self.now)
+            self.flying = [x for x in self.flying if x[0] > self.now]
+            for _t, _n, what in due:
+                if what[0] == 'down':
+                    _d, data, source = what
+                    if self.check.admits(source, data, self.now):
+                        for msg in mavlink.MAVLink(None).parse_buffer(data):
+                            self.check.feed(msg, source, self.now)
+                    continue
+                _u, kind, value, addr = what
+                place = self.places.get(addr)
+                if place is None:
+                    continue
+                if not place['on']:
+                    place['on'], place['next_tm'] = True, self.now
+                    place['next_hb'] = min(place['next_hb'], self.now) if place['next_hb'] < self.now else place['next_hb']
+                if kind == 'number':
+                    for pilot in place['pilots']:
+                        if pilot.timesync:
+                            self.fly(('down', pilot.answer(self.now, value), place['source']), self.now)
+            for place in self.places.values():
+                if place['on'] and self.now >= place['next_hb']:
+                    place['next_hb'] += 1.0
+                    for pilot in place['pilots']:
+                        self.fly(('down', pilot.heartbeat(), place['source']), self.now)
+                if place['on'] and self.now >= place['next_tm']:
+                    place['next_tm'] = self.now + 0.1
+                    for pilot in place['pilots']:
+                        self.fly(('down', pilot.attitude(), place['source']), self.now)
+            verdict = self.check.verdict(self.now)
+            if verdict is not None and stop:
+                return verdict
+        return self.check.verdict(self.now)
+
+    def written_to(self):
+        return {addr for _t, _k, addr in self.sent}
+
+
+class RuleTest(unittest.TestCase):
+    def world(self, seed=1, rtt=0.02, loss=0.0, double=0.0, jitter=0.0, **check):
+        return World(RobotCheck(TYPED, 0.0, seed=seed, **check), rtt, loss, double, jitter, seed)
+
+    def strangers(self, world, n):
+        for i in range(n):
+            world.place(('100.64.0.{}'.format(50 + i), 14550), Autopilot(-77 * i), pushes=True)
+
+    def test_a_waiting_robot_is_found_and_nobody_else_is_written_to(self):
+        world = self.world()
+        self.strangers(world, 5)
+        world.place(TYPED, Autopilot(-100))
+        found = world.run(6)
+        self.assertEqual((found.kind, found.source, found.destination, found.proven), ('one', TYPED, TYPED, False))
+        self.assertEqual(found.key, (1, 1))
+        self.assertLessEqual(world.now, 1.5)
+        self.assertEqual(world.written_to(), {TYPED})
+        self.assertGreaterEqual(min(t for t, _k, _a in world.sent), 0.5)           # it listens first
+        self.assertEqual(world.check.strangers(world.now), 5)
+
+    def test_the_typed_address_heard_by_itself_gets_no_search_heartbeat(self):
+        world = self.world()
+        world.place(TYPED, Autopilot(-100), pushes=True)
+        self.assertEqual(world.run(6).kind, 'one')
+        self.assertLessEqual(world.now, 0.6)
+        self.assertEqual({k for _t, k, _a in world.sent}, {'number'})
+
+    def test_another_address_is_the_robot_only_with_our_number(self):
+        world = self.world()
+        other = ('10.8.0.2', 14550)
+        self.strangers(world, 5)
+        world.place(TYPED, Autopilot(-100), answers_from=other)
+        found = world.run(6)
+        self.assertEqual((found.kind, found.source, found.destination, found.proven), ('one', other, TYPED, True))
+        self.assertEqual(world.written_to(), {TYPED})
+        self.assertLessEqual(world.now, 1.6)
+        self.assertTrue(world.check.admits(other, b'', world.now))
+        self.assertFalse(world.check.admits(('100.64.0.50', 14550), b'', world.now))
+
+    def test_a_silent_address_finds_nobody_whoever_else_is_heard(self):
+        world = self.world()
+        self.strangers(world, 20)
+        self.assertIsNone(world.run(20))
+        self.assertEqual(world.written_to(), {TYPED})
+
+    def test_a_stranger_that_answers_an_old_or_foreign_number_is_not_believed(self):
+        world = self.world()
+        liar = Autopilot(-5)
+        source = ('100.64.0.66', 14550)
+        world.run(1.0)
+        old = next(iter(world.check.numbers))
+        for ts1 in (12345, old):
+            when = world.now if ts1 != old else 20.0
+            self.assertFalse(world.check.admits(source, liar.answer(when, ts1), when))
+            self.assertFalse(world.check.admits(source, liar.heartbeat(), when))
+        self.assertIsNone(world.check.verdict(20.0))
+
+    def test_twins_behind_one_address_are_refused(self):
+        for seed in range(1, 25):
+            with self.subTest(seed=seed):
+                world = self.world(seed)
+                world.place(TYPED, Autopilot(-100 - seed, seq=seed * 9), Autopilot(-100.3 * seed, seq=77))
+                self.assertEqual(world.run(6).kind, 'several_same')
+                self.assertLessEqual(world.now, 2.0)
+
+    def test_twins_that_were_powered_together_are_refused_too(self):
+        for seed in range(1, 25):
+            with self.subTest(seed=seed):
+                world = self.world(seed)
+                world.place(TYPED, Autopilot(-100, seq=seed * 9), Autopilot(-100.002, seq=130 + seed * 3))
+                self.assertEqual(world.run(6).kind, 'several_same')
+
+    def test_twins_are_refused_on_a_bad_link_never_taken_for_one(self):
+        for loss in (0.2, 0.4, 0.6):
+            for seed in range(1, 11):
+                with self.subTest(loss=loss, seed=seed):
+                    world = self.world(seed, rtt=0.6, loss=loss, jitter=0.2)
+                    world.place(TYPED, Autopilot(-100 - 7 * seed, seq=seed), Autopilot(-9000.5, seq=99))
+                    self.assertEqual(world.run(20).kind, 'several_same')
+
+    def test_lost_and_doubled_packets_never_make_two_robots_of_one(self):
+        for loss, double, jitter in ((0.0, 1.0, 0.0), (0.0, 1.0, 0.3), (0.3, 0.5, 0.3), (0.6, 0.3, 0.5)):
+            for seed in range(1, 9):
+                with self.subTest(loss=loss, double=double, jitter=jitter, seed=seed):
+                    world = self.world(seed, rtt=0.4, loss=loss, double=double, jitter=jitter)
+                    world.place(TYPED, Autopilot(-100, seq=seed * 5))
+                    self.assertEqual(world.run(20).kind, 'one')
+
+    def test_one_doubled_answer_is_not_enough(self):
+        """A single stray second answer (a robot that has just restarted) is no second robot."""
+        world = self.world()
+        world.place(TYPED, Autopilot(-100))
+        ghost = Autopilot(-5000, seq=200)
+        while not world.check.answers:
+            world.run(world.now + 0.005)
+        number = next(iter(world.check.answers))
+        data = ghost.answer(world.now, number)
+        self.assertTrue(world.check.admits(TYPED, data, world.now))
+        for msg in mavlink.MAVLink(None).parse_buffer(data):
+            world.check.feed(msg, TYPED, world.now)
+        self.assertEqual(world.run(6).kind, 'one')
+
+    def test_a_bad_link_still_finds_the_robot(self):
+        found = {0.2: 0, 0.4: 0, 0.6: 0}
+        for loss in found:
+            for seed in range(1, 21):
+                world = self.world(seed, rtt=1.5, loss=loss)
+                world.place(TYPED, Autopilot(-100))
+                verdict = world.run(20)
+                self.assertEqual(verdict.kind if verdict else None, 'one', (loss, seed))
+                found[loss] += world.now <= 6
+        self.assertGreaterEqual(found[0.2], 19)
+        self.assertGreaterEqual(found[0.4], 16)
+
+    def test_two_sysids_behind_one_address_are_shown_and_the_chosen_one_is_taken(self):
+        for extra, kind, key in (({}, 'several', None), ({'expected': 2}, 'one', (2, 1)), ({'sysid': 2}, 'one', (2, 1)),
+                                 ({'expected': 7}, 'several', None)):
+            with self.subTest(**extra):
+                world = self.world(**extra)
+                world.place(TYPED, Autopilot(-100), Autopilot(-300, sysid=2))
+                verdict = world.run(6)
+                self.assertEqual((verdict.kind, verdict.key), (kind, key))
+                self.assertEqual({k for k, _hb in verdict.vehicles}, {(1, 1), (2, 1)})
+
+    def test_an_old_sysid_filters_nothing_a_picked_one_does(self):
+        world = self.world(expected=7)
+        world.place(TYPED, Autopilot(-100))
+        self.assertEqual(world.run(6).key, (1, 1))
+        world = self.world(sysid=7)
+        world.place(TYPED, Autopilot(-100))
+        self.assertIsNone(world.run(8))
+
+    def test_a_companion_that_answers_too_is_no_second_robot(self):
+        world = self.world()
+        world.place(TYPED, Autopilot(-100), Autopilot(-9, compid=191, mav_type=mavlink.MAV_TYPE_ONBOARD_CONTROLLER,
+                                                      autopilot=mavlink.MAV_AUTOPILOT_INVALID))
+        found = world.run(6)
+        self.assertEqual((found.kind, found.key), ('one', (1, 1)))
+        self.assertLessEqual(world.now, 1.5)
+
+    def test_without_timesync_the_typed_address_connects_another_one_does_not(self):
+        for pushes in (False, True):
+            world = self.world()
+            world.place(TYPED, Autopilot(-100, timesync=False), pushes=pushes)
+            self.assertEqual(world.run(6).kind, 'one')
+            self.assertLessEqual(world.now, 1.5)
+        world = self.world()
+        world.place(TYPED, Autopilot(-100, timesync=False), answers_from=('10.8.0.2', 14550))
+        self.assertIsNone(world.run(8))
+
+    def test_the_typed_port_goes_before_another_port_of_that_address(self):
+        """One server, two robots on two ports: the neighbour is louder, the typed one is taken; the neighbour gets
+        nothing, also on a slow link."""
+        neighbour = (TYPED[0], 14551)
+        for rtt in (0.02, 0.6, 0.9):
+            with self.subTest(rtt=rtt):
+                world = self.world(rtt=rtt)
+                world.place(neighbour, Autopilot(-55), pushes=True)
+                world.place(TYPED, Autopilot(-100))
+                found = world.run(6)
+                self.assertEqual((found.kind, found.source), ('one', TYPED))
+                self.assertEqual(world.written_to(), {TYPED})
+                world.run(world.now + 1.5, stop=False)
+                self.assertEqual(world.written_to(), {TYPED})
+                self.assertFalse(world.check.admits(neighbour, b'', world.now))
+
+    def test_a_robot_that_sends_from_a_random_port_of_the_typed_address(self):
+        source = (TYPED[0], 49152)
+        world = self.world()
+        world.place(source, Autopilot(-100), pushes=True)
+        world.run(0.55)
+        world.check.unreachable(world.now)                  # ICMP: nobody on the typed port
+        found = world.run(6)
+        self.assertEqual((found.kind, found.source, found.destination), ('one', source, source))
+        self.assertLessEqual(world.now, 1.5)
+        world = self.world()                                # no ICMP (a firewall): a second later, the same robot
+        world.place(source, Autopilot(-100), pushes=True)
+        self.assertEqual(world.run(6).source, source)
+        self.assertLessEqual(world.now, 2.2)
+
+    def test_two_robots_sending_from_two_ports_of_the_typed_address(self):
+        for other, kind in ((1, 'several_same'), (2, 'several')):
+            with self.subTest(other=other):
+                world = self.world()
+                sources = {(TYPED[0], 49152), (TYPED[0], 49153)}
+                for i, source in enumerate(sorted(sources)):
+                    world.place(source, Autopilot(-100 * (i + 1), sysid=other if i else 1), pushes=True)
+                world.run(0.55)
+                world.check.unreachable(world.now)
+                self.assertEqual(world.run(6).kind, kind)
+                self.assertFalse(world.written_to() & sources)
+
+    def test_udp_listen_never_writes_first(self):
+        world = self.world(write=False)
+        self.strangers(world, 3)
+        self.assertIsNone(world.run(8))
+        self.assertEqual(world.sent, [])
+        source = (TYPED[0], 49152)
+        world.place(source, Autopilot(-100), pushes=True)
+        found = world.run(20)
+        self.assertEqual((found.kind, found.source, found.destination), ('one', source, source))
+        self.assertEqual(world.written_to(), {source})
+
+    def test_a_second_robot_that_shows_up_after_the_choice_is_noticed(self):
+        world = self.world()
+        place = world.place(TYPED, Autopilot(-100))
+        self.assertEqual(world.run(6).kind, 'one')
+        place['pilots'] += (Autopilot(-4000, seq=140),)
+        world.run(world.now + 4, stop=False)
+        self.assertEqual(world.check.verdict(world.now).kind, 'several_same')
+
+
+if __name__ == '__main__':
+    unittest.main()
