@@ -11,6 +11,7 @@ is, the same rule the link uses while it drives. The link (type Auto, TCP listen
 
 The first proven path wins. TCP waits up to PREFER_UDP_S for UDP: on a bad link TCP piles up old commands. Every number
 goes out once, on one path only. Nothing is written to anybody but the typed address and the connections it opened.
+search.evidence(now) is what robot.reasons makes the causes of a failure from.
 """
 import collections
 import dataclasses
@@ -23,12 +24,16 @@ import time
 
 from robot.chosen_robot import LISTEN_S, RobotCheck, Verdict, same_autopilot
 from robot.mavlink_v2 import UdpParsers, mavlink
+from robot.reasons import Evidence
 from robot.transports import _Closed, _OpenError, _TcpServer, _TcpSide, _TcpStream, _Udp
 
 log = logging.getLogger(__name__)
 
 PREFER_UDP_S = 1.5           # after a TCP hit: how long UDP may still answer
+BOTH_WAYS_S = 0.5            # after a UDP hit: how long a TCP connection that already brought a robot may still decide
 FIRST_S = 4.0                # the method that worked last time is tried alone this long
+NOT_FOUND_S = 6.0            # then the user is told, with reasons; the search goes on
+GIVE_UP_S = 20.0             # a robot that was never reached: the search ends here
 TCP_AGAIN_S = 1.0            # a refused or closed TCP connection is tried again after this
 RESOLVE_AGAIN_S = 3.0
 BEAT_EVERY_S = 0.5           # our HEARTBEAT on a TCP connection that is looked at
@@ -72,7 +77,7 @@ class TcpProbe:
         self.parser = mavlink.MAVLink(None)
         self.parser.robust_parsing = True
         self.beats = {}               # (sysid, compid) -> [first, last, count, message] of vehicles
-        self.stations = 0
+        self.stations = set()         # (sysid, compid) of ground stations
         self.received = self.frames = 0
         self._next_beat = now
 
@@ -96,7 +101,8 @@ class TcpProbe:
             self.frames += len(messages)
             for msg in messages:
                 self.check.feed(msg, None, now)
-                self.stations += msg.get_type() == 'HEARTBEAT' and msg.type == mavlink.MAV_TYPE_GCS
+                if msg.get_type() == 'HEARTBEAT' and msg.type == mavlink.MAV_TYPE_GCS:
+                    self.stations.add((msg.get_srcSystem(), msg.get_srcComponent()))
         source = self.check.sources.get(None)
         for key, (when, msg) in (source.heartbeats.items() if source is not None else ()):
             seen = self.beats.setdefault(key, [when, when - 1, 0, msg])
@@ -125,7 +131,7 @@ class TcpProbe:
         return self.stream
 
     def close(self):
-        self.stream.close(abort=True)
+        self.stream.close()
 
 
 @dataclasses.dataclass
@@ -146,22 +152,18 @@ class _UdpPath:
         self.settings = search.settings.for_method(method)
         self.transport = self.check = None
         self.parsers = UdpParsers()
-        self.received = self.frames = self.stations = 0      # from behind the typed address
+        self.received = self.frames = 0                      # from behind the typed address
+        self.stations = set()
 
     def open(self, now):
         s = dataclasses.replace(self.settings, host=self.search.address or '')
-        self.transport = _Udp(s)
+        self.transport = _Udp(s, holder=False)
         self.check = RobotCheck(self.transport.address or ('', 0), now, write=s.method == 'udp_client',
                                 listen_s=LISTEN_S if s.local_port else 0.0, sysid=s.target_sysid,
                                 expected=s.expected_sysid)
 
     def socks(self):
         return ([self.transport.sock], []) if self.transport is not None else ([], [])
-
-    @property
-    def method(self):
-        """The robot spoke before we wrote to it: it sends by itself."""
-        return 'udp_listen' if self.kind == 'udp_listen' or self.check.asked_at is None else 'udp_client'
 
     def step(self, ready, _writable, now):
         if self.transport is None:
@@ -182,7 +184,8 @@ class _UdpPath:
                 self.frames += len(messages)
                 for msg in messages:
                     check.feed(msg, addr, now)
-                    self.stations += msg.get_type() == 'HEARTBEAT' and msg.type == mavlink.MAV_TYPE_GCS
+                    if msg.get_type() == 'HEARTBEAT' and msg.type == mavlink.MAV_TYPE_GCS:
+                        self.stations.add((msg.get_srcSystem(), msg.get_srcComponent()))
         if self.transport.unreachable:
             self.transport.unreachable = False
             check.unreachable(now)
@@ -190,11 +193,17 @@ class _UdpPath:
             try:
                 self.transport.send_to(self.search.pack(our_heartbeat() if kind == 'heartbeat' else
                                                         number_request(number)), addr)
+                self.search.worked(self.kind)
             except OSError as exc:
                 self.search.failed(self.kind, 'socket_error', {'error': exc}, now)
 
     def verdict(self, now):
         return self.check.verdict(now) if self.check is not None else None
+
+    @property
+    def silent_for_sure(self):
+        """ICMP said that nobody listens on the typed port, and nothing ever came."""
+        return self.check is not None and self.check.closed_at is not None and not self.received
 
     def strangers(self, now):
         return self.check.strangers(now) if self.check is not None else 0
@@ -202,7 +211,7 @@ class _UdpPath:
     def hand_over(self, verdict):
         transport, self.transport = self.transport, None
         transport.parser, transport.messages = self.parsers, []
-        return Found(self.method, transport, self.check, verdict)
+        return Found(self.kind, transport, self.check, verdict)
 
     def close(self):
         if self.transport is not None:
@@ -218,7 +227,8 @@ class _TcpClientPath:
         self.settings = search.settings.for_method(method)
         self.side = self.probe = None
         self._next = 0.0
-        self.received = self.frames = self.stations = 0
+        self.received = self.frames = 0
+        self.stations = set()
 
     method = 'tcp_client'
 
@@ -256,7 +266,7 @@ class _TcpClientPath:
                 if self.probe.sock in ready:
                     self.probe.read(now)
                     self.received, self.frames = max(self.received, self.probe.received), self.probe.frames
-                    self.stations = self.probe.stations
+                    self.stations |= self.probe.stations
                 self.probe.speak(now, self.search.pack)
         except _OpenError as exc:
             self._failed(exc.code, exc.fmt, now)
@@ -292,10 +302,11 @@ class _TcpListenPath:
         self.search, self.kind = search, method
         self.settings = search.settings.for_method(method)
         self.server, self.probes, self._best = None, [], None
-        self.received = self.frames = self.stations = 0
+        self.received = self.frames = 0
+        self.stations = set()
 
     def open(self, now):
-        self.server = _TcpServer(self.settings, self.search.address, keep=self.search.heard is not None)
+        self.server = _TcpServer(self.settings, self.search.address, keep=self.search.heard is not None, holder=False)
 
     def socks(self):
         if self.server is None:
@@ -318,10 +329,10 @@ class _TcpListenPath:
                         self.search.heard.feed(data, addr, now, 'tcp')
                 if not chunks or chunks[-1] is None:
                     self.server.guests.remove(guest)
-                    stream.close(abort=True)
+                    stream.close()
         self.received = max([self.received] + [p.received for p in self.probes])
         self.frames = max([self.frames] + [p.frames for p in self.probes])
-        self.stations = max([self.stations] + [p.stations for p in self.probes])
+        self.stations = self.stations.union(*(p.stations for p in self.probes))
 
     def ask(self, data, addr):
         """A question of the list to the robot on this connection."""
@@ -416,18 +427,21 @@ _PATHS = {'udp_client': _UdpPath, 'udp_listen': _UdpPath, 'tcp_client': _TcpClie
 
 
 class RobotSearch:
-    def __init__(self, settings, methods=AUTO_METHODS, first=None, pack=None, heard=None, asking=False):
+    def __init__(self, settings, methods=AUTO_METHODS, first=None, pack=None, heard=None, asking=False, keep=False):
         """first: the method that worked last time, tried alone for FIRST_S. heard: robot.heard.HeardRobots, gets
-        everything that comes from everybody (the list of robots); asking: their boards are asked too."""
-        self.settings, self.heard, self.asking = settings, heard, asking
+        everything that comes from everybody (the list of robots); asking: their boards are asked too. keep: only look:
+        nothing is handed over, `verdicts` tells every path that found the robot (a check of the connection)."""
+        self.settings, self.heard, self.asking, self.keep = settings, heard, asking, keep
+        self.verdicts = {}                             # method -> Verdict (keep)
         self.pack = pack or packer(settings)
         self.opened = time.perf_counter()
         self.found = self.refusal = None
         self.failures = collections.OrderedDict()      # method -> (code, fmt, when): the last failure of each path
+        self._holders = {}                             # (proto, port) -> text with the program that holds it, or None
         self.address = None                            # the typed address as an IP
         self._lookup = None
         self._look_at = self.opened
-        self._tcp_since = None
+        self._tcp_since = self._udp_since = None
         if first in ('udp_client', 'udp_listen') and first not in methods and 'udp_client' in methods:
             first = 'udp_client'                       # one socket works both ways
         self.paths = {}
@@ -441,7 +455,26 @@ class RobotSearch:
         return self.found is not None or self.refusal is not None
 
     def failed(self, method, code, fmt, now):
-        self.failures[method] = (code, dict(fmt), now)
+        fmt = dict(fmt)
+        if code == 'listen_busy':
+            key = fmt['proto'].lower(), fmt['port']
+            if key not in self._holders:               # netstat may take seconds: asked once, aside
+                self._holders[key] = None
+                threading.Thread(target=self._who_holds, args=key, name='robot-search-holder', daemon=True).start()
+            fmt['text'] = self._holders[key] or fmt['text']
+        self.failures[method] = (code, fmt, now)
+
+    def _who_holds(self, proto, port):
+        from robot.autodetect import busy_text         # lazy: no cycle
+        self._holders[(proto, port)] = busy_text(port, proto)
+
+    @property
+    def naming(self):
+        """The name of the program that holds a busy port is still looked up."""
+        return any(text is None for text in self._holders.values())
+
+    def busy_text(self, fmt):
+        return self._holders.get((fmt['proto'].lower(), fmt['port'])) or fmt['text']
 
     def worked(self, method):
         """The path is open again: its earlier failure is no longer the reason."""
@@ -450,6 +483,22 @@ class RobotSearch:
     def strangers(self, now):
         """Other robots (or callers) heard on our port."""
         return max([path.strangers(now) for path, _at, opened in self.paths.values() if opened] or [0])
+
+    def evidence(self, now):
+        """What is known about the silence (robot.reasons.reasons makes sentences of it)."""
+        paths = [path for path, _at, opened in self.paths.values() if opened]
+        failures = {}
+        for method, (code, fmt, _when) in self.failures.items():
+            failures[method] = (code, dict(fmt, text=self.busy_text(fmt)) if code == 'listen_busy' else fmt)
+        others = self.strangers(now)
+        received = sum(p.received for p in paths)
+        return Evidence(
+            host=self.settings.host, port=self.settings.port, local_port=self.settings.local_port,
+            methods=tuple(self.paths), failures=failures, received=received, frames=sum(p.frames for p in paths),
+            stations=len(set().union(*(p.stations for p in paths))), others=others,
+            closed=any(p.kind.startswith('udp') and p.silent_for_sure for p in paths),
+            anything=bool(received or others or any(getattr(p.check, 'dropped', 0) for p in paths if p.check)),
+            waited=now - self.opened)
 
     # -- the address ------------------------------------------------------------------------------------
     def _find_address(self, now):
@@ -531,6 +580,7 @@ class RobotSearch:
             verdict = path.verdict(now)
             if verdict is None:
                 continue
+            self.verdicts[path.kind] = verdict
             if verdict.kind != 'one':
                 self.refusal = verdict
                 return
@@ -545,10 +595,17 @@ class RobotSearch:
                     self.refusal = Verdict('several' if verdict.key != second.key else 'several_same',
                                            vehicles=tuple(sorted(vehicles.items(), key=lambda kv: kv[0])))
                     return
+        if self.keep:
+            return
         udp = next((d for d in decided if d[0].kind.startswith('udp')), None)
-        if udp is None and any(p.kind.startswith('udp') and p.transport is not None for p in paths):
+        if udp is None and any(p.kind.startswith('udp') and p.transport is not None and not p.silent_for_sure
+                               for p in paths):
             self._tcp_since = self._tcp_since or now
             if now - self._tcp_since < PREFER_UDP_S:
+                return
+        if udp is not None and any(not p.kind.startswith('udp') and p.frames and p.verdict(now) is None for p in paths):
+            self._udp_since = self._udp_since or now   # is it the same robot? its TCP answer is about to come
+            if now - self._udp_since < BOTH_WAYS_S:
                 return
         path, verdict = udp or decided[0]
         self.found = path.hand_over(verdict)

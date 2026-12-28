@@ -45,6 +45,7 @@ EXACT_WAIT_S = 1.0           # another port of the typed IP is heard: this long 
 QUIET_S = 0.85               # no answer to any number (no TIMESYNC): how long a second robot may still show itself
 MAX_CHECK_S = 10.0           # decide with what there is this long after the first contact
 MAX_QUIET_S = 6.0            # the same for a robot that answers no number at all
+NAMES_S = 2.0                # several robots: their HEARTBEATs (once a second) say what to call them; wait this long
 MISS = 0.0003                # the accepted chance that a second robot stayed unseen because its packets were lost
 WATCH_S = 10.0               # after the choice: keep looking for a second robot this long
 WATCH_EVERY_S = 0.5
@@ -441,7 +442,7 @@ class RobotCheck:
             hint = max(hint or 0.0, seen) if seen is not None else hint
         wanted = self._wanted(alive)
         if wanted is None and len(alive) > 1:
-            return Verdict('several', vehicles=vehicles)
+            return self._several(vehicles, min(s.first for s in main), now)
         if self.deciding and not self._enough(main, now, hint):
             return None
         if wanted is None or wanted not in heartbeats:
@@ -478,8 +479,17 @@ class RobotCheck:
                 for source in (first, second):
                     vehicles.update({k: source.heartbeats.get(k, (None, None))[1] for k in source.keys})
                 listed = tuple(sorted(vehicles.items(), key=lambda kv: kv[0]))
-                return Verdict('several' if set(first.keys) != set(second.keys) else 'several_same', vehicles=listed)
+                if set(first.keys) != set(second.keys):
+                    return self._several(listed, min(first.first, second.first), now)
+                return Verdict('several_same', vehicles=listed)
         return None
+
+    @staticmethod
+    def _several(vehicles, since, now):
+        """The user picks one of them, so each needs its HEARTBEAT; not decided while one is still to come."""
+        if now - since < NAMES_S and any(msg is None for _key, msg in vehicles):
+            return None
+        return Verdict('several', vehicles=vehicles)
 
     @staticmethod
     def _alive(main, now):

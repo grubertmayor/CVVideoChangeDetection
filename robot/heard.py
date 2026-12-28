@@ -73,7 +73,7 @@ class HeardRobots:
         self._parsers.MAX_SOURCES = SOURCES
         self._rows = {}               # key -> Heard, in the order of appearance
         self.frames = self.noise = 0  # MAVLink messages; datagrams without one
-        self.stations = {}            # (ip, sysid) of ground stations -> last time
+        self.stations = {}            # (ip, sysid, compid) of ground stations -> last time
 
     def feed(self, data, addr, now, path='udp'):
         """What one sender sent; True when its HEARTBEAT was in it."""
@@ -93,7 +93,7 @@ class HeardRobots:
                     self._heartbeat(msg, addr, now, path)
                     beat = True
                 elif msg.type == mavlink.MAV_TYPE_GCS:
-                    self.stations[(addr[0], msg.get_srcSystem())] = now
+                    self.stations[(addr[0], msg.get_srcSystem(), msg.get_srcComponent())] = now
             elif kind == 'AUTOPILOT_VERSION':
                 row = self._rows.get((addr[0], msg.get_srcSystem()))
                 if row is not None and row.asked:

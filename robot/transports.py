@@ -78,13 +78,14 @@ def connect_code(err):
     return 'tcp_refused' if err in refused else 'tcp_timeout' if err in timed_out else 'socket_error'
 
 
-def bind_error(exc, host, port, proto='udp'):
-    """The _OpenError of a local port that does not open, in plain words."""
+def bind_error(exc, host, port, proto='udp', holder=True):
+    """The _OpenError of a local port that does not open, in plain words. holder=False: without the name of the program
+    that holds it (netstat takes up to seconds; the search asks aside)."""
     from robot import autodetect                  # S9.6 (lazy: no cycle)
     if autodetect.not_local_address(exc):
         return _OpenError('listen_not_local', text=autodetect.not_local_text(host, port), proto=proto.upper())
     if autodetect.port_in_use(exc) or isinstance(exc, PermissionError):
-        return _OpenError('listen_busy', text=autodetect.busy_text(port, proto), proto=proto.upper())
+        return _OpenError('listen_busy', text=autodetect.busy_text(port, proto, holder), proto=proto.upper(), port=port)
     return _OpenError('socket_error', error=exc)
 
 
@@ -92,7 +93,7 @@ class _Udp:
     """The one UDP socket, on a fixed local port. peer: where the robot's packets come from; destination: where ours
     go (S17: the typed address when the robot answers from another one, else the peer)."""
 
-    def __init__(self, settings):
+    def __init__(self, settings, holder=True):
         self.remote = self.peer = self.destination = None
         self.last_vehicle = None
         self.uid = None
@@ -115,7 +116,7 @@ class _Udp:
             disable_udp_connreset(sock)
         except OSError as exc:
             sock.close()
-            raise bind_error(exc, *bind) from None
+            raise bind_error(exc, *bind, holder=holder) from None
         self.sock = sock
         self.address = None                       # (ip, port) of the robot; None: nobody is named
         try:
@@ -359,7 +360,7 @@ class _TcpServer:
     STRANGER_S = 10.0                             # a robot that is refused dials again after some seconds
     MAX_GUESTS = 64
 
-    def __init__(self, settings, address=None, keep=False):
+    def __init__(self, settings, address=None, keep=False, holder=True):
         self.settings = settings
         self.guests = [] if keep else None        # [(stream, (ip, port))]
         self.address = address or (_resolve(settings.host, settings.local_port, socket.SOCK_STREAM)[0]
@@ -379,7 +380,7 @@ class _TcpServer:
             sock.setblocking(False)
         except OSError as exc:
             sock.close()
-            raise bind_error(exc, *bind, proto='tcp') from None
+            raise bind_error(exc, *bind, proto='tcp', holder=holder) from None
         self.sock = sock
 
     def accept(self, now):

@@ -309,7 +309,7 @@ class Journal:
         elif code == 'others':
             self.add(INFO, 'link', 'На цьому порту чути ще {} {}: програма їм нічого не надсилає'.format(
                 n, plural(n, 'робота', 'роботи', 'роботів')))
-        elif self.link.state != LinkState.WAITING_HEARTBEAT:     # before the choice the hint says it
+        elif self._target is not None:                           # before the choice the hint says it
             self.add(ERROR, 'link', REFUSALS[code] + ': ARM заборонено')
 
     def _on_state(self, old, new, status):

@@ -55,7 +55,7 @@ class RelayTests(WatchdogTestCase):
         return relay
 
     def connect(self):
-        result = detect([self.remote[0], str(self.remote[1])], local_port=self.local[1], listen_ports=())
+        result = detect([self.remote[0], str(self.remote[1])], local_port=self.local[1])
         self.assertTrue(result.found, result.table())
         self.assertEqual((result.chosen.host, result.chosen.port), self.remote)
         self.assertEqual(result.settings().local_port, self.local[1])

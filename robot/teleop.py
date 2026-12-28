@@ -504,6 +504,12 @@ class Teleop:
         self._target = ident
         self._unverified_since = None
 
+    def set_rate(self, rate_hz):
+        """S17: another command rate, from the next slot on (Auto found TCP: its default is slower than UDP's)."""
+        self.settings = dataclasses.replace(self.settings, control_rate_hz=rate_hz).validate()
+        self.quality.control_rate_hz = rate_hz
+        self._period = 1.0 / rate_hz
+
     def _profile(self):
         target = self._target
         return target.profile if target is not None else None
@@ -517,9 +523,9 @@ class Teleop:
         the GIL) 25.0 Hz p95 41.8 ms; one pure-Python thread 23.4 Hz p95 62.8 ms; pybgs SuBSENSE in another
         thread holds the GIL per frame: the rate falls to the detector's frame rate (7.1 Hz at 7.1 frames/s).
         Inside Frameguard this loop needs its own process."""
-        period = self._period
         next_t = time.perf_counter()
         while not self._stop.is_set():
+            period = self._period
             now = time.perf_counter()
             if now < next_t:
                 time.sleep(min(next_t - now, SLEEP_CHUNK_S))

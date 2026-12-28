@@ -222,6 +222,29 @@ class RuleTest(unittest.TestCase):
                 self.assertEqual((verdict.kind, verdict.key), (kind, key))
                 self.assertEqual({k for k, _hb in verdict.vehicles}, {(1, 1), (2, 1)})
 
+    def test_several_robots_are_refused_only_once_both_can_be_named(self):
+        """The second one is known by its telemetry before its first HEARTBEAT says what it is."""
+        for port in (14550, 14551):                       # both from the typed port, or one from the next port
+            with self.subTest(port=port):
+                world = self.world()
+                first, second = Autopilot(-50, 1), Autopilot(-900, 2)
+                verdict = None
+                for i in range(300):
+                    now = 0.01 * i
+                    for pilot, source, beats_at in ((first, TYPED if port == 14550 else (TYPED[0], 14552), 0.0),
+                                                    (second, (TYPED[0], port), 0.9)):
+                        data = pilot.heartbeat() if abs(now - 0.6 - beats_at) < 0.005 else pilot.attitude()
+                        if world.check.admits(source, data, now):
+                            for msg in mavlink.MAVLink(None).parse_buffer(data):
+                                world.check.feed(msg, source, now)
+                    world.check.due(now)
+                    verdict = world.check.verdict(now)
+                    if verdict is not None:
+                        break
+                self.assertEqual(verdict.kind, 'several')
+                self.assertTrue(all(msg is not None for _key, msg in verdict.vehicles), (now, verdict.vehicles))
+                self.assertLess(now, 2.5)
+
     def test_an_old_sysid_filters_nothing_a_picked_one_does(self):
         world = self.world(expected=7)
         world.place(TYPED, Autopilot(-100))

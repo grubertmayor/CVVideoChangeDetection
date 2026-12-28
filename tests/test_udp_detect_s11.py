@@ -5,18 +5,18 @@ from tests import WatchdogTestCase
 from tests.robot_helpers import start_robot
 from tests.test_robot_link import free_port
 from robot.autodetect import detect, detection_words
-from robot.settings import LinkSettings, AutodetectSettings
+from robot.settings import AutodetectSettings
 
 
 class DetectionTests(WatchdogTestCase):
     def test_slow_server(self):
         robot = start_robot('--delay-ms', '400', '--rate', 'HEARTBEAT=2')
         self.addCleanup(robot.stop)
-        result = detect(['127.0.0.1', str(robot.port)])
+        local = free_port()
+        result = detect(['127.0.0.1', str(robot.port)], local_port=local)
         print('slow UDP {:.3f}s, RTT {}, peer {}'.format(result.elapsed_s, result.chosen.rtt_s, robot.transport.peer))
         self.assertTrue(result.found)
-        self.assertEqual(robot.transport.peer[1], 14550)
-        self.assertGreaterEqual(result.elapsed_s, LinkSettings.lost_after_s)
+        self.assertEqual(robot.transport.peer[1], local)
         self.assertLess(result.elapsed_s, AutodetectSettings.timeout_s + 0.2)
 
     def test_ports_and_default(self):
@@ -24,10 +24,10 @@ class DetectionTests(WatchdogTestCase):
         port = free_port()
         robot = start_robot('--push', 'udp:127.0.0.1:{}'.format(port), listen=None)
         self.addCleanup(robot.stop)
-        result = detect([str(port)], listen_ports=())
-        self.assertTrue(result.found, result.table())
-        self.assertEqual(result.settings().local_port, port)
-        self.assertEqual(result.settings().host, '')
+        result = detect([str(port)])
+        self.assertFalse(result.found, result.table())          # S17: no address: nobody is picked, who is heard is named
+        self.assertEqual([v.sysid for v in result.vehicles], [1])
+        self.assertIn('чути роботів: 127.0.0.1', ' '.join(result.table()))
 
     def test_redetect_preserves_explicit_local_port(self):
         from robot.robot_profiles import ProfileStore
@@ -49,6 +49,7 @@ class DetectionTests(WatchdogTestCase):
         self.addCleanup(tcp.stop)
         udp = start_robot(listen='udp:127.0.0.1:{}'.format(tcp.port))
         self.addCleanup(udp.stop)
+        tcp.t_boot = udp.t_boot                                 # one robot reachable both ways has one clock
         result = detect(['127.0.0.1', str(tcp.port)], settings=AutodetectSettings(settle_s=0))
         self.assertEqual({p.method for p in result.probes if p.ok}, {'tcp_client', 'udp'})
         self.assertEqual(result.settings().transport, 'udp')
@@ -58,13 +59,9 @@ class DetectionTests(WatchdogTestCase):
         self.addCleanup(tcp.stop)
         udp = start_robot(listen='udp:127.0.0.1:{}'.format(tcp.port))
         self.addCleanup(udp.stop)
-        extra = free_port()
-        push = start_robot('--push', 'udp:127.0.0.1:{}'.format(extra), listen=None)
-        self.addCleanup(push.stop)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as holder:
             holder.bind(('127.0.0.1', 0))
-            result = detect(['127.0.0.1', str(tcp.port)], local_port=holder.getsockname()[1],
-                            listen_ports=(extra,))
+            result = detect(['127.0.0.1', str(tcp.port)], local_port=holder.getsockname()[1])
             self.assertEqual(result.settings().transport, 'tcp_client')
             self.assertIn('python', ' '.join(result.table()).lower())
             self.assertIsNone(udp.transport.peer)

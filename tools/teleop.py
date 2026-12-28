@@ -352,6 +352,8 @@ class TeleopTool:
         self.vehicle.subscribe(self._on_vehicle_config)
         self.vehicle.on_same_robot(self._on_same_robot)
         self.vehicle.on_other_robot(self._on_other_robot)
+        if args.settings.transport == 'auto' and getattr(args, 'rate_by_method', False):
+            self.link.subscribe('target', lambda _target: self.teleop.set_rate(rate_for(self.link.method)))     # S17
         self._last_connection = None         # S12 B2: (transport, address, sysid, compid, autopilot, type) last live
         self.link.subscribe('state', self._on_link_state)
         self._deferred = {}                  # S12 B3: prompt -> _ask arguments kept while the operator drives
@@ -1507,6 +1509,7 @@ def parse_args(argv=None):
         resolved = resolve(args.connection, ProfileStore(args.mapping_dir or None), **overrides)   # S6.10.1
         args.settings, args.profile, args.profile_hint = resolved.settings, resolved.name, resolved.hint
         args.detected = resolved.detected                              # S9.2
+        args.rate_by_method = args.rate is None                        # S17 Auto: known once the robot is found
         if args.rate is None:
             args.rate = rate_for(args.settings.transport)
     except ValueError as exc:

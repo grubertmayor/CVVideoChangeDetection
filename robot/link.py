@@ -56,11 +56,11 @@ import struct
 import threading
 import time
 
-from robot import privacy, profiles
+from robot import privacy, profiles, reasons
 from robot.chosen_robot import (LISTEN_S, NON_VEHICLE_TYPES, RobotCheck, Verdict, is_vehicle_heartbeat,  # noqa: F401
                                 same_autopilot)
 from robot.mavlink_v2 import UdpParsers, board_uid, mavlink
-from robot.search import BOTH_LIVE, RobotSearch, accept_probes, serve_probes
+from robot.search import BOTH_LIVE, GIVE_UP_S, NOT_FOUND_S, RobotSearch, accept_probes, serve_probes
 from robot.settings import LinkSettings
 from robot.transports import (DSCP_EF_TOS, TICK_S, _Closed, _OpenError, _TcpClient, _TcpSide,  # noqa: F401
                               _TcpStream, _Udp)
@@ -302,7 +302,8 @@ class LinkStatus:
     reconnect_in_s: float = None               # seconds to the next attempt (0 while one runs)
     tx_packets: int = 0                        # S11 A2: packets sent since the start (cumulative)
     source: str = None                         # S11 A2: address:port the last vehicle packet came from
-    method: str = None                         # S17: 'udp_client' | 'udp_listen' | 'tcp_client' | 'serial'
+    method: str = None                         # S17: how the robot is reached: 'udp_client' | 'udp_listen' | 'tcp_client'
+                                               # | 'tcp_listen' | 'serial'; None: transport 'auto' has not found it yet
     others_heard: int = 0                      # S17: other robots heard on this port in the last seconds (dropped)
     refusal: str = None                        # S17: 'several' | 'several_same': no driving, ARM is blocked
 
@@ -337,6 +338,7 @@ HINTS = {
                   'свого робота або виберіть його у «Показати роботів».',
     'several_same': 'За цією адресою кілька роботів з однаковим номером: програма не може їх розрізнити.',
     'several': 'За цією адресою кілька роботів (номери {ids}): виберіть свого у «Показати роботів».',
+    'not_found': 'Робота не знайдено. {text}',         # robot.reasons
     # S9.1 serial: the port name is not secret (shown as is)
     # S9.6: udp_listen bind errors in words (robot.autodetect texts); the backoff retries as for any open error
     'listen_not_local': '{proto}: {text}.',
@@ -357,7 +359,9 @@ HINTS = {
 # S17: why ARM is refused while LinkStatus.refusal is set (a second robot showed up behind the address later)
 REFUSALS = {'several_same': HINTS['several_same'].rstrip('.'),
             'several': 'За цією адресою кілька роботів: виберіть свого у «Показати роботів»'}
-FATAL_HINTS = ('listen_busy', 'several', 'several_same')   # the link gave up (thread ended): the user must act
+# the link gave up (its thread ended): the user must act. 'not_found' only together with the state DISCONNECTED: the
+# search tells it after NOT_FOUND_S and goes on
+FATAL_HINTS = ('listen_busy', 'several', 'several_same', 'not_found')
 
 
 def open_serial_port(device, baud):
@@ -455,7 +459,8 @@ class _Serial:
 # --- the link --------------------------------------------------------------------------------------
 class MavLink:
     def __init__(self, settings=None):
-        self.settings = (settings or LinkSettings()).validate()
+        self.settings = self.typed = (settings or LinkSettings()).validate()     # typed: as given; settings: Auto
+                                                                                 # changes to the method it found
         if self.settings.transport != 'serial':      # S9.1: a COM port and its baud are not secret
             privacy.register_link(self.settings)     # S6.10.2: never shown in full
         self.heartbeat_enabled = True         # tests turn our HEARTBEAT off (a GCS-lost check on the robot)
@@ -743,8 +748,8 @@ class MavLink:
                 if not (target and key == (target.sysid, target.compid)))
             profile = target.profile if target else None
             return LinkStatus(
-                state=self._state, state_age_s=now - self._state_since, transport=self.settings.transport,
-                address=self.settings.address, target=target, vehicles=tuple(self._vehicles.values()),
+                state=self._state, state_age_s=now - self._state_since, transport=self.typed.transport,
+                address=self.typed.address, target=target, vehicles=tuple(self._vehicles.values()),
                 armed=profiles.is_armed(last_hb.base_mode) if last_hb else None,
                 custom_mode=last_hb.custom_mode if last_hb else None,
                 mode_name=profile.mode_name(last_hb.custom_mode) if last_hb else None,
@@ -773,7 +778,7 @@ class MavLink:
                 control_held=self._held,
                 connects=self._connects, reconnecting=self._reconnecting,
                 reconnect_attempts=self._reconnect_attempts, reconnect_in_s=reconnect_in,
-                tx_packets=self._tx_packets, source=self._source_text(), method=self.method,
+                tx_packets=self._tx_packets, source=self._source_text(), method=None if self.method == 'auto' else self.method,
                 others_heard=self._others(now), refusal=self._refusal)
 
     def _others(self, now):
@@ -809,7 +814,8 @@ class MavLink:
             except _OpenError as exc:
                 if exc.code == 'stopped':
                     break
-                self._set_hint_from(exc.code, exc.fmt, backoff)
+                if not exc.code.startswith('several'):     # the refusal has named the robots already
+                    self._set_hint_from(exc.code, exc.fmt, backoff)
                 self._errors(exc.code, 'cannot open %s %s: %s', self.settings.transport, self.settings.address,
                              exc.fmt.get('error') or exc.fmt.get('text') or exc.code)
                 with self._lock:
@@ -909,36 +915,60 @@ class MavLink:
             return _TcpClient(self.settings, self._stop, tick=self._tick)
         if self.method == 'serial':
             return _Serial(self.settings)
-        if self.method == 'tcp_listen':
+        if self.method in ('auto', 'tcp_listen'):
             return self._find()
         return _Udp(self.settings)
 
     def _find(self):
         """S17: look for the robot behind the address (robot.search); the transport it was found on, open."""
-        search = self._search = RobotSearch(self.settings, [self.method], pack=self._pack)
+        auto = self.method == 'auto'
+        search = self._search = RobotSearch(self.settings, self.settings.search_methods, pack=self._pack,
+                                            first=self.settings.first_method)
         try:
             while not self._stop.is_set():
                 search.step(TICK_S)
                 now = time.perf_counter()
                 self._tick()
-                for code, fmt, _when in search.failures.values():
-                    if code in FATAL_HINTS or code == 'listen_not_local':
-                        raise _OpenError(code, **fmt)
+                for code, fmt, _when in () if auto else search.failures.values():
+                    if code == 'listen_busy' and not search.naming or code == 'listen_not_local':
+                        raise _OpenError(code, **dict(fmt, text=search.busy_text(fmt) if 'port' in fmt else fmt['text']))
                 if search.refusal is not None:
                     with self._lock:
                         self._refuse(search.refusal)
                     raise _OpenError(search.refusal.kind)
                 if search.found is not None:
-                    found = search.found
-                    found.transport.check = found.check
-                    self._server, self._dials = found.server, found.waiting
-                    return found.transport
-                self._waiting_hint(now, search)
+                    return self._use(search.found)
+                if auto:
+                    self._not_found_yet(now, search)
+                else:
+                    self._waiting_hint(now, search)
             raise _OpenError('stopped')
         finally:
             with self._lock:
                 self._search = None
             search.close()
+
+    def _use(self, found):
+        """The search found the robot: from now on the link has this method only, until it is closed."""
+        found.transport.check = found.check
+        with self._lock:
+            if self.method == 'auto':
+                self.settings = self.settings.for_method(found.method)
+                self.method = found.method
+            self._server, self._dials = found.server, found.waiting
+        return found.transport
+
+    def _not_found_yet(self, now, search):
+        """S17 C: Auto: after NOT_FOUND_S the user is told why, the search goes on. A robot that was never reached: until
+        GIVE_UP_S; one that worked before may just be switched off: until the user disconnects."""
+        waited = now - search.opened
+        if waited < NOT_FOUND_S:
+            return
+        text = reasons.text(reasons.reasons(search.evidence(now)))
+        with self._lock:
+            self._set_hint('not_found', HINTS['not_found'].format(text=text))
+        if waited > GIVE_UP_S and not self.settings.first_method:
+            raise _OpenError('not_found', text=text)
 
     def _waiting_hint(self, now, search):
         s = self.settings

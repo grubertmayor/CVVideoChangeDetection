@@ -94,6 +94,40 @@ Choices:
 `test_journal.LossyRobotFlapTest` counts state changes at 35 % loss and fails at times when other tests load the PC (2 of 4);
 alone or three at a time 6 of 6 on the old and on the new code.
 
+## C. Auto
+
+`transport 'auto'`: `robot/search.py` tries UDP (both ways, one socket), TCP client and TCP listen at once with one address and one
+port; the first proven one wins, UDP is preferred for 1.5 s after a TCP hit. The method is then fixed until the link is closed.
+`robot/autodetect.py` lost its own probes («first vehicle wins», «будь-яке джерело», port 14551): it runs the same search.
+
+| board, type Auto, all sysid 1 | to connect (0, 1, 5, 20 others) | sticks to the right robot | packets to others |
+|---|---|---|---|
+| waits for us (UDP) | 0.93, 1.07, 0.88, 0.83 s | 25 / s | 0 |
+| ArduPilot's UDP server | 1.02, 0.95, 0.92, 0.88 s | 25 / s | 0 |
+| answers from another address | 0.97, 0.99, 0.99, 0.83 s | 25 / s | 0 |
+| sends to the PC by itself | 1.27, 1.20, 1.11, 0.98 s | 25 / s | 0 |
+| the same, follows whoever writes | 1.27, 1.28, 1.10, 0.92 s | 25 / s | 0 |
+| TCP server for one client | 0.56, 0.52, 0.52, 0.51 s | 25 / s | 0 |
+| TCP server for several | 0.55, 0.57, 0.51, 0.52 s | 25 / s | 0 |
+| robot dials the PC (TCP) | 0.68, 0.67, 0.59, 0.57 s | 25 / s | 0 |
+| two autopilots, two sysids / one sysid | refused | 0 | 0 |
+| a neighbour on the next port | 0.93, 0.94, 0.98, 0.84 s | 25 / s | 0 |
+| no TIMESYNC | 1.44, 1.45, 1.41, 1.44 s | 25 / s | 0 |
+| a companion answers TIMESYNC too | 1.03, 0.99, 0.91, 0.89 s | 25 / s | 0 |
+
+TCP is quicker than the 1.5 s of waiting for UDP because a closed UDP port answers with ICMP «port unreachable» on this PC; where a
+firewall swallows it, a TCP robot takes about 2 s. Commands: 40 / s over UDP, 25 / s over TCP, also when Auto found the method.
+
+Choices:
+- A profile that never reached its robot: the search ends after 20 s. One that worked before: it goes on until «Відключити робота»
+  (the robot may just be switched off), as before S17.
+- Auto shows «UDP client» also for a robot that sends by itself: the link writes to it, too, and one name does not change from
+  connect to connect.
+- UDP and TCP of one address lead to two different clocks: two robots, refused. TCP that brought a robot gets 0.5 s to say so.
+- Auto on a loopback address has no port of ours that the robot could dial, so TCP listen is left out there.
+- A busy port in Auto is one of the reasons, not the end: the other ways go on. Who holds it is looked up aside (netstat takes time).
+- Several robots with different numbers are refused only once each has sent a HEARTBEAT (at most 2 s), so both can be named.
+
 ## Old tests that were changed, and why
 
 | test | why |
@@ -111,3 +145,13 @@ alone or three at a time 6 of 6 on the old and on the new code.
 | test_sim_smoke, test_sim_smoke_start | the robot pushed to 14550 to get around the old silent 3 s; a simulator on this PC now gets a free local port |
 | test_dscp_c5 | the socket class lost its `listen` argument |
 | test_udp_profiles_s11 `test_forms`, `test_numeric_profile_is_not_a_port_probe` | the new forms: `udp_client` uses one number for both ports, a listen type keeps its port; a connection without an address is no longer handed to a tool |
+| test_autodetect_s9 `test_robot_pushing_from_another_address` | «будь-яке джерело»: who only writes to our port has proven nothing; now it must not be taken |
+| test_autodetect_s9 `test_existing_stream_prevents_active_probe` | «the first stream heard wins»; now the typed port goes before another sender of that address |
+| test_autodetect_s9 `test_two_vehicles_ask_which`, `test_foreign_gcs...` | they pushed from another address than typed; now from the typed one |
+| test_autodetect_s9 `test_busy_port_is_reported`, `test_nothing_found...`, `test_resolve_raw...` | the list of extra listen ports is gone; the port under test is given as our port |
+| test_udp_detect_s11 `test_slow_server` | our port is the robot's number, not always 14550; no 3 s of silence before the first question |
+| test_udp_detect_s11 `test_ports_and_default` | a port alone picks nobody, it names who is heard |
+| test_udp_detect_s11 `test_udp_wins_even_with_early_tcp` | two simulators posed as one robot reachable both ways: now with one clock |
+| test_udp_detect_s11 `test_busy_local...`, test_udp_frames_s11, test_udp_relay_s11 | the extra listen ports are gone |
+| test_privacy `test_detect_registers_listen_ports_before_progress` | the same; our own port is still masked before the first message |
+| test_robot_link `test_defaults` | `auto` was the example of an unknown type |

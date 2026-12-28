@@ -44,7 +44,7 @@ class UdpFrameTests(WatchdogTestCase):
         sender = threading.Timer(0.2, send)
         sender.start()
         try:
-            result = detect([str(port)], settings=AutodetectSettings(timeout_s=2), listen_ports=(),
+            result = detect([str(port)], settings=AutodetectSettings(timeout_s=2),
                             bind_host=dest[0])
         finally:
             sender.join(2)
