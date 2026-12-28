@@ -354,9 +354,12 @@ def open_transport(args):
 
 # --- the robot -------------------------------------------------------------------------------
 class FakeRobot:
-    def __init__(self, args):
+    def __init__(self, args, transport=None):
+        """transport: an opened one with the interface of UdpListen / TcpListen (tools/sim/robot_net.py: a board with
+        its own address); None: opened from the arguments."""
         self.args = args
-        self.transport = open_transport(args)
+        self.transport = transport if transport is not None else open_transport(args)
+        self.uid = 0xFA4E0000 + self.transport.port if args.uid is None else args.uid
         self.port = self.transport.port
         self._mav = mavlink.MAVLink(None, srcSystem=args.sysid, srcComponent=1)
         self._parser = mavlink.MAVLink(None)
@@ -476,9 +479,10 @@ class FakeRobot:
                 reset, self._drop_request = self._drop_request, None
                 self.transport.drop(reset=reset)
             outage = self.in_outage(now)
-            if isinstance(self.transport, TcpListen):
+            stream = hasattr(self.transport, 'pause')          # TCP
+            if stream:
                 self.transport.pause(outage)
-            if outage and isinstance(self.transport, TcpListen):
+            if outage and stream:
                 time.sleep(timeout)                    # not read: the GCS's data waits in the TCP buffers
                 ready = []
             else:
@@ -488,7 +492,7 @@ class FakeRobot:
                     if self._stop.is_set():
                         return
                     raise
-            if outage and not isinstance(self.transport, TcpListen):
+            if outage and not stream:
                 self.transport.receive(ready)          # UDP: lost in the outage
             elif not outage:
                 self._receive(ready)
@@ -692,7 +696,7 @@ class FakeRobot:
             self._send(mavlink.MAVLink_autopilot_version_message(
                 capabilities=0, flight_sw_version=ARDUPILOT_VERSION, middleware_sw_version=0, os_sw_version=0,
                 board_version=0, flight_custom_version=b'\0' * 8, middleware_custom_version=b'\0' * 8,
-                os_custom_version=b'\0' * 8, vendor_id=0, product_id=0, uid=0xFA4E0000 + self.port))
+                os_custom_version=b'\0' * 8, vendor_id=0, product_id=0, uid=self.uid))
             result = mavlink.MAV_RESULT_ACCEPTED
         elif cmd == mavlink.MAV_CMD_REQUEST_MESSAGE:
             name = MSG_NAMES.get(int(msg.param1))
@@ -1039,6 +1043,8 @@ def parse_args(argv=None):
     parser.add_argument('--quiet', action='store_true', help='no status line')
     parser.add_argument('--sysid', type=int, default=1, help='S9.2: the robot\'s MAVLink sysid (two robots on one '
                         'line in a test)')
+    parser.add_argument('--uid', type=lambda text: int(text, 0), default=None,
+                        help='S17: the board uid of AUTOPILOT_VERSION (default 0xFA4E0000 + port), e.g. 0x1234')
     parser.add_argument('--no-receiver', dest='receiver', action='store_false',
                         help='RC_CHANNELS chancount 0, as ArduPilot without an RC receiver (robot1)')
     parser.add_argument('--outputs', choices=('passthrough', 'rover'), default=None,
