@@ -26,14 +26,16 @@ Rates (rx/tx) are over the last second ending now, RTT over the last stats_windo
 nothing is frozen at its last value. armed / mode keep their last known value with
 vehicle_state_age_s and vehicle_state_stale.
 
-Target: the first component whose HEARTBEAT is a vehicle autopilot (autopilot field set, type not a
-GCS / companion / camera / ...), restricted to `target_sysid` when that is set. Other sources are
-listed, never chosen. Loss counts the target's sequence gaps only: an autopilot forwards packets
+Target (S17): the autopilot of the device behind the typed address, as robot.chosen_robot.RobotCheck decides it; a
+sysid never decides which robot it is. UDP datagrams of anybody else are dropped before the parser and counted
+(LinkStatus.others_heard), and nothing is ever sent to them. Several autopilots behind the address: the link refuses
+(LinkStatus.refusal) and closes; found only after the choice: refusal without closing, ARM is blocked. No address:
+nobody is picked. On a serial port the first vehicle is the target, as before. Loss counts the target's sequence gaps only: an autopilot forwards packets
 of other GCS from its other channels with their own sequence numbers (docs/robot_sim.md).
 
 Events (subscribe(event, fn)) are called from the link thread, without the link's lock held; the
 consumer marshals them (Qt later). 'state' (old, new, status), 'target' (Identity), 'statustext'
-(severity, text, src), 'hint' (code, text), 'message' (msg, t), 'reconnect' (attempt, error: a failed
+(severity, text, src), 'choice' (code, info: S17, how the robot was told from the others: CHOICES), 'hint' (code, text), 'message' (msg, t), 'reconnect' (attempt, error: a failed
 attempt to reopen a closed TCP socket). Times are time.perf_counter().
 
 S9.1 serial (USB to the autopilot, SiK / RFD radios): `serial DEVICE BAUD` (LinkSettings host = device, port = baud).
@@ -57,13 +59,21 @@ import threading
 import time
 
 from robot import privacy, profiles
+from robot.chosen_robot import LISTEN_S, NON_VEHICLE_TYPES, RobotCheck, is_vehicle_heartbeat  # noqa: F401 (used by others)
 from robot.mavlink_v2 import UdpParsers, board_uid, disable_udp_connreset, mavlink
 from robot.settings import LinkSettings
 
 log = logging.getLogger(__name__)
 
 EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect', 'bad_data', 'foreign_heartbeat',
-          'foreign_control', 'udp_conflict')
+          'foreign_control', 'udp_conflict', 'choice')
+# S17: 'choice' codes. info: {'how': ..., 'others': how many, 'vehicles': (Identity, ...)}, with the robot's address also
+# 'heartbeat': the HEARTBEAT it was chosen by (its 'message' event came before there was a target)
+CHOICES = ('typed_address',            # the typed address answers
+           'other_address',            # another address answers, it returned our numbers: the same device
+           'others',                   # other robots are heard on this port (once)
+           'several', 'several_same')  # several robots behind the address: refused
+OTHERS_AFTER_S = 1.5         # their HEARTBEATs come once a second: count them this long before naming a number
 # S6.9.3: control messages another program may send to the robot (by msgid, also read from a bad frame's header);
 # COMMAND_LONG only as ARM/DISARM (other commands, e.g. stream requests, are not control)
 FOREIGN_CONTROL = {mavlink.MAVLINK_MSG_ID_RC_CHANNELS_OVERRIDE: 'RC_CHANNELS_OVERRIDE',
@@ -78,6 +88,7 @@ SIDE_EVERY_S = 1.0           # S12 R2 [ПРИПУЩЕННЯ]: a new side TCP con
 SIDE_LIFE_S = 2.0            # S12 R2 [ПРИПУЩЕННЯ]: a side connection without data is given up after this long (one
                              # still connecting: tcp_connect_timeout_s); a fresh SYN goes out at most SIDE_EVERY_S after
                              # the link is back
+SIDE_STAYS_S = 0.04          # S17: the first of several side connections must stay open this long to be taken
 TCP_OUTBOX_MAX = 4096        # bytes of non-droppable messages kept while the TCP socket is full (S6.2)
 # struct linger {l_onoff, l_linger}: u_short pair on Windows, int pair elsewhere; (1, 0) = close with RST
 LINGER_RESET = struct.pack('HH', 1, 0) if sys.platform == 'win32' else struct.pack('ii', 1, 0)
@@ -89,14 +100,6 @@ SERIAL_READ_TIMEOUT_S = 0.05  # S9.1: the reader thread checks for close() at le
 SERIAL_WRITE_TIMEOUT_S = 0.2
 SERIAL_OUTBOX_MAX = 512      # S9.1: bytes waiting in the port's output; more -> a droppable message is dropped (S6.2)
 
-# HEARTBEAT types that are never the vehicle we drive, even with an autopilot field set
-NON_VEHICLE_TYPES = frozenset(
-    getattr(mavlink, name) for name in (
-        'MAV_TYPE_GCS', 'MAV_TYPE_ADSB', 'MAV_TYPE_ONBOARD_CONTROLLER', 'MAV_TYPE_GIMBAL', 'MAV_TYPE_CAMERA',
-        'MAV_TYPE_ANTENNA_TRACKER', 'MAV_TYPE_FLARM', 'MAV_TYPE_SERVO', 'MAV_TYPE_ODID', 'MAV_TYPE_BATTERY',
-        'MAV_TYPE_CHARGING_STATION', 'MAV_TYPE_LOG', 'MAV_TYPE_OSD', 'MAV_TYPE_IMU', 'MAV_TYPE_GPS',
-        'MAV_TYPE_WINCH')
-    if hasattr(mavlink, name))
 _BAD_MSGID = re.compile(r'msgID (\d+)')
 
 
@@ -118,11 +121,6 @@ def frame_header(data):
     if len(data) >= 6 and data[0] == mavlink.PROTOCOL_MARKER_V1:
         return FrameHeader(1, data[1], data[2], data[3], data[4], data[5])
     return None
-
-
-def is_vehicle_heartbeat(msg):
-    """A HEARTBEAT from an autopilot of a vehicle (not a GCS, companion, camera, gimbal, ...)."""
-    return msg.autopilot != mavlink.MAV_AUTOPILOT_INVALID and msg.type not in NON_VEHICLE_TYPES
 
 
 def enum_name(enum_type, value):
@@ -310,6 +308,9 @@ class LinkStatus:
     reconnect_in_s: float = None               # seconds to the next attempt (0 while one runs)
     tx_packets: int = 0                        # S11 A2: packets sent since the start (cumulative)
     source: str = None                         # S11 A2: address:port the last vehicle packet came from
+    method: str = None                         # S17: 'udp_client' | 'udp_listen' | 'tcp_client' | 'serial'
+    others_heard: int = 0                      # S17: other robots heard on this port in the last seconds (dropped)
+    refusal: str = None                        # S17: 'several' | 'several_same': no driving, ARM is blocked
 
 
 # --- hints (Ukrainian, shown to the operator) ----------------------------------------------------
@@ -335,6 +336,11 @@ HINTS = {
     'only_other_sources': 'Чути лише {who} ({ids}), але не робота: перевірте, що автопілот увімкнено і '
                           'під\'єднано до цього каналу.',
     'heartbeat_lost': 'Від робота {s:.1f} с не надходить жодного повідомлення. Перевірте живлення робота і мережу.',
+    # S17: the robot is the device behind the typed address
+    'no_address': 'Не вказано IP робота: програма сама нікого не вибирає. На цьому порту чути роботів: {n}. Впишіть IP '
+                  'свого робота або виберіть його у «Показати роботів».',
+    'several_same': 'За цією адресою кілька роботів з однаковим номером: програма не може їх розрізнити.',
+    'several': 'За цією адресою кілька роботів (номери {ids}): виберіть свого у «Показати роботів».',
     # S9.1 serial: the port name is not secret (shown as is)
     # S9.6: udp_listen bind errors in words (robot.autodetect texts); the backoff retries as for any open error
     'listen_not_local': 'UDP: {text}.',
@@ -350,6 +356,12 @@ HINTS = {
     'serial_no_heartbeat': 'Порт {device} відкрито ({baud} бод), але немає HEARTBEAT {s:.0f} с: можливо, не та '
                            'швидкість, на цьому порту не MAVLink або автопілот ще завантажується.',
 }
+
+
+# S17: why ARM is refused while LinkStatus.refusal is set (a second robot showed up behind the address later)
+REFUSALS = {'several_same': HINTS['several_same'].rstrip('.'),
+            'several': 'За цією адресою кілька роботів: виберіть свого у «Показати роботів»'}
+FATAL_HINTS = ('listen_busy', 'several', 'several_same')   # the link gave up (thread ended): the user must act
 
 
 class _OpenError(Exception):
@@ -386,30 +398,25 @@ def mark_dscp(sock, settings):
 
 
 class _Udp:
-    def __init__(self, settings, listen):
-        self.unified = settings.transport == 'udp'
-        self.remote = None
+    """The one UDP socket, on a fixed local port. peer: where the robot's packets come from; destination: where ours
+    go (S17: the typed address when the robot answers from another one, else the peer)."""
+
+    def __init__(self, settings):
+        self.remote = self.peer = self.destination = None
         self.last_vehicle = None
         self.uid = None
         self.probes = {}
         self.rejected = set()
         self.arm_unconfirmed = False
         self.lost_after_s = settings.lost_after_s
-        self.listen = listen
-        self.peer = None
         self.last_from = None
         self.rx_packets = 0
-        bind = ((settings.host or '0.0.0.0', settings.port) if listen else ('0.0.0.0', settings.local_port))
-        if self.unified:
-            bind = (settings.bind_host, settings.local_port)
-            if settings.host:
-                self.remote = _resolve(settings.host, settings.port, socket.SOCK_DGRAM)
-        elif not listen:
-            self.peer = _resolve(settings.host, settings.port, socket.SOCK_DGRAM)
+        self.unreachable = False                  # ICMP «port unreachable» came for something we sent
+        bind = (settings.bind_host, settings.local_port)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         mark_dscp(sock, settings)
         try:
-            if self.unified and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             sock.bind(bind)
             self.opened = time.perf_counter()
@@ -418,12 +425,21 @@ class _Udp:
         except OSError as exc:
             sock.close()
             from robot import autodetect             # S9.6: plain words for the two usual bind errors (lazy: no cycle)
-            if (listen or self.unified) and autodetect.not_local_address(exc):
+            if autodetect.not_local_address(exc):
                 raise _OpenError('listen_not_local', text=autodetect.not_local_text(bind[0], bind[1])) from None
-            if (listen or self.unified) and (autodetect.port_in_use(exc) or isinstance(exc, PermissionError)):
+            if autodetect.port_in_use(exc) or isinstance(exc, PermissionError):
                 raise _OpenError('listen_busy', text=autodetect.busy_text(bind[1])) from None
             raise _OpenError('socket_error', error=exc) from None
         self.sock = sock
+        self.address = None                       # (ip, port) of the robot; None: nobody is named
+        try:
+            if settings.host:
+                self.address = _resolve(settings.host, settings.port or settings.local_port, socket.SOCK_DGRAM)
+        except _OpenError:
+            sock.close()
+            raise
+        if settings.method == 'udp_client':       # UDP listen never writes to the address by itself
+            self.remote = self.address
 
     def receive(self):
         chunks = []
@@ -433,15 +449,19 @@ class _Udp:
             except (BlockingIOError, InterruptedError):
                 return chunks
             except ConnectionResetError:          # Windows: ICMP port unreachable of an earlier send
+                self.unreachable = True
                 continue
-            self.last_from = addr                 # S6.7.6: the source of BAD_DATA
-            if self.listen:
-                self.peer = addr                  # reply to where the robot sends from
             self.rx_packets += 1
-            chunks.append((data, addr) if self.unified else data)
+            chunks.append((data, addr))
+
+    def choose(self, source, destination, now):
+        self.peer, self.destination, self.last_vehicle = source, destination, now
+        self.probes.clear()
 
     def accept_vehicle(self, now, uid):
-        self.peer, self.last_vehicle = self.last_from, now
+        if self.last_from != self.peer:           # the robot moved to another port of the typed address
+            self.peer = self.destination = self.last_from
+        self.last_vehicle = now
         self.uid = uid or self.uid
         self.probes.clear()            # a reply from a previous outage is no longer proof
 
@@ -470,23 +490,17 @@ class _Udp:
         return None
 
     def send(self, data, droppable=False, heartbeat=False):
-        if self.unified:
-            if not heartbeat:
-                destination = self.peer or self.remote
-                if destination:
-                    self.sock.sendto(data, destination)
-                return bool(destination)
-            if self.peer:
-                self.sock.sendto(data, self.peer)
-            silent = time.perf_counter() - (self.last_vehicle or self.opened)
-            if self.remote and self.remote != self.peer and silent >= self.lost_after_s:
+        destination = self.destination or self.remote
+        if destination is None:
+            return False                          # nobody was chosen: nothing is sent
+        self.sock.sendto(data, destination)
+        if heartbeat and self.remote not in (None, destination):
+            if time.perf_counter() - (self.last_vehicle or self.opened) >= self.lost_after_s:
                 self.sock.sendto(data, self.remote)
-                return True
-            return bool(self.peer)
-        if self.peer is None:
-            return False                          # udp_listen before the robot's first packet
-        self.sock.sendto(data, self.peer)
         return True
+
+    def send_to(self, data, addr):
+        self.sock.sendto(data, addr)
 
     def flush(self):
         return None
@@ -792,6 +806,11 @@ class MavLink:
         self._bad_data_ids = {}
         self._bad_data_last = (None, None)     # (reason, source)
         self._bad_data_header = None           # S6.8.6: FrameHeader.text()
+        self.method = self.settings.method     # S17: how the link works (see LinkSettings.method)
+        self._check = None                     # RobotCheck: which sender is the robot (None on a serial port)
+        self._chosen = None                    # (sysid, compid) the check (or a verified replacement) allows as target
+        self._refusal = None
+        self._others_told = False
         self._foreign_hb = set()               # (sysid, compid) of bad HEARTBEATs journaled once
         self._foreign_control = set()          # S6.9.3: (sysid, compid, kind) of another program's commands, once
         self._foreign_seen = {}                # S6.10.6: (sysid, compid, kind) -> perf_counter it was last seen
@@ -853,6 +872,19 @@ class MavLink:
                 self._listeners[event] = [f for f in self._listeners[event] if f is not fn]
         return unsubscribe
 
+    @property
+    def is_udp(self):
+        return self.method in ('udp_client', 'udp_listen')
+
+    @property
+    def is_tcp(self):
+        return self.method == 'tcp_client'
+
+    @property
+    def choosing(self):
+        """S17: it is not known yet which sender is the robot behind the address (or it was refused)."""
+        return self._chosen is None and self._target is None and self.method != 'serial'
+
     # -- sending ----------------------------------------------------------------------------------
     def send(self, msg, hold=False, force=False, expected_target=None):
         """Send a MAVLink message; never raises: False when it could not be sent (counted, logged). S6.9.2: with
@@ -860,6 +892,8 @@ class MavLink:
         control_hold() (it would only wait in the TCP buffers); force (a neutral: the hold starting, close()) is
         never dropped by a full TCP socket either, it waits in the outbox like a command."""
         droppable = msg.get_type() in DROPPABLE and not force
+        if self._check is not None and self.choosing and msg.get_type() not in ('HEARTBEAT', 'TIMESYNC'):
+            return False                                 # S17: no command before it is known who the robot is
         if droppable and hold and self.control_hold():
             with self._lock:
                 self._held += 1
@@ -873,7 +907,7 @@ class MavLink:
                 transport = self._transport
                 if transport is None:
                     return False
-                if self.settings.transport == 'udp':
+                if self.is_udp:
                     sent = transport.send(data, heartbeat=msg.get_type() == 'HEARTBEAT')
                     if (sent and msg.get_type() == 'COMMAND_LONG'
                             and msg.command == mavlink.MAV_CMD_COMPONENT_ARM_DISARM and msg.param1 >= 0.5):
@@ -895,7 +929,7 @@ class MavLink:
         has not delivered a message yet): stick commands sent now would wait in the TCP buffers and reach the
         robot late, as a burst. Never on UDP (a lost datagram is simply gone)."""
         s = self.settings
-        if s.transport != 'tcp_client' or not s.tcp_hold_silence_s:
+        if not self.is_tcp or not s.tcp_hold_silence_s:
             return False
         with self._lock:
             last = self._last_target_rx
@@ -923,12 +957,15 @@ class MavLink:
         """COMMAND_LONG with COMMAND_ACK matching; resent (confirmation + 1) when no ACK comes.
 
         Returns the COMMAND_ACK (any result); raises CommandTimeout after the last attempt. A
-        MAV_RESULT_IN_PROGRESS ACK extends the wait for the final one.
+        MAV_RESULT_IN_PROGRESS ACK extends the wait for the final one. S17: while the link still finds out who
+        the robot is, the command waits, as long as its attempts would take.
         """
         timeout = self.settings.command_timeout_s if timeout is None else timeout
         attempts = self.settings.command_attempts if attempts is None else attempts
+        if not self.wait_chosen(timeout * attempts):
+            raise CommandTimeout('command {} not sent: no robot chosen'.format(cmd))
         sysid, compid = target or self.target_ids()
-        vehicle = self._target if self.settings.transport == 'udp' else None
+        vehicle = self._target if self.is_udp else None
         values = list(params) + [0] * (7 - len(params))
         for attempt in range(attempts):
             t0 = time.perf_counter()
@@ -944,6 +981,17 @@ class MavLink:
                 return ack
         raise CommandTimeout('no COMMAND_ACK for command {} after {} attempt(s) of {} s'.format(
             cmd, attempts, timeout))
+
+    def wait_chosen(self, timeout):
+        """S17: wait until it is known who the robot is; False when it is not in time (or was refused)."""
+        deadline = time.perf_counter() + timeout
+        with self._ack_cond:
+            while self.choosing:
+                left = deadline - time.perf_counter()
+                if left <= 0 or self._stop.is_set() or self._refusal is not None:
+                    return False
+                self._ack_cond.wait(min(left, 0.1))
+        return True
 
     def _wait_ack(self, cmd, sysid, t0, timeout):
         deadline = t0 + timeout
@@ -1040,7 +1088,8 @@ class MavLink:
                 control_held=self._held,
                 connects=self._connects, reconnecting=self._reconnecting,
                 reconnect_attempts=self._reconnect_attempts, reconnect_in_s=reconnect_in,
-                tx_packets=self._tx_packets, source=self._source_text())
+                tx_packets=self._tx_packets, source=self._source_text(), method=self.method,
+                others_heard=self._check.strangers(now) if self._check is not None else 0, refusal=self._refusal)
 
     # -- the link thread --------------------------------------------------------------------------
     def _run(self):
@@ -1065,13 +1114,15 @@ class MavLink:
                         self._events.append(('reconnect', (self._reconnect_attempts,
                                                            str(exc.fmt.get('error', exc.code)))))
                 self._deliver()
-                if self.settings.transport == 'udp' and exc.code == 'listen_busy':
+                if self.is_udp and exc.code == 'listen_busy':
                     break
                 if self._wait(backoff):
                     break
                 backoff = min(backoff * 2, self.settings.reconnect_max_s)
                 continue
             with self._lock:
+                if self._target is None:                     # a reconnect of a chosen robot keeps the choice
+                    self._check = self._new_check(transport, time.perf_counter())
                 self._transport = transport
                 self._connected_at = time.perf_counter()
                 self._connects += 1
@@ -1091,6 +1142,8 @@ class MavLink:
                 self._update_state(self._connected_at)
             self._deliver()
             failure = self._serve(transport)
+            if failure is not None and failure[0] in FATAL_HINTS:     # S17: several robots behind the address: refused
+                break
             stale = failure is not None and failure[0] in ('tcp_stale', 'tcp_side')
             with self._lock:
                 self._close_transport(abort=stale)       # S6.9.2: stale -> RST, the old commands are dropped
@@ -1147,12 +1200,11 @@ class MavLink:
             self._tick()
 
     def _open(self):
-        transport = self.settings.transport
-        if transport == 'tcp_client':
+        if self.method == 'tcp_client':
             return _TcpClient(self.settings, self._stop, tick=self._tick)
-        if transport == 'serial':
+        if self.method == 'serial':
             return _Serial(self.settings)
-        return _Udp(self.settings, listen=transport == 'udp_listen')
+        return _Udp(self.settings)
 
     def _close_transport(self, abort=False):
         if self._transport is not None:
@@ -1168,7 +1220,7 @@ class MavLink:
 
     def _serve(self, transport):
         """Receive and run the timers until stopped (None) or the socket fails: (hint code, reason)."""
-        if self.settings.transport == 'udp':
+        if self.is_udp:
             parser = UdpParsers()
         else:
             parser = mavlink.MAVLink(None)
@@ -1185,6 +1237,107 @@ class MavLink:
         finally:
             for side in sides:
                 side.close()
+
+    def _new_check(self, transport, now):
+        """S17: the rule which sender is the robot, for this socket."""
+        s = self.settings
+        ids = dict(sysid=s.target_sysid, expected=s.expected_sysid)
+        if self.method == 'serial':
+            return None
+        if self.is_tcp:
+            return RobotCheck((s.host, s.port), now, stream=True, **ids)
+        # a free port was never written from: nobody can have been sending to it
+        return RobotCheck(transport.address or ('', 0), now, write=self.method == 'udp_client',
+                          listen_s=0.0 if not s.local_port else LISTEN_S, **ids)
+
+    def _choose_robot(self, transport, now):
+        """S17: send what the check asks for and take its verdict. True: refused, close the socket."""
+        check = self._check
+        if check is None:
+            return False
+        if self.is_udp and transport.unreachable:
+            transport.unreachable = False
+            check.unreachable(now)
+        with self._lock:
+            due = check.due(now)
+        for kind, number, addr in due:
+            msg = (mavlink.MAVLink_timesync_message(0, number) if kind == 'number' else self._our_heartbeat())
+            if kind == 'number' or self.heartbeat_enabled:
+                self._send_to(msg, addr)
+        with self._lock:
+            verdict = check.verdict(now)
+            if self._chosen is None and verdict is not None:
+                if verdict.kind == 'one':
+                    self._take(transport, verdict, now)
+                else:
+                    self._refuse(verdict)
+                    return True
+            elif verdict is not None and verdict.kind != 'one' and self._refusal is None:
+                self._refuse(verdict)                 # found while driving: nothing is cut, ARM is blocked
+            elif self.is_udp and verdict is not None and verdict.proven and verdict.source != transport.peer:
+                transport.choose(verdict.source, verdict.destination, now)     # its second address changed, proven anew
+                privacy.register(*verdict.source)
+                self._events.append(('choice', ('other_address', self._choice_info(now))))
+            if not self._others_told and self._chosen is not None and now - check.opened >= OTHERS_AFTER_S:
+                others = check.strangers(now)
+                if others:
+                    self._others_told = True
+                    self._events.append(('choice', ('others', self._choice_info(now))))
+        return False
+
+    def _take(self, transport, verdict, now):
+        """The robot is known (lock held): its last HEARTBEAT makes it the target."""
+        self._chosen = verdict.key
+        if self.is_udp:
+            transport.choose(verdict.source, verdict.destination, verdict.heartbeat_at)
+            if verdict.proven:
+                privacy.register(*verdict.source)
+        stats = self._sources.setdefault(verdict.key, SourceStats())
+        stats.last_seen = stats.last_seen or verdict.heartbeat_at
+        self._last_target_rx = self._target_rx_on_socket = max(verdict.heartbeat_at, stats.last_seen)
+        self._received_since_connect = True
+        self._on_heartbeat(verdict.heartbeat, verdict.key, stats, verdict.heartbeat_at)
+        self._update_state(now)
+        self._ack_cond.notify_all()                      # a command may be waiting for the robot
+        self._events.append(('choice', ('other_address' if verdict.proven else 'typed_address',
+                                        dict(self._choice_info(now), heartbeat=verdict.heartbeat))))
+
+    def _refuse(self, verdict):
+        """Several robots behind the address (lock held)."""
+        self._refusal = verdict.kind
+        for key, msg in verdict.vehicles:
+            if msg is not None and key not in self._vehicles:
+                self._vehicles[key] = self._identity(msg, key)
+        ids = ', '.join('№{}'.format(key[0]) for key, _msg in verdict.vehicles)
+        if self._chosen is None:
+            self._set_hint(verdict.kind, HINTS[verdict.kind].format(ids=ids))
+        self._events.append(('choice', (verdict.kind, self._choice_info(time.perf_counter()))))
+
+    def _choice_info(self, now):
+        return {'how': self.method, 'others': self._check.strangers(now), 'vehicles': tuple(self._vehicles.values())}
+
+    @staticmethod
+    def _our_heartbeat():
+        return mavlink.MAVLink_heartbeat_message(
+            mavlink.MAV_TYPE_GCS, mavlink.MAV_AUTOPILOT_INVALID, 0, 0, mavlink.MAV_STATE_ACTIVE, 3)
+
+    def _send_to(self, msg, addr):
+        """The check's own packets: to this address on UDP, down the connection on TCP."""
+        if not self.is_udp:
+            return self.send(msg)
+        try:
+            with self._send_lock:
+                data = msg.pack(self._tx)
+                self._tx.seq = (self._tx.seq + 1) % 256
+                if self._transport is None:
+                    return False
+                self._transport.send_to(data, addr)
+            with self._lock:
+                self._count_traffic('tx', len(data), time.perf_counter())
+            return True
+        except OSError as exc:
+            self._send_error('send failed: %s', exc)
+            return False
 
     def _serve_loop(self, transport, parser, sides):
         next_hb = time.perf_counter()                 # the first HEARTBEAT at once
@@ -1220,9 +1373,12 @@ class MavLink:
                 except OSError as exc:
                     self._send_error('send failed: %s', exc)
             now = time.perf_counter()
-            if self.heartbeat_enabled and now >= next_hb:
-                self.send(mavlink.MAVLink_heartbeat_message(
-                    mavlink.MAV_TYPE_GCS, mavlink.MAV_AUTOPILOT_INVALID, 0, 0, mavlink.MAV_STATE_ACTIVE, 3))
+            if self._choose_robot(transport, now):
+                self._deliver()
+                return self._refusal, 'several robots behind the address'
+            # UDP: until the robot is chosen only the check writes, and only to the typed address
+            if self.heartbeat_enabled and now >= next_hb and (self._chosen is not None or not self.is_udp):
+                self.send(self._our_heartbeat())
             if now >= next_hb:
                 next_hb += self.settings.heartbeat_interval_s
                 if next_hb < now:
@@ -1283,12 +1439,26 @@ class MavLink:
                     self._stop.wait(_TICK_S)
                     continue
                 won = self._serve_sides(sides, ready, writable, failed, on_error=self._side_failed)
-                if won is not None:
+                if won is not None and (not sides or self._side_stays(won)):
                     return won
             return None
         finally:
             for side in sides:
                 side.close()
+
+    def _side_stays(self, won):
+        """S17: two tries often connect within some 20 ms of each other; a server for one client then drops the first,
+        which has just brought data. Such a one is not taken: the other is about to bring data (else one more
+        connection and a second without a HEARTBEAT follow)."""
+        end = time.perf_counter() + SIDE_STAYS_S
+        try:
+            while time.perf_counter() < end:
+                if select.select([won.sock], [], [], max(0.0, end - time.perf_counter()))[0]:
+                    won.receive()
+            return True
+        except (_Closed, OSError, ValueError):
+            won.close()
+            return False
 
     def _side_expired(self, side, now):
         """A side connected without data for SIDE_LIFE_S is given up; one still connecting gets the whole connect
@@ -1308,7 +1478,7 @@ class MavLink:
         self._deliver()
 
     def _side_connect_on(self):
-        return self.settings.transport == 'tcp_client' and self.settings.tcp_side_connect_s > 0
+        return self.is_tcp and self.settings.tcp_side_connect_s > 0
 
     def _keep_sides(self, sides, now):
         """S12 R2: while the vehicle, once heard on this socket, is silent for tcp_side_connect_s, try a new
@@ -1354,7 +1524,7 @@ class MavLink:
         """S6.9.2: seconds without a vehicle message on this TCP socket (since it opened, if none yet) once that is
         over tcp_stale_reconnect_s, else None."""
         s = self.settings
-        if s.transport != 'tcp_client' or not s.tcp_stale_reconnect_s:
+        if not self.is_tcp or not s.tcp_stale_reconnect_s:
             return None
         with self._lock:
             since = max(self._connected_at or now, self._target_rx_on_socket or 0.0)
@@ -1372,13 +1542,19 @@ class MavLink:
         self.send(mavlink.MAVLink_timesync_message(0, ts1))
 
     def _parse(self, parser, chunks, now):
+        check = self._check
         for data in chunks:
-            if self.settings.transport == 'udp':
-                data, self._transport.last_from = data
+            addr = None
+            if self.is_udp:
+                data, addr = data
+                with self._lock:
+                    if not check.admits(addr, data, now):
+                        continue                          # S17: a stranger, thrown away unread
+                self._transport.last_from = addr
             with self._lock:
                 self._count_traffic('rx', len(data), now)
             try:
-                if self.settings.transport == 'udp':
+                if self.is_udp:
                     msgs = parser.feed(self._transport.last_from, data, now)
                 else:
                     msgs = parser.parse_buffer(data) or []
@@ -1387,11 +1563,14 @@ class MavLink:
                 self._count_bad(str(exc), now)
                 self._errors('parse', 'bad MAVLink data: %s', exc)
             for msg in msgs:
+                if check is not None:
+                    with self._lock:
+                        check.feed(msg, addr, now)
                 self._handle(msg, now)
 
     def _source_text(self, packet=False):
         """Where the bytes came from: the UDP sender of the last datagram, else the configured peer."""
-        if self.settings.transport == 'udp' and not packet:
+        if self.is_udp and not packet:
             addr = getattr(self._transport, 'peer', None)
             if not addr:
                 return ''
@@ -1448,14 +1627,15 @@ class MavLink:
         addr = udp.last_from
         kind = msg.get_type()
         if self._target is None:
-            if kind != 'HEARTBEAT' or not is_vehicle_heartbeat(msg) or self.settings.target_sysid not in (0, key[0]):
-                return True
-        elif key != (self._target.sysid, self._target.compid):
+            return True                         # not chosen yet: seen in the statistics, never the target
+        if key != (self._target.sysid, self._target.compid):
             return True                         # keep other components visible in source statistics
         if kind == 'HEARTBEAT' and not is_vehicle_heartbeat(msg):
             return False
         uid = board_uid(msg) if kind == 'AUTOPILOT_VERSION' else None
         replacement = False
+        if addr != udp.peer and addr[0] != udp.address[0]:
+            return False                        # a second address just proven: _choose_robot switches, no question is sent
         if udp.peer is not None and addr != udp.peer:
             conflicts = len(udp.rejected)
             match = udp.candidate(addr, now, uid, lambda: self._probe_udp_board(udp, key, addr))
@@ -1478,9 +1658,13 @@ class MavLink:
                 self._acks.clear()
                 self._timesync_pending.clear()
                 udp.uid = None
+                self._chosen = key
             if kind == 'HEARTBEAT' and profiles.is_armed(msg.base_mode):
                 udp.arm_unconfirmed = False          # the heartbeat now accounts for this ARM
+            moved = addr != udp.peer
             udp.accept_vehicle(now, uid)
+            if moved and self._check is not None:
+                self._check.moved_to(addr)
         return True
 
     def _probe_udp_board(self, udp, key, addr):
@@ -1503,7 +1687,7 @@ class MavLink:
             return
         key = (msg.get_srcSystem(), msg.get_srcComponent())
         with self._lock:
-            if self.settings.transport == 'udp' and not self._accept_udp(msg, key, now):
+            if self.is_udp and not self._accept_udp(msg, key, now):
                 return
             self._received_since_connect = True
             self._count_traffic('msgs', 1, now)
@@ -1530,11 +1714,12 @@ class MavLink:
             is_target = target is not None and key == (target.sysid, target.compid)
             # ACK waiters and some subscribers match only the system id. A companion
             # on another UDP address is diagnostic only, even with the same sysid.
-            if (self.settings.transport == 'udp' and target is not None and not is_target
+            if (self.is_udp and target is not None and not is_target
                     and key[0] == target.sysid and self._transport.last_from != self._transport.peer):
                 return
             # to our robot (or to all): commands for another vehicle on the same port are not about us
-            to_us = target is not None and getattr(msg, 'target_system', getattr(msg, 'target', 0)) in (0, target.sysid)
+            ours = {target.sysid} if target is not None else {k[0] for k in self._vehicles}
+            to_us = bool(ours) and getattr(msg, 'target_system', getattr(msg, 'target', 0)) in ours | {0}
             if not is_target and to_us and msg.get_msgId() in FOREIGN_CONTROL:
                 self._note_foreign_control(key, FOREIGN_CONTROL[msg.get_msgId()], self._source_text(packet=True))
             elif (not is_target and to_us and mtype == 'COMMAND_LONG'
@@ -1564,12 +1749,10 @@ class MavLink:
         if not is_vehicle_heartbeat(msg):
             return
         if key not in self._vehicles:
-            version = 2 if msg.get_msgbuf()[:1] == bytes([mavlink.PROTOCOL_MARKER_V2]) else 1
-            replaced = self._target is None and self._last_hb is not None and self.settings.transport == 'udp'
-            self._vehicles[key] = Identity(key[0], key[1], msg.autopilot, msg.type, version,
-                                           profiles.identify(msg.autopilot, msg.type),
-                                           self._source_text() if replaced else '')
-        if self._target is None and self.settings.target_sysid in (0, key[0]):
+            replaced = self._target is None and self._last_hb is not None and self.is_udp
+            self._vehicles[key] = self._identity(msg, key, self._source_text() if replaced else '')
+        allowed = self._chosen == key if self._check is not None else self.settings.target_sysid in (0, key[0])
+        if self._target is None and allowed:
             self._target = self._vehicles[key]
             self._events.append(('target', (self._target,)))
         if self._target is not None and key == (self._target.sysid, self._target.compid):
@@ -1585,6 +1768,12 @@ class MavLink:
             self._hb_this_connection = True
             self._lost_since_hb = False
             self._update_state(now)
+
+    @staticmethod
+    def _identity(msg, key, replacement_source=''):
+        version = 2 if msg.get_msgbuf()[:1] == bytes([mavlink.PROTOCOL_MARKER_V2]) else 1
+        return Identity(key[0], key[1], msg.autopilot, msg.type, version, profiles.identify(msg.autopilot, msg.type),
+                        replacement_source)
 
     def _add_rtt(self, now, rtt, source):
         with self._lock:
@@ -1653,12 +1842,14 @@ class MavLink:
             who = 'іншу наземну станцію' if len(gcs) == len(others) else 'інші компоненти, не автопілот'
             ids = ', '.join('{}/{} {}'.format(k[0], k[1], self._sources[k].describe()) for k in others)
             self._set_hint('only_other_sources', HINTS['only_other_sources'].format(who=who, ids=ids))
-        elif s.transport == 'udp_client' or (s.transport == 'udp' and s.host):
+        elif self.is_udp and not s.host:
+            self._set_hint('no_address', HINTS['no_address'].format(n=self._check.strangers(now)))
+        elif self.method == 'udp_client':
             self._set_hint('udp_no_heartbeat', HINTS['udp_no_heartbeat'].format(**fmt))
-        elif s.transport in ('udp', 'udp_listen'):
+        elif self.is_udp:
             if not transport.rx_packets:
                 self._set_hint('udp_listen_silent', HINTS['udp_listen_silent'].format(**fmt))
-        elif s.transport == 'serial':
+        elif self.method == 'serial':
             self._set_hint('serial_no_heartbeat', HINTS['serial_no_heartbeat'].format(**fmt))
         else:
             self._set_hint('tcp_no_heartbeat', HINTS['tcp_no_heartbeat'].format(**fmt))

@@ -8,9 +8,9 @@ class DscpTest(WatchdogTestCase):
     def test_udp_socket_marked_only_when_asked(self):
         from robot import link
         from robot.settings import LinkSettings
-        on = link._Udp(LinkSettings(transport='udp_client', host='127.0.0.1', port=9, dscp_ef=True), False)
+        on = link._Udp(LinkSettings(transport='udp_client', host='127.0.0.1', port=9, dscp_ef=True))
         self.addCleanup(on.close)
-        off = link._Udp(LinkSettings(transport='udp_client', host='127.0.0.1', port=9), False)
+        off = link._Udp(LinkSettings(transport='udp_client', host='127.0.0.1', port=9))
         self.addCleanup(off.close)
         self.assertEqual(on.sock.getsockopt(socket.IPPROTO_IP, socket.IP_TOS) & 0xFC, link.DSCP_EF_TOS)
         self.assertEqual(off.sock.getsockopt(socket.IPPROTO_IP, socket.IP_TOS) & 0xFC, 0)

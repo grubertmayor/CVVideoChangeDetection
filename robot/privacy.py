@@ -140,7 +140,7 @@ def mask_port(_port):
 
 def register_link(settings, name=None):
     register(settings.host, settings.port, name)
-    if settings.transport == 'udp':
+    if settings.transport in ('udp', 'udp_listen'):
         register(settings.bind_host, settings.local_port if settings.local_port != 14550 else None)
 
 
@@ -156,6 +156,9 @@ def connection_text(transport, host, port, show=False, local_port=14550):
         local = str(local_port) if show or local_port == 14550 else PORT_MASK
         remote = (host, port) if show else (mask_host(host), PORT_MASK)
         return 'udp ' + local + (' {} {}'.format(*remote) if host else '')
+    if transport == 'udp_listen':                 # the port is ours: 14550 is no secret
+        return 'udp_listen {} {}'.format((host if show else mask_host(host)) or '—',
+                                         port if show or port == 14550 else PORT_MASK)
     if transport == 'serial':
         return 'serial {}{}'.format(host, ' {}'.format(port) if port else '')
     if show:

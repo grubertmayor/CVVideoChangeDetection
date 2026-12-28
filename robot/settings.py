@@ -5,19 +5,29 @@ They are not in params.py / the UI yet: the UI stage registers them in PARAM_SPE
 import dataclasses
 import os
 
-# Transport, chosen strictly (no automatic fallback, the same policy as RTSP TCP/UDP):
-#   udp_client - we send to HOST:PORT, the robot replies to our address (the "enter the IP" mode)
-#   udp_listen - we listen on HOST:PORT (HOST = local address, 0.0.0.0 = all), the robot pushes to us
+# Transport, chosen strictly (no automatic fallback, the same policy as RTSP TCP/UDP). HOST is always the robot's
+# address: the robot is the device behind it, whatever its sysid (S17, robot.chosen_robot):
+#   udp        - we write to HOST:PORT from local_port; 'udp_client' is the same with local_port = PORT (one number)
+#   udp_listen - PORT is ours; the robot HOST sends to it; we never write first. No HOST: nobody is picked
 #   tcp_client - we connect to HOST:PORT (ArduPilot SITL, mavlink-router TCP server)
 #   serial     - S9.1: a serial port: HOST = the device (COM5, /dev/ttyACM0), PORT = the baud (0 = not known yet:
 #                detected first, robot.autodetect); USB to the autopilot, SiK / RFD telemetry radios
+# 'udp' without HOST (an old profile) = udp_listen without an address.
 TRANSPORTS = ('udp', 'udp_client', 'udp_listen', 'tcp_client', 'serial')
+UDP_TRANSPORTS = ('udp', 'udp_client', 'udp_listen')
+METHOD_TITLES = {'udp_client': 'UDP client', 'udp_listen': 'UDP listen', 'tcp_client': 'TCP client',
+                 'serial': 'COM-порт'}          # LinkSettings.method as the window and the journal name it
 SERIAL_BAUD_RANGE = (1200, 4000000)
 CONTROL_METHODS = ('auto', 'manual_control', 'rc_override')      # S6.7.2
 RC_ARM_MODES = ('auto', 'software', 'autopilot', 'force')         # S6.8.5
 
 # pymavlink connection-string prefixes -> transport
 PYMAVLINK_PREFIXES = {'udpout': 'udp_client', 'udpin': 'udp_listen', 'udp': 'udp_listen', 'tcp': 'tcp_client'}
+
+
+def is_loopback(host):
+    """An address of this PC itself (127.x.x.x, localhost): a simulator runs next to us."""
+    return str(host or '').lower() == 'localhost' or str(host or '').startswith('127.')
 
 
 @dataclasses.dataclass
@@ -30,7 +40,9 @@ class LinkSettings:
     # it); component 25 (MAV_COMP_ID_USER1), not Mission Planner's 190 (docs/robot_sim.md)
     gcs_sysid: int = 255
     gcs_compid: int = 25
-    target_sysid: int = 0               # 0 = the first vehicle that answers
+    target_sysid: int = 0               # only this one behind the address (picked by the user, --sysid); 0 = any
+    expected_sysid: int = 0             # S17: which one of several behind the address (an old profile, a remembered
+                                        # choice); it filters nothing else
     # S7 C2: our GCS HEARTBEAT rate. ArduPilot counts HEARTBEAT, MANUAL_CONTROL and RC_CHANNELS_OVERRIDE from
     # SYSID_MYGCS as «GCS seen» (its GCS failsafe, FS_GCS_TIMEOUT); between sticks only the HEARTBEAT does. 2 Hz:
     # 10 chances in the default 5 s instead of 5 (a 1.7 s outage + 18 % loss lose few); ≈ 0.9 kbit/s with headers.
@@ -60,10 +72,19 @@ class LinkSettings:
         udp = self.transport == 'udp'
         if self.host is None:
             self.host = '' if udp else '127.0.0.1'
+        if self.transport == 'udp_listen' and self.host in ('0.0.0.0', '*'):
+            self.host = ''
         if self.port is None:
             self.port = 0 if udp and not self.host else 14550
         if self.local_port is None:
-            self.local_port = 14550 if udp else 0
+            if self.transport == 'udp_listen':
+                self.local_port = self.port
+            elif self.transport == 'udp_client':        # one number; a simulator on this PC already holds it
+                self.local_port = 0 if is_loopback(self.host) else self.port
+            else:
+                self.local_port = 14550 if udp else 0
+        if self.transport == 'udp_client':
+            self.transport = 'udp'
 
     @property
     def heartbeat_interval_s(self):
@@ -74,7 +95,8 @@ class LinkSettings:
         """Raise ValueError naming the first bad field."""
         if self.transport not in TRANSPORTS:
             raise ValueError('transport must be one of {}, got {!r}'.format(', '.join(TRANSPORTS), self.transport))
-        if self.transport == 'udp' and (not self.local_port or bool(self.host) != bool(self.port)):
+        if self.transport == 'udp' and (not self.local_port and not is_loopback(self.host)
+                                        or bool(self.host) != bool(self.port)):
             raise ValueError('UDP: вкажіть локальний порт і, за потреби, адресу разом з портом')
         if not self.host and self.transport not in ('udp', 'udp_listen'):
             raise ValueError('host is empty' if self.transport != 'serial' else 'serial: the port name is empty')
@@ -86,13 +108,14 @@ class LinkSettings:
             if name == 'port' and self.transport == 'serial':
                 continue                    # the baud, checked above
             value = getattr(self, name)
-            if not 0 <= value <= 65535 or (name == 'port' and value == 0 and self.transport not in ('udp', 'udp_listen')):
+            if not 0 <= value <= 65535 or (name == 'port' and value == 0 and self.transport != 'udp'):
                 raise ValueError('{} must be 1..65535, got {}'.format(name, value))
         for name in ('gcs_sysid', 'gcs_compid'):
             if not 1 <= getattr(self, name) <= 255:
                 raise ValueError('{} must be 1..255, got {}'.format(name, getattr(self, name)))
-        if not 0 <= self.target_sysid <= 255:
-            raise ValueError('target_sysid must be 0..255, got {}'.format(self.target_sysid))
+        for name in ('target_sysid', 'expected_sysid'):
+            if not 0 <= getattr(self, name) <= 255:
+                raise ValueError('{} must be 0..255, got {}'.format(name, getattr(self, name)))
         if not 0 < self.degraded_after_s < self.lost_after_s:
             raise ValueError('need 0 < degraded_after_s < lost_after_s, got {} / {}'.format(
                 self.degraded_after_s, self.lost_after_s))
@@ -117,9 +140,16 @@ class LinkSettings:
     @property
     def address(self):
         # Preserve v1 address keys for cached identities and wheel mappings.
-        if self.transport == 'udp' and not self.host:
+        if self.transport in UDP_TRANSPORTS and not self.host:
             return '{}:{}'.format(self.bind_host, self.local_port)
         return '{}:{}'.format(self.host, self.port)
+
+    @property
+    def method(self):
+        """How the link works: 'udp_client' (we write to the robot), 'udp_listen', 'tcp_client' or 'serial'."""
+        if self.transport == 'udp':
+            return 'udp_client' if self.host else 'udp_listen'
+        return self.transport
 
     @property
     def device(self):
@@ -566,11 +596,11 @@ def parse_connection(spec, **overrides):
             host = '0.0.0.0' if transport == 'udp_listen' else ''
     else:
         raise ValueError('cannot parse connection {!r}'.format(spec))
-    if transport == 'udp_listen':
-        return settings_for('udp', '', 0, local_port=int(port_text), bind_host=host or '0.0.0.0', **overrides)
-    if transport == 'udp_client':
-        transport = 'udp'
-    elif transport == 'udp':
+    if transport == 'udp_listen' and len(parts) == 1:           # pymavlink's udpin:HOST:PORT: HOST is our own address
+        # only this PC itself can write to a loopback address: that is where the robot (a simulator) is, too
+        return settings_for(transport, host if is_loopback(host) else '', port_text, bind_host=host or '0.0.0.0',
+                            **overrides)
+    if transport == 'udp':
         raise ValueError('UDP: udp ЛОКАЛЬНИЙ_ПОРТ [АДРЕСА ПОРТ]')
     return settings_for(transport, host, port_text, **overrides)
 

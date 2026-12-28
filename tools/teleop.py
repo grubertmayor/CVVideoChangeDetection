@@ -44,7 +44,7 @@ from robot.control_input import ControlMapper, MappingStore, smoothing_level_tex
 from robot.joystick import JoystickPoller  # noqa: E402
 from robot import link_loss_audit as loss_audit  # noqa: E402
 from robot.journal import INFO, WARNING, Journal  # noqa: E402
-from robot.link import LinkState, MavLink  # noqa: E402
+from robot.link import FATAL_HINTS, LinkState, MavLink  # noqa: E402
 from robot.settings import (CONTROL_METHODS, DEFAULT_JOURNAL_FILE, RC_ARM_MODES, TRANSPORTS, JournalSettings,  # noqa: E402
                             JoystickSettings, LinkSettings, TelemetrySettings, TeleopSettings, parse_expo_levels)
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
@@ -1304,7 +1304,7 @@ class TeleopTool:
             end = self.t0 + a.seconds if a.seconds else None
             while not self._quit.is_set() and (end is None or time.perf_counter() < end):
                 try:
-                    if a.settings.transport == 'udp' and self.link.status().hint_code == 'listen_busy':
+                    if self.link.status().hint_code in FATAL_HINTS and self.link.state == LinkState.DISCONNECTED:
                         break
                     self._readiness_tick()
                     self._foreign_tick()

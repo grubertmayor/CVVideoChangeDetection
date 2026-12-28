@@ -157,7 +157,7 @@ class BadDataReasonTest(WatchdogTestCase):
         from robot.link import MavLink
         from robot.settings import LinkSettings
         port = free_udp_port()
-        link = MavLink(LinkSettings(transport='udp_listen', host='127.0.0.1', port=port))
+        link = MavLink(LinkSettings(transport='udp_listen', host='127.0.0.2', port=port))     # S17: the robot's address
         events = []
         link.subscribe('bad_data', lambda *a: events.append(a))
         journal = Journal(link)

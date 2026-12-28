@@ -321,6 +321,15 @@ def not_local_text(host, port):
             '(програма визначить сама)'.format(host, port))
 
 
+def bind_text(exc, host, port, proto='udp'):
+    """S17: a local port that does not open, in words."""
+    if port_in_use(exc) or isinstance(exc, PermissionError):
+        return busy_text(port, proto)
+    if not_local_address(exc):
+        return not_local_text(host, port)
+    return 'порт {} не відкрито: {}'.format(port, exc.strerror or exc)
+
+
 # --- network probes -------------------------------------------------------------------------------
 class _Run:
     """Shared state of one detection: the deadline, the stop, progress."""

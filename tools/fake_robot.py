@@ -527,7 +527,7 @@ class FakeRobot:
                 continue
             for msg in msgs:
                 if msg.get_type() != 'BAD_DATA':
-                    self.uplink.submit(msg, now)
+                    self.uplink.submit(msg, now, aside=msg.get_type() == 'TIMESYNC')
 
     def _handle(self, msg, now):
         mtype = msg.get_type()
@@ -868,7 +868,7 @@ class FakeRobot:
         with self._lock:
             self.tx_counts[mtype] = self.tx_counts.get(mtype, 0) + 1
             self._tx_window += 1
-        self.downlink.submit(data)
+        self.downlink.submit(data, aside=mtype == 'TIMESYNC')
 
     def _statustext(self, text, severity):
         self._send(mavlink.MAVLink_statustext_message(severity, text.encode('ascii')[:50]))

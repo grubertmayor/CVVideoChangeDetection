@@ -80,9 +80,12 @@ class RelayTests(WatchdogTestCase):
         self.assertEqual(relay.target_switches, 1)
 
     def test_direct_control_and_recovery(self):
+        """S17: the robot answers from another address; commands go to the typed one, the path that was proven, so a
+        rival that writes to the relay cannot take the robot away for longer than one of our packets needs."""
         relay = self.bench(tunnel=True)
         link = self.connect()
         self.assertEqual(link.status().source, '{}:{}'.format(*relay.direct.getsockname()))
+        came = relay.stats['up_in']
         states = []
         link.subscribe('state', lambda old, new, status: states.append(new))
 
@@ -94,18 +97,16 @@ class RelayTests(WatchdogTestCase):
         drive(300)
         self.assertTrue(wait_for(lambda: self.robot.manual_x == 300, 1))
         self.assertEqual(relay.target_switches, 0)
-        self.assertEqual(relay.stats['up_in'], 0)
+        self.assertGreaterEqual(relay.stats['up_in'], came + 3)
         self.rival.sendto(gcs_heartbeat(), self.remote)
-        self.assertTrue(wait_for(lambda: relay.client_addr == self.rival.getsockname(), 1))
+        self.assertTrue(wait_for(lambda: relay.target_switches >= 1, 1))
         sent = 2
-        deadline = time.monotonic() + 6
+        deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
             drive(0)
             sent += 1
             time.sleep(0.1)
-            if LinkState.LOST in states and link.state == LinkState.CONNECTED:
-                break
-        self.assertIn(LinkState.LOST, states)
+        self.assertNotIn(LinkState.LOST, states)
         self.assertEqual(link.state, LinkState.CONNECTED)
         link.command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, attempts=1)
         self.assertEqual(relay.client_addr, self.local)

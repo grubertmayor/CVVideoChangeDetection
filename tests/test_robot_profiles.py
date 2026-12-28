@@ -118,7 +118,7 @@ class ProfileToolTest(WatchdogTestCase):
         self.assertIn('robot1', text)
         self.assertIn('robot2', text)
         self.assertIn('tcp_client 100.64.*.* ****', text)
-        self.assertIn('udp 14550', text)  # Public default when used as the local port.
+        self.assertIn('udp_listen — 14550', text)  # Public default when used as the local port.
         for secret in (HOST, str(PORT)):
             self.assertNotIn(secret, text)
         code, text = self.run_tool('show', 'robot2')

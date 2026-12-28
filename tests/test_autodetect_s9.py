@@ -390,7 +390,7 @@ class SmallerS96Test(WatchdogTestCase):
     def test_udp_listen_with_an_address_not_on_this_pc_explained_in_every_tool(self):
         from robot.link import MavLink
         from robot.settings import parse_connection
-        link = MavLink(parse_connection('udp_listen 203.0.113.7 14550')).start()
+        link = MavLink(parse_connection('udpin:203.0.113.7:14550')).start()
         self.addCleanup(link.close)
         self.assertTrue(wait_for(lambda: link.status().hint_code == 'listen_not_local', 3), link.status())
         self.assertIn('ЛОКАЛЬНУ адресу (0.0.0.0', link.status().hint)

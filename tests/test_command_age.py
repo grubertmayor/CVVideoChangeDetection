@@ -144,7 +144,8 @@ class TcpSendNeverQueuesControlTest(WatchdogTestCase):
         self.addCleanup(srv.close)
         conns = []
         threading.Thread(target=lambda: conns.append(srv.accept()[0]), daemon=True).start()
-        link = MavLink(LinkSettings(transport='tcp_client', host='127.0.0.1', port=srv.getsockname()[1]))
+        link = MavLink(LinkSettings(transport='tcp_client', host='127.0.0.1', port=srv.getsockname()[1],
+                                    tcp_stale_reconnect_s=0, tcp_side_connect_s=0))
         link.heartbeat_enabled = False
         link.start()
         self.addCleanup(link.close)
@@ -153,6 +154,11 @@ class TcpSendNeverQueuesControlTest(WatchdogTestCase):
             time.sleep(0.01)
         peer = conns[0]
         self.addCleanup(peer.close)
+        robot = mavlink.MAVLink(None, srcSystem=1, srcComponent=1)
+        while link.state != LinkState.CONNECTED and time.perf_counter() < deadline:      # S17: no stick before a robot
+            peer.sendall(mavlink.MAVLink_heartbeat_message(10, 3, 0, 0, 4, 3).pack(robot))
+            robot.seq += 1
+            time.sleep(0.1)
         refused = 0
         for i in range(400000):                              # the peer does not read: fill both buffers
             if not link.send(mavlink.MAVLink_manual_control_message(1, 0, i % 1000, 0, 0, 0)):
@@ -179,6 +185,7 @@ class TcpSendNeverQueuesControlTest(WatchdogTestCase):
             msgs += parser.parse_buffer(chunk) or []
         kinds = [m.get_type() for m in msgs]
         self.assertNotIn('BAD_DATA', kinds)
+        kinds = [k for k in kinds if k != 'TIMESYNC']         # S17: the link's own round trip probe to a chosen robot
         self.assertEqual(kinds[-1], 'COMMAND_LONG')          # delivered after the queued bytes, whole
         self.assertNotEqual(link.state, LinkState.DISCONNECTED)
 

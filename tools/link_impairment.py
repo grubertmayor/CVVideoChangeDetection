@@ -163,6 +163,7 @@ class LinkImpairment:
         self._rng_burst = random.Random(None if seed is None else ('burst', seed).__repr__())
         self._rng_reorder = random.Random(None if seed is None else ('reorder', seed).__repr__())
         self._rng_jitter = random.Random(None if seed is None else ('jitter', seed).__repr__())
+        self._rng_aside = random.Random(None if seed is None else ('aside', seed).__repr__())
         self._clock = clock
         self._queue = []
         self._order = itertools.count()
@@ -413,8 +414,15 @@ class LinkImpairment:
             tries += 1
             self.retransmitted += 1
 
-    def submit(self, item, now=None, size=None):
-        """Queue `item` (`size` bytes; default its length); return False when it is dropped."""
+    def submit(self, item, now=None, size=None, aside=False):
+        """Queue `item` (`size` bytes; default its length); return False when it is dropped. aside (S17): drawn from a
+        generator of its own, so the losses of everything else with this seed stay as they were."""
+        if aside:
+            self._rng, self._rng_aside = self._rng_aside, self._rng
+            try:
+                return self.submit(item, now, size)
+            finally:
+                self._rng, self._rng_aside = self._rng_aside, self._rng
         self.submitted += 1
         now = self._clock() if now is None else now
         if self.reliable:

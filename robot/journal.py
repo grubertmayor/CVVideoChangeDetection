@@ -41,8 +41,8 @@ import threading
 import time
 
 from robot import privacy, run_files
-from robot.link import LinkState, _RateLimitedLog
-from robot.settings import JournalSettings
+from robot.link import REFUSALS, LinkState, _RateLimitedLog
+from robot.settings import METHOD_TITLES, JournalSettings
 
 log = logging.getLogger(__name__)
 
@@ -166,6 +166,7 @@ class Journal:
             self._unsubscribe.append(link.subscribe('foreign_control', self._on_foreign_control))
             self._unsubscribe.append(link.subscribe('udp_conflict', lambda: self.add(
                 WARNING, 'link', 'На цьому порту є інший робот з таким самим sysid')))
+            self._unsubscribe.append(link.subscribe('choice', self._on_choice))
         except ValueError:
             pass
         if streams is not None:
@@ -294,6 +295,22 @@ class Journal:
     def _on_target(self, ident):
         with self._lock:
             self._target = ident
+
+    def _on_choice(self, code, info):
+        """S17: how the robot was told from the others; never an address."""
+        how, n = METHOD_TITLES.get(info['how'], info['how']), info['others']
+        with self._lock:
+            if info.get('heartbeat') is not None and self._target is not None and self._vehicle is None:
+                self._heartbeat(info['heartbeat'], time.perf_counter(), self._target)
+        if code == 'typed_address':
+            self.add(INFO, 'link', 'Відповідає введена адреса ({})'.format(how))
+        elif code == 'other_address':
+            self.add(INFO, 'link', 'Робот відповідає з іншої адреси, перевірено: це він ({})'.format(how))
+        elif code == 'others':
+            self.add(INFO, 'link', 'На цьому порту чути ще {} {}: програма їм нічого не надсилає'.format(
+                n, plural(n, 'робота', 'роботи', 'роботів')))
+        elif self.link.state != LinkState.WAITING_HEARTBEAT:     # before the choice the hint says it
+            self.add(ERROR, 'link', REFUSALS[code] + ': ARM заборонено')
 
     def _on_state(self, old, new, status):
         now = self._monotonic()

@@ -213,7 +213,7 @@ class RobotCheck:
             return False
         main = self.sources.get(verdict.source)
         other = self.sources.get(addr)
-        if main is not None and other is not None and main.last > other.first + 1.0:
+        if main is not None and other is not None and other.keys and main.last > other.first + 1.0:
             self.neighbours.add(addr)
             return True
         return False
@@ -241,6 +241,11 @@ class RobotCheck:
             for when, msg in self._found.pop(addr, ()):
                 self._vehicle(source, msg, when)
         return False                      # what this datagram held was read here
+
+    def moved_to(self, addr):
+        """The link follows the robot to another port of the typed address (the board was checked there)."""
+        if self._verdict is not None and self._verdict.kind == 'one':
+            self._verdict = dataclasses.replace(self._verdict, source=addr, destination=addr, proven=False)
 
     def _moved(self, now):
         """The proven second address of the chosen robot is silent: it may have changed."""
@@ -376,11 +381,14 @@ class RobotCheck:
         if self._typed_answered:
             return self.address
         ports = self._ports(now)
+        if len(ports) > 1 and self.expected:
+            ports = [a for a in ports if any(k[0] == self.expected for k in self.sources[a].keys)]
         return ports[0] if len(ports) == 1 else None
 
     def _ports(self, now):
         """The other ports of the typed IP a vehicle sends from, once the typed port has had its chance."""
-        ports = [a for a, s in self.sources.items() if a[0] == self.address[0] and s.keys and now - s.last < 3.0]
+        ports = [a for a, s in self.sources.items() if a[0] == self.address[0] and now - s.last < 3.0
+                 and (any(k[0] == self.sysid for k in s.keys) if self.sysid else s.keys)]
         if self.write:
             if self.asked_at is None:
                 return []

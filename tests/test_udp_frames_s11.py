@@ -34,7 +34,7 @@ class UdpFrameTests(WatchdogTestCase):
                     time.sleep(0.001)
 
         if mode == 'link':
-            with MavLink(LinkSettings('udp', '', 0, port, bind_host=dest[0])) as link:
+            with MavLink(LinkSettings('udp_listen', dest[0], port, bind_host=dest[0])) as link:
                 heard = []
                 link.subscribe('message', lambda msg, t: heard.append((msg.get_srcSystem(), msg.get_seq())))
                 self.assertTrue(wait_for(lambda: link.status().connects, 1))

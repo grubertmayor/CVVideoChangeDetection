@@ -36,7 +36,7 @@ import time  # noqa: E402
 
 from robot import privacy  # noqa: E402
 from robot.journal import Journal  # noqa: E402
-from robot.link import LinkState, MavLink  # noqa: E402
+from robot.link import FATAL_HINTS, LinkState, MavLink  # noqa: E402
 from robot.robot_profiles import ProfileStore, resolve  # noqa: E402
 from robot.settings import DEFAULT_JOURNAL_FILE, TRANSPORTS, JournalSettings, TelemetrySettings  # noqa: E402
 from robot.streams import Streams  # noqa: E402
@@ -235,7 +235,7 @@ class Probe:
             next_line = self.t0 + 1.0
             end = self.t0 + self.seconds if self.seconds else None
             while end is None or self.clock() < end:
-                if self.link.settings.transport == 'udp' and self.link.status().hint_code == 'listen_busy':
+                if self.link.status().hint_code in FATAL_HINTS and self.link.state == LinkState.DISCONNECTED:
                     break
                 time.sleep(max(0.0, min(next_line, end or next_line) - self.clock()))
                 if self.clock() >= next_line:

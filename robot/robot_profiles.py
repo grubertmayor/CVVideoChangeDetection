@@ -28,10 +28,11 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 
-from robot import privacy
+from robot import heard, privacy
 from robot.cameras import LEGACY_ROLES, Camera, CameraSetup, Layout, cameras_from_json  # noqa: F401 (Camera re-exported)
 from robot.privacy import connection_text
 from robot.settings import PYMAVLINK_PREFIXES, TRANSPORTS, default_robot_settings_dir, parse_connection, settings_for
@@ -400,7 +401,46 @@ def _register_words(words):
             privacy.register(host)
 
 
-def resolve(words, store=None, detector=None, **overrides):
+def console_ask(prompt):
+    """The answer typed on a console; '' where nobody can type (the window's robot process, a pipe)."""
+    try:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return ''
+        return input(prompt)
+    except (EOFError, KeyboardInterrupt, AttributeError, ValueError):
+        return ''
+
+
+def name_robot(resolved, listener=None, ask=None):
+    """S17: a connection without an address never picks a robot by itself. Listen a little, name who is heard (masked)
+    and stop with a ValueError; with exactly one robot a console may answer «так»."""
+    s = resolved.settings
+    if s.method != 'udp_listen' or s.host:
+        return resolved
+    rows = (listener or heard.listen_port)(s)
+    start = 'не вказано IP робота: програма сама нікого не вибирає. '
+    if not rows:
+        raise ValueError(start + 'За {:.0f} с на порту {} нікого не чути; впишіть IP робота'.format(
+            heard.LISTEN_S, privacy.PORT_MASK if s.local_port != 14550 else s.local_port))
+    names = '; '.join('{} — {}, {}{}'.format(
+        privacy.mask_host(r.ip), r.robot, 'ARM' if r.armed else 'DISARM',
+        ' (два роботи з однаковим номером)' if r.twins else '') for r in rows)
+    if len(rows) == 1 and not rows[0].twins:
+        answer = (ask or console_ask)('Не вказано IP робота. На цьому порту чути одного: {}. Керувати ним? («так»): '.format(
+            names))
+        if answer.strip().lower() == 'так':
+            privacy.register(rows[0].ip)
+            return dataclasses.replace(resolved, settings=dataclasses.replace(
+                s, transport='udp_listen', host=rows[0].ip, port=s.local_port, target_sysid=rows[0].sysid))
+    raise ValueError(start + 'На цьому порту чути: {}. Впишіть IP свого робота'.format(names))
+
+
+def resolve(words, store=None, detector=None, listener=None, ask=None, **overrides):
+    """The connection from a command line (_resolve); one without an address is settled here: name_robot."""
+    return name_robot(_resolve(words, store, detector, **overrides), listener, ask)
+
+
+def _resolve(words, store=None, detector=None, **overrides):
     """The connection from a command line: a profile name, TRANSPORT HOST PORT, or a pymavlink string; S9.2: HOST PORT,
     auto HOST PORT, serial, serial COM5 are detected (detector: robot.autodetect.detect). Raises ValueError (a profile
     name the store does not know: the known names listed; DetectionFailed: the detection table)."""

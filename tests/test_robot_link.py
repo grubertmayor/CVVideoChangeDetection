@@ -279,7 +279,7 @@ class QualityTest(LinkCase):
         from robot.link import LinkState
         robot = self.robot('--loss', '0.4', '--seed', '7')
         link, _rec = self.open_link('udp_client', '127.0.0.1', robot.port)
-        self.wait_state(link, LinkState.CONNECTED)
+        self.wait_state(link, LinkState.CONNECTED, timeout=8)     # S17: a few answered numbers, not the first HEARTBEAT
         self.fast_attitude(link)
         time.sleep(3)
         before = link.status()
@@ -473,8 +473,10 @@ class SettingsTest(WatchdogTestCase):
             'udp_client 10.0.0.5 14550': ('udp', '10.0.0.5', 14550),
             'tcp:127.0.0.1:5762': ('tcp_client', '127.0.0.1', 5762),
             'udpout:127.0.0.1:14560': ('udp', '127.0.0.1', 14560),
-            'udpin:0.0.0.0:14550': ('udp', '', 0),
-            'udp:14550': ('udp', '', 0),
+            'udpin:0.0.0.0:14550': ('udp_listen', '', 14550),
+            'udp:14550': ('udp_listen', '', 14550),
+            'udpin:127.0.0.1:14560': ('udp_listen', '127.0.0.1', 14560),
+            'udp_listen 10.0.0.5 14550': ('udp_listen', '10.0.0.5', 14550),    # S17: the robot's address
         }
         for spec, expected in cases.items():
             s = parse_connection(spec)

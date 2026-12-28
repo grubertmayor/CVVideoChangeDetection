@@ -290,6 +290,29 @@ class RuleTest(unittest.TestCase):
                 self.assertEqual(world.run(6).kind, kind)
                 self.assertFalse(world.written_to() & sources)
 
+    def test_two_ports_with_two_sysids_and_a_picked_one(self):
+        for extra in ({'expected': 2}, {'sysid': 2}):
+            for write in (True, False):
+                with self.subTest(write=write, **extra):
+                    world = self.world(write=write, **extra)
+                    for i, source in enumerate(((TYPED[0], 49152), (TYPED[0], 49153))):
+                        world.place(source, Autopilot(-100 * (i + 1), sysid=i + 1), pushes=True)
+                    verdict = world.run(6)
+                    self.assertEqual((verdict.kind, verdict.key, verdict.source), ('one', (2, 1), (TYPED[0], 49153)))
+                    self.assertNotIn((TYPED[0], 49152), world.written_to())
+
+    def test_a_ground_station_on_another_port_of_the_address_is_no_neighbour(self):
+        world = self.world()
+        world.place(TYPED, Autopilot(-100))
+        self.assertEqual(world.run(6).kind, 'one')
+        gcs, robot = (TYPED[0], 40000), (TYPED[0], 40001)
+        world.place(gcs, Autopilot(-5, sysid=255, compid=190, mav_type=mavlink.MAV_TYPE_GCS,
+                                   autopilot=mavlink.MAV_AUTOPILOT_INVALID), pushes=True)
+        world.place(robot, Autopilot(-50), pushes=True)
+        world.run(world.now + 3, stop=False)
+        self.assertTrue(world.check.admits(gcs, b'', world.now))
+        self.assertFalse(world.check.admits(robot, b'', world.now))
+
     def test_udp_listen_never_writes_first(self):
         world = self.world(write=False)
         self.strangers(world, 3)

@@ -41,10 +41,13 @@ class ForeignHeartbeatTest(WatchdogTestCase):
         from robot.journal import Journal
         from robot.link import LinkState, MavLink
         from robot.settings import LinkSettings
-        port = free_udp_port()
-        robot = start_robot('--push', 'udp:127.0.0.1:{}'.format(port), listen=None)
-        self.addCleanup(robot.stop)
-        link = MavLink(LinkSettings(transport='udp_listen', host='127.0.0.1', port=port))
+        from tools.sim.robot_net import Net
+        net = Net(seed=1)
+        self.addCleanup(net.close)
+        robot, port = net.robot('udp_push'), net.port         # S17: only programs at the robot's address are heard
+        address = robot.typed[0]
+        masked = '.'.join(address.split('.')[:2]) + '.*.*'
+        link = MavLink(LinkSettings(transport='udp_listen', host=address, port=port, bind_host='127.0.0.1'))
         journal = Journal(link)
         self.addCleanup(journal.close)
         link.start()
@@ -55,7 +58,7 @@ class ForeignHeartbeatTest(WatchdogTestCase):
         self.assertEqual(link.state, LinkState.CONNECTED)
         inject = Injector(port)
         self.addCleanup(inject.close)
-        inject.sock.bind(('127.0.0.2', 0))   # simulate a remote source, not the public localhost endpoint
+        inject.sock.bind((address, 0))   # a remote source, not the public localhost endpoint
         for i in range(6):
             inject.sock.sendto(frame(heartbeat(), 255, 190, i), inject.addr)
             time.sleep(0.05)
@@ -65,7 +68,7 @@ class ForeignHeartbeatTest(WatchdogTestCase):
         status = link.status()
         self.assertEqual(status.bad_data, 6)
         self.assertEqual(status.bad_data_header, 'MAVLink2 sysid 255 compid 190 seq 5 len 9 msgID 0 (HEARTBEAT)')
-        source = '127.0.0.2:{}'.format(inject.sock.getsockname()[1])
+        self.assertEqual(status.bad_data_source, '{}:{}'.format(address, inject.sock.getsockname()[1]))
         deadline = time.perf_counter() + 2
         want = ('на цьому порту ще одна програма шле HEARTBEAT з неправильним CRC (sysid 255, compid 190), не '
                 'автопілот; на керування не впливає')
@@ -73,7 +76,7 @@ class ForeignHeartbeatTest(WatchdogTestCase):
             time.sleep(0.02)
         texts = [e.text for e in journal.entries()]
         self.assertEqual(len([t for t in texts if want in t]), 1, texts)
-        self.assertTrue(any(want in t and 'Від 127.0.*.*:****' in t for t in texts), texts)     # S6.10.2: masked
+        self.assertTrue(any(want in t and 'Від {}:****'.format(masked) in t for t in texts), texts)     # S6.10.2: masked
         bad = [t for t in texts if 'BAD_DATA' in t]
         self.assertEqual(len(bad), 1)
         self.assertIn('sysid 255 compid 190', bad[0])                 # the header beside the reason

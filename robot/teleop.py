@@ -73,7 +73,7 @@ from robot.link_quality import BAD, GOOD, LinkQuality
 from robot.control_input import (CAMERA_SWAP_REQUEST, HOLD_ARM, HOLD_CONNECT, HOLD_DEADMAN, HOLD_STEER_ARM,
                                  HOLD_STEER_CONNECT, JOYSTICK, NOTE, STOP)
 from robot.journal import ERROR, INFO, OPERATOR, WARNING
-from robot.link import CommandTimeout, LinkState, _RateLimitedLog, enum_name
+from robot.link import REFUSALS, CommandTimeout, LinkState, _RateLimitedLog, enum_name
 from robot.mavlink_v2 import mavlink
 from robot.settings import LinkQualitySettings, TelemetrySettings, TeleopSettings
 
@@ -295,7 +295,7 @@ class Teleop:
         self._texts = collections.deque(maxlen=20)   # (perf_counter, autopilot STATUSTEXT)
         self._armed_seen = None          # the robot's armed state at the previous check (tick thread)
         self._self_disarm = None         # the line, until the robot is armed again (self._lock)
-        if getattr(getattr(link, 'settings', None), 'transport', None) == 'udp':
+        if hasattr(link, 'udp_replacement_allowed'):
             link.udp_replacement_allowed = self._can_replace_udp
 
     def _can_replace_udp(self):
@@ -706,7 +706,7 @@ class Teleop:
         """S6.9.2: stick commands are held on TCP silence; a neutral (force) is never held or dropped."""
         if getattr(self.link, 'control_hold', None) is None:       # links without the hold (test doubles)
             return self.link.send(msg)
-        if getattr(self.link.settings, 'transport', None) == 'udp':
+        if getattr(self.link, 'is_udp', False):
             return self.link.send(msg, force=force, expected_target=target)
         return self.link.send(msg, force=True) if force else self.link.send(msg, hold=True)
 
@@ -751,7 +751,7 @@ class Teleop:
     def _note_link(self, state):
         if state == LinkState.LOST and not self._link_lost_noted:
             self._link_lost_noted = True
-            tcp = getattr(getattr(self.link, 'settings', None), 'transport', None) == 'tcp_client'
+            tcp = getattr(self.link, 'is_tcp', False)
             self.journal.add(WARNING, 'teleop', 'Зв’язок втрачено: команди стіків призупинено (TCP), відновляться з '
                                                 'першими даними від робота' if tcp else
                              'Зв’язок втрачено: продовжую надсилати керування з пульта')
@@ -834,7 +834,10 @@ class Teleop:
         plan = self._plan_now()
         with self._lock:
             reconfirm, question = self._reconfirm, self._question
-        if question:
+        refusal = getattr(self.link.status(), 'refusal', None)
+        if refusal:
+            reason = REFUSALS[refusal]             # S17: more than one robot behind the address
+        elif question:
             reason = question                      # S6.10.3: answer the console question first
         elif plan is not None and plan.method not in ('manual_control', 'rc_override'):
             reason = plan.why                      # S6.7.2: configuration not read yet / method unknown

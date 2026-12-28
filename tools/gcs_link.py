@@ -89,6 +89,7 @@ class GcsLink:
 
     # -- sending ----------------------------------------------------------------------------------
     def send(self, msg):
+        self.link.wait_chosen(3.0)               # S17: nothing is sent before the link knows who the robot is
         return self.link.send(msg)
 
     def _manual_loop(self):
@@ -120,6 +121,8 @@ class GcsLink:
         return self.log.since(t0, mtype, src)
 
     def wait(self, mtype, cond=lambda m: True, timeout=3.0, since=None):
+        if mtype == 'HEARTBEAT':
+            self.link.wait_chosen(timeout)       # S17: the robot is heard and the link knows it is the robot
         return self.log.wait(mtype, cond, timeout=timeout, since=since)
 
     def latest(self, mtype, src=None):
@@ -137,6 +140,7 @@ class GcsLink:
     def command_retry(self, command, *params, timeout=1.5, attempts=4):
         """(ack, seconds from the last send to its ACK, attempts used); a lost command or ACK is
         sent again. Raises AckTimeout when every attempt timed out."""
+        self.link.wait_chosen(timeout * attempts)
         for attempt in range(1, attempts + 1):
             t0 = time.perf_counter()
             try:
