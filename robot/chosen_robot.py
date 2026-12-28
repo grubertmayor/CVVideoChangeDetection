@@ -19,7 +19,10 @@
   with two clocks -> 'several_same', refused, nobody can tell them apart. A robot's answer carries its own clock: every
   number fixes the clock's offset between «sent» and «received», so answers of one autopilot have one offset in common
   and those of two do not, whatever the network loses or delays. A doubled request (two answers of one clock, one right
-  after the other) is no second robot, and three numbers must speak for two before anything is refused.
+  after the other) is no second robot, and three numbers must speak for two before anything is refused. A refusal
+  stays: nothing more is sent and nobody is picked later, the user acts.
+- After the choice the check goes on for a while, and longer while the packet numbers look like two streams. A proven
+  second address that falls silent may have changed: it is proven anew, the same way.
 
 TCP (stream=True): the connection itself is the typed address; only the several-robots rule applies, with numbers of its
 own: a number goes out once, on one path, or one robot reachable both ways would look like two.
@@ -45,7 +48,11 @@ MAX_QUIET_S = 6.0            # the same for a robot that answers no number at al
 MISS = 0.0003                # the accepted chance that a second robot stayed unseen because its packets were lost
 WATCH_S = 10.0               # after the choice: keep looking for a second robot this long
 WATCH_EVERY_S = 0.5
-AGAIN_S = 10.0               # after a refusal: one robot alone this long before it is taken after all
+ODD_S = 5.0                  # packet numbers that look like two streams: ask on for this long after the last one ...
+ODD_EVERY_S = 0.1            # ... this often
+MOVED_S = 1.0                # a proven second address silent this long: prove the one the robot answers from now
+DECIDE_EVERY_S = 0.05        # the decision is worked out again at most this often ...
+RECHECK_EVERY_S = 0.25       # ... and this often after the choice
 TWICE = 3                    # different numbers that must speak for a second autopilot
 DOUBLED_S = 1.0              # a doubled request: the second answer comes at most this much later on the same clock ...
 STREAM_HZ = 400.0            # ... and follows the first within the packets one autopilot sends in that time
@@ -121,6 +128,7 @@ class _Source:
         self.recent = {}              # (key, sequence number) -> (time, the packet)
         self.received = self.lost = 0
         self.odd = 0                  # packets that do not fit one stream: a number used twice, far jumps back
+        self.odd_at = None
 
     def count(self, msg, key, now):
         self.last = now
@@ -134,10 +142,9 @@ class _Source:
                 self.lost += gap
             data = bytes(msg.get_msgbuf() or b'')
             old = self.recent.get((key, msg.get_seq()))
-            if old is not None and now - old[0] < 3.0:
-                self.odd += old[1] != data
-            elif 128 <= gap < 255 - LATE_SEQ:
+            if (old[1] != data if old is not None and now - old[0] < 3.0 else 128 <= gap < 255 - LATE_SEQ):
                 self.odd += 1
+                self.odd_at = now
             self.recent[(key, msg.get_seq())] = (now, data)
 
     @property
@@ -163,7 +170,7 @@ class RobotCheck:
         self.numbers = collections.OrderedDict()     # number -> (sent, addr)
         self.answers = {}             # number -> [_Answer]
         self.sources = {}             # address -> _Source behind the typed address
-        self.proven = {}              # ip -> address a number came back from
+        self.proven = set()           # addresses (ip, port) a number came back from
         self.neighbours = set()       # other ports of the typed IP that are other robots
         self._typed_answered = False  # a number sent to the typed address came back
         self._found = {}              # strangers' HEARTBEATs that may turn out to be the robot's: addr -> [(t, msg)]
@@ -172,7 +179,7 @@ class RobotCheck:
         self.dropped = 0              # datagrams of strangers thrown away
         self._verdict = None
         self._decided_at = None
-        self._refused_at = None
+        self._decide_at = now         # not worked out again before
 
     # -- UDP: who may come in ---------------------------------------------------------------------------
     @property
@@ -183,7 +190,7 @@ class RobotCheck:
         """True: this datagram is from behind the typed address, parse it and feed() it. False: a stranger."""
         if addr[0] == self.address[0]:
             return not self._neighbour(addr, now)
-        if addr[0] in self.proven:
+        if addr in self.proven:
             return True
         self.dropped += 1
         sysid = vehicle_in(data)
@@ -191,7 +198,7 @@ class RobotCheck:
             self._strangers[(addr[0], sysid)] = now
             if len(self._strangers) > 4096:                       # never grows without end
                 self._strangers = {k: t for k, t in self._strangers.items() if now - t < 5.0}
-        if self.numbers and self.write and self.deciding:
+        if self.numbers and self.write and (self._verdict is None or self._moved(now)):
             return self._candidate(addr, data, now)
         return False
 
@@ -229,17 +236,31 @@ class RobotCheck:
                 proof = True
                 self._answer(msg, addr, now)
         if proof:
-            self.proven[addr[0]] = addr
+            self.proven.add(addr)
             source = self.sources.setdefault(addr, _Source(now))
             for when, msg in self._found.pop(addr, ()):
                 self._vehicle(source, msg, when)
         return False                      # what this datagram held was read here
 
-    def reprove(self, now):
-        """The robot is silent: its second address may have changed. The old proof stays, a new address may prove itself
-        with fresh numbers (feed() and admits() as in the search)."""
-        if self._verdict is not None and self._verdict.kind == 'one' and self.write:
-            self._reproving = now
+    def _moved(self, now):
+        """The proven second address of the chosen robot is silent: it may have changed."""
+        verdict = self._verdict
+        if verdict is None or verdict.kind != 'one' or not verdict.proven:
+            return False
+        source = self.sources.get(verdict.source)
+        return source is None or now - source.last > MOVED_S
+
+    def _follow(self, now):
+        """The robot answers from a new address, proven, and its HEARTBEAT came from there: the old one is a stranger."""
+        verdict = self._verdict
+        for addr in self.proven - {verdict.source}:
+            source = self.sources.get(addr)
+            if source is not None and verdict.key in source.heartbeats:
+                when, msg = source.heartbeats[verdict.key]
+                self._verdict = dataclasses.replace(verdict, source=addr, heartbeat=msg, heartbeat_at=when)
+                self.proven = {addr}
+                self.sources.pop(verdict.source, None)
+                return
 
     def strangers(self, now, within_s=5.0):
         """How many other robots (address and system id) were heard in the last seconds."""
@@ -302,9 +323,16 @@ class RobotCheck:
     def due(self, now):
         """[('heartbeat' | 'number', number or None, address)] to send now; address None on TCP."""
         out = []
-        if self._verdict is not None and self._verdict.kind == 'one':
-            if now - self._decided_at < WATCH_S and now >= self._next_number:
-                self._next_number = now + WATCH_EVERY_S
+        if self._verdict is not None:
+            if self._verdict.kind != 'one':
+                return out
+            if self._moved(now):
+                if now >= self._next_ask:
+                    self._next_ask = now + ASK_EVERY_S
+                    out.append(('heartbeat', None, self.address))
+                    out.append(self._number(self.address, now))
+            elif now >= self._next_number and self._watching(now):
+                self._next_number = now + (ODD_EVERY_S if self._odd(now) else WATCH_EVERY_S)
                 out.append(self._number(self._verdict.destination, now))
             return out
         contact = self._contact(now)
@@ -322,10 +350,18 @@ class RobotCheck:
             out.append(self._number(contact, now))
         return out
 
+    def _watching(self, now):
+        return now - self._decided_at < WATCH_S or self._odd(now)
+
+    def _odd(self, now):
+        """The packets of the chosen robot look like two streams (or it has just restarted)."""
+        source = self.sources.get(self._verdict.source)
+        return source is not None and source.odd_at is not None and now - source.odd_at < ODD_S
+
     def _number(self, addr, now):
         number = self._random.getrandbits(62) | 1
         self.numbers[number] = (now, addr)
-        while self.numbers and now - next(iter(self.numbers.values()))[0] > 2 * NUMBER_LIFE_S:
+        while self.numbers and now - next(iter(self.numbers.values()))[0] > NUMBER_LIFE_S:
             old, _sent = self.numbers.popitem(last=False)
             self.answers.pop(old, None)
         return 'number', number, addr
@@ -354,17 +390,19 @@ class RobotCheck:
 
     # -- the decision -------------------------------------------------------------------------------------
     def verdict(self, now):
-        if self._verdict is not None and self._verdict.kind == 'one' and now - self._decided_at >= WATCH_S:
-            return self._verdict
-        new = self._decide(now)
-        if new is None:
-            return self._verdict
-        if new.kind == 'one' and self._refused_at is not None and now - self._refused_at < AGAIN_S:
-            return self._verdict
-        if new.kind != 'one':
-            self._refused_at = now
-        if self._verdict is None or self._verdict.kind != new.kind:
-            self._verdict, self._decided_at = new, now
+        if self._verdict is None:
+            if now >= self._decide_at:
+                self._decide_at = now + DECIDE_EVERY_S
+                self._verdict = self._decide(now)
+                self._decided_at = now
+        elif self._verdict.kind == 'one' and now >= self._decide_at:
+            self._decide_at = now + RECHECK_EVERY_S
+            if self._moved(now):
+                self._follow(now)
+            elif self._watching(now):
+                new = self._decide(now)
+                if new is not None and new.kind != 'one':
+                    self._verdict = new
         return self._verdict
 
     def _decide(self, now):
@@ -413,7 +451,7 @@ class RobotCheck:
             return [contact]
         out = [self.address] if self.address in self.sources else []
         answered = {a.addr for answers in self.answers.values() for a in answers}
-        return out or [a for a in self.sources if a in answered or a[0] in self.proven and a[0] != self.address[0]]
+        return out or [a for a in self.sources if a in answered or a in self.proven]
 
     def _two_ports(self, now):
         """No answer from the typed port, but two others of that IP speak at the same time: two robots."""
@@ -457,9 +495,10 @@ class RobotCheck:
         module text."""
         twice, hint = 0, None
         groups = []                       # [low, high, numbers, first came, last came]: one clock each
-        answers = [(n, a) for n, found in self.answers.items() for a in found if a.key == key]
-        for number in {n for n, _a in answers}:
-            own = sorted((a for n, a in answers if n == number), key=lambda a: a.clock)
+        answers = []
+        for number, found in self.answers.items():
+            own = sorted((a for a in found if a.key == key), key=lambda a: a.clock)
+            answers += [(number, a) for a in own]
             if any(not self._doubled(x, y) for x, y in zip(own, own[1:])):
                 twice += 1
                 hint = max(hint or 0.0, own[-1].came)

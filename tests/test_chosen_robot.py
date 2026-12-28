@@ -309,6 +309,61 @@ class RuleTest(unittest.TestCase):
         world.run(world.now + 4, stop=False)
         self.assertEqual(world.check.verdict(world.now).kind, 'several_same')
 
+    def test_twins_missed_at_the_choice_are_found_while_it_is_watched(self):
+        """60 % loss and two clocks 4 ms apart: this seed gets past the choice. Their mixed packet numbers must keep
+        the check asking until it is sure."""
+        world = self.world(5439, rtt=0.6, loss=0.6, jitter=0.3)
+        first = Autopilot(-100 - 7 * 5439, seq=5439 % 256)
+        world.place(TYPED, first, Autopilot(first.boot - 0.004, seq=5439 * 37 % 256))
+        self.assertEqual(world.run(25).kind, 'one')
+        world.run(world.now + 25, stop=False)
+        self.assertEqual(world.check.verdict(world.now).kind, 'several_same')
+
+    def test_one_robot_is_not_asked_for_ever_and_a_restart_makes_no_second_robot(self):
+        world = self.world(loss=0.1, jitter=0.05)
+        place = world.place(TYPED, Autopilot(-100, seq=200))
+        self.assertEqual(world.run(6).kind, 'one')
+        world.run(world.now + 11, stop=False)
+        sent = len(world.sent)
+        world.run(world.now + 5, stop=False)
+        self.assertEqual(len(world.sent), sent)
+        place['pilots'] = (Autopilot(world.now, seq=0),)
+        world.run(world.now + 20, stop=False)
+        self.assertEqual(world.check.verdict(world.now).kind, 'one')
+        self.assertLessEqual(len(world.sent) - sent, 60)
+
+    def test_a_second_address_that_changes_must_prove_itself_again(self):
+        old, new, liar = ('10.8.0.2', 14550), ('10.8.0.9', 14550), ('100.64.0.50', 14550)
+        for changed in (new, (old[0], 40001)):
+            with self.subTest(changed=changed):
+                world = self.world(rtt=0.1)
+                world.place(liar, Autopilot(-77), pushes=True)
+                place = world.place(TYPED, Autopilot(-100), answers_from=old)
+                self.assertEqual(world.run(6).source, old)
+                world.run(world.now + 12, stop=False)
+                self.assertFalse(world.check.admits(changed, b'', world.now))
+                place['source'], cut = changed, world.now
+                while world.check.verdict(world.now).source == old and world.now < cut + 6:
+                    world.run(world.now + 0.05, stop=False)
+                verdict = world.check.verdict(world.now)
+                self.assertEqual((verdict.kind, verdict.source, verdict.destination, verdict.proven),
+                                 ('one', changed, TYPED, True))
+                self.assertLessEqual(world.now - cut, 2.5)
+                self.assertEqual(world.written_to(), {TYPED})
+                self.assertFalse(world.check.admits(old, b'', world.now))
+                self.assertFalse(world.check.admits(liar, b'', world.now))
+
+    def test_after_a_refusal_nothing_more_is_sent_and_nobody_is_picked(self):
+        for other in (1, 2):
+            world = self.world()
+            place = world.place(TYPED, Autopilot(-100), Autopilot(-300, sysid=other))
+            kind = world.run(6).kind
+            self.assertNotEqual(kind, 'one')
+            sent = len(world.sent)
+            place['pilots'] = place['pilots'][:1]                    # one of them is switched off
+            world.run(world.now + 40, stop=False)
+            self.assertEqual((world.check.verdict(world.now).kind, len(world.sent)), (kind, sent))
+
 
 if __name__ == '__main__':
     unittest.main()
