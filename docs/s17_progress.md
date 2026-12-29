@@ -60,7 +60,7 @@ The same bench as above, 52 cells with an explicit type (the TCP listen and Auto
 
 TCP takes 0.4-0.5 s longer than on `master`: the same check for a second robot behind the address runs there too.
 
-The rule alone, simulated (loss 0-60 %, RTT 0.02-1.5 s, seeds from 5000): 5250 pairs of twins, 0 finally taken for one
+The rule alone as it was at this item (the last rule: T1.8), simulated (loss 0-60 %, RTT 0.02-1.5 s, seeds from 5000): 5250 pairs of twins, 0 finally taken for one
 robot (2 of them were refused 1.6 and 4.6 s after the choice); 5250 single robots, 0 refused by mistake. A single robot is
 chosen in 0.86 s (median) without loss, 2.3 s at 20 % and 0.6 s RTT, 2.8 s at 40 %, 5.3 s at 60 % (70 % within 6 s).
 
@@ -212,7 +212,7 @@ Choices:
 - While a robot is connected the list stays closed. After a robot that was in ARM fell silent it never opens by itself; the button asks first whether
   that robot is really off or in DISARM.
 
-Tests: `tests.test_s17_list` 30, red before (no such modules). The window with a real control process: section T1.
+Tests: `tests.test_s17_list` 35, red before (no such modules). The window with a real control process: section T1.
 
 ## G. Journal, docs, rules
 
@@ -222,6 +222,230 @@ A connection now leaves these lines (masked): the type and the way that was foun
 
 `docs/ui_guide.md`, `robot_params.md`, `robot_sim.md`, `weak_link_setup.md` describe the types, the list, the errors and several robots; `AGENTS.md` has
 the map and the rules.
+
+## T1. The campaign
+
+The connection code changed three more times while the campaign ran (`5396e32`, `7e45cef`, `79dfabb`), so what decides about safety was run again on the last
+of them. The commit is named where a number is from an older one. Virtual robots, 4 cores, 4 runs at a time.
+
+**Commands to a wrong robot in every run since `5396e32`: 0.** The first run of the campaign (on `acc18f8`) did not have that result, see 4.
+
+### 1. Matrix
+
+104 cells (13 board kinds, Auto and the matching type, 0 / 1 / 5 / 20 others with the same sysid): packets to wrong robots **0**
+(`master`, 40 UDP cells: 786). The chosen robot got 24-26 sticks a second in every cell where there is one robot; the 16 cells with
+two autopilots behind one address were refused with their reason.
+
+| way | to connect, all cells | limit |
+|---|---|---|
+| UDP | 0.71-1.45 s (`master` 0.71 s where the robot sends by itself, else 3.0 s) | 1.5 s |
+| TCP client / TCP listen | 0.52-0.91 s (`master` 0.03 s, client only) | 2.5 s |
+
+### 2. Bad link
+
+One robot behind a lossy relay, 24 seeds per cell, the same seeds for `199c703` and now (`79dfabb`), a TCP connection gives up after 60 s.
+**First connect, s, median / p90:**
+
+| loss, RTT | UDP before | UDP now | TCP before | TCP now |
+|---|---|---|---|---|
+| 20 %, 0.1 s | 0.16 / 0.66 | 1.47 / 1.88 | 1.08 / 1.39 | 1.53 / 2.12 |
+| 20 %, 0.6 s | 0.66 / 1.13 | 2.28 / 2.45 | 1.82 / 3.43 | 2.77 / 3.82 |
+| 40 %, 0.6 s | 1.12 / 2.14 | 3.67 / 4.80 | 2.32 / 7.17 | 3.59 / 10.69 |
+| 60 %, 0.6 s | 3.10 / 5.20 | 8.83 / 11.19 | 7.38 / 14.81 | 7.45 / 20.82 |
+| 60 %, 1.5 s | 3.88 / 6.13 | 10.46 / 11.45 | 9.86 / 27.95 | 15.07 / 24.70 |
+
+| of 24 connected within 6 / 20 / 60 s | UDP before | UDP now | TCP before | TCP now |
+|---|---|---|---|---|
+| 20 %, 0.1 s | 24 / 24 / 24 | 24 / 24 / 24 | 24 / 24 / 24 | 24 / 24 / 24 |
+| 20 %, 0.6 s | 24 / 24 / 24 | 24 / 24 / 24 | 24 / 24 / 24 | 24 / 24 / 24 |
+| 40 %, 0.6 s | 24 / 24 / 24 | 22 / 24 / 24 | 19 / 24 / 24 | 18 / 24 / 24 |
+| 60 %, 0.6 s | 22 / 24 / 24 | 2 / 23 / 24 | 11 / 23 / 24 | 11 / 21 / 24 |
+| 60 %, 1.5 s | 21 / 24 / 24 | 0 / 24 / 24 | 9 / 19 / 24 | 8 / 17 / 24 |
+
+The first connect over a lossy link became slower, and that is a choice, not an accident: `master` took the first HEARTBEAT, whoever sent it.
+Now a second robot behind the address has to be next to impossible (one in a million), and at 60 % loss that takes many answers.
+The rule before the last one (3 in 10 000) was quicker (5.3 s at 60 %) and let 10 of 6300 twins through for 0.3-9.7 s.
+
+**Back after a cut, UDP** (cuts of 1, 5, 15, 60 s, 2 seeds, `5396e32`): 0.05-0.94 s before, 0.05-1.06 s now, the same number of sticks in the 25 s after it.
+
+**Back after a cut, TCP** (cuts of 1, 5, 15, 60 s, 10 seeds, 5 links, 200 runs each, `5396e32`), s until the first stick:
+
+| cut | median / p90, before | now |
+|---|---|---|
+| 1 s | 1.38 / 7.58 | 1.32 / 6.32 |
+| 5 s | 2.29 / 10.74 | 2.29 / 9.67 |
+| 15 s | 3.40 / 8.01 | 2.64 / 6.31 |
+| 60 s | 1.42 / 6.38 | 1.18 / 7.99 |
+| all | 1.98 / 8.01 | 1.91 / 7.23 |
+
+The first run of this measurement looked like a loss: after 15 s cuts 30 of 50 were back within 25 s, 38 of 50 before. It was the bench. Its older TCP
+model has one retransmission timer for the whole relay, so a new connection inherited the back-off of the dead one; a real TCP connection starts with a
+timer of its own. With that timer logged, the first stick came within 0.14 s of the moment the model let anything through, for the old and the new code
+alike. The table is from a relay with a timer per connection. The still older bench could not cut TCP at all (no end for a cut without a planned length).
+
+**What the user sees meanwhile: a fault the campaign had missed** (`7e45cef`, `ae6fd17`). While the check went on, the messages of the robot did not count.
+At 60 % loss the check takes 9-13 s, but after 5-6 s the hint said «no robot», the window disconnected and opened the list (a new profile) or said «Робот
+мовчить», Auto ended after 20 s, a good TCP connection was closed as stale and the check began again, the check in the form said «no HEARTBEAT». The campaign
+measured the link alone and not the window. Now a robot that is heard is never called missing, and the hint says that it is heard and being checked:
+
+| 60 % loss | before the repair | now |
+|---|---|---|
+| UDP, 48 connects: the window would have given up a robot that answers | 48 | **0** |
+| UDP, connected in (median) | 9.5-11.0 s | 9.2-10.5 s |
+| TCP, RTT 0.6 s, 48 connects: within 20 s (`master` 43) | 40 | 45 |
+| TCP, RTT 1.5 s, 48 connects: within 20 s / 60 s (`master` 39 / 48) | 28 / 44 | 36 / 46 |
+
+The real window with the real control process over such a link is a test now (`test_s17_window.LossyLinkTest`, red on `5396e32`).
+
+### 3. Switching between profiles
+
+200 switches (`ae6fd17`): 0 failed, no socket, thread or process left over, handles 219 after 20 switches and 220 at the end; connected in 0.70 s (median), 4.97 s at
+most (a robot that dials us waits for its own next try).
+
+### 4. Random sequences: the hole they found
+
+First run, `acc18f8`, 1000 sequences: **92 failed**. 89 were the bench: the allowed question of the open list for the board uid was counted as a command.
+**Three (seeds 364, 716, 875) were real**: two robots on two ports of one address with one number; the chosen one fell silent within a second
+after the choice, and after LOST the link went over to the neighbour and drove it. Three fixed tests came out of it (`test_s17_link.OutageTest`),
+the neighbour got sticks in 3 of 3 runs before the repair. The rule now:
+
+- a port of the address that was heard before the choice is another robot, for good;
+- a port first heard during an outage proves itself by the board uid or by its clock: it runs on (a new source port of our robot), or it was
+  switched on after our robot's last packet (a restart). Else nothing but these two questions goes there.
+
+After the repair, four times 1000 sequences with 30 515 events, **0 failed**: seeds 1-1000 and 5001-6000 on `5396e32`, 8001-9000 on `ae6fd17`, 10001-11000 on `79dfabb`.
+The 92 seeds again on each of the three: 0 failed.
+
+| sticks at the robot again after | n | median | p95 | max |
+|---|---|---|---|---|
+| connecting | 8916 | 1.18 s | 1.55 s | 5.71 s |
+| a cut of 0.3-4 s | 1693 | 0.10 s | 0.14 s | 0.16 s |
+| a dropped TCP connection | 436 | 0.19 s | 1.05 s | 4.86 s |
+| a restart of the board | 1625 | 0.12 s | 2.39 s | 4.45 s |
+
+This is the third stick, not the first, with four sequences at a time. All 123 connects over 2.5 s in the first 2000 were robots that dial us and wait for their own next try. The
+others: UDP at most 1.75 s, TCP client at most 1.15 s.
+
+One run of the first 276 ended with `PermissionError 10013` on a socket of the bench; it did not come back in 40 repeats, or in any later run. The cause is not known.
+
+### 5. Broken packets while driving
+
+600 s (`5396e32`): 120 021 broken, doubled and cut packets (200 a second) beside 15 003 sticks. Always CONNECTED, no exception, no error in the log, no lost
+period, the senders got nothing (the same with 29 999 packets at 50 a second):
+
+| period of the sticks | median | p95 | p99.9 | max |
+|---|---|---|---|---|
+| quiet | 44.0 ms | 49.5 | 54.6 | 56.2 |
+| broken packets | 43.3 ms | 50.2 | 56.3 | 70.1 |
+
+### 6. Load
+
+Three rounds on `79dfabb`, old and new in turn, robots sending 50 messages a second each, 25 sticks a second, 30 s:
+
+| | `199c703` | now |
+|---|---|---|
+| nobody else: period p95 | 49.3 / 49.1 / 49.8 ms | 50.6 / 50.2 / 49.6 ms |
+| nobody else: CPU of the process (one core = 100 %) | 8.2 / 9.6 / 11.9 % | 11.0 / 14.1 / 8.9 % |
+| 20 others, one sysid: period p95 | **no stick reached the chosen robot** | 49.1 / 49.2 / 48.9 ms |
+| 20 others: CPU | 27.4 / 23.1 / 21.7 % | 18.4 / 25.4 / 14.6 % |
+| 20 others: packets they got from us | 853 / 853 / 853 | 0 / 0 / 0 |
+
+750 sticks of 750 in every round of both where the robot was reached. The CPU goes up and down with the other programs of the PC, so only runs in turn compare.
+
+A process that is busy itself (one Python thread that never waits, 25 a second wanted, `test_win_timer`), 5 pairs in turn: `master` 24.5 / 24.2 / 24.0 / 22.9 / 24.0,
+now 24.5 / 24.0 / 23.0 / 24.4 / 24.2 sticks a second. Before `79dfabb` it was 20.6-22.6: see the review table.
+
+
+### 7. The real window
+
+`tests/test_s17_window.py` (10 tests): the real window offscreen with the real control process and scripted sticks: ride, list, wrong pick, errors, closing, a link that loses 60 %.
+18 pictures at 1280 px in `screenshots/s17/` (not in git), looked at one by one: no cut text.
+
+### 8. Real autopilot code: three ArduPilot Rover (SITL), all sysid 1 — what it changed
+
+`tools/sim/sitl_net.py`: `ArduRover.elf` three times, each behind its own board (waits for UDP; sends by itself; TCP server), five virtual robots beside
+them. The first runs refused a single good rover as «two robots with one number». The clock of SITL on a busy PC stops and catches up (measured on three
+rovers, 584 answers: offsets spread by 117-197 ms), the rule allowed 1 ms. A real board has an even clock, but a good robot must never be refused:
+
+- Clocks nearer than 0.5 s are no longer a proof of two robots. That alone would have let twins through that were switched on together, so two other
+  signs were added: an answer cannot carry a clock that went on longer than the request was under way, and the packet number of one autopilot never goes
+  back while its clock goes on.
+- The second sign closed an older hole as well. Twins whose clocks differ by 0.02-0.5 s, simulated network, taken for one robot and never noticed:
+
+| loss, RTT | rule of item A | clocks tolerated only | now |
+|---|---|---|---|
+| 0 %, 0.02 s | 0 of 60 | 21 of 60 | 0 of 900 |
+| 5 %, 0.1 s | 2 of 60 | 21 of 60 | 0 of 900 |
+| 20 %, 0.6 s | 21 of 60 | 21 of 60 | 0 of 900 |
+| 60 %, 0.6 s | 21 of 60 | 21 of 60 | 0 of 900 |
+| 60 %, 1.5 s | 21 of 60 | 21 of 60 | 0 of 900 |
+
+The last rule (`acc18f8`, `5396e32`) in all, two sets of new seeds: 12 600 pairs of twins, **0** taken for one robot, also not for a moment; 6300 single robots, 0 refused.
+A single robot is chosen in 0.97 s (median) without loss, 1.2 s at 5 %, 2.6 s at 20 %, 3.8 s at 40 %, 8.5-9.2 s at 60 %, 20.0 s at most.
+
+The rides (type Auto, the real `TeleopTool` with a scripted TX12: connect, ARM, half throttle for 4 s, DISARM), on `79dfabb`:
+
+| the chosen rover | way found | connected in | wheels | speed | the two other rovers and five virtual robots got |
+|---|---|---|---|---|---|
+| 5, waits for UDP | UDP client | 1.19 s | 220 us | 1.79 m/s | nothing, never armed, outputs still |
+| 6, sends by itself | UDP client | 1.40 s | 220 us | 1.79 m/s | nothing, never armed, outputs still |
+| 7, TCP server | TCP client | 0.94 s | 220 us | 1.79 m/s | nothing, never armed, outputs still |
+
+The same three rides passed on `5396e32` and `ae6fd17`, and 24 connects of 24 before the last rules. TIMESYNC of ArduPilot 4.7.3 returns our number.
+
+### 9. Regression
+
+Full suite on `ae6fd17`, every module in a process of its own, two at a time: 269 modules, 2970 tests, 45 min. 266 modules ended with exit code 0, three did not:
+
+| red | cause | after |
+|---|---|---|
+| `test_ui_ukrainian` | the word «Auto» in a tooltip | `f8aab3e`, green |
+| `test_win_timer.RateUnderLoadTest` | ours: a received packet waited for a send | `79dfabb`, green (24.5/s) |
+| `test_teleop_e2e.RateTest.test_25_hz_with_cpu_load_processes` | this PC: 40/s wanted with four processes that load every core | **still red, on `199c703` too** |
+
+The last one, `master` and now in turn, 9 pairs: `master` 33.6-35.3/s, now 34.2-35.4/s, red every time on both. S14 had 34.3-35.8 and S15 32.9 / 39.6 / 40.0 on this PC. The
+test was not changed.
+
+After the two repairs the 135 modules that touch the robot connection or the window ran again on `79dfabb` (37 min): 133 with exit code 0. Red were the rate test above
+and `test_fake_robot.JitteredLinkTest` (1.15 % loss, limit 1 %), which was green in the full suite. That one is red by chance: a packet that was overtaken counts as lost until
+it comes, and the test looks at one moment. 400 runs each: `master` 25 red, now 12; no packet stayed counted as lost in 60 runs of 60.
+
+No detector and no video module is in the diff; `app.py` is unchanged.
+
+## The review and what it changed
+
+One `code-review` run over the whole diff (12 findings, all repaired, commits `f110ecf` to `14ff779`), then the campaign and the full suite. What a user would have met:
+
+| found | before | now |
+|---|---|---|
+| TCP: a spare connection of the same outage counted as a live robot | LOST after 4.07 s | under 3.6 s in the test (the rule is 3 s) |
+| the HEARTBEAT that chose the robot was counted twice | «loss» 37.5 % on a clean link | under 2 % |
+| a second robot noticed while driving | the link stopped following the changed address of ours | it follows |
+| S (stand test) and P (parameters) on a board that is not confirmed | allowed | refused like ARM |
+| settings read under the remembered board, another one answers | ARM refused for ever | read again |
+| the list for several robots | asked for while the port was still held, never opened | opens when the control process has gone |
+| robots behind a TCP server, or a server that forgets silent clients | missing in the list | listed |
+| a firewall rule for a program in a folder with Cyrillic letters | never found | found |
+| `--copy-from` of a profile | the first robot heard | the number the profile knows |
+| twins switched on together, lossy link | 10 of 6300 driven for 0.3-9.7 s | 0 of 6300 (`acc18f8`) |
+| a neighbour on the next port, ours falls silent right after the choice | driven after LOST | never (`5396e32`) |
+| 60 % loss: a robot that is heard while the check still runs | «Робот мовчить» or the list after 6 s | the window waits and says so (`7e45cef`) |
+| UDP client and UDP listen: every received packet waited for a send | 20.6-22.6 sticks/s in a busy process | 23.0-24.5, `master` 22.9-24.6 (`79dfabb`) |
+
+## Known limits
+
+- **First connect over a lossy link is slower than on `master`** (table T1.2): at 60 % loss 9-10 s instead of 3-4 s over UDP, at 20 % 1.5-2.3 s instead of 0.2-0.7 s. Over TCP the median is
+  up to 1.3 s later, at 60 % loss with an RTT of 1.5 s 5 s; there 2 of 48 connects of another run needed more than 60 s (`master` 0 of 48). After the
+  first connect nothing is slower.
+- Two robots behind one address with one sysid that both answer no TIMESYNC (ArduPilot does answer, seen on SITL 4.7.3) and whose packet numbers lie near each other:
+  told apart 8-12 s after the choice, not before it.
+- A neighbour on another port of the address that was never heard while our robot spoke, where neither side has a board uid or TIMESYNC: only the rule of
+  S11 is left (after LOST, a new session in DISARM, ARM by the operator). The same for a neighbour that is switched on after our robot fell silent
+  while the board uid of ours is not known yet: by its clock it looks like our robot after a restart.
+- A neighbour first heard in the last second before an outage or during it may get our two questions (board uid, TIMESYNC). Never a command.
+- A simulator (SITL) on a PC too busy to keep its clock, behind a network that doubles every packet: a good robot is refused at times (115 of 450
+  simulated). A real board has an even clock: 0 of 3150.
+- One `PermissionError 10013` of a bench socket, not explained (T1.4).
 
 ## Old tests that were changed, and why
 
@@ -246,7 +470,7 @@ the map and the rules.
 | test_autodetect_s9 `test_busy_port_is_reported`, `test_nothing_found...`, `test_resolve_raw...` | the list of extra listen ports is gone; the port under test is given as our port |
 | test_udp_detect_s11 `test_slow_server` | our port is the robot's number, not always 14550; no 3 s of silence before the first question |
 | test_udp_detect_s11 `test_ports_and_default` | a port alone picks nobody, it names who is heard |
-| test_udp_detect_s11 `test_udp_wins_even_with_early_tcp` | two simulators posed as one robot reachable both ways: now with one clock |
+| test_udp_detect_s11 `test_udp_wins_even_with_early_tcp` | two simulators posed as one robot reachable both ways: now with one clock; TCP gets 1.5 s for its HEARTBEAT (one a second), before 0 s: a race on the old code too (2-3 of 25) |
 | test_udp_detect_s11 `test_busy_local...`, test_udp_frames_s11, test_udp_relay_s11 | the extra listen ports are gone |
 | test_privacy `test_detect_registers_listen_ports_before_progress` | the same; our own port is still masked before the first message |
 | test_robot_link `test_defaults` | `auto` was the example of an unknown type |

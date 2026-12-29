@@ -288,6 +288,13 @@ Numbers and open limits: `docs/s16_progress.md`.
   review 409ea77; N 150606b; docs 0e59f1c; red tests and second review 4658e46;
   the crash of test processes after «OK» 6d91537.
 
+## S17: the robot is the device behind the typed address, type Auto, «Показати роботів» (branch feature/s17-robot-choice)
+
+Numbers and open limits: `docs/s17_progress.md`.
+- T0 24923ed; A 834082c, 6162e1b, 56be6c7; B a72ccb6; C 326fed3; D 58bd39f; E 3e33ffe; F dbbdc33; G 2cac466; T1 26d821a, 9e6086e, ae6fd17.
+- Three real autopilots 8b4f552; why a TCP address is silent 182d517; review fixes f110ecf, 0953114, e76e369, 14ff779; found by the long
+  runs acc18f8, 5396e32, 7e45cef; found by the full suite f8aab3e, 79dfabb.
+
 ## Test of 100 DISARM toggles (branch feature/disarm-test)
 
 - The baseline is taken after the last press is handled d68af2c; the program is unchanged. The full suite was not run.
