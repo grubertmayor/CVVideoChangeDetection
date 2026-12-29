@@ -44,7 +44,7 @@ class Heard:
     twins: bool = False               # two robots with one address and one system id
     asked: int = 0
     asked_at: float = 0.0
-    ports: dict = dataclasses.field(default_factory=dict)      # source port -> [first, last]
+    ports: dict = dataclasses.field(default_factory=dict)      # (path, source port) -> [first, last, HEARTBEATs]
 
     @property
     def key(self):
@@ -111,12 +111,12 @@ class HeardRobots:
         row.port, row.last, row.path = addr[1], now, path
         row.compid, row.autopilot, row.mav_type = msg.get_srcComponent(), msg.autopilot, msg.type
         row.armed = profiles.is_armed(msg.base_mode)
-        seen = row.ports.setdefault(addr[1], [now, now, 0])
+        seen = row.ports.setdefault((path, addr[1]), [now, now, 0])
         seen[1], seen[2] = now, seen[2] + 1
         for port in [p for p, (_first, last, _n) in row.ports.items() if now - last > GONE_S]:
             del row.ports[port]
-        speaking = [x for x in row.ports.values() if x[2] >= TWO_PORTS]
-        row.twins = any(a[0] < b[1] and b[0] < a[1] for a, b in itertools.combinations(speaking, 2))
+        speaking = [(p[0], *x) for p, x in row.ports.items() if x[2] >= TWO_PORTS]     # UDP and TCP: two ways, one robot
+        row.twins = any(a[0] == b[0] and a[1] < b[2] and b[1] < a[2] for a, b in itertools.combinations(speaking, 2))
 
     def rows(self, now):
         for key in [k for k, row in self._rows.items() if now - row.last > GONE_S]:

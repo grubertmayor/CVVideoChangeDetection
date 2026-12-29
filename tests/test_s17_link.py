@@ -6,6 +6,7 @@ import time
 
 from tests import WatchdogTestCase
 from tests.test_robot_link import wait_for
+from robot.chosen_robot import Verdict
 from robot.link import LinkState, MavLink, mavlink
 from tools.sim.robot_net import CONTROL, Drive, Net
 
@@ -192,6 +193,20 @@ class OutageTest(LinkCase):
             robot.transport.move(self.net.address())
         self.back(drive, robot, move, 5)
         self.assertEqual(robot.transport.lost_at_back, 0)
+
+
+    def test_the_second_address_is_followed_after_a_refusal_too(self):
+        """A second robot was noticed while driving: ARM is refused, the control of the first one goes on."""
+        robot = self.net.robot('udp_other')
+        drive = self.drive('udp', robot.typed)
+
+        def move():
+            drive.link._check.refused = Verdict('several_same', vehicles=(((1, 1), None),))
+            self.assertTrue(wait_for(lambda: drive.link.status().refusal == 'several_same', 2))
+            robot.outage(4.0)
+            robot.transport.move(self.net.address())
+        self.back(drive, robot, move, 5)
+        self.assertEqual(drive.link.status().refusal, 'several_same')
 
 
 class StrangersTest(LinkCase):

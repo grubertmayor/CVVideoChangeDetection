@@ -187,10 +187,16 @@ class RobotCheck:
         self.uneven = set()           # (sysid, compid) whose clock was seen to jump (a simulated autopilot)
         self._clock_seen = {}         # (sysid, compid) -> its last known clock offset: the numbers themselves expire
         self._verdict = None
+        self.refused = None           # Verdict: a second robot noticed after the choice; the chosen one is still followed
         self._decided_at = None
         self._decide_at = now         # not worked out again before
 
     # -- UDP: who may come in ---------------------------------------------------------------------------
+    @property
+    def chosen(self):
+        """The Verdict 'one' (its source may change while driving), also after a second robot was noticed; else None."""
+        return self._verdict if self._verdict is not None and self._verdict.kind == 'one' else None
+
     @property
     def deciding(self):
         return self._verdict is None or self._verdict.kind != 'one'
@@ -365,7 +371,7 @@ class RobotCheck:
         return out
 
     def _watching(self, now):
-        return now - self._decided_at < WATCH_S or self._odd(now)
+        return self.refused is None and (now - self._decided_at < WATCH_S or self._odd(now))
 
     def _odd(self, now):
         """The packets of the chosen robot look like two streams (or it has just restarted)."""
@@ -419,8 +425,8 @@ class RobotCheck:
             elif self._watching(now):
                 new = self._decide(now)
                 if new is not None and new.kind != 'one':
-                    self._verdict = new
-        return self._verdict
+                    self.refused = new
+        return self.refused or self._verdict
 
     def _decide(self, now):
         if self.stream:

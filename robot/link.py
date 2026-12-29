@@ -1036,6 +1036,7 @@ class MavLink:
                     self._check.look_again(now)          # its clock tells our robot from another one
         serve_probes(self._dials, ready, now, self._pack)
         for probe in list(self._dials):
+            probe.check.verdict(now)                     # once it is decided it is hardly asked any more
             beat = probe.beats.get(self._chosen)
             if beat is None:
                 if probe.beats and now - min(b[0] for b in probe.beats.values()) > SIDE_LIFE_S:
@@ -1054,7 +1055,8 @@ class MavLink:
                     self._dials.remove(probe)
                     probe.close()
                 continue
-            if silent and (self._refusal is None or same):
+            alive = heard is None or beat[1] > heard     # it spoke after the old one fell silent: no outage of both
+            if silent and alive and (self._refusal is None or same):
                 self._dials.remove(probe)
                 return probe
         return None
@@ -1100,14 +1102,28 @@ class MavLink:
         if pending:                                   # S12 R2: what the side connection brought before it won
             transport.pending = []
             self._parse(parser, pending, time.perf_counter())
-        for msg in getattr(transport, 'messages', ()):
-            self._handle(msg, time.perf_counter())    # S17: the HEARTBEAT this connection was taken for
+        for when, msg in getattr(transport, 'messages', ()):
+            self._replay(msg, when)
         sides = []                                    # S12 R2: side TCP connections (never send)
         try:
             return self._serve_loop(transport, parser, sides)
         finally:
             for side in sides:
                 side.close()
+
+    def _replay(self, msg, when):
+        """S17: the HEARTBEAT this connection was taken for, with the time it came. The packets around it were read before the
+        link had the connection: its number says nothing about lost ones."""
+        def forget_number():
+            stats = self._sources.get((msg.get_srcSystem(), msg.get_srcComponent()))
+            if stats is not None:
+                stats.last_seq = None
+        with self._lock:
+            forget_number()
+            when = max(when, self._last_target_rx or when)
+        self._handle(msg, when)
+        with self._lock:
+            forget_number()
 
     def _new_check(self, transport, now):
         """S17: the rule which sender is the robot, for this socket."""
@@ -1145,9 +1161,10 @@ class MavLink:
                     return True
             elif verdict is not None and verdict.kind != 'one' and self._refusal is None:
                 self._refuse(verdict)                 # found while driving: nothing is cut, ARM is blocked
-            elif self.is_udp and verdict is not None and verdict.proven and verdict.source != transport.peer:
-                transport.choose(verdict.source, verdict.destination, now)     # its second address changed, proven anew
-                privacy.register(*verdict.source)
+            robot = check.chosen if self._chosen is not None else None
+            if self.is_udp and robot is not None and robot.proven and robot.source != transport.peer:
+                transport.choose(robot.source, robot.destination, now)         # its second address changed, proven anew
+                privacy.register(*robot.source)
                 self._events.append(('choice', ('other_address', self._choice_info(now))))
             if not self._others_told and self._chosen is not None and now - check.opened >= OTHERS_AFTER_S:
                 if self._others(now):

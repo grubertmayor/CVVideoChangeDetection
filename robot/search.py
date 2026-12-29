@@ -128,7 +128,7 @@ class TcpProbe:
         """The stream for the link: it goes on with this parser; the vehicle's last HEARTBEAT is handled again."""
         beat = self.beats.get(key)
         self.stream.parser = self.parser
-        self.stream.messages = [beat[3]] if beat else []
+        self.stream.messages = [(beat[1], beat[3])] if beat else []
         return self.stream
 
     def close(self):
@@ -154,6 +154,7 @@ class _UdpPath:
         self.settings = search.settings.for_method(method)
         self.transport = self.check = None
         self.parsers = UdpParsers()
+        self._next_beat = 0.0
         self.received = self.frames = 0                      # from behind the typed address
         self.stations = set()
 
@@ -191,7 +192,12 @@ class _UdpPath:
         if self.transport.unreachable:
             self.transport.unreachable = False
             check.unreachable(now)
-        for kind, number, addr in check.due(now) if not self.muted else ():
+        due = check.due(now) if not self.muted else []
+        if (not due and self.search.keep and check.write and not self.muted and now >= self._next_beat
+                and (verdict := check.verdict(now)) is not None and verdict.kind != 'one'):
+            self._next_beat = now + BEAT_EVERY_S         # the list: such a server writes only to who writes to it
+            due = [('heartbeat', None, check.address)]
+        for kind, number, addr in due:
             try:
                 self.transport.send_to(self.search.pack(our_heartbeat() if kind == 'heartbeat' else
                                                         number_request(number)), addr)
@@ -266,7 +272,7 @@ class _TcpClientPath:
                     self._failed('tcp_timeout', {}, now)
             if self.probe is not None:
                 if self.probe.sock in ready:
-                    self.probe.read(now)
+                    self.probe.read(now, self.search.heard)
                     self.received, self.frames = max(self.received, self.probe.received), self.probe.frames
                     self.stations |= self.probe.stations
                 self.probe.speak(now, self.search.pack)
@@ -274,6 +280,11 @@ class _TcpClientPath:
             self._failed(exc.code, exc.fmt, now)
         except (_Closed, OSError) as exc:
             self._failed('tcp_reset', {'error': exc}, now)
+
+    def ask(self, data, addr):
+        """A question of the list to the robot on this connection."""
+        if self.probe is not None and self.probe.address == addr:
+            self.probe.stream.send(data, droppable=True)
 
     def verdict(self, now):
         return self.probe.check.verdict(now) if self.probe is not None else None
@@ -575,11 +586,13 @@ class RobotSearch:
     def _ask_uids(self, paths, now):
         """The list wants the board of each robot in it: robot.heard says whom to ask and how often."""
         udp = next((p for p in paths if p.kind.startswith('udp') and p.transport is not None), None)
-        tcp = next((p for p in paths if p.kind == 'tcp_listen' and p.server is not None), None)
+        tcp = [p for p in paths if p.kind.startswith('tcp')]
         for addr, path, msg in self.heard.questions(now):
             try:
-                if path == 'tcp' and tcp is not None:
-                    tcp.ask(self.pack(msg), addr)
+                if path == 'tcp':
+                    data = self.pack(msg)
+                    for way in tcp:
+                        way.ask(data, addr)
                 elif path == 'udp' and udp is not None:
                     udp.transport.send_to(self.pack(msg), addr)
             except OSError as exc:

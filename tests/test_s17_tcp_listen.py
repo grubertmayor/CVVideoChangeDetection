@@ -1,6 +1,8 @@
 """S17 B: TCP listen: the robot dials this PC. Only its address is accepted, a new connection of it takes over only when
 the old one is dead, the port is free again after every end. Real sockets, virtual boards (tools/sim/robot_net.py)."""
+import collections
 import socket
+import threading
 import time
 
 from tests.test_robot_link import wait_for
@@ -23,6 +25,49 @@ class ListenCase(LinkCase):
         before = self.sticks(robot)
         time.sleep(seconds)
         return self.sticks(robot) - before
+
+
+class Spare:
+    """A second connection of a robot of robot_net: its own packet numbers, the clock of the same autopilot."""
+
+    def __init__(self, robot, target):
+        self.robot, self.silent, self.received = robot, False, collections.Counter()
+        self.sock = socket.create_connection(target, 3, source_address=(robot.typed[0], 0))
+        self.sock.settimeout(0.05)
+        self.out = mavlink.MAVLink(None, srcSystem=1, srcComponent=1)
+        self.stopped = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _send(self, msg):
+        self.sock.sendall(msg.pack(self.out))
+        self.out.seq = (self.out.seq + 1) % 256
+
+    def _run(self):
+        parser, beat = mavlink.MAVLink(None), 0.0
+        parser.robust_parsing = True
+        while not self.stopped:
+            try:
+                data = self.sock.recv(65535)
+                if not data:
+                    return
+            except socket.timeout:
+                data = b''
+            except OSError:
+                return
+            for msg in parser.parse_buffer(data) or []:
+                self.received[msg.get_type()] += 1
+                if msg.get_type() == 'TIMESYNC' and not self.silent:
+                    self._send(mavlink.MAVLink_timesync_message(int((time.perf_counter() - self.robot.t_boot) * 1e9), msg.ts1))
+            if not self.silent and time.perf_counter() - beat >= 1.0:
+                beat = time.perf_counter()
+                self._send(mavlink.MAVLink_heartbeat_message(mavlink.MAV_TYPE_GROUND_ROVER,
+                                                             mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 4, 3))
+
+    def close(self):
+        self.stopped = True
+        self.thread.join(2)
+        self.sock.close()
 
 
 class OneRobotTest(ListenCase):
@@ -87,6 +132,52 @@ class RedialTest(ListenCase):
         self.assertTrue(wait_for(lambda: drive.link.status().refusal == 'several_same', 6), drive.hints)
         self.assertGreaterEqual(self.sticks_in(robot, 2.0), 40)
         self.assertEqual([k for k in twin.received if k not in BEHIND_ONE_ADDRESS], [])
+
+    def spare(self, robot):
+        """The robot dialled a second time and holds both connections."""
+        spare = Spare(robot, self.net.pc)
+        self.addCleanup(spare.close)
+        return spare
+
+    def test_a_total_outage_is_no_takeover(self):
+        """Both connections go silent at once: the link is lost, the spare one must not make it look alive again."""
+        robot = self.dialing()
+        drive = self.listen(robot.typed)
+        self.assert_drives(drive, robot, connect_s=2.5)
+        spare = self.spare(robot)
+        time.sleep(2.5)
+        self.assertIsNone(drive.link.status().refusal)
+        states, sent = [], spare.received['MANUAL_CONTROL']
+        spare.silent = True
+        robot.outage(6.0)
+        drive.link.subscribe('state', lambda _old, new, _s: states.append(new.value))
+        t0 = time.perf_counter()
+        self.assertTrue(wait_for(lambda: drive.link.state == LinkState.LOST, 5), states)
+        self.assertLess(time.perf_counter() - t0, 3.6)
+        self.assertNotIn('CONNECTED', states)
+        self.assertEqual(spare.received['MANUAL_CONTROL'], sent)
+
+    def test_a_spare_connection_is_not_questioned_for_ever(self):
+        robot = self.dialing()
+        drive = self.listen(robot.typed)
+        self.assert_drives(drive, robot, connect_s=2.5)
+        spare = self.spare(robot)
+        time.sleep(3.0)
+        before = spare.received['TIMESYNC']
+        self.assertGreater(before, 2)
+        time.sleep(3.0)
+        self.assertLessEqual(spare.received['TIMESYNC'] - before, 8)       # was 20 a second for the whole drive
+        self.assertIsNone(drive.link.status().refusal)
+
+    def test_a_takeover_is_no_packet_loss(self):
+        robot = self.dialing()
+        drive = self.listen(robot.typed)
+        self.assert_drives(drive, robot, connect_s=2.5)
+        robot.transport.leave()
+        t0 = time.perf_counter()
+        self.assertTrue(wait_for(lambda: robot.sticks and robot.sticks[-1] > t0 + 0.5, 5))
+        time.sleep(2.0)
+        self.assertLess(drive.link.status().loss_window or 0.0, 0.02)
 
     def test_a_second_robot_number_never_takes_the_control(self):
         robot = self.dialing()

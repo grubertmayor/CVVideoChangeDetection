@@ -447,6 +447,21 @@ class RuleTest(unittest.TestCase):
                 self.assertFalse(world.check.admits(old, b'', world.now))
                 self.assertFalse(world.check.admits(liar, b'', world.now))
 
+    def test_a_second_robot_noticed_while_driving_does_not_lose_the_first(self):
+        """ARM is refused then, the control goes on: also when the robot begins to answer from another address."""
+        world = self.world()
+        place = world.place(TYPED, Autopilot(-100), answers_from=('10.8.0.2', 14550))
+        self.assertTrue(world.run(6).proven)
+        place['pilots'] += (Autopilot(-4000, seq=140),)
+        world.run(world.now + 4, stop=False)
+        self.assertEqual(world.check.verdict(world.now).kind, 'several_same')
+        world.run(world.now + 8, stop=False)
+        place['source'] = ('10.8.0.9', 14550)
+        world.run(world.now + 6, stop=False)
+        self.assertEqual(world.check.chosen.source, ('10.8.0.9', 14550))
+        self.assertEqual(world.check.verdict(world.now).kind, 'several_same')
+        self.assertEqual(world.written_to(), {TYPED})
+
     def test_after_a_refusal_nothing_more_is_sent_and_nobody_is_picked(self):
         for other in (1, 2):
             world = self.world()
