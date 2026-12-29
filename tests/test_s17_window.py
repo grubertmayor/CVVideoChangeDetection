@@ -180,6 +180,32 @@ class RideTest(WindowCase):
         self.assertNotIn(first.typed[0], self.journal())
 
 
+class LossyLinkTest(WindowCase):
+    def test_a_new_profile_over_a_link_that_loses_most_packets(self):
+        """It takes longer than the 6 s after which the window calls an address silent: the robot is heard, so the window waits."""
+        robot = self.net.robot('udp_wait', args=('--prearm-seconds', 0, '--loss', 0.6, '--delay-ms', 300, '--jitter-ms', 30))
+        self.save('lossy', robot)
+        self.choose('lossy')
+        started = time.perf_counter()
+        self.connect()
+        client, hints = self.ui.controller.client, []
+
+        def looked():
+            hint = self.status().get('hint_code')
+            if hint and hint not in hints:
+                hints.append(hint)
+            return self.status().get('link') == 'CONNECTED' or self.ui.list is not None or self.ui.silent is not None
+        self.assertTrue(wait(looked, 45), self.journal())
+        self.assertEqual((self.ui.list, self.ui.silent), (None, None), hints)
+        self.assertIs(self.ui.controller.client, client)
+        self.assertGreater(time.perf_counter() - started, 6.0)
+        self.assertEqual(hints, ['checking'], self.journal())
+        self.assertIn('Робота чути, перевіряю', self.journal())
+        self.assertTrue(wait(lambda: len(robot.stick_x) > 20, 10))
+        self.disconnect()
+        self.check(robot)
+
+
 class ListTest(WindowCase):
     def test_a_silent_address_the_list_a_pick_and_a_ride(self):
         robot = self.net.robot('udp_push_follow', args=('--prearm-seconds', 0))
