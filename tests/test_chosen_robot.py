@@ -249,6 +249,43 @@ class RuleTest(unittest.TestCase):
             world.check.feed(msg, TYPED, world.now)
         self.assertEqual(world.run(6).kind, 'one')
 
+    def test_a_robot_that_is_heard_is_known_to_be_there_before_the_decision(self):
+        """Whoever waits (the window, the search, the list) must not call it missing meanwhile."""
+        world = self.world(loss=0.6, rtt=0.6, jitter=0.1)
+        world.place(TYPED, Autopilot(-100))
+        heard = []
+        while world.run(world.now + 0.1) is None:
+            heard.append(world.check.checking(world.now))
+        self.assertGreater(world.now, 6.0)                                         # it is a slow one
+        self.assertTrue(all(heard[heard.index(True):]), heard)
+        self.assertLess(heard.index(True), 40)
+        self.assertFalse(world.check.checking(world.now))                          # decided
+
+    def test_an_autopilot_whose_heartbeats_were_all_lost_so_far_is_there_too(self):
+        world = self.world()
+        world.place(TYPED, Autopilot(-100))['next_hb'] = 1e9
+        self.assertIsNone(world.run(8))
+        self.assertTrue(world.check.checking(world.now))
+        self.assertIsNone(world.run(30))
+        self.assertFalse(world.check.checking(world.now))                          # no HEARTBEAT at all: that is the reason
+
+    def test_nobody_else_counts_as_the_heard_robot(self):
+        world = self.world()
+        self.strangers(world, 3)
+        station = Autopilot(-5, sysid=255, compid=190, mav_type=mavlink.MAV_TYPE_GCS, autopilot=mavlink.MAV_AUTOPILOT_INVALID)
+        world.place(TYPED, station, pushes=True)
+        self.assertIsNone(world.run(8))
+        self.assertFalse(world.check.checking(world.now))
+
+    def test_a_robot_that_fell_silent_before_the_decision_is_gone(self):
+        world = self.world(loss=0.6, rtt=0.6, jitter=0.1)
+        place = world.place(TYPED, Autopilot(-100), pushes=True)
+        self.assertIsNone(world.run(2.5))
+        self.assertTrue(world.check.checking(world.now))
+        del world.places[TYPED]
+        self.assertIsNone(world.run(9))
+        self.assertFalse(world.check.checking(world.now), place)
+
     def test_a_bad_link_still_finds_the_robot(self):
         found = {0.2: 0, 0.4: 0, 0.6: 0}
         for loss in found:

@@ -536,6 +536,21 @@ class WindowTest(DialogCase):
         self.assertEqual((len(self.clients), self.clients[-1].running, self.ui.list), (2, True, None))
         self.assertEqual(self.store.get('fresh').host, '100.64.0.77')
 
+    def test_a_robot_that_is_heard_but_not_sure_yet_is_not_called_silent(self):
+        """On a lossy link the check takes longer than the 6 s after which the window acts."""
+        self.assertIn('checking', HINTS)
+        self.assertNotIn('checking', SILENT)
+        for name, known in (('slow-new', False), ('slow-known', True)):
+            with self.subTest(name):
+                self.open(name, 'auto', '100.64.0.79', 14575)
+                if known:
+                    self.store.known.update(self.store.get(name).ident, uid='5' * 16, sysid=1, mav_type=10, method='udp_client')
+                self.ui.connect()
+                self.status(**dict(self.WAITING, hint_code='checking', hint=HINTS['checking'].format(s=9)))
+                self.assertTrue(self.clients[-1].running)
+                self.assertEqual((self.ui.list, self.ui.silent), (None, None))
+                self.ui.disconnect()
+
     def test_a_robot_that_worked_before_is_silent(self):
         self.open('before', 'auto', '100.64.0.78', 14574)
         self.store.known.update(self.store.get('before').ident, uid='1' * 16, sysid=1, mav_type=10, method='udp_client')

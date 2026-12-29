@@ -76,6 +76,7 @@ REUSE_S = 6.0                # a packet number used for two packets within this 
 ODD_MIN = 3                  # this many packets that do not fit one stream ...
 ODD_NOW_S = 3.0              # ... within this time look like two streams
 STREAMS_S = 8.0              # ... and are two when that goes on this long: a restart is over after REUSE_S
+HEARD_S = 5.0                # a vehicle behind the address that spoke within this time is there
 PORT_GONE_S = 3.0            # another port of the typed IP silent this long was given up by whoever had it
 BOOT_SLACK_S = 2.0           # the last packet of our robot was on its way up to this long before its board restarted
 
@@ -245,6 +246,23 @@ class RobotCheck:
     @property
     def deciding(self):
         return self._verdict is None or self._verdict.kind != 'one'
+
+    @property
+    def vehicle_at(self):
+        """When a vehicle (its HEARTBEAT is known) spoke last behind the address, chosen or not; None: never."""
+        return max((s.keys[k][1] for s in self.sources.values() for k in s.heartbeats if k in s.keys), default=None)
+
+    def checking(self, now):
+        """The robot is heard, but it is not sure yet that it is the only one: over a lossy link that takes long. Whoever
+        waits for a robot goes on waiting; the decision has an end of its own (MAX_CHECK_S). An autopilot that speaks
+        without a HEARTBEAT counts for that long as well: they may all have been lost."""
+        if self._verdict is not None:
+            return False
+        at = self.vehicle_at
+        if at is None:
+            at = max((last for s in self.sources.values() for first, last, _n in s.keys.values()
+                      if now - first <= MAX_CHECK_S), default=None)
+        return at is not None and now - at <= HEARD_S
 
     def admits(self, addr, data, now):
         """True: this datagram is from behind the typed address, parse it and feed() it. False: a stranger."""

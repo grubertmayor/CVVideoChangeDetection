@@ -466,7 +466,8 @@ def check_connection(link, settings=None, on_progress=None, tunnel_watch=None, s
     search = RobotSearch(link, link.search_methods, keep=True)
     first = None
     try:
-        while run.left() > 0 and not run.stop.is_set():
+        while ((run.left() > 0 or first is None and search.checking(time.perf_counter()))        # heard: wait until it is sure
+               and not run.stop.is_set()):
             search.step(0.05)
             now = time.perf_counter()
             for method, verdict in list(search.verdicts.items()):

@@ -115,7 +115,8 @@ class RobotList:
             while not self._stop.is_set():
                 search.step(STEP_S)
                 now = time.perf_counter()
-                if typed_s and now - search.opened > typed_s:
+                proven = bool(search.verdicts) and search.refusal is None and not self.answered       # about to be told
+                if typed_s and now - search.opened > typed_s and not (proven or search.checking(now)):
                     typed_s = 0.0
                     search.leave_typed_alone()
                 if now - published >= PUBLISH_S:

@@ -333,6 +333,8 @@ HINTS = {
                           'під\'єднано до цього каналу.',
     'heartbeat_lost': 'Від робота {s:.1f} с не надходить жодного повідомлення. Перевірте живлення робота і мережу.',
     # S17: the robot is the device behind the typed address
+    'checking': 'Робота чути, перевіряю, чи він за цією адресою один ({s:.0f} с). На поганому зв’язку це триває довше, '
+                'зазвичай до 20 с.',
     'no_address': 'Не вказано IP робота: програма сама нікого не вибирає. На цьому порту чути роботів: {n}. Впишіть IP '
                   'свого робота або виберіть його у «Показати роботів».',
     'several_same': 'За цією адресою кілька роботів з однаковим номером: програма не може їх розрізнити.',
@@ -979,7 +981,7 @@ class MavLink:
         """S17 C: Auto: after NOT_FOUND_S the user is told why, the search goes on. A robot that was never reached: until
         GIVE_UP_S; one that worked before may just be switched off: until the user disconnects."""
         waited = now - search.opened
-        if waited < NOT_FOUND_S:
+        if waited < NOT_FOUND_S or self._still_checking(now, search, waited):
             return
         why = reasons.reasons(search.evidence(now))
         text = reasons.text(why)
@@ -988,10 +990,19 @@ class MavLink:
         if waited > GIVE_UP_S and not self.settings.first_method:
             raise _OpenError('not_found', text=text)
 
+    def _still_checking(self, now, check, waited):
+        """The robot answers, it is only not sure yet that it is one: that is said, and nobody calls it missing. check: a
+        RobotCheck or a RobotSearch."""
+        if not check.checking(now):
+            return False
+        with self._lock:
+            self._set_hint('checking', HINTS['checking'].format(s=waited))
+        return True
+
     def _waiting_hint(self, now, search):
         s = self.settings
         waited = now - search.opened
-        if waited < s.no_heartbeat_hint_s:
+        if waited < s.no_heartbeat_hint_s or self._still_checking(now, search, waited):
             return
         with self._lock:
             if not s.host:
@@ -1422,6 +1433,8 @@ class MavLink:
             return None
         with self._lock:
             since = max(self._connected_at or now, self._target_rx_on_socket or 0.0)
+            if self._chosen is None and self._check is not None:      # S17: heard, but not sure yet that it is one
+                since = max(since, self._check.vehicle_at or 0.0)
         quiet = now - since
         return quiet if quiet > s.tcp_stale_reconnect_s else None
 
@@ -1755,6 +1768,8 @@ class MavLink:
         if self._state != LinkState.WAITING_HEARTBEAT or now - self._connected_at < s.no_heartbeat_hint_s:
             return
         waited = now - self._connected_at
+        if self._check is not None and self._still_checking(now, self._check, waited):
+            return
         others = [k for k in self._sources]
         fmt = dict(addr=s.address, host=s.host, s=waited, device=s.host, baud=s.port)
         if others:

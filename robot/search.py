@@ -208,6 +208,9 @@ class _UdpPath:
     def verdict(self, now):
         return self.check.verdict(now) if self.check is not None else None
 
+    def checking(self, now):
+        return self.check is not None and self.check.checking(now)
+
     @property
     def silent_for_sure(self):
         """ICMP said that nobody listens on the typed port, and nothing ever came."""
@@ -289,6 +292,9 @@ class _TcpClientPath:
     def verdict(self, now):
         return self.probe.check.verdict(now) if self.probe is not None else None
 
+    def checking(self, now):
+        return self.probe is not None and self.probe.check.checking(now)
+
     @property
     def check(self):
         return self.probe.check if self.probe is not None else None
@@ -368,6 +374,9 @@ class _TcpListenPath:
             if self._best is None:
                 self._best = probe
         return self._best.check.verdict(now) if self._best is not None else None
+
+    def checking(self, now):
+        return any(probe.check.checking(now) for probe in self.probes)
 
     @property
     def check(self):
@@ -493,6 +502,10 @@ class RobotSearch:
     def worked(self, method):
         """The path is open again: its earlier failure is no longer the reason."""
         self.failures.pop(method, None)
+
+    def checking(self, now):
+        """A robot is heard behind the address, it is not sure yet that it is one only: not found is not said now."""
+        return not self.done and any(path.checking(now) for path, _at, opened in self.paths.values() if opened)
 
     def strangers(self, now):
         """Other robots (or callers) heard on our port."""

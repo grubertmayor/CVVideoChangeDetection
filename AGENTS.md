@@ -235,8 +235,9 @@ Robot safety:
   answer to our question; an answer from another address counts only then. Commands go to the typed address, nothing is sent
   to other robots. Several robots behind one address: no driving until the user picks one; with one sysid it is refused.
   One robot is chosen only when a second one is next to impossible (one in a million), so a first connection over a lossy link
-  takes longer. After an outage another port of the address is ours only with the same board uid, or by its clock (it runs on, or
-  it was switched on after the last packet of our robot).
+  takes longer; a robot that is heard meanwhile is never called missing, given up or reconnected. After an outage another port
+  of the address is ours only with the same board uid, or by its clock (it runs on, or it was switched on after the last packet of
+  our robot).
 - The profile has one address and one port, the type is Auto by default. No field for a sysid or a second port in the window; an old
   profile with two ports keeps them and shows the second one. `--sysid` is for the console only.
 - Auto tries UDP, TCP client and TCP listen at once, UDP before TCP, and keeps the way it found; nothing is switched while
