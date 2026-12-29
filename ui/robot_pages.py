@@ -196,7 +196,7 @@ class ProfilePage(Page):
         self.button('Що відомо про робота', 'Профіль, ідентифікатор плати, мапінг RC. Консоль: pixi run robot_profile show НАЗВА',
                     lambda: self.pages.need_profile() and self.run('robot_profile', ['show', name()]))
         self.button('Усі профілі', 'Консоль: pixi run robot_profile list', lambda: self.run('robot_profile', ['list']))
-        self.button('Створити профіль…', 'Назва, IP робота, порт і камери; спосіб підключення програма знайде сама (Auto). '
+        self.button('Створити профіль…', 'Назва, IP робота, порт і камери; спосіб підключення програма знайде сама. '
                     'Консоль: pixi run robot_profile add НАЗВА АДРЕСА ПОРТ', self.add, row=2)
         self.button('Редагувати профіль…', 'Назва, підключення, примітка й камери. '
                     'Схема коліс зберігається.',
