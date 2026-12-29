@@ -51,7 +51,7 @@ Ukrainian.
   honest count of missed objects, `obvious_bench.py` + `obvious_scenes.py` hands and light changes, `session_bench.py` + `session_scenes.py`
   clips cut from the user's own pictures (local only, skipped where they are missing), `room_bench.py` + `room_scenes.py` the light
   switched, arms at the edge and small people far away, also from his pictures, robot setup, video checks). `tools/sim/` holds simulators and benches
-  (fake robot, `robot_net.py` many robots at once with a count of what the wrong ones received, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
+  (fake robot, `robot_net.py` many robots at once with a count of what the wrong ones received, `robot_soak.py` long random runs of it, `sitl_net.py` three real ArduPilots with one number, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
   the Starlink link model, `tcp_model.py` TCP with congestion control over it, `link_bench.py` video + control);
   `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
   holds parameter optimisation.

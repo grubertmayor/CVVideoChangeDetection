@@ -230,6 +230,9 @@ class UdpPush(UdpListen):
             chunks.append(data)
 
 
+SELECT_ERRORS_MAX = 100          # in a row: no dropped connection, a real fault
+
+
 class TcpListen:
     name = 'tcp-listen'
 
@@ -275,31 +278,35 @@ class TcpListen:
                 self.client = conn
                 self._new = True
                 self._accepted += 1
-        if self.client is None:
-            return []
+        client = self.client                      # a test may drop() it from its own thread at any moment
         chunks = []
-        while True:
+        while client is not None:
             try:
-                data = self.client.recv(65535)
+                data = client.recv(65535)
             except (BlockingIOError, InterruptedError):
-                return chunks
+                break
             except OSError:
                 data = b''
             if not data:
-                self.client.close()
-                self.client = None
-                return chunks
+                self._gone(client)
+                break
             chunks.append(data)
+        return chunks
+
+    def _gone(self, client):
+        client.close()
+        if self.client is client:
+            self.client = None
 
     def send(self, data):
-        if self.client is None:
+        client = self.client
+        if client is None:
             return False
         try:
-            self.client.sendall(data)
+            client.sendall(data)
             return True
         except OSError:
-            self.client.close()
-            self.client = None
+            self._gone(client)
             return False
 
     @property
@@ -313,15 +320,15 @@ class TcpListen:
     def drop(self, reset=True):
         """S6.9 test hook: close the client's connection; reset=True sends a TCP RST (WinError 10054 on the
         GCS side, as the robot's bridge did after the user's Wi-Fi outage)."""
-        if self.client is None:
+        client = self.client
+        if client is None:
             return
         if reset:
             try:
-                self.client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
             except OSError:
                 pass
-        self.client.close()
-        self.client = None
+        self._gone(client)
 
     @property
     def clients_accepted(self):
@@ -467,6 +474,7 @@ class FakeRobot:
         tick = 1.0 / TICK_HZ
         next_tick = time.perf_counter()
         next_status = next_tick + 1.0
+        select_errors = 0
         while not self._stop.is_set():
             now = time.perf_counter()
             wake = min(next_tick, next_status)
@@ -488,10 +496,15 @@ class FakeRobot:
             else:
                 try:
                     ready, _w, _x = select.select(self.transport.fileno_list(), [], [], timeout)
+                    select_errors = 0
                 except (OSError, ValueError):
                     if self._stop.is_set():
                         return
-                    raise
+                    select_errors += 1
+                    if select_errors > SELECT_ERRORS_MAX:
+                        raise
+                    ready = []                         # a test dropped the connection in this very moment
+                    time.sleep(0.001)
             if outage and not stream:
                 self.transport.receive(ready)          # UDP: lost in the outage
             elif not outage:

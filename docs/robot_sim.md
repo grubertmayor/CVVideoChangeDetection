@@ -1431,6 +1431,11 @@ address, answer no TIMESYNC and so on, with other robots and noise around them. 
 from us by type; the number has to be 0. Our side is bound to 127.0.0.1, because Windows does not allow 0.0.0.0:P next to
 127.0.0.10:P. Numbers: `docs/s17_progress.md`.
 
+`python -m tools.sim.robot_soak soak|switch|fuzz|load` are long runs over it: random sequences (a printed seed repeats one), switches
+between two profiles, broken packets while driving, 20 talking robots. `python -m tools.sim.sitl_net` starts `ArduRover.elf` three times
+with sysid 1, each behind its own board, and drives them one after the other: ARM, wheels, DISARM; the other two must not notice.
+The clock of SITL on a busy PC stops and catches up by up to 0.2 s; the program takes that for one robot.
+
 ## S9: визначення підключення і схема з параметрів на SITL (2026-12-19)
 
 > Стан до S17. Тепер кадри з чужої адреси нікого не вибирають, а випадок (2) лишається без робота.

@@ -49,8 +49,8 @@ CONSOLE_ONLY = ('tools/opt', 'presets', 'eval_events', 'eval_corruption', 'eval_
                 'manual_probe', 'rc_override_probe', 'reconnect_drive', 'teleop_drive',
                 # S12: the link model (fit from ride records)
                 'fit_link', 'link_model', 'link_bench',
-                # S17: the virtual network of many robots
-                'robot_net')
+                # S17: the virtual network of many robots, its long runs, three SITL rovers with one number
+                'robot_net', 'robot_soak', 'sitl_net')
 
 # pixi tasks that are another name of a tool above
 PIXI_ALIASES = {'run': 'app', 'run_webcam': 'app'}

@@ -1,6 +1,7 @@
 """S17 T0: the virtual robot network itself (tools/sim/robot_net.py): the boards behave as described, and the invariant
 counter really sees a packet to a wrong robot. No program code is judged here."""
 import socket
+import threading
 import time
 
 from tests import WatchdogTestCase
@@ -173,3 +174,40 @@ class BoardTest(NetCase):
                     self.assertEqual(robot.typed[1], net.port)
                     self.assertEqual(robot.types, ('auto', KINDS[kind]))
         self.assertTrue(wait_for(lambda: threading.active_count() <= before, 3), threading.enumerate())
+
+
+class DroppedFromAnotherThreadTest(WatchdogTestCase):
+    """A test cuts the connection from its own thread, at any moment: the simulated robot has to live on."""
+
+    def test_the_robot_survives(self):
+        for kind in ('tcp_server', 'tcp_server_many', 'tcp_dial'):
+            with self.subTest(kind), Net(seed=9) as net:
+                robot = net.robot(kind, **({'again_s': (0.0, 0.0)} if kind == 'tcp_dial' else {}))
+                server = socket.create_server(net.pc) if kind == 'tcp_dial' else None
+                stop, client = threading.Event(), None
+
+                def drop():
+                    while not stop.wait(0.0005):
+                        robot.transport.drop(True)
+                thread = threading.Thread(target=drop, daemon=True)
+                thread.start()
+                try:
+                    if server is not None:
+                        server.settimeout(0.5)
+                    end = time.perf_counter() + 4.0
+                    while time.perf_counter() < end and robot._thread.is_alive():
+                        try:
+                            client = server.accept()[0] if server is not None else socket.create_connection(robot.typed, 0.5)
+                            for _i in range(20):
+                                client.sendall(b'x' * 200)
+                        except OSError:
+                            pass
+                        finally:
+                            if client is not None:
+                                client.close()
+                    self.assertTrue(robot._thread.is_alive(), 'the thread of the simulated robot died')
+                finally:
+                    stop.set()
+                    thread.join(2)
+                    if server is not None:
+                        server.close()

@@ -214,25 +214,27 @@ class TcpMany(fake_robot.TcpListen):
                 except OSError:
                     data = b''
                 if not data:
-                    self.clients.remove(conn)
-                    conn.close()
+                    self._gone(conn)
                     break
                 chunks.append(data)
         return chunks
+
+    def _gone(self, conn):
+        self.clients = [c for c in self.clients if c is not conn]      # a new list: tests drop() from their own thread
+        conn.close()
 
     def send(self, data):
         for conn in list(self.clients):
             try:
                 conn.sendall(data)
             except OSError:
-                self.clients.remove(conn)
-                conn.close()
+                self._gone(conn)
         return bool(self.clients)
 
     def drop(self, reset=True):
         for conn in list(self.clients):
             _close_tcp(conn, reset)
-        self.clients = []
+            self._gone(conn)
 
     def close(self):
         self.drop(False)
@@ -267,7 +269,8 @@ class TcpDial:
         return self.client is not None
 
     def fileno_list(self):
-        return [self.client if self.client is not None else self._idle]
+        client = self.client
+        return [client if client is not None else self._idle]
 
     def pause(self, paused):
         self._paused = paused
@@ -297,16 +300,17 @@ class TcpDial:
             self._dialing = None
             self._later()
         elif writable:
+            self._dialing.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.client, self._dialing, self._new = self._dialing, None, True
-            self.client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def receive(self, _ready):
         if self.client is None:
             self._dial()
+        client = self.client                    # tests drop() it from their own thread
         chunks = []
-        while self.client is not None:
+        while client is not None:
             try:
-                data = self.client.recv(65535)
+                data = client.recv(65535)
             except (BlockingIOError, InterruptedError):
                 break
             except OSError:
@@ -318,10 +322,11 @@ class TcpDial:
         return chunks
 
     def send(self, data):
-        if self.client is None:
+        client = self.client
+        if client is None:
             return False
         try:
-            self.client.sendall(data)
+            client.sendall(data)
             return True
         except (BlockingIOError, InterruptedError):
             return False                        # the PC does not read: the packet is dropped
@@ -334,9 +339,9 @@ class TcpDial:
         return new
 
     def drop(self, reset=True):
-        if self.client is not None:
-            _close_tcp(self.client, reset)
-            self.client = None
+        client, self.client = self.client, None
+        if client is not None:
+            _close_tcp(client, reset)
             self._later()
 
     def rebind(self):
@@ -344,9 +349,9 @@ class TcpDial:
 
     def leave(self):
         """The router between us forgot the connection: nothing more comes on it and nobody closes it; dial again."""
-        if self.client is not None:
-            self.left.append(self.client)
-            self.client = None
+        client, self.client = self.client, None
+        if client is not None:
+            self.left.append(client)
             self._next = 0.0
 
     def close(self):
