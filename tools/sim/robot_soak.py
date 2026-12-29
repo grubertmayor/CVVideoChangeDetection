@@ -14,6 +14,7 @@ What has to hold in every run, and what the exit code says:
 import argparse
 import collections
 import ctypes
+import gc
 import json
 import logging
 import os
@@ -252,6 +253,8 @@ def soak(args):
 
 # --- the same process again and again ---------------------------------------------------------------------------
 def handles():
+    """The open handles of this process. Closed connections in reference cycles go first: they only wait for Python."""
+    gc.collect()
     if sys.platform != 'win32':
         return len(os.listdir('/proc/self/fd'))
     count = ctypes.c_ulong()
@@ -362,7 +365,7 @@ class Fuzz:
             elif how == 1:
                 part[rng.randrange(len(part))] ^= 1 << rng.randrange(8)  # one bit
             elif how == 2:
-                part += part                                            # doubled
+                part = part * 2                                         # doubled
             elif how == 3:
                 part = bytearray(rng.randbytes(rng.randrange(1, 400)))
             elif how == 4:
@@ -371,12 +374,14 @@ class Fuzz:
         return data[:1400]
 
     def _run(self):
+        start = time.perf_counter()
         while not self._stop.wait(self.period):
-            try:
-                self.rng.choice(self.socks[:2] if self.rng.random() < 0.7 else self.socks[2:]).sendto(self.packet(), self.target)
+            for _i in range(int((time.perf_counter() - start) / self.period) - self.sent):      # a timer of 16 ms: catch up
                 self.sent += 1
-            except OSError:
-                pass
+                try:
+                    self.rng.choice(self.socks[:2] if self.rng.random() < 0.7 else self.socks[2:]).sendto(self.packet(), self.target)
+                except OSError:
+                    pass
 
     def close(self):
         self._stop.set()
@@ -419,7 +424,10 @@ def fuzz(args):
     print(line('{} broken packets'.format(noise.sent), loud))
     print('states {}, refusal {}, wrong robots {}, strangers received {}, exceptions {}, errors in the log {}'.format(
         dict(states), refusal, wrong, received, crashed, sorted(set(errors.records))))
-    return 1 if wrong or received or crashed or errors.records or set(states) != {'CONNECTED'} else 0
+    few = noise.sent < 0.5 * args.rate_hz * args.seconds
+    if few:
+        print('too few broken packets: this run proves nothing')
+    return 1 if few or wrong or received or crashed or errors.records or set(states) != {'CONNECTED'} else 0
 
 
 def load(args):
