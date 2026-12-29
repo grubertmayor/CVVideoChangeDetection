@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 TIMEOUT_S = 5.0
 ALLOWED, NO_RULE, BLOCKED = 'allowed', 'no_rule', 'blocked'
 PROTOCOLS = {'tcp': (6, 256), 'udp': (17, 256)}           # 256: any
+UTF8 = '[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false\n'     # a pipe gets the OEM code page otherwise
 SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $f = New-Object -ComObject HNetCfg.FwPolicy2
@@ -59,9 +60,15 @@ def look(proto, port, host='', program=None, started=None):
     """The verdict for this program (sys.executable) and a robot at `host`. Never raises."""
     if sys.platform != 'win32':
         return None
+    lines = run(SCRIPT, started)
+    return None if lines is None else judge(lines, program or sys.executable, proto, port, our_address(host) if host else None)
+
+
+def run(script, started=None):
+    """The lines a PowerShell script prints, or None. started: gets the process, to kill it."""
     try:
-        with subprocess.Popen(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', SCRIPT], stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+        with subprocess.Popen(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', UTF8 + script],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as process:
             if started is not None:
                 started(process)
@@ -75,8 +82,7 @@ def look(proto, port, host='', program=None, started=None):
         return None
     if process.returncode:
         log.info('the Windows firewall was not read: code %s', process.returncode)
-    return judge(out.decode('utf-8', 'replace').splitlines(), program or sys.executable, proto, port,
-                 our_address(host) if host else None)
+    return out.decode('utf-8-sig', 'replace').splitlines()
 
 
 class Look:

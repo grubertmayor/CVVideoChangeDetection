@@ -136,6 +136,15 @@ class FirewallTest(unittest.TestCase):
         self.assertIn(verdict, ('allowed', 'no_rule', 'blocked', None))      # None: the PC was too busy to answer in time
 
 
+@unittest.skipUnless(sys.platform == 'win32', 'PowerShell')
+class PowerShellTest(unittest.TestCase):
+    def test_a_program_in_a_folder_with_cyrillic_letters_is_read_right(self):
+        """PowerShell writes cp866 to a pipe: such a path never matched and a rule that exists was «missing»."""
+        path = r'C:\Users\Їжак Олег\python.exe'
+        with mock.patch.object(firewall, 'TIMEOUT_S', 40.0):             # the first start on a busy PC takes over 5 s
+            self.assertEqual(firewall.run("'R:{}'".format(path)), ['R:' + path])
+
+
 class SearchTest(LinkCase):
     def search(self, methods=AUTO_METHODS, typed=None):
         typed = typed or (self.net.address(), self.net.port)

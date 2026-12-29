@@ -10,9 +10,10 @@ import tempfile
 from pathlib import Path
 
 from robot import mapping_transfer
+from robot.aux_outputs import AuxOutputStore, parse_output
 from robot.robot_profiles import ProfileStore, RobotProfile, resolve
 from tests import WatchdogTestCase
-from tools import robot_profile
+from tools import robot_aux, robot_profile
 
 OLD_PROGRAM = '199c703'            # what `git revert` of S17 brings back
 CAMERAS = [dict(name='front', url='rtsp://localhost/a', role='main')]
@@ -198,6 +199,17 @@ class NewTypesTest(Folder):
         RcMappingStore(self.folder).save('sysid1-base:5761', mapping)
         self.assertEqual(mapping_transfer.find_source('one', self.folder).key, 'sysid3-base:5760')
         self.assertEqual(mapping_transfer.find_source('two', self.folder).key, 'sysid1-base:5761')
+
+
+class FunctionsTest(Folder):
+    def test_copying_functions_keeps_to_the_robot_of_the_profile(self):
+        """Two robots were behind one address once; the profile knows which one is ours."""
+        store = AuxOutputStore(self.folder)
+        for sysid, name in ((1, 'лампа'), (2, 'гудок')):
+            store.save('sysid{}-100.64.0.10:14550'.format(sysid), parse_output(name, ['relay', '1']))
+        ProfileStore(self.folder).add(RobotProfile('robot1', 'auto', '100.64.0.10', 14550, sysid=1))
+        _label, outputs = robot_aux._source('robot1', self.folder)
+        self.assertEqual(list(outputs), ['лампа'])
 
 
 class ConsoleTest(Folder):

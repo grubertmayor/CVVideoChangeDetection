@@ -592,7 +592,7 @@ def _run_text(run):
 def _source_keys(settings, folder):
     """known_keys plus aux-only keys of this address; one sysid when --sysid is given (review S8.3)."""
     keys = known_keys(settings, folder)
-    sysid = settings.target_sysid
+    sysid = settings.target_sysid or settings.expected_sysid
     keys += [k for k in ao.AuxOutputStore(folder).keys() if k.endswith('-' + settings.address) and k not in keys
              and (not sysid or k == 'sysid{}-{}'.format(sysid, settings.address))]
     return keys
