@@ -194,6 +194,35 @@ numbers only (the simulated robot counted nothing else). For COM it is off: «В
 Tests: `tests.test_s17_profiles` 21, `tests.test_s17_form` 14, red before. Not mine: `test_ui_e2e_s10.FirstRobotEndToEndTest` wants 150 recorded video frames in 20 s;
 on this PC, busy with other programs, `master` itself gave 35 in one run and passed in another; the new code gave 37 to 98.
 
+## F. Window «Показати роботів»
+
+`robot/robot_list.py` is the thread behind the list: the same search as Auto (`RobotSearch`), told to listen on and to connect nobody. `ui/robot_list.py`
+is the window. It holds the port only while it is open.
+
+- A row comes with the first HEARTBEAT and goes 5 s after the last one. New rows go to the end; nothing is sorted again, so the row under the mouse stays.
+- «Уже в профілі» goes by the board uid, else by the address («інша плата» when the address is known and the board is not).
+- The uid is asked twice at most, only from a robot in DISARM, and nothing else is sent to anybody in the list (counted by the bench).
+- A robot that dials in by TCP is a row too when the type is TCP listen or Auto.
+
+Choices:
+- A profile of a listen type without an address opens the list at once and saves the picked IP: with these types there is nothing else to wait for.
+- The list opens by itself after 6 s of silence (the time of Auto for its own search); the typed address is asked on for 14 s behind the open
+  list, and when it answers it is taken, unless a row was picked.
+- With several robots behind one address the list shows them with their numbers; the picked number is kept as `expected_sysid` of this profile.
+- While a robot is connected the list stays closed. After a robot that was in ARM fell silent it never opens by itself; the button asks first whether
+  that robot is really off or in DISARM.
+
+Tests: `tests.test_s17_list` 30, red before (no such modules). The window with a real control process: section T1.
+
+## G. Journal, docs, rules
+
+A connection now leaves these lines (masked): the type and the way that was found («Відповідає введена адреса (Auto → UDP client)», «Відповідає інша
+адреса, перевірено», «Вибрано зі списку»), how many other robots are heard, every cause of D once, also one that is found out later (the firewall takes
+2-3 s), and a changed board. Tests: `tests.test_s17_journal` 3, red before (a later cause was lost, Auto was not named).
+
+`docs/ui_guide.md`, `robot_params.md`, `robot_sim.md`, `weak_link_setup.md` describe the types, the list, the errors and several robots; `AGENTS.md` has
+the map and the rules.
+
 ## Old tests that were changed, and why
 
 | test | why |

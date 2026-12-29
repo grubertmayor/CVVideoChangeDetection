@@ -51,8 +51,10 @@ present]` (результати 2026-12-16 — docs/robot_aux.md). fake_robot: `
 ## Link core: `robot/` (Qt-free)
 
 `robot.link.MavLink` is one robot connection for the tools now and the UI later: transport chosen
-strictly (`udp_client` / `udp_listen` / `tcp_client`, no automatic fallback), GCS HEARTBEAT 1 Hz from
-the start, target = the first vehicle autopilot (other GCS and companions listed, never chosen),
+by the type (`auto` searches all ways at once and then keeps the one it found; `udp_client` / `udp_listen` /
+`tcp_client` / `tcp_listen` strictly, no fallback), GCS HEARTBEAT 1 Hz to the typed address from the start,
+target = the autopilot behind the typed address (S17, never by its sysid; other robots, GCS and companions are
+listed and get nothing),
 states `DISCONNECTED → CONNECTING → WAITING_HEARTBEAT → CONNECTED ↔ DEGRADED (1.5 s) ↔ LOST (3 s)`,
 TCP reconnect with backoff 0.5 → 5 s, loss of the vehicle only, RTT from TIMESYNC (else
 COMMAND_ACK), Ukrainian hints. Once the vehicle has been heard the state follows its HEARTBEAT age
@@ -1421,7 +1423,18 @@ MANUAL_CONTROL, set `COM_RC_IN_MODE` (or its current equivalent) in the start sc
 5. Паралельно з Mission Planner запустити перевірку нашого клієнта на порту 5762:
    `bgslibrary\.pixi\envs\default\python.exe -m tools.sim_smoke tcp:127.0.0.1:5762`.
 
+## S17: many robots at once: `tools/sim/robot_net.py`
+
+`python -m tools.sim.robot_net` runs robots with one address each (127.A.B.N, no administrator rights) and one sysid for all:
+boards that wait for us, send by themselves, answer from another address, dial us over TCP, hide two autopilots behind one
+address, answer no TIMESYNC and so on, with other robots and noise around them. It counts what every other robot received
+from us by type; the number has to be 0. Our side is bound to 127.0.0.1, because Windows does not allow 0.0.0.0:P next to
+127.0.0.10:P. Numbers: `docs/s17_progress.md`.
+
 ## S9: визначення підключення і схема з параметрів на SITL (2026-12-19)
+
+> Стан до S17. Тепер кадри з чужої адреси нікого не вибирають, а випадок (2) лишається без робота.
+
 
 SITL-копія robot1 (`SITL_CONTRACT=0`, `SITL_EXTRA_PARM=tools\sim\robot1_replica.parm`, `--wipe`), потім
 `python -m tools.sim.detect_check`: (1) «127.0.0.1 5762» → `tcp_client`, 1 мс RTT, 3,0 с; (2) релей читає SITL на TCP

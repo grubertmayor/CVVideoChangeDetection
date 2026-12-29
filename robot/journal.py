@@ -299,6 +299,8 @@ class Journal:
     def _on_choice(self, code, info):
         """S17: how the robot was told from the others; never an address."""
         how, n = METHOD_TITLES.get(info['how'], info['how']), info['others']
+        if info.get('auto'):
+            how = 'Auto → ' + how
         with self._lock:
             if info.get('heartbeat') is not None and self._target is not None and self._vehicle is None:
                 self._heartbeat(info['heartbeat'], time.perf_counter(), self._target)

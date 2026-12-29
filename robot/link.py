@@ -70,8 +70,8 @@ log = logging.getLogger(__name__)
 
 EVENTS = ('state', 'target', 'statustext', 'hint', 'message', 'reconnect', 'bad_data', 'foreign_heartbeat',
           'foreign_control', 'udp_conflict', 'choice')
-# S17: 'choice' codes. info: {'how': ..., 'others': how many, 'vehicles': (Identity, ...)}, with the robot's address also
-# 'heartbeat': the HEARTBEAT it was chosen by (its 'message' event came before there was a target)
+# S17: 'choice' codes. info: {'how': the method, 'auto': the type is Auto, 'others': how many, 'vehicles': (Identity, ...)},
+# with the robot's address also 'heartbeat': the HEARTBEAT it was chosen by (its 'message' event came before there was a target)
 CHOICES = ('typed_address',            # the typed address answers
            'other_address',            # another address answers, it returned our numbers: the same device
            'others',                   # other robots are heard on this port (once)
@@ -480,6 +480,7 @@ class MavLink:
         self._connected_at = None             # transport up since (perf_counter)
         self._connects = 0
         self._hint = (None, None)
+        self._causes_told = set()          # codes of robot.reasons already told with this hint
         self._sources = {}                    # (sysid, compid) -> SourceStats
         self._vehicles = {}                   # (sysid, compid) -> Identity
         self._target = None                   # Identity
@@ -492,6 +493,7 @@ class MavLink:
         self._bad_data_last = (None, None)     # (reason, source)
         self._bad_data_header = None           # S6.8.6: FrameHeader.text()
         self.method = self.settings.method     # S17: how the link works (see LinkSettings.method)
+        self._auto = self.method == 'auto'
         self._check = None                     # RobotCheck: which sender is the robot (None on a serial port)
         self._chosen = None                    # (sysid, compid) the check (or a verified replacement) allows as target
         self._refusal = None
@@ -979,9 +981,10 @@ class MavLink:
         waited = now - search.opened
         if waited < NOT_FOUND_S:
             return
-        text = reasons.text(reasons.reasons(search.evidence(now)))
+        why = reasons.reasons(search.evidence(now))
+        text = reasons.text(why)
         with self._lock:
-            self._set_hint('not_found', HINTS['not_found'].format(text=text))
+            self._set_hint('not_found', HINTS['not_found'].format(text=text), why)
         if waited > GIVE_UP_S and not self.settings.first_method:
             raise _OpenError('not_found', text=text)
 
@@ -996,7 +999,7 @@ class MavLink:
             else:
                 why = [r for r in reasons.reasons(search.evidence(now)) if r.certain]
                 self._set_hint('tcp_listen_silent', HINTS['tcp_listen_silent'].format(
-                    addr=s.local_port, s=waited, why=reasons.text(why)).rstrip())
+                    addr=s.local_port, s=waited, why=reasons.text(why)).rstrip(), why)
 
     def _pack(self, msg):
         with self._send_lock:
@@ -1181,7 +1184,7 @@ class MavLink:
         self._events.append(('choice', (verdict.kind, self._choice_info(time.perf_counter()))))
 
     def _choice_info(self, now):
-        return {'how': self.method, 'others': self._others(now), 'vehicles': tuple(self._vehicles.values())}
+        return {'how': self.method, 'auto': self._auto, 'others': self._others(now), 'vehicles': tuple(self._vehicles.values())}
 
     @staticmethod
     def _our_heartbeat():
@@ -1708,7 +1711,7 @@ class MavLink:
             host=s.host, port=s.port, local_port=s.local_port, methods=(self.method,), received=max(0, packets - dropped),
             closed=getattr(check, 'closed_at', None) is not None, others=self._others(now), anything=bool(packets),
             connected=self.is_tcp, firewall=self._firewall.verdict if self._firewall is not None else ''))
-        return reasons.text(r for r in found if r.certain or not certain)
+        return [r for r in found if r.certain or not certain]
 
     def _update_hint(self, now, transport):
         s = self.settings
@@ -1731,23 +1734,27 @@ class MavLink:
         elif self.is_udp and not s.host:
             self._set_hint('no_address', HINTS['no_address'].format(n=self._check.strangers(now)))
         elif self.method == 'udp_client':
-            self._set_hint('udp_no_heartbeat', HINTS['udp_no_heartbeat'].format(
-                why=self._why_silent(now, transport), **fmt))
+            why = self._why_silent(now, transport)
+            self._set_hint('udp_no_heartbeat', HINTS['udp_no_heartbeat'].format(why=reasons.text(why), **fmt), why)
         elif self.is_udp:
             if not transport.rx_packets:
+                why = self._why_silent(now, transport, certain=True)
                 self._set_hint('udp_listen_silent', HINTS['udp_listen_silent'].format(
-                    why=self._why_silent(now, transport, certain=True), **fmt).rstrip())
+                    why=reasons.text(why), **fmt).rstrip(), why)
         elif self.method == 'serial':
             self._set_hint('serial_no_heartbeat', HINTS['serial_no_heartbeat'].format(**fmt))
         else:
-            self._set_hint('tcp_no_heartbeat', HINTS['tcp_no_heartbeat'].format(
-                why=self._why_silent(now, transport), **fmt))
+            why = self._why_silent(now, transport)
+            self._set_hint('tcp_no_heartbeat', HINTS['tcp_no_heartbeat'].format(why=reasons.text(why), **fmt), why)
 
-    def _set_hint(self, code, text):
-        """The current hint; an event when its code changes (the text of one may update, e.g. seconds)."""
+    def _set_hint(self, code, text, why=()):
+        """The current hint; an event when its code changes or a cause (robot.reasons) is found that was not told yet, so the
+        journal has every cause once. The text alone may update without an event, e.g. seconds."""
         if (code, text) == self._hint:
             return
-        changed = code != self._hint[0]
+        causes = {reason.code for reason in why}
+        changed = code != self._hint[0] or not causes <= self._causes_told
+        self._causes_told = causes | (self._causes_told if code == self._hint[0] else set())
         self._hint = (code, text)
         if changed:
             self._events.append(('hint', (code, text)))
