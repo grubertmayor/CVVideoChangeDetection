@@ -1,12 +1,13 @@
 """S17: the form of a robot profile and its «Перевірити підключення».
 
-    dialog = ConnectionDialog(parent, profile=None, connected=pages.robot_connected)
+    dialog = ConnectionDialog(parent, profile=None, connected=pages.robot_connected, may_list=robot_ui.list_allowed)
     if dialog.exec(): dialog.profile, dialog.typed_cameras
 
 The robot is the device behind the typed address, so the form asks for the type, the IP and one port only; a sysid or a
 second port is never asked. «Зберегти» needs no connection. «Перевірити підключення» searches with the values of the form
 (robot.autodetect.check_connection: HEARTBEATs and numbers only, never a stick, ARM or a parameter) in a thread of its
-own, so the window stays usable; it ends within 0.5 s when it is stopped or the form is closed.
+own, so the window stays usable; it ends within 0.5 s when it is stopped or the form is closed. «Показати роботів» (ui.robot_list)
+puts the picked address into the form and checks it at once.
 """
 import dataclasses
 import logging
@@ -36,6 +37,7 @@ from robot.heard import vehicle_name
 from robot.robot_profiles import ProfileStore, RobotProfile, check_name
 from robot.settings import LISTEN_TRANSPORTS, METHOD_TITLES, SERIAL_BAUD_RANGE
 from ui.camera_list import CameraListEditor
+from ui.robot_list import SEVERAL_S, RobotListDialog
 
 log = logging.getLogger(__name__)
 HOST_RE = re.compile(r'^[\w.-]+$')
@@ -52,13 +54,16 @@ HOST_NEEDED = HOST_TIP + 'Потрібно заповнити.'
 HOST_FREE = HOST_TIP + 'Можна лишити порожнім: тоді свого робота ви виберете зі списку «Показати роботів».'
 WHILE_CONNECTED = 'Робот зараз підключений і порт зайнятий: спершу «Відключити робота».'
 NOT_FOR_COM = 'Для COM-порту: збережіть профіль і натисніть «Визначити підключення знову».'
+NO_LIST_FOR_COM = 'COM-порт не має адрес: список роботів лише для мережі.'
+WHILE_CHECKING = 'Спершу дочекайтеся кінця перевірки або зупиніть її.'
+LIST_TIP = 'Показує, які роботи зараз самі пишуть на цей порт. Клацання вибирає робота: його IP стає в поле «IP робота».'
 CHECK_TIP = ('Шукає робота за цими значеннями й показує, яким способом він відповідає або чому ні. Не керує, не робить ARM '
              'і нічого не змінює в роботі. До 15 с, можна зупинити.')
 
 
 class ConnectionCheck(QObject):
     """One search in a thread; `done` brings its text and the method found (in the window's thread)."""
-    done = Signal(object, str)
+    done = Signal(object, str, bool)        # text, method, several robots behind the address
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -71,9 +76,10 @@ class ConnectionCheck(QObject):
         self._thread.start()
 
     def _run(self, settings, auto, stop):
-        method = ''
+        method, several = '', False
         try:
             found = autodetect.check_connection(settings, stop=stop)
+            several = found.needs_sysid
             if found.found:
                 method = found.settings().method
             text = result_text(found, auto) if not stop.is_set() else 'Перевірку зупинено.'
@@ -83,7 +89,7 @@ class ConnectionCheck(QObject):
             log.exception('connection check failed')
             text = 'Перевірка не вдалася: {}'.format(exc)
         try:
-            self.done.emit(text, method)
+            self.done.emit(text, method, several)
         except RuntimeError:                 # the form was closed and deleted meanwhile
             log.debug('the form is gone, the result is not shown')
 
@@ -117,14 +123,17 @@ def result_text(found, auto):
 class ConnectionDialog(QDialog):
     """Name, type, IP, port, note and cameras of a profile. Saving never starts a network probe."""
 
-    def __init__(self, parent=None, profile=None, connected=lambda: False):
+    def __init__(self, parent=None, profile=None, connected=lambda: False, may_list=lambda _parent: True):
         super().__init__(parent)
-        self.original, self.connected = profile, connected
+        self.original, self.connected, self.may_list = profile, connected, may_list
+        self._sysid = None                  # of the robot picked in the list
+        self._several = False               # the check found several robots behind this address
         self.checking = False
         self._method = None                  # what the check of these very values found
         self._answer = ''
+        self._store = ProfileStore()
         try:
-            self._others = ProfileStore().all()
+            self._others = self._store.all()
         except (OSError, ValueError) as exc:
             log.warning('other profiles not read: %s', exc)
             self._others = {}
@@ -185,6 +194,10 @@ class ConnectionDialog(QDialog):
         self.check.setAutoDefault(False)
         self.check.clicked.connect(self._check_clicked)
         buttons.addWidget(self.check)
+        self.robots = QPushButton('Показати роботів')
+        self.robots.setAutoDefault(False)
+        self.robots.clicked.connect(self._show_robots)
+        buttons.addWidget(self.robots)
         buttons.addStretch()
         cancel = QPushButton('Скасувати')
         cancel.setAutoDefault(False)
@@ -253,6 +266,8 @@ class ConnectionDialog(QDialog):
         host, port = (self.device.text(), self.baud.value()) if self.type == 'serial' else (self.host.text(), self.port.value())
         base = self.original or RobotProfile('new', self.type, host.strip(), port)
         profile = base.with_connection(self.type, host, port)
+        if self._sysid:
+            profile = dataclasses.replace(profile, sysid=self._sysid)
         if self._method and self.type == 'auto':
             profile = dataclasses.replace(profile, method=self._method)
         return dataclasses.replace(profile, name=name or 'new', notes=self.notes.text())
@@ -280,7 +295,7 @@ class ConnectionDialog(QDialog):
     # -- what may be pressed ---------------------------------------------------------------------------------
     def _edited(self):
         """Another connection: what the check said was about the old one."""
-        self._method, self._answer = None, ''
+        self._method, self._answer, self._sysid, self._several = None, '', None, False
         self._update()
 
     def _address_problem(self):
@@ -337,6 +352,10 @@ class ConnectionDialog(QDialog):
         reason = '' if self.checking else (NOT_FOR_COM if self.type == 'serial' else WHILE_CONNECTED if self.connected() else problem)
         self.check.setEnabled(not reason)
         self.check.setToolTip(reason or CHECK_TIP)
+        reason = NO_LIST_FOR_COM if self.type == 'serial' else WHILE_CONNECTED if self.connected() else \
+            WHILE_CHECKING if self.checking else ''
+        self.robots.setEnabled(not reason)
+        self.robots.setToolTip(reason or LIST_TIP)
 
     # -- «Перевірити підключення» ------------------------------------------------------------------------------
     def _check_clicked(self):
@@ -358,10 +377,36 @@ class ConnectionDialog(QDialog):
         self._search.start(settings, self.type == 'auto')
         self._update()
 
-    def _checked(self, text, method):
-        self.checking = False
+    def _checked(self, text, method, several=False):
+        self.checking, self._several = False, several
         self._answer, self._method = text, method or None
         self._update()
+
+    # -- «Показати роботів» --------------------------------------------------------------------------------------
+    def _show_robots(self):
+        if self.connected() or not self.may_list(self):
+            self._update()
+            return
+        host = '' if self._address_problem() else self.host.text()
+        base = self.original or RobotProfile('new', self.type, host.strip(), self.port.value())
+        profile = base.with_connection(self.type, host, self.port.value())
+        listing = RobotListDialog(self, profile.local_port or profile.port, profile.type, profile.bind_host, self._store,
+                                  self.original.name if self.original else '', typed=profile.settings() if self._several else None,
+                                  typed_s=SEVERAL_S if self._several else 0.0, take=False)
+        listing.picked.connect(self._picked)
+        listing.exec()
+        listing.deleteLater()
+
+    def _picked(self, row):
+        """Its IP goes into the form, then the connection is checked for that robot."""
+        privacy.register(row.ip)
+        self.host.setText(row.ip)
+        self._sysid = row.sysid
+        QTimer.singleShot(0, self._check_picked)              # after the list has closed
+
+    def _check_picked(self):
+        if self.isVisible() and not self.checking and self.check.isEnabled():
+            self._check_clicked()
 
     def _tick(self):
         connected = bool(self.connected())

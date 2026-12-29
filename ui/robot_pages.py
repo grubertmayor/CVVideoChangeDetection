@@ -155,6 +155,7 @@ class Page(QScrollArea):
         if self.runner.running:
             pages.say('{}: попередня перевірка ще йде — дочекайтесь або «Зупинити»'.format(view.STEP_TITLES[self.step]))
             return False
+        pages.window.robot_ui.close_list()                # «Показати роботів» holds the port the tool may need
         form = self.forms.get(tool) if with_options else None
         argv = list(words) + (form.argv() if form is not None else [])
         privacy.register_arguments(argv)
@@ -274,7 +275,9 @@ class ProfilePage(Page):
         dialog = None
         try:
             original = store.get(name) if name else None
-            dialog = ConnectionDialog(self, original, connected=self.pages.robot_connected)
+            window.robot_ui.close_list()                  # the form may need the port
+            dialog = ConnectionDialog(self, original, connected=self.pages.robot_connected,
+                                      may_list=window.robot_ui.list_allowed)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             setup = window.cameras.prepare_setup((original or dialog.profile).camera_setup, dialog.typed_cameras)

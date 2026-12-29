@@ -147,6 +147,7 @@ class Found:
 
 class _UdpPath:
     """One socket: it listens, and (unless the type only listens) writes to the typed address."""
+    muted = False
 
     def __init__(self, search, method):
         self.search, self.kind = search, method
@@ -190,7 +191,7 @@ class _UdpPath:
         if self.transport.unreachable:
             self.transport.unreachable = False
             check.unreachable(now)
-        for kind, number, addr in check.due(now):
+        for kind, number, addr in check.due(now) if not self.muted else ():
             try:
                 self.transport.send_to(self.search.pack(our_heartbeat() if kind == 'heartbeat' else
                                                         number_request(number)), addr)
@@ -627,9 +628,21 @@ class RobotSearch:
             return True
         return same_autopilot(path.check, other.check, verdict.key) is False
 
+    def leave_typed_alone(self):
+        """The list of robots goes on listening, the typed address is no longer asked."""
+        for method, (path, _at, _opened) in list(self.paths.items()):
+            if method == 'tcp_client':
+                path.close()
+                del self.paths[method]
+            else:
+                path.muted = True
+        self.verdicts.pop('tcp_client', None)
+
     def close(self):
         for path, _at, _opened in self.paths.values():
             path.close()
+        if self._firewall is not None:
+            self._firewall.cancel()
 
 
 def is_ip(host):

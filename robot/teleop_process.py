@@ -13,7 +13,7 @@ readiness, stand test, P, records), with the console swapped for a JSON-lines ch
     {"ev": "line", "text"}           a console line that is not a journal entry («пульт підключено», results)
     {"ev": "question", "prompt", "lines", "label", "yes_no", "hold", "yes" (the button's text)} / {"ev": "question_closed", "result"}
     {"ev": "readiness", "lines": [[mark, name, text], ...], "reason": "connect" / "first_arm" / "asked"}
-    {"ev": "exit", "code", "summary": [...]}
+    {"ev": "exit", "code", "summary": [...], "hint_code" (robot.link.HINTS: why the link gave up)}
   stdin <- the window: {"cmd": "stop", "source": "Екран: кнопка СТОП"}, {"cmd": "answer", "prompt", "text"},
     {"cmd": "readiness"}, {"cmd": "fix"} (P), {"cmd": "stand"} (S), {"cmd": "aux", "name", "share", "source"},
     {"cmd": "record", "on": true / false, "target": FILE|DIR}, {"cmd": "quit"}.
@@ -325,7 +325,7 @@ def _tool_class():
             return {
                 'hb_age_s': _num(s.heartbeat_age_s), 'loss_total': _num(s.loss_total, 3),
                 'rtt_p95_ms': _num(s.rtt_p95_s * 1000 if s.rtt_p95_s is not None else None, 0),
-                'rx_per_s': _num(s.rx_msgs_per_s), 'connects': s.connects, 'hint': s.hint,
+                'rx_per_s': _num(s.rx_msgs_per_s), 'connects': s.connects, 'hint': s.hint, 'hint_code': s.hint_code,
                 'bad_data': s.bad_data, 'others': [str(o) for o in s.other_sources][:5],
                 'foreign': ['sysid {} ({})'.format(sysid, kind) for sysid, _c, kind in
                             self.link.foreign_controllers(readiness.FOREIGN_RECENT_S)],
@@ -424,7 +424,9 @@ def main(argv=None):
     summary = collections.deque(maxlen=12)       # the last console lines: the exit summary for the window
     tool.console.line = (lambda original: lambda text: (summary.append(text), original(text)))(tool.console.line)
     code = tool.run()
-    emit({'ev': 'exit', 'code': code, 'summary': [privacy.mask(x) for x in summary]})
+    link = getattr(tool, 'link', None)
+    emit({'ev': 'exit', 'code': code, 'summary': [privacy.mask(x) for x in summary],
+          'hint_code': link.status().hint_code if link is not None else None})
     return code
 
 

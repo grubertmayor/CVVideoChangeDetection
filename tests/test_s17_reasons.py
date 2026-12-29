@@ -121,7 +121,7 @@ class FirewallTest(unittest.TestCase):
 
     def test_a_slow_or_broken_powershell_is_no_answer(self):
         for problem in (subprocess.TimeoutExpired('powershell', 5), OSError('none'), ):
-            with mock.patch.object(firewall.subprocess, 'run', side_effect=problem):
+            with mock.patch.object(firewall.subprocess, 'Popen', side_effect=problem):
                 self.assertIsNone(firewall.look('udp', 14550))
 
     def test_the_command_only_reads(self):
@@ -151,7 +151,7 @@ class SearchTest(LinkCase):
     def test_the_firewall_is_looked_at_once_and_only_after_a_failed_search(self):
         asked, go_on = [], threading.Event()
 
-        def look(proto, port, _host):
+        def look(proto, port, _host, *_rest):
             asked.append((proto, port))
             go_on.wait(5)
             return 'blocked'

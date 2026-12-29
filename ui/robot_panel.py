@@ -58,6 +58,7 @@ class RobotController(QObject):
         self._factory = client_factory or (lambda argv: RobotClient(argv, joy_ready=self._joy_ready.emit))
         self.client = None
         self.profile = ''
+        self.gave_up = None                  # S17: robot.link.HINTS code with which the process ended
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
 
@@ -69,7 +70,7 @@ class RobotController(QObject):
         """The profile's saved connection (never another transport during the session); extra: console keys."""
         if self.client is not None:
             self.disconnect_robot()
-        self.profile = profile
+        self.profile, self.gave_up = profile, None
         argv = [profile, '--journal'] + list(extra)
         try:
             self.client = self._factory(argv).start()
@@ -136,6 +137,7 @@ class RobotController(QObject):
         elif kind == 'exit':
             code = int(event.get('code') or 0)
             summary = list(event.get('summary') or [])
+            self.gave_up = event.get('hint_code')
             self.journal.add(INFO if code in (0, 3) else WARNING, 'робот', 'керування завершено (код {}){}'.format(
                 code, ': ' + summary[-1] if summary and code not in (0, 3) else ''))
             self.exited.emit(code, summary)

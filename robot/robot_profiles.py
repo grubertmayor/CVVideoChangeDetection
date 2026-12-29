@@ -294,6 +294,11 @@ class ProfileStore:
         self.warning = None               # the last read problem in words (for the tools to print), or None
         self._lock = threading.Lock()
 
+    @property
+    def known_directory(self):
+        """The folder of the robot settings this store lives in (identities, wheel mappings)."""
+        return os.path.dirname(self.path)
+
     # -- reading -----------------------------------------------------------------------------------
     def _read(self):
         """(profiles {name: RobotProfile}, ok): ok False when the file exists but cannot be used."""
@@ -395,6 +400,11 @@ class ProfileStore:
                 return want.type != 'udp_client' or p.local_port == want.local_port
             return p.type == want.type and (want.type != 'udp_client' or (p.local_port, p.bind_host) == (local_port, bind_host))
         return sorted(n for n, p in self.all().items() if fits(p))
+
+    def worked_before(self, profile):
+        """Was a robot ever reached through this connection? An old profile: its board is in the identity memory."""
+        from robot.mapping_transfer import known_keys          # lazy: it imports this module
+        return self.known.get(profile.ident) is not None or bool(known_keys(profile.settings(), self.known_directory))
 
     def same_connection(self, kind, host, port, but=None):
         """Names of the other profiles with this type, address and port (sorted)."""

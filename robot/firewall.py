@@ -55,20 +55,27 @@ def our_address(host):
         return None
 
 
-def look(proto, port, host='', program=None):
+def look(proto, port, host='', program=None, started=None):
     """The verdict for this program (sys.executable) and a robot at `host`. Never raises."""
     if sys.platform != 'win32':
         return None
     try:
-        out = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', SCRIPT], capture_output=True,
-                             timeout=TIMEOUT_S, stdin=subprocess.DEVNULL,
-                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        with subprocess.Popen(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', SCRIPT], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as process:
+            if started is not None:
+                started(process)
+            try:
+                out, _err = process.communicate(timeout=TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
     except (OSError, subprocess.SubprocessError) as exc:
         log.info('the Windows firewall was not read: %s', exc)
         return None
-    if out.returncode:
-        log.info('the Windows firewall was not read: code %s', out.returncode)
-    return judge(out.stdout.decode('utf-8', 'replace').splitlines(), program or sys.executable, proto, port,
+    if process.returncode:
+        log.info('the Windows firewall was not read: code %s', process.returncode)
+    return judge(out.decode('utf-8', 'replace').splitlines(), program or sys.executable, proto, port,
                  our_address(host) if host else None)
 
 
@@ -77,7 +84,7 @@ class Look:
     it is known, and where nothing begins outside."""
 
     def __init__(self, settings, methods):
-        self.verdict = ''
+        self.verdict, self._process, self._cancelled = '', None, False
         proto = ('udp' if any(m.startswith('udp') for m in methods) else 'tcp' if 'tcp_listen' in methods else None)
         self.pending = proto is not None and bool(settings.local_port) and matters(settings.host)
         if self.pending:
@@ -85,8 +92,19 @@ class Look:
                              daemon=True).start()
 
     def _look(self, proto, port, host):
-        self.verdict = look(proto, port, host) or ''
+        self.verdict = look(proto, port, host, None, self._started) or ''
         self.pending = False
+
+    def _started(self, process):
+        self._process = process
+        if self._cancelled:
+            process.kill()
+
+    def cancel(self):
+        """The search is closed: the answer is no longer wanted."""
+        self._cancelled = True
+        if self.pending and self._process is not None:
+            self._process.kill()
 
 
 def judge(lines, program, proto, port, ours=None):
