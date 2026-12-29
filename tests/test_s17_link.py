@@ -115,6 +115,37 @@ class ChosenRobotTest(LinkCase):
         self.assertEqual(robot.received(), {})
 
 
+class SlowSendTest(LinkCase):
+    def test_the_robots_packets_never_wait_for_a_send_with_the_link_locked(self):
+        """A packet of the robot that waits for a send while it holds the lock of the link stops the next stick command too:
+        21-22 instead of 24-25 commands a second in a busy process."""
+        for how in ('udp_client', 'udp_listen'):
+            with self.subTest(how=how), Net(seed=self.seed) as self.net:
+                robot = self.net.robot('udp_push')
+                drive = self.drive(how, robot.typed)
+                self.assertIsNotNone(drive.wait_connected(8), drive.hints)
+                link, transport = drive.link, drive.link._transport
+                send, slow = transport.send, []
+
+                def slow_send(*args, **values):
+                    time.sleep(0.3)
+                    slow.append(1)
+                    return send(*args, **values)
+                transport.send = slow_send
+                longest, received, end = 0.0, link.status().received, time.perf_counter() + 2.5
+                while time.perf_counter() < end:
+                    started = time.perf_counter()
+                    link.status()
+                    longest = max(longest, time.perf_counter() - started)
+                    time.sleep(0.002)
+                self.assertGreaterEqual(len(slow), 4)
+                self.assertGreater(link.status().received, received)
+                self.assertLess(longest, 0.15)
+                self.net.check([robot])
+                transport.send = send
+                drive.close()
+
+
 class SeveralTest(LinkCase):
     def test_twins_are_refused_and_nothing_more_is_sent(self):
         robot = self.net.robot('twins')

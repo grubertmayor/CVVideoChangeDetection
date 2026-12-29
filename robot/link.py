@@ -1562,6 +1562,10 @@ class MavLink:
                         or check is not None and not check.ours(addr, key)):
                     return False
                 replacement = True
+        armed = kind == 'HEARTBEAT' and profiles.is_armed(msg.base_mode)
+        if not replacement and addr == udp.peer and not (armed and udp.arm_unconfirmed):
+            udp.accept_vehicle(now, uid)             # the usual packet: where we send to stays, so no send is waited for
+            return True                              # (self._lock is held here: the next stick command would wait too)
         with self._send_lock:
             if replacement:
                 if udp.arm_unconfirmed:
@@ -1572,7 +1576,7 @@ class MavLink:
                 self._timesync_pending.clear()
                 udp.uid = None
                 self._chosen = key
-            if kind == 'HEARTBEAT' and profiles.is_armed(msg.base_mode):
+            if armed:
                 udp.arm_unconfirmed = False          # the heartbeat now accounts for this ARM
             moved = addr != udp.peer
             udp.accept_vehicle(now, uid)
