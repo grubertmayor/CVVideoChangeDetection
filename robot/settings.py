@@ -601,6 +601,8 @@ def parse_connection(spec, **overrides):
         return settings_for('udp', host, port, local_port=local, **overrides)
     if len(parts) == 2 and parts[0] == 'serial':
         return settings_for('serial', parts[1], 0, **overrides)
+    if len(parts) == 2 and parts[0] in LISTEN_TRANSPORTS:       # S17: our port, no address yet
+        return settings_for(parts[0], '', parts[1], **overrides)
     if len(parts) == 3:
         transport, host, port_text = parts
     elif len(parts) == 1 and ':' in spec:

@@ -162,6 +162,38 @@ takes 3 s: under 0.5 s (was 1.0 s for UDP and TCP client).
 
 Tests: `tests.test_s17_board` 17, `tests.test_s17_reasons` 20, red before (no such modules; the hints without the causes; the slow stop).
 
+## E. Profile: data, form, console
+
+**Data** (`robot/robot_profiles.py`). `RobotProfile.type` is one of Auto, UDP client, UDP listen, TCP client, TCP listen, COM; a profile has the
+robot's IP and one port. Old entries are converted while they are read, nothing is written for that:
+
+| old entry | becomes |
+|---|---|
+| UDP, address, equal ports | Auto, method UDP client (tried alone for 4 s first) |
+| UDP, address, two ports | UDP client, keeps the port of this PC until type or port change |
+| UDP without an address | UDP listen, empty IP |
+| TCP client, COM | the same |
+| sysid | only `expected_sysid`: which one of several behind the address |
+| loopback address | a free local port; the built-in `sim` is unchanged |
+
+The first write keeps one copy `robot_profiles.json.before-s17`. The file keeps version 2 and the old keys; new keys: `type`, `method`, `this_pc_port`,
+`id`, and `types` at the top. `tests.test_s17_profiles.OldProgramTest` runs the real program of `199c703` on a file the new one wrote: 15 profiles of
+every kind come back with their cameras and notes. A profile of the type Auto is written as the transport that worked (TCP or UDP).
+
+Choices:
+- An old UDP profile with two different ports is UDP client, not Auto: Auto has one number for both sides, and UDP with these ports is what worked.
+- A robot that only dials us (TCP listen) has no equal in the old program: it is written as TCP client with its address.
+- `robot_profile add NAME HOST PORT` saves the type Auto at once and searches nothing. `robot_profile detect` looks now: an Auto profile remembers the way,
+  an explicit type is replaced only after «так», as before.
+- `id` never leaves this PC: it is not in an exported file.
+- An old profile named `auto` or `tcp_listen` (words that are types now) still loads and connects; a new one cannot get such a name.
+
+**Form** (`ui/connection_dialog.py`): name, type, IP, port, note, cameras. The check runs in a thread of its own, stops in under 0.5 s, sends HEARTBEATs and
+numbers only (the simulated robot counted nothing else). For COM it is off: «Визначити підключення знову» does it as before.
+
+Tests: `tests.test_s17_profiles` 21, `tests.test_s17_form` 14, red before. Not mine: `test_ui_e2e_s10.FirstRobotEndToEndTest` wants 150 recorded video frames in 20 s;
+on this PC, busy with other programs, `master` itself gave 35 in one run and passed in another; the new code gave 37 to 98.
+
 ## Old tests that were changed, and why
 
 | test | why |
@@ -189,3 +221,7 @@ Tests: `tests.test_s17_board` 17, `tests.test_s17_reasons` 20, red before (no su
 | test_udp_detect_s11 `test_busy_local...`, test_udp_frames_s11, test_udp_relay_s11 | the extra listen ports are gone |
 | test_privacy `test_detect_registers_listen_ports_before_progress` | the same; our own port is still masked before the first message |
 | test_robot_link `test_defaults` | `auto` was the example of an unknown type |
+| test_robot_profiles `test_name_resolves...`, `test_teleop_mav_probe_robot_setup` | «sysid chooses»: the sysid of a profile is now only the expected one |
+| test_autodetect_s9 `test_add_by_host_port_saves_the_detected_connection` | HOST PORT is the type Auto, saved without a search |
+| test_ui_robot_pages `test_only_selected_fields_and_explicit_forms`, `test_create_profile...`, `test_edit_profile...` | the old form (two UDP ports, sysid) |
+| test_s16_eyes `test_the_connection_dialog`, test_ui_e2e_s10 step 1 | the names of the old form's fields |

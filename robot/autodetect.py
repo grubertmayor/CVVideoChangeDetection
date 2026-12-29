@@ -492,7 +492,9 @@ def check_connection(link, settings=None, on_progress=None, tunnel_watch=None, s
                 run.done(probe, BUSY if code == 'listen_busy' else FAILED, _why_not(path, code, fmt, probe.port))
     finally:
         search.close()
-    det = _decide(typed, list(probes.values()), run, [])
+    behind = {v.sysid for p in probes.values() if p.ok for v in p.vehicles}
+    wanted = link.target_sysid or link.expected_sysid           # which one, if several answer behind the address
+    det = _decide(typed, list(probes.values()), run, [], wanted if wanted in behind else 0)
     if search.refusal is not None and search.refusal.kind == 'several_same':
         det.refusal, det.chosen = 'several_same', None
     elif det.chosen is None:

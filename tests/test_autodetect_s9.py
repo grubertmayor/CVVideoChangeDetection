@@ -268,17 +268,20 @@ class ProfileTest(WatchdogTestCase):
                                   ask=lambda q: (out.append(q), answers.pop(0))[1])
         return code, '\n'.join(out)
 
-    def test_add_by_host_port_saves_the_detected_connection(self):
+    def test_add_by_host_port_saves_the_type_auto(self):
+        """S17: saved without a connection; `detect` looks now and remembers the way that worked."""
         from robot.robot_profiles import ProfileStore
         code, out = self._main('add', 'r1', '127.0.0.1', str(self.robot.port))
         self.assertEqual(code, 0, out)
         p = ProfileStore(self.folder).get('r1')
-        self.assertEqual((p.transport, p.host, p.port, p.detected), ('tcp_client', '127.0.0.1', self.robot.port, True))
-        self.assertEqual(p.typed, '127.0.0.1 {}'.format(self.robot.port))
-        self.assertRegex(p.detected_at, r'^\d{4}-\d\d-\d\d \d\d:\d\d$')
+        self.assertEqual((p.type, p.host, p.port, p.method), ('auto', '127.0.0.1', self.robot.port, ''))
         self.assertNotIn(str(self.robot.port), out)                           # masked (S6.10.2)
-        code, out = self._main('show', 'r1')
-        self.assertIn('визначено автоматично', out)
+        code, out = self._main('detect', 'r1')
+        self.assertEqual(code, 0, out)
+        self.assertIn('Auto · знайдено: TCP client', out)
+        self.assertNotIn(str(self.robot.port), out)
+        p = ProfileStore(self.folder).get('r1')
+        self.assertEqual((p.type, p.method), ('auto', 'tcp_client'))
 
     def test_detect_again_asks_before_replacing(self):
         from robot.robot_profiles import ProfileStore, RobotProfile

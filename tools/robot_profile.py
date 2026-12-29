@@ -1,9 +1,10 @@
 """Robot profiles (S6.10.1): a name instead of an address for teleop, mav_probe, robot_setup and robot_audit.
 
-    pixi run robot_profile add robot1 tcp_client 100.64.0.10 15760 [--sysid 1] [--notes "..."] [--force]
-    pixi run robot_profile add robot1 100.64.0.10 14550      # S9.2: the program finds tcp / udp / listen itself
+    pixi run robot_profile add robot1 100.64.0.10 14550      # S17: the type auto, the way is found when connecting
+    pixi run robot_profile add robot1 auto|udp_client|udp_listen|tcp_client|tcp_listen 100.64.0.10 14550 [--notes "..."]
+    pixi run robot_profile add robot1 udp 14550 [100.64.0.10 14550] [--sysid 1] [--force]      # also udpin: udpout: tcp:
     pixi run robot_profile add fc serial                      # S9.2: scans the COM ports (listening only)
-    pixi run robot_profile detect robot1                      # S9.2: detect again; «так» replaces the saved one
+    pixi run robot_profile detect robot1                      # S9.2: look now; «так» replaces an explicit type
     pixi run robot_profile list
     pixi run robot_profile show robot1
     pixi run robot_profile rename robot1 rover-a
@@ -30,10 +31,11 @@ from robot import link_loss_audit as loss_audit
 from robot import autodetect
 from robot import privacy
 from robot.secret_arg import from_env
+from robot.settings import METHOD_TITLES
 from robot import robot_profiles as rp
 from robot.rc_override import RcMappingStore
 from robot.mapping_transfer import known_keys, write_file
-from tools.cli_help import MAPPING_DIR_HELP, Parser
+from tools.cli_help import MAPPING_DIR_HELP, SYSID_HELP, Parser
 
 EXIT_OK, EXIT_NOT_DONE, EXIT_SETUP = 0, 1, 6
 _SHOW = [False]                    # --show-addresses of this run
@@ -49,12 +51,13 @@ def parse_args(argv=None):
     p.add_advanced('--show-addresses', action='store_true', help='показати справжні адреси й порти (лише на екрані)')
     sub = p.add_subparsers(dest='command', required=True, title='команди', metavar='КОМАНДА',
                            parser_class=lambda **kw: Parser(advanced_flag=False, **kw))
-    add = sub.add_parser('add', help='додати профіль: НАЗВА АДРЕСА ПОРТ (решту програма визначить сама), НАЗВА serial '
-                                     '[COM5], або явно НАЗВА ТРАНСПОРТ АДРЕСА ПОРТ / НАЗВА tcp:АДРЕСА:ПОРТ')
+    add = sub.add_parser('add', help='додати профіль: НАЗВА АДРЕСА ПОРТ (тип Auto: спосіб програма знайде сама), НАЗВА serial '
+                                     '[COM5], або явно НАЗВА ТИП АДРЕСА ПОРТ / НАЗВА tcp:АДРЕСА:ПОРТ')
     add.add_argument('name', help='назва профілю, наприклад robot1 (літери, цифри, _ . -)')
-    add.add_argument('connection', nargs='*', help='udp ЛОКАЛЬНИЙ_ПОРТ [АДРЕСА ПОРТ] (без аргументів — udp 14550), АДРЕСА ПОРТ (визначити), serial [ПОРТ] (визначити), ТРАНСПОРТ '
-                                                   'АДРЕСА ПОРТ або tcp:АДРЕСА:ПОРТ (як є)')
-    add.add_argument('--sysid', type=int, default=0, help='sysid робота (0 (за замовчуванням) — перший, що відповість)')
+    add.add_argument('connection', nargs='*', help='АДРЕСА ПОРТ (тип Auto), ТИП АДРЕСА ПОРТ (типи: auto, udp_client, udp_listen, tcp_client, '
+                                                   'tcp_listen), tcp:АДРЕСА:ПОРТ, udp ПОРТ [АДРЕСА ПОРТ] (без аргументів — udp 14550), '
+                                                   'serial [ПОРТ] (визначити)')
+    add.add_argument('--sysid', type=int, default=0, help=SYSID_HELP)
     add.add_argument('--notes', default='', help='примітка')
     add.add_argument('--force', action='store_true', help='замінити профіль з такою назвою')
     detect = sub.add_parser('detect', help='визначити підключення профілю ще раз (після зміни мережі); замінює '
@@ -134,7 +137,10 @@ def _add(args, store, say, ask):
     if args.connection == ['env:FRAMEGUARD_TOOL_SECRET_1']:
         args.connection = from_env(args.connection[0]).split()
         details = json.loads(os.environ.get('FRAMEGUARD_PROFILE_DETAILS', '{}'))
-    if args.connection and autodetect.detection_words(args.connection) is not None:          # S9.2: HOST PORT / serial
+    kind = autodetect.detection_words(args.connection) if args.connection else None
+    if kind is not None and kind[0] == 'network' and kind[1]:              # S17: HOST PORT = the type auto
+        args.connection, kind = ['auto', kind[1], str(kind[2])], None
+    if kind is not None:                                                    # S9.2: serial; a port alone names who is heard
         rp.check_name(args.name)
         if not args.force and args.name in store.all():
             raise ValueError('профіль «{}» уже є; щоб замінити: --force (або robot_profile detect {})'.format(
@@ -146,7 +152,8 @@ def _add(args, store, say, ask):
         profile = rp.profile_from_words(args.name, args.connection, sysid=args.sysid, notes=args.notes)
     if details:
         from robot.cameras import cameras_from_json
-        profile = dataclasses.replace(profile, notes=details['notes'], cameras=cameras_from_json(details['cameras']))
+        profile = dataclasses.replace(profile, notes=details['notes'], cameras=cameras_from_json(details['cameras']),
+                                      method=str(details.get('method') or '') if profile.type == 'auto' else '')
     store.add(profile, overwrite=args.force)
     say('Профіль «{}» збережено: {}{}{}'.format(profile.name, profile.connection(show=_SHOW[0]),
                                                ', sysid {}'.format(profile.sysid) if profile.sysid else '',
@@ -161,11 +168,20 @@ def _detect(args, store, say, ask):
     words = old.typed.split() if old.typed else (
         ['serial', old.host] if old.transport == 'serial' else [old.host, str(old.port)])
     options = {}
-    if old.transport == 'udp':
+    if old.type not in ('tcp_client', 'serial'):
         options.update(local_port=old.local_port, bind_host=old.bind_host)
         if not old.typed and not old.host:
             words = [str(old.local_port)]
     detection = _detect_words(words, old.sysid, say, ask, rows=getattr(args, 'rows', None), **options)
+    if old.type == 'auto':                    # S17: it looks for the way itself; the found one is only tried first next time
+        if not detection.found:
+            raise rp.DetectionFailed(detection)
+        method = detection.settings().method
+        if store.known.get(old.ident) is not None:
+            store.known.update(old.ident, method=method)
+        store.add(dataclasses.replace(old, method=method), overwrite=True)
+        say('Профіль «{}»: Auto · знайдено: {}'.format(old.name, METHOD_TITLES[method]))
+        return EXIT_OK
     new = rp.profile_from_detection(old.name, detection, words, sysid=old.sysid, notes=old.notes)
     new = dataclasses.replace(new.with_camera_setup(old.camera_setup), control=old.control, macros=old.macros,
                               stream_options=old.stream_options)
@@ -205,7 +221,8 @@ def robots_of(profile, directory=None):
 def _show(args, store, say, _ask):
     p = store.get(args.name)
     say('Профіль «{}»: {}'.format(p.name, p.connection(show=_SHOW[0])))
-    say('  sysid: {}'.format(p.sysid or 'перший, що відповість'))
+    if p.sysid:
+        say('  sysid: {} (лише щоб вибрати, якщо за цією адресою кілька роботів)'.format(p.sysid))
     if p.detected:
         say('  ' + p.detected_text(show=_SHOW[0]))                       # S9.2
     if p.notes:
@@ -253,10 +270,11 @@ def _export(args, store, say, ask):
     entries = {}
     for name in names:
         data = profiles[name].to_json()
+        data.pop('id', None)                          # S17: what this program learned about the robot stays on this PC
         if not args.with_addresses:
             data.pop('host')
             data.pop('port')
-            for key in ('local_port', 'bind_host', 'typed'):
+            for key in ('local_port', 'bind_host', 'typed', 'this_pc_port'):
                 data.pop(key, None)
             data['cameras'] = [dict(c, url='', hd_url='', sd_url='') for c in data['cameras']]
         entries[name] = data
@@ -297,7 +315,7 @@ def _import(args, store, say, _ask):
     for name, entry in sorted(entries.items()):
         if not isinstance(entry, dict) or 'host' not in entry or 'port' not in entry:
             say('«{}»: у файлі немає адреси — додайте: pixi run robot_profile add {} {} <адреса> <порт>{}'.format(
-                name, name, entry.get('transport', 'tcp_client') if isinstance(entry, dict) else 'tcp_client',
+                name, name, entry.get('type') or entry.get('transport', 'auto') if isinstance(entry, dict) else 'auto',
                 ' --sysid {}'.format(entry['sysid']) if isinstance(entry, dict) and entry.get('sysid') else ''))
             code = EXIT_NOT_DONE
             continue

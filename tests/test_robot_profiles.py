@@ -25,8 +25,8 @@ class ResolveTest(WatchdogTestCase):
         store = _store()
         _add(store, sysid=3)
         got = resolve(['robot1'], store, target_sysid=0)
-        self.assertEqual((got.settings.transport, got.settings.host, got.settings.port, got.settings.target_sysid),
-                         ('tcp_client', HOST, PORT, 3))
+        self.assertEqual((got.settings.transport, got.settings.host, got.settings.port, got.settings.target_sysid,
+                          got.settings.expected_sysid), ('tcp_client', HOST, PORT, 0, 3))      # S17: it filters nothing
         self.assertEqual((got.name, got.hint), ('robot1', None))
         self.assertEqual(resolve(['robot1'], store, target_sysid=7).settings.target_sysid, 7)    # --sysid wins
 
@@ -157,7 +157,7 @@ class ToolsAcceptProfileNamesTest(WatchdogTestCase):
         from tools import mav_probe, robot_setup, teleop
         for args in (teleop.parse_args(['robot1']), mav_probe.parse_args(['robot1']),
                      robot_setup.parse_args(['robot1', '--show'])):
-            self.assertEqual((args.settings.host, args.settings.port, args.settings.target_sysid), (HOST, PORT, 1))
+            self.assertEqual((args.settings.host, args.settings.port, args.settings.expected_sysid), (HOST, PORT, 1))
             self.assertEqual(args.profile, 'robot1')
         args = teleop.parse_args(['tcp_client', '127.0.0.1', '5762'])
         self.assertIsNone(args.profile)
