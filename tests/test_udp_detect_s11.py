@@ -50,7 +50,7 @@ class DetectionTests(WatchdogTestCase):
         udp = start_robot(listen='udp:127.0.0.1:{}'.format(tcp.port))
         self.addCleanup(udp.stop)
         tcp.t_boot = udp.t_boot                                 # one robot reachable both ways has one clock
-        result = detect(['127.0.0.1', str(tcp.port)], settings=AutodetectSettings(settle_s=0))
+        result = detect(['127.0.0.1', str(tcp.port)], settings=AutodetectSettings(settle_s=1.5))      # TCP: a HEARTBEAT a second
         self.assertEqual({p.method for p in result.probes if p.ok}, {'tcp_client', 'udp'})
         self.assertEqual(result.settings().transport, 'udp')
 

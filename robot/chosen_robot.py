@@ -24,6 +24,9 @@
   A doubled request (two answers of one clock, one right after the other) is no second robot, and three numbers must
   speak for two before anything is refused. A refusal stays: nothing more is sent and nobody is picked later, the user
   acts.
+- One robot is chosen only when a second one is next to impossible (MISS): the numbers that got one answer and the packet
+  numbers that nobody else used both speak against it. While the packets look like two streams nobody is chosen; when that
+  goes on for STREAMS_S, they are two.
 - After the choice the check goes on for a while, and longer while the packet numbers look like two streams. A proven
   second address that falls silent may have changed: it is proven anew, the same way.
 
@@ -33,6 +36,7 @@ own: a number goes out once, on one path, or one robot reachable both ways would
 import collections
 import dataclasses
 import logging
+import math
 import random
 import secrets
 
@@ -42,14 +46,14 @@ log = logging.getLogger(__name__)
 
 LISTEN_S = 0.5               # a fixed local port: listen this long before our first packet
 ASK_EVERY_S = 0.4            # HEARTBEAT and number to the typed address until the robot is found
-NUMBER_EVERY_S = 0.05        # numbers once something is heard behind the address: the decision needs a few
+NUMBER_EVERY_S = 0.03        # numbers once something is heard behind the address: the decision needs about ten
 NUMBER_LIFE_S = 10.0         # an answer may come late: 60 % loss and an RTT over 1 s are normal here
 EXACT_WAIT_S = 1.0           # another port of the typed IP is heard: this long the typed port may still answer
 QUIET_S = 0.85               # no answer to any number (no TIMESYNC): how long a second robot may still show itself
-MAX_CHECK_S = 10.0           # decide with what there is this long after the first contact
+MAX_CHECK_S = 20.0           # decide with what there is this long after the first contact
 MAX_QUIET_S = 6.0            # the same for a robot that answers no number at all
 NAMES_S = 2.0                # several robots: their HEARTBEATs (once a second) say what to call them; wait this long
-MISS = 0.0003                # the accepted chance that a second robot stayed unseen because its packets were lost
+MISS = 1e-6                  # the accepted chance that a second robot stayed unseen because its packets were lost
 WATCH_S = 10.0               # after the choice: keep looking for a second robot this long
 WATCH_EVERY_S = 0.5
 ODD_S = 5.0                  # packet numbers that look like two streams: ask on for this long after the last one ...
@@ -65,6 +69,10 @@ UNEVEN_S = 0.5               # ArduPilot SITL on a busy PC: its clock jumps ther
 SLACK_S = 0.06               # answers of two autopilots to one number come this close together
 GROUP_GAP = 64               # sequence steps above this are no loss (another stream, a restart)
 LATE_SEQ = 40                # a packet the network delayed is at most this far behind
+REUSE_S = 6.0                # a packet number used for two packets within this time: two streams, unless the numbers went round
+ODD_MIN = 3                  # this many packets that do not fit one stream ...
+ODD_NOW_S = 3.0              # ... within this time look like two streams
+STREAMS_S = 8.0              # ... and are two when that goes on this long: a restart is over after REUSE_S
 
 # HEARTBEAT types that are never the vehicle we drive, even with an autopilot field set
 NON_VEHICLE_TYPES = frozenset(
@@ -133,25 +141,54 @@ class _Source:
         self.seqs = {}                # (sysid, compid) -> last sequence number
         self.recent = {}              # (key, sequence number) -> (time, the packet)
         self.received = self.lost = 0
+        self.flows = {}               # (sysid, compid) -> [highest sequence number, how far they went, different ones heard]
         self.odd = 0                  # packets that do not fit one stream: a number used twice, far jumps back
-        self.odd_at = None
+        self.odd_at = self.odd_since = None
+        self.odd_times = collections.deque(maxlen=ODD_MIN)
 
     def count(self, msg, key, now):
         self.last = now
         self.times.append(now)
         self.received += 1
-        last = self.seqs.get(key)
-        self.seqs[key] = msg.get_seq()
-        if last is not None:
-            gap = (msg.get_seq() - last - 1) % 256
-            if gap < GROUP_GAP:
-                self.lost += gap
-            data = bytes(msg.get_msgbuf() or b'')
-            old = self.recent.get((key, msg.get_seq()))
-            if (old[1] != data if old is not None and now - old[0] < 3.0 else 128 <= gap < 255 - LATE_SEQ):
-                self.odd += 1
-                self.odd_at = now
-            self.recent[(key, msg.get_seq())] = (now, data)
+        seq, last, data = msg.get_seq(), self.seqs.get(key), bytes(msg.get_msgbuf() or b'')
+        old = self.recent.get((key, seq))
+        if old is not None and (now - old[0] >= REUSE_S or self._round(key, seq, old[0])):
+            old = None
+        self.seqs[key] = seq
+        self.recent[(key, seq)] = (now, data)
+        gap = (seq - last - 1) % 256 if last is not None else 0
+        if gap < GROUP_GAP:
+            self.lost += gap
+        if old is None:
+            flow = self.flows.setdefault(key, [(seq - 1) % 256, 0, 0])
+            ahead = (seq - flow[0]) % 256
+            if ahead < 128:
+                flow[0], flow[1] = seq, flow[1] + ahead
+            if ahead < 128 or flow[1] > 256 - ahead:                  # not from before the first one
+                flow[2] += 1
+        if old[1] != data if old is not None else 128 <= gap < 255 - LATE_SEQ:
+            self.odd += 1
+            if self.odd_at is None or now - self.odd_at > ODD_NOW_S:
+                self.odd_since = now
+            self.odd_at = now
+            self.odd_times.append(now)
+
+    def _round(self, key, seq, since):
+        """Did the numbers of this stream go round since then? It passed the opposite ones."""
+        return any(self.recent.get((key, (seq + k) % 256), (0.0,))[0] > since for k in range(96, 161))
+
+    def two_streams(self, now):
+        """The packets look like two streams now."""
+        return len(self.odd_times) == ODD_MIN and now - self.odd_times[0] <= ODD_NOW_S
+
+    def unseen(self, key):
+        """If two autopilots sent under this name, with packet numbers nearer than LATE_SEQ (others jump and are odd at
+        once): the chance that no number was heard from both. They pass the same ones, one a little later."""
+        _top, far, heard = self.flows.get(key, (0, 0, 0))
+        if far <= LATE_SEQ:
+            return 1.0
+        u = 1.0 - math.sqrt(max(0.0, 1.0 - heard / (far + 2.0)))       # heard = from one of them or from both
+        return ((2.0 - 2.0 * u) / (2.0 - u)) ** (heard * (far - LATE_SEQ) / far)
 
     @property
     def loss(self):
@@ -453,10 +490,12 @@ class RobotCheck:
             if two:
                 return Verdict('several_same', vehicles=vehicles)
             hint = max(hint or 0.0, seen) if seen is not None else hint
+        if any(s.two_streams(now) and now - s.odd_since >= STREAMS_S for s in main):
+            return Verdict('several_same', vehicles=vehicles)
         wanted = self._wanted(alive)
         if wanted is None and len(alive) > 1:
             return self._several(vehicles, min(s.first for s in main), now)
-        if self.deciding and (now < self._not_before or not self._enough(main, now, hint)):
+        if self.deciding and (now < self._not_before or not self._enough(main, now, hint, alive)):
             return None
         if wanted is None or wanted not in heartbeats:
             return None
@@ -605,11 +644,13 @@ class RobotCheck:
         return (first.addr == second.addr and 0 <= later <= min(DOUBLED_S, second.came - second.sent + CLOCK_SLACK_S)
                 and 1 <= (second.seq - first.seq) % 256 <= 2 + later * STREAM_HZ)
 
-    def _enough(self, main, now, hint=None):
+    def _enough(self, main, now, hint, alive):
         """Has a second robot had a fair chance to show itself, with the loss this link has? hint: when something
         looked like a second one: it gets a whole new chance from then on."""
         contact = min(s.first for s in main)
         since = max(contact - 2.0, hint or 0.0)
+        if any(s.two_streams(now) for s in main):
+            return False
         odd = any(s.odd for s in main)
         sent = [(n, t) for n, (t, _a) in self.numbers.items() if t >= since]
         delays = [min(a.came for a in self.answers[n]) - t for n, t in sent if self.answers.get(n)]
@@ -620,8 +661,11 @@ class RobotCheck:
                 return False
             if now - max(contact, hint or 0.0) > MAX_CHECK_S:
                 return True
+            both = sum(1 for n in old                             # two robots, or the network doubled the request
+                       if any(sum(1 for a in self.answers.get(n, ()) if a.key == k) > 1 for k in alive))
             # + 2: a few lucky answers prove no lossless link
-            return self._unseen(answered / (len(old) + 2.0), odd) ** answered <= MISS
+            unseen = self._unseen(answered / (len(old) + 2.0), answered, both)
+            return unseen * math.prod(s.unseen(k) for s in main for k in alive) <= MISS
         if hint is not None or now - contact < QUIET_S or odd and now - contact < MAX_QUIET_S:
             return False
         first = min((t for _n, t in sent), default=None)
@@ -641,18 +685,16 @@ class RobotCheck:
         return len(old) >= TWICE and (1.0 - (1.0 - loss) ** 2) ** len(old) <= MISS
 
     @staticmethod
-    def _unseen(share, odd):
-        """If two autopilots were there and `share` of the numbers got any answer: the chance that an answered number
-        does not give the second one away. With u = the chance one way, share = u * (1 - (1 - u) ** 2) and each of them
-        answers u ** 2 of the numbers; odd: a stream that looks like two, maybe with clocks started together: only a
-        number both answered (u ** 3) tells."""
-        if share >= 1.0:
-            return 0.0
+    def _unseen(share, answered, both):
+        """If two autopilots were there and `share` of the numbers got any answer: the chance that at most `both` of the
+        `answered` ones were answered by the two of them. With u = the chance one way, share = u * (1 - (1 - u) ** 2) and a
+        number is answered by both with u ** 3. Their clocks may have been started together: nothing else tells."""
         low, high = 0.0, 1.0
         for _i in range(12):
             u = (low + high) / 2
             low, high = (u, high) if u * u * (2 - u) < share else (low, u)
-        return 1.0 - high ** (3 if odd else 2) / share
+        two = min(1.0, high ** 3 / share)
+        return sum(math.comb(answered, k) * two ** k * (1.0 - two) ** (answered - k) for k in range(both + 1))
 
 
 CLOCK_SLACK_S = 0.02

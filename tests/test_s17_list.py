@@ -369,6 +369,12 @@ class DialogTest(DialogCase):
         self.assertTrue(dialog.isVisible())
         self.assertIn('не може їх розрізнити', dialog.note.text())
 
+    def test_the_reason_of_a_grey_row_is_not_cut(self):
+        dialog = self.dialog(row(12, twins=True, ip='100.100.100.100'))
+        QApplication.processEvents()
+        item = dialog.table.item(0, 3)
+        self.assertLessEqual(dialog.table.sizeHintForIndex(dialog.table.indexFromItem(item)).width(), dialog.table.columnWidth(3))
+
     def test_a_robot_of_the_other_protocol(self):
         dialog = self.dialog(row(12), row(31, path='tcp'), kind='tcp_listen')
         self.click(dialog, 0)

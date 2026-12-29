@@ -57,8 +57,9 @@ class World:
         self.rng = random.Random(seed)
         self.places, self.flying, self.sent, self.now, self.n = {}, [], [], 0.0, 0
 
-    def place(self, addr, *autopilots, pushes=False, answers_from=None, tail=None):
-        self.places[addr] = dict(pilots=autopilots, on=pushes, source=answers_from or addr, next_hb=0.13, next_tm=0.0)
+    def place(self, addr, *autopilots, pushes=False, answers_from=None, telemetry_s=0.1):
+        self.places[addr] = dict(pilots=autopilots, on=pushes, source=answers_from or addr, next_hb=0.13, next_tm=0.0,
+                                 every=telemetry_s)
         return self.places[addr]
 
     def fly(self, what, when):
@@ -100,7 +101,7 @@ class World:
                     for pilot in place['pilots']:
                         self.fly(('down', pilot.heartbeat(), place['source']), self.now)
                 if place['on'] and self.now >= place['next_tm']:
-                    place['next_tm'] = self.now + 0.1
+                    place['next_tm'] = self.now + place['every']
                     for pilot in place['pilots']:
                         self.fly(('down', pilot.attitude(), place['source']), self.now)
             verdict = self.check.verdict(self.now)
@@ -403,15 +404,38 @@ class RuleTest(unittest.TestCase):
         world.run(world.now + 4, stop=False)
         self.assertEqual(world.check.verdict(world.now).kind, 'several_same')
 
-    def test_twins_missed_at_the_choice_are_found_while_it_is_watched(self):
-        """60 % loss and two clocks 4 ms apart: this seed gets past the choice. Their mixed packet numbers must keep
-        the check asking until it is sure."""
-        world = self.world(5439, rtt=0.6, loss=0.6, jitter=0.3)
-        first = Autopilot(-100 - 7 * 5439, seq=5439 % 256)
-        world.place(TYPED, first, Autopilot(first.boot - 0.004, seq=5439 * 37 % 256))
-        self.assertEqual(world.run(25).kind, 'one')
-        world.run(world.now + 25, stop=False)
+    def test_twins_switched_on_together_are_never_taken_for_one_robot(self):
+        """Seeds that got past the choice and were noticed only after 0.3-9.7 s of control: a number both had answered was
+        put down to a network that doubles, their mixed packet numbers were not waited for."""
+        for seed, rtt, loss, jitter, double in (
+                (5078, .1, .05, .05, 0), (5073, .6, .2, .2, 0), (5166, .6, .4, .2, .1), (5299, .6, .4, .2, .1),
+                (5391, .6, .4, .2, .1), (5095, .6, .6, .3, 0), (5122, .6, .6, .3, 0), (5439, .6, .6, .3, 0),
+                (5121, 1.5, .6, .3, .2)):
+            with self.subTest(seed=seed):
+                world = self.world(seed, rtt=rtt, loss=loss, jitter=jitter, double=double)
+                first = Autopilot(-100 - 7 * seed, seq=seed % 256)
+                world.place(TYPED, first, Autopilot(first.boot - 0.02 * (1 + seed % 25), seq=seed * 37 % 256),
+                            pushes=seed % 2 == 0)
+                self.assertEqual(world.run(40).kind, 'several_same')
+
+    def test_twins_that_answer_no_number_are_told_by_their_packet_numbers(self):
+        world = self.world()
+        world.place(TYPED, Autopilot(-100, seq=10, timesync=False), Autopilot(-300, seq=30, timesync=False), pushes=True)
+        world.run(20, stop=False)
         self.assertEqual(world.check.verdict(world.now).kind, 'several_same')
+
+    def test_fast_telemetry_is_one_robot(self):
+        """200 packets a second: its packet numbers go round in 1.3 s and are no second stream."""
+        for loss, jitter in ((0.0, 0.0), (0.4, 0.2)):
+            with self.subTest(loss=loss):
+                world = self.world(3, rtt=0.1, loss=loss, jitter=jitter)
+                world.place(TYPED, Autopilot(-100), pushes=True, telemetry_s=0.005)
+                self.assertEqual(world.run(6).kind, 'one')
+                world.run(world.now + 12, stop=False)
+                before = len(world.sent)
+                world.run(world.now + 3, stop=False)
+                self.assertEqual(len(world.sent), before)                        # nothing left to ask
+                self.assertEqual(world.check.verdict(world.now).kind, 'one')
 
     def test_one_robot_is_not_asked_for_ever_and_a_restart_makes_no_second_robot(self):
         world = self.world(loss=0.1, jitter=0.05)

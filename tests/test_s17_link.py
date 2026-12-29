@@ -123,6 +123,7 @@ class SeveralTest(LinkCase):
         self.assertIsNone(drive.connected_at)
         self.assertIn('кілька роботів з однаковим номером', drive.link.status().hint)
         self.assertEqual(sum(self.sticks(r) for r in (robot, robot.twin)), 0)
+        time.sleep(0.1)                                              # what was under way in the moment of the refusal
         counts = [dict(r.received()) for r in (robot, robot.twin)]
         time.sleep(1.2)
         self.assertEqual([dict(r.received()) for r in (robot, robot.twin)], counts)

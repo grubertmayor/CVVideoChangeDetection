@@ -93,7 +93,9 @@ class RobotListDialog(QDialog):
         self._timer.start(REFRESH_MS)
         self.table.viewport().setMouseTracking(True)
         self.table.viewport().installEventFilter(self)
-        self.resize(720, 380)
+        # the longest row: an address, a robot number of three digits and the reason why it cannot be picked
+        widest = self.table.fontMetrics().horizontalAdvance('255.255.255.255 ArduRover, №255 DISARM ⚠ ' + REFUSALS['several_same'])
+        self.resize(max(720, widest + 90), 380)
         self.refresh()
 
     # -- what is heard -----------------------------------------------------------------------------------------
