@@ -68,6 +68,7 @@ class RobotControl(QObject):
         self.controller.questionClosed.connect(self._question_closed)
         self.controller.readiness.connect(self._readiness)
         self.controller.exited.connect(self._exited)
+        self.controller.gone.connect(self._process_gone)
         self.update_buttons()
 
     def attach_pages(self, pages):
@@ -310,9 +311,13 @@ class RobotControl(QObject):
         self._question_closed()
         if self.silent is not None:
             self.silent.set_searching(False)
+        self.update_buttons()
+
+    def _process_gone(self):
+        """The robot process has ended by itself: its port is free now."""
         if self.controller.gave_up == 'several' and not self.maybe_armed:
             self.controller.gave_up = None
-            QTimer.singleShot(0, lambda: self.show_robots(typed_s=SEVERAL_S, several=True))      # after the process has gone
+            self.show_robots(typed_s=SEVERAL_S, several=True)
         self.update_buttons()
 
     # -- HUD ----------------------------------------------------------------------------------------------------

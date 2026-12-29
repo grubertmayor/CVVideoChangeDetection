@@ -46,7 +46,8 @@ class RobotController(QObject):
     question = Signal(dict)
     questionClosed = Signal()
     readiness = Signal(dict)
-    exited = Signal(int, list)
+    exited = Signal(int, list)           # its last line; the process itself still ends
+    gone = Signal()                      # ended by itself: the port is free
     joy = Signal(str, bool, bool)        # control, down, already mapped to camera swap
     cameraSwap = Signal(str)
     _joy_ready = Signal()
@@ -115,6 +116,7 @@ class RobotController(QObject):
             self.client = None
             self.timer.stop()
             self.status.emit(None)
+            self.gone.emit()
 
     def _event(self, event):
         kind = event.get('ev')

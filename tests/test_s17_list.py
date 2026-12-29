@@ -1,6 +1,7 @@
 """S17 F: «Показати роботів»: who sends to our port (robot.robot_list), the window (ui.robot_list), when it opens."""
 import collections
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QMenu  # noqa: E402
 import app  # noqa: E402
 from app import MainWindow  # noqa: E402
 from robot.link import HINTS  # noqa: E402
+from robot.mavlink_v2 import mavlink  # noqa: E402
 from robot.robot_list import RobotList, Row  # noqa: E402
 from robot.robot_profiles import ProfileStore, RobotProfile  # noqa: E402
 from robot.vehicle_config import IdentityStore  # noqa: E402
@@ -49,6 +51,76 @@ class ListCase(WatchdogTestCase):
 
     def keys(self, found):
         return {row.ip for row in found.rows}
+
+
+class Server:
+    """Two robots, №1 and №2, behind one TCP or UDP server. The UDP one stops writing to a client silent for 2 s."""
+
+    def __init__(self, ip, port, udp=False):
+        self.typed, self.udp, self.received = (ip, port), udp, collections.Counter()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+        self.sock.bind((ip, port))
+        if not udp:
+            self.sock.listen(2)
+        self.sock.settimeout(0.05)
+        self.peer, self.heard, self.stopped = None, 0.0, False
+        self.robots = [mavlink.MAVLink(None, srcSystem=n, srcComponent=1) for n in (1, 2)]
+        self.boot = time.perf_counter() - 100
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _send(self, robot, msg):
+        data = msg.pack(robot)
+        robot.seq = (robot.seq + 1) % 256
+        try:
+            self.sock.sendto(data, self.peer) if self.udp else self.peer.sendall(data)
+        except OSError:
+            self.peer = None
+
+    def _receive(self):
+        try:
+            if self.udp:
+                data, self.peer = self.sock.recvfrom(65535)
+            elif self.peer is None:
+                self.peer = self.sock.accept()[0]
+                self.peer.settimeout(0.05)
+                data = b''
+            else:
+                data = self.peer.recv(65535)
+                if not data:
+                    self.peer = None
+        except socket.timeout:
+            return b''
+        except OSError:
+            self.peer = None if not self.udp else self.peer
+            return b''
+        self.heard = time.perf_counter()
+        return data
+
+    def _run(self):
+        parser, beat = mavlink.MAVLink(None), 0.0
+        parser.robust_parsing = True
+        while not self.stopped:
+            for msg in parser.parse_buffer(self._receive()) or []:
+                self.received[msg.get_type()] += 1
+                for robot in self.robots if self.peer else ():
+                    if msg.get_type() == 'TIMESYNC':
+                        clock = time.perf_counter() - self.boot + 10 * robot.srcSystem
+                        self._send(robot, mavlink.MAVLink_timesync_message(int(clock * 1e9), msg.ts1))
+                    elif msg.get_type() == 'COMMAND_LONG' and msg.target_system == robot.srcSystem:
+                        self._send(robot, mavlink.MAVLink_autopilot_version_message(
+                            0, 0, 0, 0, 0, [0] * 8, [0] * 8, [0] * 8, 0, 0, 0xAB00 + robot.srcSystem))
+            now = time.perf_counter()
+            if self.peer and now - beat >= 0.5 and (not self.udp or now - self.heard < 2.0):
+                beat = now
+                for robot in self.robots:
+                    self._send(robot, mavlink.MAVLink_heartbeat_message(mavlink.MAV_TYPE_GROUND_ROVER,
+                                                                        mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0, 4, 3))
+
+    def close(self):
+        self.stopped = True
+        self.thread.join(2)
+        self.sock.close()
 
 
 class HeardListTest(ListCase):
@@ -157,6 +229,32 @@ class HeardListTest(ListCase):
         found = self.list('udp_client', typed=self.net.settings('udp', robot.typed), typed_s=60.0)
         self.assertTrue(wait_for(lambda: {r.sysid for r in found.rows} == {robot.args.sysid, robot.twin.args.sysid}, 5), found.rows)
         self.assertEqual(found.answered, '')
+
+    def test_robots_behind_a_server_that_forgets_who_is_silent_stay_in_the_list(self):
+        server = Server(self.net.address(), self.net.port, udp=True)
+        self.addCleanup(server.close)
+        found = self.list('udp_client', typed=self.net.settings('udp', server.typed), typed_s=60.0)
+        self.assertTrue(wait_for(lambda: len(found.rows) == 2, 5), found.rows)
+        end = time.perf_counter() + 11
+        while time.perf_counter() < end:
+            self.assertEqual({r.sysid for r in found.rows}, {1, 2})
+            time.sleep(0.2)
+        self.assertEqual(set(server.received), {'HEARTBEAT', 'TIMESYNC', 'COMMAND_LONG'})
+        self.assertLessEqual(server.received['COMMAND_LONG'], 4)              # the board, twice per robot
+        self.assertLessEqual(server.received['HEARTBEAT'], 45)
+
+    def test_several_behind_a_tcp_server_are_both_listed(self):
+        server = Server(self.net.address(), self.net.port)
+        self.addCleanup(server.close)
+        for kind in ('tcp_client', 'auto'):
+            with self.subTest(kind=kind):
+                found = self.list(kind, typed=self.net.settings(kind, server.typed), typed_s=60.0)
+                self.assertTrue(wait_for(lambda: {r.sysid for r in found.rows} == {1, 2}, 5), found.rows)
+                self.assertEqual({r.ip for r in found.rows}, {server.typed[0]})
+                self.assertTrue(wait_for(lambda: all(r.uid for r in found.rows), 4), found.rows)
+                time.sleep(3.0)
+                self.assertFalse(any(r.twins for r in found.rows))
+                found.close()
 
 
 class FakeList:
@@ -553,6 +651,22 @@ class WindowTest(DialogCase):
         QApplication.processEvents()
         self.assertEqual((self.store.get('sev').host, self.store.get('sev').sysid), ('100.64.0.81', 2))
         self.assertEqual(len(self.clients), 2)
+
+    def test_the_list_waits_for_the_process_to_end(self):
+        """The exit line comes before the process has gone; the list opened too early and stayed closed."""
+        self.open('sev2', 'udp_client', '100.64.0.81', 14577)
+        self.ui.connect()
+        client, before = self.clients[-1], len(FakeList.made)
+        client.events.append(dict(ev='exit', code=1, summary=['x'], hint_code='several'))
+        for _i in range(3):
+            self.ui.controller.poll()
+            QApplication.processEvents()
+        self.assertEqual(len(FakeList.made), before)
+        client.running, client.exit_code = False, 1
+        self.ui.controller.poll()
+        QApplication.processEvents()
+        self.assertEqual(len(FakeList.made), before + 1)
+        self.assertTrue(self.ui.list.isVisible())
 
     def test_it_closes_with_the_profile_the_form_and_the_program(self):
         self.open('one1', 'udp_listen', '', 14578)
