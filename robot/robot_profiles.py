@@ -450,14 +450,17 @@ class ProfileStore:
                 del profiles[previous.name]
             if profile.name in profiles and not overwrite:
                 raise ValueError('профіль «{}» уже є; щоб замінити: --force'.format(profile.name))
+            forget = None
             if profile.name:
                 old = previous or profiles.get(profile.name)
                 same = old is not None and old.endpoint == profile.endpoint
                 profile = dataclasses.replace(profile, ident=old.ident if same else new_ident())
                 if old is not None and not same:
-                    self.known.forget(old.ident)      # S17: another type, IP or port: from zero
+                    forget = old.ident                # S17: another type, IP or port: from zero
             profiles[profile.name] = profile
             self._write(profiles, ok)
+            if forget:                                # only now: a file that was not written keeps its robot
+                self.known.forget(forget)
         return profile
 
     def rename(self, old, new):
@@ -478,8 +481,9 @@ class ProfileStore:
             profiles, ok = self._read()
             if name not in profiles:
                 raise ValueError('профіль «{}» не знайдено'.format(name))
-            self.known.forget(profiles.pop(name).ident)
+            gone = profiles.pop(name)
             self._write(profiles, ok)
+            self.known.forget(gone.ident)
 
 
 def profile_from_words(name, words, sysid=0, notes=''):

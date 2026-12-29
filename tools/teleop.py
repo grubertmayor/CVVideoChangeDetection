@@ -546,6 +546,10 @@ class TeleopTool:
                                                      'заборонено, доки оператор не підтвердить робота')
             self._board_seen = why
             with self._lock:
+                stand = self._stand
+            if stand is not None and why is not None:
+                stand.abort()                        # its pulses would turn the wheels of another robot
+            with self._lock:
                 if self._line is not None and self._line[0] in PROMPTS.values() and self._line[0] != PROMPTS.get(why):
                     self._close_locked('{} питання закрито: плату робота перевірено'.format(stamp())
                                        if why is None else None)
@@ -558,6 +562,13 @@ class TeleopTool:
         question = self.board.question(now)
         if question is not None:
             self._ask(PROMPTS[question], self._on_board_answer, replace=True, defer=False, yes=YES_LABEL)
+
+    def _board_blocks(self, key):
+        """S17: S turns the wheels and P writes parameters: not on a board that is not known to be our robot's."""
+        why = self.board.refused(time.perf_counter()) if self._ident else None
+        if why is not None:
+            self.console.line('{} {}: {}'.format(stamp(), key, why))
+        return why is not None
 
     def _learn(self, target):
         """The first connection of a profile is remembered without a question: the board, its number and type, the way it
@@ -901,6 +912,8 @@ class TeleopTool:
 
     def _stand_key(self):
         """S: the stand test (S6.7.5) inside teleop; teleop sends nothing meanwhile; Space aborts it."""
+        if self._board_blocks('S'):
+            return
         with self._lock:
             config, running = self._config, self._stand is not None
         if config is None or running:
@@ -961,6 +974,8 @@ class TeleopTool:
 
     def _fix_key(self):
         """P: the minimal parameter changes that make a link loss safe; written only after «так»."""
+        if self._board_blocks('P'):
+            return
         with self._lock:
             audit = self._audit
         if audit is None:
@@ -975,6 +990,8 @@ class TeleopTool:
                   defer=False)                               # the operator's own key: asked, never held
 
     def _apply_fix(self, audit, answer):
+        if loss_audit.confirmed(answer) and self._board_blocks('P'):      # another board came while the question was open
+            return
         results = loss_audit.apply_fix(self.link, audit.fix, lambda: answer, self.journal)
         if results is not None:
             with self._lock:             # the risk question waits for the re-read, REREAD_WAIT_S at most

@@ -8,12 +8,14 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from tests.test_control_input import ARM, GUID, STR, THR, TX12, mapping
 from tests.test_robot_link import wait_for
 from tests.test_s17_link import LinkCase
 from robot.known_board import OTHER_BOARD, PROMPTS, UNREAD_BOARD, WAIT_BOARD, BoardGuard, Known, KnownRobots
 from robot.robot_profiles import ProfileStore, RobotProfile
+from robot.vehicle_config import IdentityStore
 
 
 class GuardTest(unittest.TestCase):
@@ -161,6 +163,17 @@ class ProfileTest(FolderCase):
                 self.store.add(profile, previous=self.store.get('robot1'))     # typed back: still from zero
                 self.assertIsNone(self.known.get(self.ident()))
 
+    def test_a_profile_that_was_not_saved_keeps_its_board(self):
+        """The file is held by another program: the old address stays, so its board must stay known too."""
+        profile = self.store.get('robot1')
+        with mock.patch('robot.robot_profiles.os.replace', side_effect=PermissionError('held')):
+            with self.assertRaises(OSError):
+                self.store.add(dataclasses.replace(profile, host='100.64.0.99'), previous=profile)
+            with self.assertRaises(OSError):
+                self.store.remove('robot1')
+        self.assertEqual(self.store.get('robot1').host, '100.64.0.10')
+        self.assertEqual(self.known.get(profile.ident).uid, 'aa')
+
     def test_a_new_profile_with_the_old_data_starts_from_zero(self):
         before = self.ident()
         self.store.remove('robot1')
@@ -289,6 +302,38 @@ class TeleopBoardTest(LinkCase):
         self.drives(session)
         self.net.check([self.robot])
 
+    def test_the_stand_test_and_the_settings_wait_for_the_right_board_too(self):
+        """S arms and turns the wheels, P writes parameters: not on a board the operator has not confirmed."""
+        self.known.update(self.ident, uid='1234', sysid=1)
+        session = self.session()
+        self.assertTrue(wait_for(session.questions, 8), session.status())
+        prompt = session.questions()[0]
+        session.tool.command({'cmd': 'answer', 'prompt': prompt, 'text': ''})
+        self.assertTrue(wait_for(lambda: session.tool._config is not None, 8))
+        for cmd in ('stand', 'fix'):
+            with self.subTest(cmd=cmd):
+                asked = len(session.of('question'))
+                session.tool.command({'cmd': cmd})
+                time.sleep(0.5)
+                self.assertIsNone(session.tool._stand)
+                self.assertEqual(len(session.of('question')), asked)
+                self.assertIn('інша плата', session.of('line')[-1]['text'])
+        self.assertFalse(self.robot.armed)
+
+    def test_a_late_board_ends_the_settings_of_the_wrong_robot(self):
+        """Another board answered at this address last time, this time the first questions are lost: the settings are
+        looked up under the old board. Once ours says who it is, its own are read."""
+        uid = '{:016x}'.format(self.robot.uid)
+        self.known.update(self.ident, uid=uid, sysid=1)
+        IdentityStore(self.folder).remember('{}:{}'.format(*self.robot.typed), 1, '1234')
+        self.robot.answer_version = False
+        session = self.session()
+        self.assertTrue(wait_for(lambda: session.tool._config is not None and session.tool._config.key.endswith('1234'), 15))
+        self.robot.answer_version = True
+        self.assertTrue(wait_for(lambda: session.tool.board.verified, 6), session.status())
+        self.assertTrue(wait_for(lambda: session.tool._config.key == 'sysid1-' + uid, 8), session.tool._config.key)
+        self.drives(session)
+
     def test_a_board_that_changes_in_a_session_stops_the_robot(self):
         session = self.session()
         self.drives(session)
@@ -310,10 +355,11 @@ class TeleopBoardTest(LinkCase):
         self.known.update(self.ident, uid='1234', sysid=1)
         self.robot.answer_version = False
         session = self.session()
-        self.assertTrue(wait_for(lambda: session.status().get('arm_refused') == WAIT_BOARD, 8), session.status())
+        self.assertTrue(wait_for(lambda: session.status().get('link') == 'CONNECTED', 8), session.status())
         t0 = time.perf_counter()
-        self.assertTrue(wait_for(session.questions, 12))
-        self.assertGreater(time.perf_counter() - t0, 5)
+        self.assertTrue(wait_for(session.questions, 14))
+        self.assertGreater(time.perf_counter() - t0, 8)              # 10 s after the connection
+        self.assertIn(WAIT_BOARD, [e.get('arm_refused') for e in session.of('status')])
         self.assertIn('Не вдалося перевірити плату', session.questions()[0])
         session.tool.command({'cmd': 'answer', 'prompt': session.questions()[0], 'text': 'так'})
         self.drives(session)

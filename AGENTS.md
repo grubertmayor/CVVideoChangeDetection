@@ -239,7 +239,9 @@ Robot safety:
 - Auto tries UDP, TCP client and TCP listen at once, UDP before TCP, and keeps the way it found; nothing is switched while
   driving. An address is asked for except with the two listen types: without it the list opens and the user picks.
 - After a reconnect to the same address the robot drives at once and the board uid is checked in the background; another board
-  means neutral, and ARM is refused until «Так, це мій робот». The board belongs to a profile: another type, IP or port forgets it.
+  means neutral, and ARM, the stand test (S) and writing parameters (P) are refused until «Так, це мій робот». The board belongs to a
+  profile: another type, IP or port forgets it.
+- A second robot noticed behind the address while driving takes nothing away: the chosen one stays under control, only ARM is refused.
 - «Показати роботів» shows addresses in full without the eye, on the screen only (the user's decision, S17). It asks only robots
   in DISARM, only for the board uid, twice at most. It opens by itself only for a profile that never connected; never for one
   that worked before («Робот мовчить» with the reasons) and never while a robot is or may be armed.

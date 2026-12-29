@@ -536,7 +536,8 @@ class VehicleConfigWatch:
             with self._lock:
                 reason, self._reason = self._reason, None
             self._wake.clear()
-            if reason is None and self._retry_at is not None and time.perf_counter() >= self._retry_at:
+            if reason is None and (self._retry_at is not None and time.perf_counter() >= self._retry_at
+                                   or self._late_board()):
                 reason = 'retry'
             if reason is None:
                 if self.link.state == LinkState.CONNECTED and self.wants_board() \
@@ -549,6 +550,12 @@ class VehicleConfigWatch:
                 self._read(reason)
             except Exception as exc:          # never stop the watch; control does not depend on it
                 self._errors('read', 'vehicle config read failed: %s', exc)
+
+    def _late_board(self):
+        """S17: the board said its uid only after the settings had been read under a remembered one, and it is another."""
+        with self._lock:
+            last, board = self._config, self._board
+        return bool(board) and last is not None and last.identity == 'remembered' and last.key.split('-', 1)[-1] != board
 
     def _key(self, target):
         """(key, identity): sysid + the board uid read now ('read'), else the one remembered for this address
