@@ -4,7 +4,7 @@ import random
 import unittest
 
 from robot.mavlink_v2 import mavlink
-from robot.chosen_robot import RobotCheck
+from robot.chosen_robot import RobotCheck, same_autopilot
 
 TYPED = ('100.64.0.12', 14550)
 
@@ -32,6 +32,20 @@ class Autopilot:
 
     def answer(self, now, ts1):
         return self.pack(mavlink.MAVLink_timesync_message(int((now - self.boot) * 1e9), ts1))
+
+
+class Simulated(Autopilot):
+    """ArduPilot SITL on a busy PC, measured: its clock stops for up to 0.2 s and catches up; it never goes back."""
+
+    def __init__(self, boot, seed, **more):
+        super().__init__(boot, **more)
+        rng = random.Random(seed)
+        self.time = 0.0
+        self.behind = [rng.choice((0.0, 0.0, 0.005, 0.015, 0.04, 0.12, 0.2)) for _i in range(997)]
+
+    def answer(self, now, ts1):
+        self.time = max(self.time + 1e-6, now - self.behind[int(now / 0.3) % 997])
+        return super().answer(self.time, ts1)
 
 
 class World:
@@ -185,6 +199,40 @@ class RuleTest(unittest.TestCase):
                     world = self.world(seed, rtt=0.4, loss=loss, double=double, jitter=jitter)
                     world.place(TYPED, Autopilot(-100, seq=seed * 5))
                     self.assertEqual(world.run(20).kind, 'one')
+
+    def test_one_robot_with_an_uneven_clock_is_one_robot(self):
+        for seed in range(1, 41):
+            with self.subTest(seed=seed):
+                world = self.world(seed, rtt=0.01, double=0.1 if seed % 2 else 0.0)
+                world.place(TYPED, Simulated(-100, seed, seq=seed * 6), pushes=seed % 3 == 0)
+                self.assertEqual(world.run(6).kind, 'one')
+                self.assertLessEqual(world.now, 1.5)
+                self.assertEqual(world.run(world.now + 14, stop=False).kind, 'one')
+
+    def test_two_ways_to_a_robot_with_an_uneven_clock_are_one_robot(self):
+        for seed in range(1, 21):
+            with self.subTest(seed=seed):
+                ways = [self.world(seed + i, rtt=0.01) for i in (0, 50)]
+                for world, until in zip(ways, (3.0, 3.8)):
+                    world.place(TYPED, Simulated(-100, seed))
+                    world.run(until, stop=False)
+                self.assertTrue(same_autopilot(ways[0].check, ways[1].check, (1, 1)))
+
+    def test_two_ways_to_two_robots_powered_together_are_two_robots(self):
+        ways = [self.world(i, rtt=0.01) for i in (1, 2)]
+        for world, boot in zip(ways, (-100, -100.2)):
+            world.place(TYPED, Autopilot(boot))
+            world.run(3, stop=False)
+        self.assertIs(same_autopilot(ways[0].check, ways[1].check, (1, 1)), False)
+
+    def test_twins_with_near_clocks_are_refused(self):
+        for loss in (0.0, 0.2, 0.4):
+            for seed in range(1, 25):
+                with self.subTest(loss=loss, seed=seed):
+                    world = self.world(seed, rtt=0.05, loss=loss, jitter=0.02)
+                    world.place(TYPED, Autopilot(-100, seq=seed * 9), Autopilot(-100.02 * (1 + seed * 2e-4), seq=130 + seed * 3),
+                                pushes=seed % 2 == 0)
+                    self.assertEqual(world.run(15).kind, 'several_same')
 
     def test_one_doubled_answer_is_not_enough(self):
         """A single stray second answer (a robot that has just restarted) is no second robot."""

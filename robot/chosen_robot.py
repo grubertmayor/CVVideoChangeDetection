@@ -18,9 +18,12 @@
 - Several autopilots behind the address: two system ids alive at once -> 'several' (the user picks one); one system id
   with two clocks -> 'several_same', refused, nobody can tell them apart. A robot's answer carries its own clock: every
   number fixes the clock's offset between «sent» and «received», so answers of one autopilot have one offset in common
-  and those of two do not, whatever the network loses or delays. A doubled request (two answers of one clock, one right
-  after the other) is no second robot, and three numbers must speak for two before anything is refused. A refusal
-  stays: nothing more is sent and nobody is picked later, the user acts.
+  and those of two do not, whatever the network loses or delays. Offsets nearer than UNEVEN_S are no proof: the clock of
+  a simulated autopilot falls behind and catches up; two robots switched on together are told by a number both answered and
+  by packet numbers that go back while the clock goes on, which one autopilot never does.
+  A doubled request (two answers of one clock, one right after the other) is no second robot, and three numbers must
+  speak for two before anything is refused. A refusal stays: nothing more is sent and nobody is picked later, the user
+  acts.
 - After the choice the check goes on for a while, and longer while the packet numbers look like two streams. A proven
   second address that falls silent may have changed: it is proven anew, the same way.
 
@@ -56,7 +59,9 @@ DECIDE_EVERY_S = 0.05        # the decision is worked out again at most this oft
 RECHECK_EVERY_S = 0.25       # ... and this often after the choice
 TWICE = 3                    # different numbers that must speak for a second autopilot
 DOUBLED_S = 1.0              # a doubled request: the second answer comes at most this much later on the same clock ...
+BACK_S = 0.12                # one autopilot never sends 128 packets in this time: its packet number is seen to go back
 STREAM_HZ = 400.0            # ... and follows the first within the packets one autopilot sends in that time
+UNEVEN_S = 0.5               # ArduPilot SITL on a busy PC: its clock jumps there and back, 0.2 s measured
 SLACK_S = 0.06               # answers of two autopilots to one number come this close together
 GROUP_GAP = 64               # sequence steps above this are no loss (another stream, a restart)
 LATE_SEQ = 40                # a packet the network delayed is at most this far behind
@@ -178,6 +183,8 @@ class RobotCheck:
         self._candidates = UdpParsers()
         self._strangers = {}          # (ip, sysid) -> last HEARTBEAT
         self.dropped = 0              # datagrams of strangers thrown away
+        self._not_before = 0.0
+        self.uneven = set()           # (sysid, compid) whose clock was seen to jump (a simulated autopilot)
         self._clock_seen = {}         # (sysid, compid) -> its last known clock offset: the numbers themselves expire
         self._verdict = None
         self._decided_at = None
@@ -436,14 +443,14 @@ class RobotCheck:
         vehicles = tuple(sorted(names.items(), key=lambda kv: kv[0]))
         hint = None
         for key in alive:
-            two, seen = self._two_clocks(key)
+            two, seen = self._two_clocks(key, now)
             if two:
                 return Verdict('several_same', vehicles=vehicles)
             hint = max(hint or 0.0, seen) if seen is not None else hint
         wanted = self._wanted(alive)
         if wanted is None and len(alive) > 1:
             return self._several(vehicles, min(s.first for s in main), now)
-        if self.deciding and not self._enough(main, now, hint):
+        if self.deciding and (now < self._not_before or not self._enough(main, now, hint)):
             return None
         if wanted is None or wanted not in heartbeats:
             return None
@@ -509,22 +516,35 @@ class RobotCheck:
             return alive[0]
         return next((k for k in alive if k[0] == self.expected), None) if self.expected else None
 
-    def _two_clocks(self, key):
+    def _two_clocks(self, key, now):
         """(do two autopilots answer under this one name, when a first hint of a second one came or None). See the
         module text."""
         twice, hint = 0, None
-        answers = []
+        answers, first, apart = [], None, 0.0
         for number, found in self.answers.items():
             own = sorted((a for a in found if a.key == key), key=lambda a: a.clock)
             answers += [(number, a) for a in own]
             if any(not self._doubled(x, y) for x, y in zip(own, own[1:])):
                 twice += 1
                 hint = max(hint or 0.0, own[-1].came)
+            elif len(own) > 1 and own[-1].clock - own[0].clock > CLOCK_SLACK_S:
+                first, apart = min(first or now, own[-1].came), max(apart, own[-1].clock - own[0].clock)
         if twice >= TWICE:
             return True, hint
+        if first is not None:                       # doubled requests, or two robots switched on together: their answers
+            self._not_before = first + 2 * apart + 0.2   # must have had the time to meet
+        points = sorted((a for _n, a in answers), key=lambda a: a.clock)
+        back = [y.came for x, y in zip(points, points[1:])
+                if 0 < y.clock - x.clock <= BACK_S and not 1 <= (y.seq - x.seq) % 256 < 128]
+        if len(back) >= TWICE:
+            return True, max(back)
+        if back:
+            hint = max(hint or 0.0, *back)
         groups = self._clocks(answers)
         for i, one in enumerate(groups):
             for two in groups[i + 1:]:
+                if self._gap(one, two) <= UNEVEN_S:
+                    continue
                 hint = max(hint or 0.0, two[4] if len(two[2]) < len(one[2]) else two[3])
                 together = one[4] > two[3]          # the first clock still answers after the second one appeared
                 if together and len(one[2]) >= 2 and len(two[2]) >= 2 and len(one[2] | two[2]) >= TWICE:
@@ -547,10 +567,16 @@ class RobotCheck:
                 groups.append([low, high, {number}, a.came, a.came])
         return groups
 
+    @staticmethod
+    def _gap(one, two):
+        return max(one[0], two[0]) - min(one[1], two[1])
+
     def clock(self, key):
         """(low, high, when): the offset between the clock of this autopilot and ours, None before two numbers gave it.
         Two paths to one autopilot have one offset, whatever the paths do to the packets."""
         groups = self._clocks([(n, a) for n, found in self.answers.items() for a in found if a.key == key])
+        if any(self._gap(one, two) <= UNEVEN_S for i, one in enumerate(groups) for two in groups[i + 1:]):
+            self.uneven.add(key)
         known = [g for g in groups if len(g[2]) >= 2]
         if known:
             last = max(known, key=lambda g: g[4])
@@ -567,9 +593,10 @@ class RobotCheck:
 
     @staticmethod
     def _doubled(first, second):
-        """Two answers of one autopilot to a request the network doubled: its next packets, its own clock."""
+        """Two answers of one autopilot to a request the network doubled: its next packets, its own clock, which goes on
+        by no more than the time that has passed since the request."""
         later = second.clock - first.clock
-        return (first.addr == second.addr and 0 <= later <= DOUBLED_S
+        return (first.addr == second.addr and 0 <= later <= min(DOUBLED_S, second.came - second.sent + CLOCK_SLACK_S)
                 and 1 <= (second.seq - first.seq) % 256 <= 2 + later * STREAM_HZ)
 
     def _enough(self, main, now, hint=None):
@@ -632,4 +659,5 @@ def same_autopilot(one, two, key):
     a, b = one.clock(key), two.clock(key)
     if a is None or b is None:
         return None
-    return max(a[0], b[0]) <= min(a[1], b[1]) + CLOCK_SLACK_S + CLOCK_DRIFT * abs(a[2] - b[2])
+    slack = UNEVEN_S if key in one.uneven or key in two.uneven else CLOCK_SLACK_S
+    return max(a[0], b[0]) <= min(a[1], b[1]) + slack + CLOCK_DRIFT * abs(a[2] - b[2])
