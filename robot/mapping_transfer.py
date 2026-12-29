@@ -33,8 +33,8 @@ class Source:
 
 def known_keys(settings, directory=None):
     """Robot keys known for this connection: sysidN-uid from the identity memory (S6.9.1), then sysidN-address
-    (a robot whose board uid was never read keeps its mapping under that key). target_sysid 0 = any sysid."""
-    address, sysid = settings.address, settings.target_sysid
+    (a robot whose board uid was never read keeps its mapping under that key). No target_sysid and no expected_sysid = any sysid."""
+    address, sysid = settings.address, settings.target_sysid or settings.expected_sysid
     keys = []
     for slot, entry in sorted(vc.IdentityStore(directory)._read().items()):
         sysid_part, _, slot_address = slot.partition('@')

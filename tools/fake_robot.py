@@ -230,6 +230,9 @@ class UdpPush(UdpListen):
             chunks.append(data)
 
 
+SELECT_ERRORS_MAX = 100          # in a row: no dropped connection, a real fault
+
+
 class TcpListen:
     name = 'tcp-listen'
 
@@ -275,31 +278,35 @@ class TcpListen:
                 self.client = conn
                 self._new = True
                 self._accepted += 1
-        if self.client is None:
-            return []
+        client = self.client                      # a test may drop() it from its own thread at any moment
         chunks = []
-        while True:
+        while client is not None:
             try:
-                data = self.client.recv(65535)
+                data = client.recv(65535)
             except (BlockingIOError, InterruptedError):
-                return chunks
+                break
             except OSError:
                 data = b''
             if not data:
-                self.client.close()
-                self.client = None
-                return chunks
+                self._gone(client)
+                break
             chunks.append(data)
+        return chunks
+
+    def _gone(self, client):
+        client.close()
+        if self.client is client:
+            self.client = None
 
     def send(self, data):
-        if self.client is None:
+        client = self.client
+        if client is None:
             return False
         try:
-            self.client.sendall(data)
+            client.sendall(data)
             return True
         except OSError:
-            self.client.close()
-            self.client = None
+            self._gone(client)
             return False
 
     @property
@@ -313,15 +320,15 @@ class TcpListen:
     def drop(self, reset=True):
         """S6.9 test hook: close the client's connection; reset=True sends a TCP RST (WinError 10054 on the
         GCS side, as the robot's bridge did after the user's Wi-Fi outage)."""
-        if self.client is None:
+        client = self.client
+        if client is None:
             return
         if reset:
             try:
-                self.client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
             except OSError:
                 pass
-        self.client.close()
-        self.client = None
+        self._gone(client)
 
     @property
     def clients_accepted(self):
@@ -354,9 +361,12 @@ def open_transport(args):
 
 # --- the robot -------------------------------------------------------------------------------
 class FakeRobot:
-    def __init__(self, args):
+    def __init__(self, args, transport=None):
+        """transport: an opened one with the interface of UdpListen / TcpListen (tools/sim/robot_net.py: a board with
+        its own address); None: opened from the arguments."""
         self.args = args
-        self.transport = open_transport(args)
+        self.transport = transport if transport is not None else open_transport(args)
+        self.uid = 0xFA4E0000 + self.transport.port if args.uid is None else args.uid
         self.port = self.transport.port
         self._mav = mavlink.MAVLink(None, srcSystem=args.sysid, srcComponent=1)
         self._parser = mavlink.MAVLink(None)
@@ -464,6 +474,7 @@ class FakeRobot:
         tick = 1.0 / TICK_HZ
         next_tick = time.perf_counter()
         next_status = next_tick + 1.0
+        select_errors = 0
         while not self._stop.is_set():
             now = time.perf_counter()
             wake = min(next_tick, next_status)
@@ -476,19 +487,25 @@ class FakeRobot:
                 reset, self._drop_request = self._drop_request, None
                 self.transport.drop(reset=reset)
             outage = self.in_outage(now)
-            if isinstance(self.transport, TcpListen):
+            stream = hasattr(self.transport, 'pause')          # TCP
+            if stream:
                 self.transport.pause(outage)
-            if outage and isinstance(self.transport, TcpListen):
+            if outage and stream:
                 time.sleep(timeout)                    # not read: the GCS's data waits in the TCP buffers
                 ready = []
             else:
                 try:
                     ready, _w, _x = select.select(self.transport.fileno_list(), [], [], timeout)
+                    select_errors = 0
                 except (OSError, ValueError):
                     if self._stop.is_set():
                         return
-                    raise
-            if outage and not isinstance(self.transport, TcpListen):
+                    select_errors += 1
+                    if select_errors > SELECT_ERRORS_MAX:
+                        raise
+                    ready = []                         # a test dropped the connection in this very moment
+                    time.sleep(0.001)
+            if outage and not stream:
                 self.transport.receive(ready)          # UDP: lost in the outage
             elif not outage:
                 self._receive(ready)
@@ -523,7 +540,7 @@ class FakeRobot:
                 continue
             for msg in msgs:
                 if msg.get_type() != 'BAD_DATA':
-                    self.uplink.submit(msg, now)
+                    self.uplink.submit(msg, now, aside=msg.get_type() == 'TIMESYNC')
 
     def _handle(self, msg, now):
         mtype = msg.get_type()
@@ -692,7 +709,7 @@ class FakeRobot:
             self._send(mavlink.MAVLink_autopilot_version_message(
                 capabilities=0, flight_sw_version=ARDUPILOT_VERSION, middleware_sw_version=0, os_sw_version=0,
                 board_version=0, flight_custom_version=b'\0' * 8, middleware_custom_version=b'\0' * 8,
-                os_custom_version=b'\0' * 8, vendor_id=0, product_id=0, uid=0xFA4E0000 + self.port))
+                os_custom_version=b'\0' * 8, vendor_id=0, product_id=0, uid=self.uid))
             result = mavlink.MAV_RESULT_ACCEPTED
         elif cmd == mavlink.MAV_CMD_REQUEST_MESSAGE:
             name = MSG_NAMES.get(int(msg.param1))
@@ -864,7 +881,7 @@ class FakeRobot:
         with self._lock:
             self.tx_counts[mtype] = self.tx_counts.get(mtype, 0) + 1
             self._tx_window += 1
-        self.downlink.submit(data)
+        self.downlink.submit(data, aside=mtype == 'TIMESYNC')
 
     def _statustext(self, text, severity):
         self._send(mavlink.MAVLink_statustext_message(severity, text.encode('ascii')[:50]))
@@ -1039,6 +1056,8 @@ def parse_args(argv=None):
     parser.add_argument('--quiet', action='store_true', help='no status line')
     parser.add_argument('--sysid', type=int, default=1, help='S9.2: the robot\'s MAVLink sysid (two robots on one '
                         'line in a test)')
+    parser.add_argument('--uid', type=lambda text: int(text, 0), default=None,
+                        help='S17: the board uid of AUTOPILOT_VERSION (default 0xFA4E0000 + port), e.g. 0x1234')
     parser.add_argument('--no-receiver', dest='receiver', action='store_false',
                         help='RC_CHANNELS chancount 0, as ArduPilot without an RC receiver (robot1)')
     parser.add_argument('--outputs', choices=('passthrough', 'rover'), default=None,

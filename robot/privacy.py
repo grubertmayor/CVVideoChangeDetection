@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 from rtsp_secrets import mask_rtsp_text
 
 PORT_MASK = '****'
+_KINDS = ('udp', 'udp_client', 'udp_listen', 'tcp', 'tcp_client', 'tcp_listen', 'auto')     # words before HOST PORT
 MIN_BARE_PORT = 1024              # registered ports below this are masked only next to an address or the word port
 
 _lock = threading.Lock()
@@ -85,7 +86,7 @@ def register_arguments(words, targets=False):
         previous = word
         if option == '--password':
             continue
-        if value.startswith(('udp ', 'tcp_client ', 'tcp ')):
+        if value.startswith(tuple(k + ' ' for k in _KINDS)):
             register_arguments(value.split())
         elif value.isdecimal() and len(value) <= 5 and (
                 option in ('udp', '--listen', '--bind') or option.endswith('-port') or option == '--port'):
@@ -102,7 +103,7 @@ def register_arguments(words, targets=False):
                 register(parts.hostname, parts.port)
             except ValueError:                     # malformed URL: the tool reports it
                 continue
-    if len(words) >= 3 and words[0] in ('tcp_client', 'tcp', 'udp') and str(words[-1]).isdigit():
+    if len(words) >= 3 and words[0] in _KINDS and str(words[-1]).isdigit():
         register(words[-2], words[-1])
 
 
@@ -140,7 +141,7 @@ def mask_port(_port):
 
 def register_link(settings, name=None):
     register(settings.host, settings.port, name)
-    if settings.transport == 'udp':
+    if settings.transport in ('udp', 'udp_listen', 'tcp_listen'):
         register(settings.bind_host, settings.local_port if settings.local_port != 14550 else None)
 
 
@@ -156,6 +157,9 @@ def connection_text(transport, host, port, show=False, local_port=14550):
         local = str(local_port) if show or local_port == 14550 else PORT_MASK
         remote = (host, port) if show else (mask_host(host), PORT_MASK)
         return 'udp ' + local + (' {} {}'.format(*remote) if host else '')
+    if transport in ('udp_listen', 'tcp_listen'):  # the port is ours: 14550 is no secret
+        return '{} {} {}'.format(transport, (host if show else mask_host(host)) or '—',
+                                         port if show or port == 14550 else PORT_MASK)
     if transport == 'serial':
         return 'serial {}{}'.format(host, ' {}'.format(port) if port else '')
     if show:

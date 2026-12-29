@@ -11,9 +11,9 @@ readiness, stand test, P, records), with the console swapped for a JSON-lines ch
     {"ev": "camera_swap", "source"}  one per mapped press, independent of ARM
     {"ev": "journal", "level", "source", "text", "time"}
     {"ev": "line", "text"}           a console line that is not a journal entry («пульт підключено», results)
-    {"ev": "question", "prompt", "lines", "label", "yes_no", "hold"} / {"ev": "question_closed", "result"}
+    {"ev": "question", "prompt", "lines", "label", "yes_no", "hold", "yes" (the button's text)} / {"ev": "question_closed", "result"}
     {"ev": "readiness", "lines": [[mark, name, text], ...], "reason": "connect" / "first_arm" / "asked"}
-    {"ev": "exit", "code", "summary": [...]}
+    {"ev": "exit", "code", "summary": [...], "hint_code" (robot.link.HINTS: why the link gave up)}
   stdin <- the window: {"cmd": "stop", "source": "Екран: кнопка СТОП"}, {"cmd": "answer", "prompt", "text"},
     {"cmd": "readiness"}, {"cmd": "fix"} (P), {"cmd": "stand"} (S), {"cmd": "aux", "name", "share", "source"},
     {"cmd": "record", "on": true / false, "target": FILE|DIR}, {"cmd": "quit"}.
@@ -48,6 +48,8 @@ def why_not_moving(status, link_state, joystick_connected):
     """S10 U4: one line for the HUD: why the robot does not move now, '' when nothing stops it (pure)."""
     if link_state not in ('CONNECTED', 'DEGRADED'):
         return 'немає зв’язку з роботом'
+    if status.get('board'):                      # S17: another board than last time, or not checked yet
+        return 'ARM заборонено: ' + status['board']
     if not status.get('sending'):
         return status.get('not_sending') or 'керування не надсилається'
     if status.get('output_note'):
@@ -119,9 +121,9 @@ class EventConsole:
 
     def ask_open(self, lines, label):
         self._asking = True
-        prompt, own, hold = self.tool._asking
+        prompt, own, hold, yes = self.tool._asking
         self.emit({'ev': 'question', 'prompt': prompt, 'lines': [privacy.mask(x) for x in own],
-                   'label': label, 'yes_no': label == self.tool.YES_NO_LABEL, 'hold': hold})
+                   'label': label, 'yes_no': label == self.tool.YES_NO_LABEL, 'hold': hold, 'yes': yes})
 
     def ask_typed(self, _typed):
         pass
@@ -145,7 +147,7 @@ def _tool_class():
         YES_NO_LABEL = link_loss_audit.PROMPT_LABEL
 
         def __init__(self, args, emit, joystick_factory=None, **kwargs):
-            self._asking = (None, [], True)
+            self._asking = (None, [], True, None)
             super().__init__(args, write=lambda _text: None, keys=lambda: None, joystick_factory=joystick_factory,
                              in_place=False, **kwargs)
             self.emit = emit
@@ -295,6 +297,7 @@ def _tool_class():
                 'unverified': tp.unverified, 'sending': tp.sending, 'not_sending': tp.not_sending,
                 'output_note': tp.output_note, 'robot_blocked': tp.robot_blocked, 'arm_refused': tp.arm_refused,
                 'method': tp.control_method, 'software_arm': tp.software_arm,
+                'board': self.board.refused(time.perf_counter()),
                 'neutral_until_arm': tp.neutral_until_arm, 'software_armed': tp.software_armed,
                 'rate_hz': _num(tp.rate_hz),
                 'p95_ms': _num(tp.interval_p95_s * 1000 if tp.interval_p95_s is not None else None, 0),
@@ -322,7 +325,7 @@ def _tool_class():
             return {
                 'hb_age_s': _num(s.heartbeat_age_s), 'loss_total': _num(s.loss_total, 3),
                 'rtt_p95_ms': _num(s.rtt_p95_s * 1000 if s.rtt_p95_s is not None else None, 0),
-                'rx_per_s': _num(s.rx_msgs_per_s), 'connects': s.connects, 'hint': s.hint,
+                'rx_per_s': _num(s.rx_msgs_per_s), 'connects': s.connects, 'hint': s.hint, 'hint_code': s.hint_code,
                 'bad_data': s.bad_data, 'others': [str(o) for o in s.other_sources][:5],
                 'foreign': ['sysid {} ({})'.format(sysid, kind) for sysid, _c, kind in
                             self.link.foreign_controllers(readiness.FOREIGN_RECENT_S)],
@@ -421,7 +424,9 @@ def main(argv=None):
     summary = collections.deque(maxlen=12)       # the last console lines: the exit summary for the window
     tool.console.line = (lambda original: lambda text: (summary.append(text), original(text)))(tool.console.line)
     code = tool.run()
-    emit({'ev': 'exit', 'code': code, 'summary': [privacy.mask(x) for x in summary]})
+    link = getattr(tool, 'link', None)
+    emit({'ev': 'exit', 'code': code, 'summary': [privacy.mask(x) for x in summary],
+          'hint_code': link.status().hint_code if link is not None else None})
     return code
 
 

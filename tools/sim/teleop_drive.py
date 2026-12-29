@@ -54,7 +54,7 @@ class Keys:
 class Drive:
     def __init__(self, a, log):
         self.a, self.log = a, log
-        self.obs = Observer(a.observer)
+        self.obs = Observer(a.observer) if isinstance(a.observer, str) else a.observer
         self.keys = Keys()
         self.out = []
         self.result = {'args': vars(a)}
@@ -69,6 +69,8 @@ class Drive:
             self.fake.set_axis(GUID, index, value)
         host, port = a.device.rsplit(':', 1)
         args = teleop.parse_args(['tcp_client', host, port, '--mapping-dir', folder, '--no-tailscale'])
+        if getattr(a, 'settings', None) is not None:             # S17: any LinkSettings (tools.sim.sitl_net)
+            args.settings, args.rate = a.settings, teleop.rate_for(a.settings.transport)
         self.tool = teleop.TeleopTool(args, write=self.out.append, keys=self.keys,
                                       joystick_factory=lambda: self.fake, in_place=False)
 

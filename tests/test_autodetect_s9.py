@@ -1,7 +1,7 @@
 """S9.2: auto-detect the connection (robot.autodetect) and where it is used (robot_profiles, robot_profile).
 
-fake_robot in each mode: TCP server, UDP server, pushing to our listen port (from another address than typed: the
-bucefal / WireGuard case), two robots, a foreign GCS, a busy port, nothing found; serial through mocked ports (one
+fake_robot in each mode: TCP server, UDP server, pushing to our port (from another address than typed: S17, not taken
+without proof), two robots, a foreign GCS, a busy port, nothing found; serial through mocked ports (one
 MAVLink port, one that is not MAVLink and must receive no bytes)."""
 import os
 import random
@@ -85,9 +85,9 @@ class WordsTest(WatchdogTestCase):
 
 
 class NetworkTest(WatchdogTestCase):
-    def _detect(self, host, port, listen_ports=(), **kw):
+    def _detect(self, host, port, **kw):
         from robot import autodetect
-        det = autodetect.detect([host, str(port)], settings=_settings(), listen_ports=listen_ports, **kw)
+        det = autodetect.detect([host, str(port)], settings=_settings(), **kw)
         self.table = '\n'.join(det.table())
         return det
 
@@ -112,41 +112,35 @@ class NetworkTest(WatchdogTestCase):
         self.assertFalse(tcp.ok)
         self.assertTrue(tcp.why, self.table)                                   # why it failed is said
 
-    def test_robot_pushing_from_another_address(self):
-        # bucefal: the typed address answers nothing; the robot pushes to our port from another address
+    def test_robot_pushing_from_another_address_is_not_taken(self):
+        """S17: who only writes to our port from another address than typed has proven nothing (was: any source)."""
         lp = _free_udp_port()
         robot = _robot('--push', 'udp:127.0.0.1:{}'.format(lp))
         self.addCleanup(robot.stop)
-        det = self._detect('127.0.0.2', _closed_tcp_port(), listen_ports=(lp,))
-        self.assertTrue(det.found, self.table)
-        self.assertEqual((det.chosen.method, det.chosen.host, det.chosen.local_port), ('udp', '127.0.0.2', lp))
-        self.assertTrue(det.chosen.other_source)
-        self.assertIn('не з введеної адреси, а з іншої (127.0.0.1)', self.table)
-        self.assertIn('WireGuard', self.table)
-        self.assertIn('будь-яке джерело', self.table)
+        det = self._detect('127.0.0.2', _closed_tcp_port(), local_port=lp)
+        self.assertFalse(det.found, self.table)
+        self.assertIn('На порт {} пишуть інші роботи (1), але не цей'.format(lp), self.table)
+        self.assertNotIn('будь-яке джерело', self.table)
 
-    def test_existing_stream_prevents_active_probe(self):
+    def test_the_typed_port_goes_before_another_sender_of_that_address(self):
+        """S17: was: the stream heard first wins and the typed robot is never asked."""
         lp = _free_udp_port()
         server = _robot(listen='udp:127.0.0.1:0')
         self.addCleanup(server.stop)
         pusher = _robot('--push', 'udp:127.0.0.1:{}'.format(lp))
         self.addCleanup(pusher.stop)
-        from robot.settings import AutodetectSettings
-        from robot import autodetect
-        det = autodetect.detect(['127.0.0.1', str(server.port)], listen_ports=(lp,),
-                                settings=AutodetectSettings(timeout_s=4.0))
-        self.table = '\n'.join(det.table())
+        det = self._detect('127.0.0.1', server.port, local_port=lp)
         self.assertEqual(det.chosen.method, 'udp', self.table)
         self.assertEqual(det.settings().local_port, lp)
         self.assertEqual(det.settings().port, server.port)
-        self.assertIsNone(server.transport.peer)
+        self.assertEqual(det.chosen.source, ('127.0.0.1', server.port))
 
     def test_busy_port_is_reported(self):
         lp = _free_udp_port()
         holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         holder.bind(('0.0.0.0', lp))
         self.addCleanup(holder.close)
-        det = self._detect('127.0.0.1', _closed_tcp_port(), listen_ports=(lp,))
+        det = self._detect('127.0.0.1', _closed_tcp_port(), local_port=lp)
         busy = next(p for p in det.probes if p.local_port == lp and p.method == 'udp')
         self.assertEqual(busy.status, 'busy', self.table)
         self.assertIn('порт {} зайнятий'.format(lp), busy.why)
@@ -169,7 +163,7 @@ class NetworkTest(WatchdogTestCase):
         for sysid in (1, 2):
             robot = _robot('--push', 'udp:127.0.0.1:{}'.format(lp), '--sysid', str(sysid))
             self.addCleanup(robot.stop)
-        det = self._detect('127.0.0.2', _closed_tcp_port(), listen_ports=(lp,))
+        det = self._detect('127.0.0.1', _closed_tcp_port(), local_port=lp)    # both behind the typed address
         self.assertTrue(det.needs_sysid, self.table)
         self.assertFalse(det.found)
         self.assertEqual({v.sysid for v in det.vehicles}, {1, 2})
@@ -182,18 +176,17 @@ class NetworkTest(WatchdogTestCase):
         lp = _free_udp_port()
         gcs = GcsSender(lp)
         self.addCleanup(gcs.close)
-        det = self._detect('127.0.0.2', _closed_tcp_port(), listen_ports=(lp,))
+        det = self._detect('127.0.0.1', _closed_tcp_port(), local_port=lp)
         self.assertFalse(det.found, self.table)
         self.assertIn('чути лише іншу наземну станцію (200/190)', self.table)
         robot = _robot('--push', 'udp:127.0.0.1:{}'.format(lp))
         self.addCleanup(robot.stop)
-        det = self._detect('127.0.0.2', _closed_tcp_port(), listen_ports=(lp,))
+        det = self._detect('127.0.0.1', _closed_tcp_port(), local_port=lp)
         self.assertEqual(det.sysid, 1, self.table)
         self.assertIn('Інша наземна станція на лінії: sysid 200 comp 190', self.table)
 
     def test_nothing_found_says_what_failed(self):
-        lp = _free_udp_port()
-        det = self._detect('127.0.0.1', _closed_tcp_port(), listen_ports=(lp,))
+        det = self._detect('127.0.0.1', _closed_tcp_port())
         self.assertFalse(det.found)
         self.assertEqual({p.method for p in det.probes}, {'tcp_client', 'udp'})
         self.assertTrue(all(p.why for p in det.probes), self.table)
@@ -275,17 +268,20 @@ class ProfileTest(WatchdogTestCase):
                                   ask=lambda q: (out.append(q), answers.pop(0))[1])
         return code, '\n'.join(out)
 
-    def test_add_by_host_port_saves_the_detected_connection(self):
+    def test_add_by_host_port_saves_the_type_auto(self):
+        """S17: saved without a connection; `detect` looks now and remembers the way that worked."""
         from robot.robot_profiles import ProfileStore
         code, out = self._main('add', 'r1', '127.0.0.1', str(self.robot.port))
         self.assertEqual(code, 0, out)
         p = ProfileStore(self.folder).get('r1')
-        self.assertEqual((p.transport, p.host, p.port, p.detected), ('tcp_client', '127.0.0.1', self.robot.port, True))
-        self.assertEqual(p.typed, '127.0.0.1 {}'.format(self.robot.port))
-        self.assertRegex(p.detected_at, r'^\d{4}-\d\d-\d\d \d\d:\d\d$')
+        self.assertEqual((p.type, p.host, p.port, p.method), ('auto', '127.0.0.1', self.robot.port, ''))
         self.assertNotIn(str(self.robot.port), out)                           # masked (S6.10.2)
-        code, out = self._main('show', 'r1')
-        self.assertIn('визначено автоматично', out)
+        code, out = self._main('detect', 'r1')
+        self.assertEqual(code, 0, out)
+        self.assertIn('Auto · знайдено: TCP client', out)
+        self.assertNotIn(str(self.robot.port), out)
+        p = ProfileStore(self.folder).get('r1')
+        self.assertEqual((p.type, p.method), ('auto', 'tcp_client'))
 
     def test_detect_again_asks_before_replacing(self):
         from robot.robot_profiles import ProfileStore, RobotProfile
@@ -319,7 +315,7 @@ class ProfileTest(WatchdogTestCase):
         with self.assertRaises(DetectionFailed) as ctx:
             resolve(['127.0.0.1', str(_closed_tcp_port())], ProfileStore(self.folder),
                     detector=lambda words, sysid=0: __import__('robot.autodetect', fromlist=['x']).detect(
-                        words, sysid, _settings(), listen_ports=()))
+                        words, sysid, _settings()))
         self.assertIn('робота не знайдено', str(ctx.exception))
         self.assertIn('tcp_client', str(ctx.exception))                       # the table is in the error
 
@@ -390,7 +386,7 @@ class SmallerS96Test(WatchdogTestCase):
     def test_udp_listen_with_an_address_not_on_this_pc_explained_in_every_tool(self):
         from robot.link import MavLink
         from robot.settings import parse_connection
-        link = MavLink(parse_connection('udp_listen 203.0.113.7 14550')).start()
+        link = MavLink(parse_connection('udpin:203.0.113.7:14550')).start()
         self.addCleanup(link.close)
         self.assertTrue(wait_for(lambda: link.status().hint_code == 'listen_not_local', 3), link.status())
         self.assertIn('ЛОКАЛЬНУ адресу (0.0.0.0', link.status().hint)

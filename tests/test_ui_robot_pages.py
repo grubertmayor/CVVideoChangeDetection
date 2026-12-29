@@ -135,27 +135,26 @@ class ConnectionFormTests(WatchdogTestCase):
         dlg.show()
         self.assertFalse(dlg.save.isEnabled())
         dlg.name.setText('bench')
-        self.assertTrue(dlg.save.isEnabled())
-        self.assertEqual(dlg.words(), ['udp', '14550'])
-        self.assertFalse(dlg.remote_port.isEnabled())
-        self.assertTrue(dlg.local_port.isVisible())
-        self.assertFalse(dlg.tcp_host.isVisible())
+        self.assertFalse(dlg.save.isEnabled())                    # S17: the type Auto calls the robot, it needs the IP
+        self.assertTrue(dlg.host.isVisible())
         self.assertFalse(dlg.device.isVisible())
-        dlg.local_port.setValue(14781)
-        dlg.remote.setText('relay.local')
-        dlg.remote_port.setValue(15431)
-        self.assertTrue(dlg.remote_port.isEnabled())
-        self.assertEqual(dlg.words(), ['udp', '14781', 'relay.local', '15431'])
-        dlg.kind.setCurrentText('TCP')
-        self.assertFalse(dlg.local_port.isVisible())
-        self.assertFalse(dlg.remote.isVisible())
+        dlg.host.setText('relay.local')
+        self.assertTrue(dlg.save.isEnabled())
+        self.assertEqual(dlg.words(), ['auto', 'relay.local', '14550'])
+        dlg.kind.setCurrentText('UDP listen')
+        dlg.host.setText('')
+        dlg.port.setValue(14781)
+        self.assertTrue(dlg.save.isEnabled())
+        self.assertEqual(dlg.words(), ['udp_listen', '14781'])
+        dlg.kind.setCurrentText('TCP client')
         self.assertFalse(dlg.save.isEnabled())
-        self.assertTrue(dlg.tcp_host.isVisible())
-        dlg.tcp_host.setText('127.0.0.1')
+        self.assertTrue(dlg.host.isVisible())
+        dlg.host.setText('127.0.0.1')
+        dlg.port.setValue(5760)
         self.assertEqual(dlg.words(), ['tcp_client', '127.0.0.1', '5760'])
         dlg.kind.setCurrentText('COM-порт')
         self.assertTrue(dlg.device.isVisible())
-        self.assertFalse(dlg.tcp_host.isVisible())
+        self.assertFalse(dlg.host.isVisible())
         self.assertFalse(dlg.save.isEnabled())
         dlg.device.setText('COM5')
         self.assertTrue(dlg.save.isEnabled())
@@ -215,7 +214,7 @@ class RobotPagesWindowTests(WatchdogTestCase):
         self.addCleanup(lambda: 'created5' in store.names() and store.remove('created5'))
         def fill(dialog):
             dialog.name.setText('created5')
-            dialog.sysid.setValue(7)
+            dialog.host.setText('100.64.0.12')
             dialog.notes.setText('bench')
             dialog.camera_editor.add_row(None)
             dialog.camera_editor.table.item(0, 1).setText('rtsp://user:example@standcam/x')
@@ -226,11 +225,13 @@ class RobotPagesWindowTests(WatchdogTestCase):
         _, argv = run.call_args.args
         env = run.call_args.kwargs['env']
         self.assertNotIn('standcam', str(argv))
+        self.assertNotIn('100.64.0.12', str(argv))
         self.assertNotIn('example', str(env))
         with patch.dict(os.environ, env):
             self.assertEqual(robot_profile.main(argv, say=lambda *_: None), 0)
         profile = store.get('created5')
-        self.assertEqual((profile.sysid, profile.notes, profile.cameras[0].hd_url), (7, 'bench', 'rtsp://user@standcam/x'))
+        self.assertEqual((profile.type, profile.host, profile.port, profile.notes, profile.cameras[0].hd_url),
+                         ('auto', '100.64.0.12', 14550, 'bench', 'rtsp://user@standcam/x'))
 
     def test_edit_profile_renames_without_losing_the_mapping_or_cameras(self):
         from robot.cameras import Camera
@@ -249,10 +250,9 @@ class RobotPagesWindowTests(WatchdogTestCase):
         self.open()
         page = self.pages.profile_page
         def fill(dialog):
-            self.assertEqual(dialog.tcp_host.text(), original.host)
+            self.assertEqual(dialog.host.text(), original.host)
             self.assertEqual(dialog.camera_editor.cameras(), original.cameras)
             dialog.name.setText('renamed5')
-            dialog.sysid.setValue(1)
             dialog.notes.setText('test')
             dialog.save.click()
             return dialog.result()
@@ -260,8 +260,7 @@ class RobotPagesWindowTests(WatchdogTestCase):
             page.edit()
         self.assertNotIn('rob5', store.names())
         updated = store.get('renamed5')
-        self.assertEqual((updated.notes, updated.sysid, updated.cameras, updated.control),
-                         ('test', 1, original.cameras, original.control))
+        self.assertEqual((updated.notes, updated.cameras, updated.control), ('test', original.cameras, original.control))
         self.assertIn(key, robots_of(updated, None))
         self.assertEqual(mappings.load(key).describe(), mapping.describe())
         self.assertEqual(self.window.settings_store.value('ui/last_profile'), updated.name)

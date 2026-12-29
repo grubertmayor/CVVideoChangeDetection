@@ -38,16 +38,20 @@ Ukrainian.
 - `mkl_compat.py`: import it before numpy in every entry point.
 - `frame_processor.py`, `library/`: legacy algorithm ('cvvideochange'), scheduled for removal; do not extend.
 - `robot/`: Qt-free robot core: MAVLink link, autodetect, profiles, teleop (runs as a separate process because pybgs
-  holds the GIL), readiness, run lock, journal, privacy masking, camera list.
+  holds the GIL), readiness, run lock, journal, privacy masking, camera list. Which robot is ours (S17): `chosen_robot.py` the rule,
+  no sockets; `search.py` all ways at once for the link, the form and the console; `transports.py` the sockets, TCP listen too;
+  `heard.py` who else is heard; `robot_list.py` the thread behind «Показати роботів»; `known_board.py` the board of a profile;
+  `reasons.py` why nobody was found; `firewall.py` reads the Windows firewall, never changes it.
 - `ui/`: window tabs Керування / Робот / Детектор / Налаштування / Журнал, `camera_layout.py` (camera tiles and layouts),
   `waiting_changes.py` («Застосувати зміни» in the Детектор tab), `detection_state.py` (the one-click detection button),
+  `connection_dialog.py` (the profile form with its check), `robot_list.py` («Показати роботів», «Робот мовчить»),
   `wheel.py` (the mouse wheel only scrolls the page), `video_plate.py` (delay, loss and bitrate on the picture), `driving_mode.py`, `video_check.py` («Перевірка відео» by the profile's cameras), the tool runner, `coverage.py` (every console
   tool is reachable from the window; a test keeps it at 100 %).
 - `tools/`: console programs (detector evaluation, `track_bench.py` + `track_scenes.py` the tracker test bench, `track_real.py` + `missed.py` the same on real clips with an
   honest count of missed objects, `obvious_bench.py` + `obvious_scenes.py` hands and light changes, `session_bench.py` + `session_scenes.py`
   clips cut from the user's own pictures (local only, skipped where they are missing), `room_bench.py` + `room_scenes.py` the light
   switched, arms at the edge and small people far away, also from his pictures, robot setup, video checks). `tools/sim/` holds simulators and benches
-  (fake robot, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
+  (fake robot, `robot_net.py` many robots at once with a count of what the wrong ones received, `robot_soak.py` long random runs of it, `sitl_net.py` three real ArduPilots with one number, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
   the Starlink link model, `tcp_model.py` TCP with congestion control over it, `link_bench.py` video + control);
   `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
   holds parameter optimisation.
@@ -227,8 +231,24 @@ Robot safety:
   again. Settings that would disarm it on a loss are offered as a fix once per robot with «так», never a block.
 - A question or a warning never stops a robot that is being driven: it waits for DISARM; a re-read configuration of
   the same robot keeps the plan in use until DISARM (another board uid applies at once).
-- One address and port = one robot: after a reconnect to the same address, sysid, autopilot and vehicle type drive at
-  once and check the board uid in the background; a different uid means neutral and a new ARM.
+- The robot is the device behind the typed address, a sysid never decides which robot it is (S17). It has to prove itself by an
+  answer to our question; an answer from another address counts only then. Commands go to the typed address, nothing is sent
+  to other robots. Several robots behind one address: no driving until the user picks one; with one sysid it is refused.
+  One robot is chosen only when a second one is next to impossible (one in a million), so a first connection over a lossy link
+  takes longer; a robot that is heard meanwhile is never called missing, given up or reconnected. After an outage another port
+  of the address is ours only with the same board uid, or by its clock (it runs on, or it was switched on after the last packet of
+  our robot).
+- The profile has one address and one port, the type is Auto by default. No field for a sysid or a second port in the window; an old
+  profile with two ports keeps them and shows the second one. `--sysid` is for the console only.
+- Auto tries UDP, TCP client and TCP listen at once, UDP before TCP, and keeps the way it found; nothing is switched while
+  driving. An address is asked for except with the two listen types: without it the list opens and the user picks.
+- After a reconnect to the same address the robot drives at once and the board uid is checked in the background; another board
+  means neutral, and ARM, the stand test (S) and writing parameters (P) are refused until «Так, це мій робот». The board belongs to a
+  profile: another type, IP or port forgets it.
+- A second robot noticed behind the address while driving takes nothing away: the chosen one stays under control, only ARM is refused.
+- «Показати роботів» shows addresses in full without the eye, on the screen only (the user's decision, S17). It asks only robots
+  in DISARM, only for the board uid, twice at most. It opens by itself only for a profile that never connected; never for one
+  that worked before («Робот мовчить» with the reasons) and never while a robot is or may be armed.
 - Robot parameters are written only after the user types «так», never automatically.
 - One program per robot on one PC: a warning the user confirms with «так», never a hard block.
 - Robot control works only in IP-camera mode; robot setup is the «Робот» tab.
@@ -238,7 +258,7 @@ Robot safety:
   Keep the detector on its camera and all streams running. Only the window reports the result.
 
 Privacy:
-- IP addresses and ports are masked in journals, logs, CSV, tool output and the UI; an «око» button reveals them on
+- IP addresses and ports are masked in journals, logs, CSV, tool output and the UI (but the list «Показати роботів», S17); an «око» button reveals them on
   screen only, in every place that has one: also the output of the tools, never the journal, logs or files (S16 B3). Keep localhost, 127.0.0.1, the default bind address and standalone local 14550 visible. Remote ports
   (including 14550), non-default local ports and credentials stay masked. The eye never reveals logged passwords.
 - Camera passwords are encrypted with DPAPI. Secrets never go on a child-process command line (`env:FRAMEGUARD_TOOL_SECRET_n`).

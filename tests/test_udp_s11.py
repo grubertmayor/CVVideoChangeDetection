@@ -35,10 +35,16 @@ class UdpLinkTests(WatchdogTestCase):
             with self.assertRaises(socket.timeout):
                 server.recv(2048)
             control = mavlink.MAVLink_manual_control_message(1, 0, 0, 0, 0, 0)
-            self.assertTrue(link.send(control))
-            self.assertEqual(server.recvfrom(2048)[1], dest)
-            source.sendto(heartbeat(), dest)
-            self.assertTrue(wait_for(lambda: link.state == LinkState.CONNECTED, 1))
+            self.assertFalse(link.send(control))         # S17: no command before the robot is chosen
+            # S17: the typed port is silent; only then another port of that address counts, not the first one heard
+            self.assertTrue(wait_for(lambda: source.sendto(heartbeat(), dest) and link.state == LinkState.CONNECTED, 4,
+                                     step=0.1))
+            while True:                                  # what the search asked the typed address
+                try:
+                    self.assertIn(mavlink.MAVLink(None).parse_char(server.recv(2048)).get_type(), ('HEARTBEAT', 'TIMESYNC'))
+                except socket.timeout:
+                    break
+                source.sendto(heartbeat(), dest)
             other.sendto(heartbeat(), dest)
             time.sleep(0.1)
             self.assertTrue(link.send(control))

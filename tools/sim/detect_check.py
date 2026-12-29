@@ -5,9 +5,9 @@
 
 Three cases, each printed as the detection table:
 1. `127.0.0.1 5762` typed: SITL's TCP server -> tcp_client.
-2. The WireGuard case: a relay reads SITL on TCP 5763 and pushes its frames over UDP to this PC's listen port from
-   127.0.0.1, while the user typed another address (127.0.0.2, a port where nothing answers) -> udp, «дані
-   приходять не з введеної адреси». The relay forwards what the detection sends back to SITL.
+2. The WireGuard case: a relay takes our packets on the typed address (127.0.0.2:5999) and sends SITL's frames from
+   another one (127.0.0.1) to this PC's port -> udp: the autopilot returns the number we sent to the typed address, so
+   it is the same device (S17).
 3. The parameters of the robot (read over the link the detection picked): robot.mapping_from_params candidates.
 Exit 0 when every case gave the expected pick, 1 otherwise.
 """
@@ -26,14 +26,18 @@ from robot import vehicle_config as vc
 
 
 class Relay:
-    """TCP client to SITL <-> UDP pushed to 127.0.0.1:listen_port (what a WireGuard server-side relay does)."""
+    """TCP client to SITL <-> UDP: in on 127.0.0.2:5999, out from 127.0.0.1 to 127.0.0.1:listen_port (what a WireGuard
+    server-side relay does)."""
+    TYPED = ('127.0.0.2', 5999)
 
     def __init__(self, tcp_port, listen_port):
         self.tcp = socket.create_connection(('127.0.0.1', tcp_port), timeout=3)
         self.tcp.settimeout(0.1)
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(('127.0.0.1', 0))
-        self.udp.settimeout(0.1)
+        self.typed = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.typed.bind(self.TYPED)
+        self.typed.settimeout(0.1)
         self.peer = ('127.0.0.1', listen_port)
         self.stop = threading.Event()
         self.threads = [threading.Thread(target=f, daemon=True) for f in (self._down, self._up)]
@@ -55,7 +59,7 @@ class Relay:
     def _up(self):
         while not self.stop.is_set():
             try:
-                data, _src = self.udp.recvfrom(65535)
+                data, _src = self.typed.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
@@ -71,6 +75,7 @@ class Relay:
             t.join(1)
         self.tcp.close()
         self.udp.close()
+        self.typed.close()
 
 
 def show(title, det):
@@ -112,7 +117,7 @@ def main(argv=None):
     try:
         t0 = time.perf_counter()
         det2 = show('2. WireGuard-подібний: робот штовхає на {} з 127.0.0.1, введено «127.0.0.2 5999»'.format(
-            args.listen_port), autodetect.detect(['127.0.0.2', '5999'], local_port=args.listen_port, listen_ports=()))
+            args.listen_port), autodetect.detect(['127.0.0.2', '5999'], local_port=args.listen_port))
         ok &= (det2.found and det2.chosen.method == 'udp' and det2.chosen.other_source
                and det2.chosen.local_port == args.listen_port)
         print('  ({:.1f} с)'.format(time.perf_counter() - t0))

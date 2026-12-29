@@ -265,10 +265,10 @@ class EveryEyeTests(PrivacyCase):
         dialog.show()
         for on in (False, True, False):
             dialog.eye.setChecked(on)
-            self.assertEqual((dialog.tcp_host.isVisibleTo(dialog), dialog.tcp_port.isVisibleTo(dialog)), (on, on))
+            self.assertEqual((dialog.host.isVisibleTo(dialog), dialog.port.isVisibleTo(dialog)), (on, on))
             dialog.camera_editor.show_button.setChecked(on)
             self.assertEqual(HOST in dialog.camera_editor.table.item(0, 1).text(), on)
-        self.assertEqual(dialog.tcp_host.text(), HOST)
+        self.assertEqual(dialog.host.text(), HOST)
 
 
 class ServiceArgumentsTests(PrivacyCase):

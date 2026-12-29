@@ -43,15 +43,13 @@ class MaskTest(WatchdogTestCase):
                 self.assertEqual(self.p.mask(expected), expected)
         self.assertEqual(self.p.mask('rtsp://user:pass@203.0.113.7/x', show=True), 'rtsp://***@203.0.113.7/x')
 
-    def test_detect_registers_listen_ports_before_progress(self):
+    def test_detect_registers_the_port_before_progress(self):
         from robot.autodetect import detect_network
-        from robot.settings import AutodetectSettings
-        seen = []
-        with mock.patch('robot.autodetect._probe_udp'):
-            detect_network('', 15000, settings=AutodetectSettings(listen_ports=(14550, 14551, 15001)),
-                           on_progress=lambda *args: seen.append(self.p.mask('14550 14551 15000 15001')))
+        seen, stop = [], threading.Event()
+        stop.set()
+        detect_network('', 15000, on_progress=lambda *args: seen.append(self.p.mask('14550 15000')), stop=stop)
         self.assertTrue(seen)
-        self.assertEqual(set(seen), {'14550 **** **** ****'})
+        self.assertEqual(set(seen), {'14550 ****'})
 
     def test_local_transport_and_listen_syntax(self):
         words = ['--listen', 'udp:15000', '--public-host', 'standcam', '--rtsp-port=18554']

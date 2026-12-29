@@ -5,6 +5,7 @@ from pathlib import Path
 from tests import WatchdogTestCase
 from robot.autodetect import detection_words
 from robot.robot_profiles import ProfileStore, resolve
+from robot.settings import parse_connection
 from tools import robot_profile
 
 
@@ -18,23 +19,25 @@ class UdpProfiles(WatchdogTestCase):
         self.assertEqual(robot_profile.main(['--mapping-dir', self.folder, *args], say=lambda line: None), 0)
 
     def test_forms(self):
-        for spec, local, host, port, bind in (
-                ('udp 15001', 15001, '', 0, '0.0.0.0'),
-                ('udp 15001 base 15002', 15001, 'base', 15002, '0.0.0.0'),
-                ('udp_listen 127.0.0.1 15001', 15001, '', 0, '127.0.0.1'),
-                ('udpin:15001', 15001, '', 0, '0.0.0.0'),
-                ('udp:127.0.0.1:15001', 15001, '', 0, '127.0.0.1'),
-                ('udp:15001', 15001, '', 0, '0.0.0.0'),
-                ('udp_client base 15002', 14550, 'base', 15002, '0.0.0.0'),
-                ('udpout:base:15002', 14550, 'base', 15002, '0.0.0.0')):
+        for spec, kind, local, host, port, bind in (
+                ('udp 15001', 'udp', 15001, '', 0, '0.0.0.0'),
+                ('udp 15001 base 15002', 'udp', 15001, 'base', 15002, '0.0.0.0'),
+                ('udp_listen base 15001', 'udp_listen', 15001, 'base', 15001, '0.0.0.0'),
+                ('udpin:15001', 'udp_listen', 15001, '', 15001, '0.0.0.0'),
+                ('udp:10.0.0.7:15001', 'udp_listen', 15001, '', 15001, '10.0.0.7'),
+                ('udp:15001', 'udp_listen', 15001, '', 15001, '0.0.0.0'),
+                ('udp_client base 15002', 'udp', 15002, 'base', 15002, '0.0.0.0'),
+                ('udp_client 127.0.0.1 15002', 'udp', 0, '127.0.0.1', 15002, '0.0.0.0'),
+                ('udpout:base:15002', 'udp', 15002, 'base', 15002, '0.0.0.0')):
             with self.subTest(spec=spec):
-                s = resolve(spec.split(), self.store).settings
+                s = parse_connection(spec)
                 self.assertEqual((s.transport, s.local_port, s.host, s.port, s.bind_host),
-                                 ('udp', local, host, port, bind))
+                                 (kind, local, host, port, bind))
+                self.assertEqual(s.method, 'udp_client' if kind == 'udp' and host else 'udp_listen')
         self.assertEqual(detection_words(['base:15002']), ('network', 'base', 15002))
 
     def test_numeric_profile_is_not_a_port_probe(self):
-        self.command('add', '007', 'udp', '15001')
+        self.command('add', '007', 'udp', '15001', 'base', '15002')
         resolved = resolve(['007'], self.store, detector=lambda *a, **kw: self.fail('unexpected probe'))
         self.assertEqual(resolved.settings.local_port, 15001)
 
