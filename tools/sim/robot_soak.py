@@ -24,6 +24,7 @@ import statistics
 import sys
 import threading
 import time
+import traceback
 
 if __name__ == '__main__':      # before numpy / pymavlink are imported (pixi MKL, one clear line if missing)
     import mkl_compat  # noqa: F401
@@ -219,7 +220,10 @@ def soak_one(job):
     try:
         return Sequence(seed, verbose).run()
     except Exception as error:                       # a fault of the program or of the bench: it counts as a failure
-        return dict(seed=seed, error='{}: {}'.format(type(error).__name__, error), events=[], back_s=[], took=0.0)
+        where = ' < '.join('{}:{}'.format(os.path.basename(frame.filename), frame.lineno)
+                           for frame in reversed(traceback.extract_tb(error.__traceback__)))
+        return dict(seed=seed, error='{}: {} ({})'.format(type(error).__name__, error, where), events=[], back_s=[],
+                    took=0.0)
 
 
 def soak(args):

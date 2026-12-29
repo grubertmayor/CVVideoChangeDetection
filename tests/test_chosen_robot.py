@@ -385,6 +385,91 @@ class RuleTest(unittest.TestCase):
         self.assertTrue(world.check.admits(gcs, b'', world.now))
         self.assertFalse(world.check.admits(robot, b'', world.now))
 
+    def test_a_neighbour_heard_before_the_choice_never_becomes_the_robot(self):
+        """Soak, seed 716: the robot fell silent right after the choice, the neighbour port was heard for less than the
+        second that makes two robots of two ports."""
+        neighbour = (TYPED[0], 14551)
+        world = self.world()
+        world.place(neighbour, Autopilot(-55), pushes=True)
+        ours = world.place(TYPED, Autopilot(-100), pushes=True)
+        self.assertEqual(world.run(6).source, TYPED)
+        self.assertLessEqual(world.now, 0.7)
+        ours['on'], ours['pilots'] = False, ()
+        self.assertFalse(world.check.admits(neighbour, b'', world.now))
+        world.run(world.now + 5, stop=False)
+        self.assertFalse(world.check.admits(neighbour, b'', world.now))
+        self.assertEqual(world.written_to(), {TYPED})
+
+    def port_after_silence(self, board, typed=None, rtt=0.02):
+        """Another port of the typed IP speaks 2 s after our robot fell silent: is it ours, asked and not yet asked?"""
+        world = self.world(rtt=rtt)
+        ours = world.place(TYPED, typed or Autopilot(-100))
+        self.assertEqual(world.run(9).kind, 'one')
+        world.run(world.now + 1, stop=False)
+        ours['on'], ours['pilots'] = False, ()
+        world.run(world.now + 2, stop=False)
+        port, check, key = (TYPED[0], 40001), world.check, (1, 1)
+        before = check.ours(port, key)
+        for _i in range(3):
+            asked = world.now
+            number = check.ask_port(port, asked)
+            world.run(world.now + rtt, stop=False)
+            self.assertTrue(check.admits(port, b'', world.now))
+            if board.timesync:
+                answer = mavlink.MAVLink(None).parse_buffer(board.answer(asked + rtt / 2, number))[0]
+                check.feed(answer, port, world.now)
+        return before, check.ours(port, key)
+
+    def test_a_port_heard_after_the_silence_is_told_by_its_clock(self):
+        for rtt in (0.02, 0.6):
+            for name, board, answer in (('the same clock, a new port', Autopilot(-100), True),
+                                        ('switched on after our robot fell silent', Autopilot(5.0 + 2 * rtt), True),
+                                        ('it has been running all the time', Autopilot(-55), False),
+                                        ('no TIMESYNC, ours has it', Autopilot(-55, timesync=False), None)):
+                with self.subTest(name, rtt=rtt):
+                    self.assertEqual(self.port_after_silence(board, rtt=rtt), (None, answer))
+
+    def test_a_port_after_the_silence_of_a_robot_without_timesync(self):
+        for board, answer in ((Autopilot(-55), False), (Autopilot(-55, timesync=False), True)):
+            with self.subTest(timesync=board.timesync):
+                self.assertEqual(self.port_after_silence(board, Autopilot(-100, timesync=False)), (True, answer))
+
+    def test_only_the_port_that_was_asked_can_answer_for_itself(self):
+        world = self.world()
+        world.place(TYPED, Autopilot(-100))
+        self.assertEqual(world.run(6).kind, 'one')
+        port, other = (TYPED[0], 40001), (TYPED[0], 40002)
+        number = world.check.ask_port(port, world.now)
+        answer = mavlink.MAVLink(None).parse_buffer(Autopilot(-100).answer(world.now, number))[0]
+        world.check.feed(answer, other, world.now)
+        self.assertIsNone(world.check.ours(other, (1, 1)))
+        self.assertIsNone(world.check.ours(port, (1, 1)))
+
+    def test_the_robot_may_come_back_to_a_port_it_had_before(self):
+        world = self.world()
+        board = Autopilot(-100)
+        ours = world.place(TYPED, board, pushes=True)
+        self.assertEqual(world.run(6).source, TYPED)
+        world.run(world.now + 2, stop=False)
+        ours['pilots'] = ()
+        second = world.place((TYPED[0], 40001), board, pushes=True)
+        world.run(world.now + 1, stop=False)
+        world.check.moved_to((TYPED[0], 40001))                      # the link checked the board there
+        world.run(world.now + 5, stop=False)
+        second['pilots'], ours['pilots'] = (), (board,)
+        world.run(world.now + 2, stop=False)
+        self.assertTrue(world.check.admits(TYPED, b'', world.now))
+        self.assertFalse(world.check.neighbours)
+
+    def test_an_answer_to_the_rtt_request_of_the_link_is_no_answer_for_a_port(self):
+        for stream, source in ((False, TYPED), (True, None)):
+            with self.subTest(stream=stream):
+                check = RobotCheck(TYPED, 0.0, seed=1, stream=stream)
+                board = Autopilot(-100)
+                for data in (board.heartbeat(), board.answer(0.5, 12345)):       # a number the check never sent
+                    check.feed(mavlink.MAVLink(None).parse_buffer(data)[0], source, 0.5)
+                self.assertIsNone(check.verdict(0.6))
+
     def test_udp_listen_never_writes_first(self):
         world = self.world(write=False)
         self.strangers(world, 3)

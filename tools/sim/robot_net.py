@@ -442,6 +442,11 @@ class HubPort:
         self._wake_w.close()
 
 
+def is_uid_request(msg):
+    return (msg.get_type() == 'COMMAND_LONG' and msg.command == mavlink.MAV_CMD_REQUEST_MESSAGE
+            and msg.param1 == VERSION_ID)
+
+
 # --- robots --------------------------------------------------------------------------------------------
 class NetRobot(fake_robot.FakeRobot):
     """A fake_robot behind a board: keeps the time of every stick command and can restart its board."""
@@ -451,12 +456,16 @@ class NetRobot(fake_robot.FakeRobot):
         self.typed, self.types = typed, types
         self.sticks = []                      # perf_counter of every MANUAL_CONTROL / RC override handled
         self.stick_x = []                     # ... and its x (None for an override)
+        self.uid_requests = 0
         self._restart = None
 
     def _handle(self, msg, now):
         if msg.get_type() in CONTROL:
             self.stick_x.append(getattr(msg, 'x', None))
             self.sticks.append(now)
+        if is_uid_request(msg):
+            with self._lock:
+                self.uid_requests += 1
         super()._handle(msg, now)
 
     def restart(self, silent_s=1.0):
@@ -474,8 +483,12 @@ class NetRobot(fake_robot.FakeRobot):
         super()._step(dt, now)
 
     def received(self):
+        """By type; the question for the board uid (the open list may ask it) apart from every other command."""
         with self._lock:
-            return dict(self.rx_counts)
+            counts, asked = dict(self.rx_counts), self.uid_requests
+        if asked:                             # counted a moment before the command itself: never below 0
+            counts['uid request'], counts['COMMAND_LONG'] = asked, max(0, counts.get('COMMAND_LONG', 0) - asked)
+        return {kind: n for kind, n in counts.items() if n}
 
 
 class LightRobot:
@@ -583,7 +596,7 @@ class LightRobot:
             self.received['bytes'] += len(data)
         for msg in msgs:
             kind = msg.get_type()
-            if kind == 'COMMAND_LONG' and msg.command == mavlink.MAV_CMD_REQUEST_MESSAGE and msg.param1 == VERSION_ID:
+            if is_uid_request(msg):
                 kind = 'uid request'
                 self._send(mavlink.MAVLink_autopilot_version_message(
                     0, 0, 0, 0, 0, bytes(8), bytes(8), bytes(8), 0, 0, self.uid))

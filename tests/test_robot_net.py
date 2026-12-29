@@ -103,6 +103,19 @@ class BoardTest(NetCase):
         with self.assertRaises(WrongRobot):
             self.net.check()
 
+    def test_the_question_for_the_board_uid_is_counted_apart_at_our_own_robots_too(self):
+        client = self.client()
+        robot = self.net.robot('udp_wait')
+
+        def ask(command, message):
+            client.send(mavlink.MAVLink_command_long_message(1, 1, command, 0, message, 0, 0, 0, 0, 0, 0), robot.typed)
+        ask(mavlink.MAV_CMD_REQUEST_MESSAGE, 148)
+        self.assertTrue(wait_for(lambda: robot.received(), 2))
+        self.assertEqual(robot.received(), {'uid request': 1})
+        ask(mavlink.MAV_CMD_REQUEST_MESSAGE, 24)                    # any other message or command stays a command
+        ask(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 148)
+        self.assertTrue(wait_for(lambda: robot.received() == {'uid request': 1, 'COMMAND_LONG': 2}, 2), robot.received())
+
     def test_udp_server_takes_a_new_client_only_after_three_seconds(self):
         robot = self.net.robot('udp_server')
         client = self.client()

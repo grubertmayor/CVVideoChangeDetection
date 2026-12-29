@@ -29,6 +29,9 @@
   goes on for STREAMS_S, they are two.
 - After the choice the check goes on for a while, and longer while the packet numbers look like two streams. A proven
   second address that falls silent may have changed: it is proven anew, the same way.
+- Another port of the typed IP heard before the choice, or together with the chosen robot, is another robot for good. One
+  first heard while ours is silent may be ours: the board uid tells (robot.link), and where it is not known the clock
+  does (ours()): it runs on, or it started after our robot's last packet. Any other clock is another robot.
 
 TCP (stream=True): the connection itself is the typed address; only the several-robots rule applies, with numbers of its
 own: a number goes out once, on one path, or one robot reachable both ways would look like two.
@@ -73,6 +76,8 @@ REUSE_S = 6.0                # a packet number used for two packets within this 
 ODD_MIN = 3                  # this many packets that do not fit one stream ...
 ODD_NOW_S = 3.0              # ... within this time look like two streams
 STREAMS_S = 8.0              # ... and are two when that goes on this long: a restart is over after REUSE_S
+PORT_GONE_S = 3.0            # another port of the typed IP silent this long was given up by whoever had it
+BOOT_SLACK_S = 2.0           # the last packet of our robot was on its way up to this long before its board restarted
 
 # HEARTBEAT types that are never the vehicle we drive, even with an autopilot field set
 NON_VEHICLE_TYPES = frozenset(
@@ -223,6 +228,9 @@ class RobotCheck:
         self._not_before = 0.0
         self.uneven = set()           # (sysid, compid) whose clock was seen to jump (a simulated autopilot)
         self._clock_seen = {}         # (sysid, compid) -> its last known clock offset: the numbers themselves expire
+        self._clock_now = {}          # the same from one later RTT request: wider, but a restart of the board is in it
+        self._port_numbers = collections.OrderedDict()    # number -> (sent, another port of the typed IP), see ours()
+        self._port_clocks = {}        # (address, key) -> its clock offset
         self._verdict = None
         self.refused = None           # Verdict: a second robot noticed after the choice; the chosen one is still followed
         self._decided_at = None
@@ -261,14 +269,70 @@ class RobotCheck:
             return True
         verdict = self._verdict
         if verdict is None or verdict.kind != 'one' or verdict.source is None or addr == verdict.source \
-                or verdict.source[0] != addr[0]:
+                or verdict.source[0] != addr[0] and addr == self.address:
             return False
         main = self.sources.get(verdict.source)
         other = self.sources.get(addr)
+        if other is not None and now - other.last > PORT_GONE_S:
+            del self.sources[addr]                # it was away: judged anew, it may be a port our robot had before
+            return False
         if main is not None and other is not None and other.keys and main.last > other.first + 1.0:
             self.neighbours.add(addr)
             return True
         return False
+
+    def _heard_before(self):
+        """The robot was just chosen: every other port of the typed IP a vehicle was heard from is another robot."""
+        for addr, source in self.sources.items():
+            if addr[0] == self.address[0] and addr not in (self.address, self._verdict.source) and source.keys:
+                self.neighbours.add(addr)
+
+    # another port of the typed IP, first heard while the chosen robot is silent
+    def ask_port(self, addr, now):
+        """A number for this port; the caller sends it there and nothing else but the question for the board uid."""
+        number = self._random.getrandbits(62) | 1
+        self._port_numbers[number] = (now, addr)
+        while now - next(iter(self._port_numbers.values()))[0] > NUMBER_LIFE_S or len(self._port_numbers) > 256:
+            self._port_numbers.popitem(last=False)
+        return number
+
+    def ours(self, addr, key):
+        """Is it the chosen robot, by the clocks alone? None: it has not answered yet. A robot without TIMESYNC on both
+        sides cannot be told from another one: True."""
+        mine, other = self._our_clock(key), self._port_clocks.get((addr, key))
+        if other is None:
+            return None if mine is not None else True
+        if mine is None:
+            return False                          # ours never answered a number
+        if self._one_clock(mine, other, key):
+            return True                           # the router gave it another port
+        main = self.sources.get(self._verdict.source) if self._verdict is not None else None
+        return main is not None and -other[0] >= main.last - BOOT_SLACK_S      # it was switched on after that packet
+
+    def _our_clock(self, key):
+        old, new = self.clock(key), self._clock_now.get(key)
+        if old is None or new is None:
+            return old or new
+        return old if new[2] <= old[2] or self._one_clock(old, new, key) else new
+
+    def _one_clock(self, one, two, key):
+        slack = UNEVEN_S if key in self.uneven else CLOCK_SLACK_S
+        return max(one[0], two[0]) <= min(one[1], two[1]) + slack + CLOCK_DRIFT * abs(one[2] - two[2])
+
+    def clock_answer(self, key, clock, sent, now):
+        """The chosen robot answered an RTT request of the link."""
+        self._clock_now[key] = (clock - now, clock - sent, now)
+
+    def _port_answer(self, msg, addr, now):
+        sent, asked = self._port_numbers.get(msg.ts1, (None, None))
+        if sent is None or msg.tc1 == 0 or asked != addr or now - sent > NUMBER_LIFE_S:
+            return
+        key, clock = (msg.get_srcSystem(), msg.get_srcComponent()), msg.tc1 / 1e9
+        low, high, old = clock - now, clock - sent, self._port_clocks.get((addr, key))
+        if old is not None and max(low, old[0]) <= min(high, old[1]):
+            low, high = max(low, old[0]), min(high, old[1])
+        if len(self._port_clocks) < 256 or old is not None:
+            self._port_clocks[(addr, key)] = (low, high, now)
 
     def _candidate(self, addr, data, now):
         """A stranger during the search: only a number of ours sent to the typed address makes it the robot."""
@@ -342,6 +406,8 @@ class RobotCheck:
             return
         if kind == 'TIMESYNC' and self._known(msg, now):
             self._answer(msg, addr, now)
+        elif kind == 'TIMESYNC':
+            self._port_answer(msg, addr, now)
         if key[1] == mavlink.MAV_COMP_ID_AUTOPILOT1:
             self._seen(source, key, now)
 
@@ -455,6 +521,8 @@ class RobotCheck:
                 self._decide_at = now + DECIDE_EVERY_S
                 self._verdict = self._decide(now)
                 self._decided_at = now
+                if self.chosen is not None and not self.stream:
+                    self._heard_before()
         elif self._verdict.kind == 'one' and now >= self._decide_at:
             self._decide_at = now + RECHECK_EVERY_S
             if self._moved(now):

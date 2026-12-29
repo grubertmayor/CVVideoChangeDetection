@@ -8,7 +8,7 @@ from tests import WatchdogTestCase
 from tests.test_robot_link import wait_for
 from robot.chosen_robot import Verdict
 from robot.link import LinkState, MavLink, mavlink
-from tools.sim.robot_net import CONTROL, Drive, Net
+from tools.sim.robot_net import CONTROL, Drive, LightRobot, Net
 
 
 class LinkCase(WatchdogTestCase):
@@ -195,6 +195,44 @@ class OutageTest(LinkCase):
         self.back(drive, robot, move, 5)
         self.assertEqual(robot.transport.lost_at_back, 0)
 
+    def test_the_neighbour_port_gets_nothing_when_the_robot_is_cut_right_after_the_choice(self):
+        """Two robots on two ports of one address, one number (soak, seed 716): the chosen one falls silent before
+        both were heard together for a second."""
+        robot = self.net.robot('ports')
+        first = self.drive('udp', robot.typed)
+        self.assertIsNotNone(first.wait_connected(6))
+        first.close()
+        drive = self.drive('udp', robot.typed)                     # it still sends to us: chosen after 0.6 s
+        self.assertIsNotNone(drive.wait_connected(6))
+        robot.outage(5.0)
+        self.assertTrue(drive.wait_state('LOST', 6))
+        before = self.sticks(robot)
+        self.assertTrue(wait_for(lambda: self.sticks(robot) > before + 10, 5), drive.link.status())
+        self.net.check(robot)                                      # the neighbour is one of the crowd: not one packet
+
+    def test_a_neighbour_first_heard_during_the_outage_is_never_driven(self):
+        """The board number is not known: the clock of the neighbour says that it is neither our robot on a new port
+        nor our robot after a restart."""
+        robot = self.net.robot('udp_wait')
+        drive = self.drive('udp', robot.typed)
+        self.assertIsNotNone(drive.wait_connected(6))
+        time.sleep(0.5)
+        robot.outage(6.0)
+        time.sleep(1.5)
+        other = self.net.crowd.add(LightRobot(robot.typed[0], self.net.port, self.net.pc, source_port=self.net.port + 1))
+        self.assertTrue(drive.wait_state('LOST', 6))
+        before = self.sticks(robot)
+        self.assertTrue(wait_for(lambda: self.sticks(robot) > before + 10, 6), drive.link.status())
+        self.assertLessEqual(set(+other.received), {'uid request', 'TIMESYNC'})      # questions, no command
+
+    def test_a_new_source_port_of_the_running_robot_is_followed(self):
+        """The router gives it a new port, the board runs on: its clock tells, the board number is not known."""
+        robot = self.net.robot('udp_push')
+
+        def renumber():
+            robot.outage(4.0)
+            robot.transport.rebind()
+        self.back(self.drive('udp', robot.typed), robot, renumber, 5)
 
     def test_the_second_address_is_followed_after_a_refusal_too(self):
         """A second robot was noticed while driving: ARM is refused, the control of the first one goes on."""

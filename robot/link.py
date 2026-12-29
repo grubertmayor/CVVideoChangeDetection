@@ -1531,6 +1531,11 @@ class MavLink:
         if addr != udp.peer and addr[0] != udp.address[0]:
             return False                        # a second address just proven: _choose_robot switches, no question is sent
         if udp.peer is not None and addr != udp.peer:
+            check = self._check
+            if check is not None and udp.uid is None and check.ours(addr, key) is False:
+                check.neighbours.add(addr)          # S17: another clock, another robot: not asked again either
+                self._events.append(('udp_conflict', ()))
+                return False
             conflicts = len(udp.rejected)
             match = udp.candidate(addr, now, uid, lambda: self._probe_udp_board(udp, key, addr))
             if not conflicts and udp.rejected:
@@ -1540,7 +1545,8 @@ class MavLink:
             if match is None:
                 if (self._state != LinkState.LOST or kind != 'HEARTBEAT' or self._last_hb is None
                         or profiles.is_armed(self._last_hb[1].base_mode) or profiles.is_armed(msg.base_mode)
-                        or (self.udp_replacement_allowed and not self.udp_replacement_allowed())):
+                        or (self.udp_replacement_allowed and not self.udp_replacement_allowed())
+                        or check is not None and not check.ours(addr, key)):
                     return False
                 replacement = True
         with self._send_lock:
@@ -1562,15 +1568,21 @@ class MavLink:
         return True
 
     def _probe_udp_board(self, udp, key, addr):
-        """One nonblocking request to the candidate only. Never change the command destination."""
-        msg = mavlink.MAVLink_command_long_message(
-            *key, mavlink.MAV_CMD_REQUEST_MESSAGE, 0, mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0, 0, 0, 0, 0, 0)
+        """One nonblocking datagram to the candidate only: what is its board uid, what is its clock. Never change the
+        command destination."""
+        msgs = [mavlink.MAVLink_command_long_message(
+            *key, mavlink.MAV_CMD_REQUEST_MESSAGE, 0, mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0, 0, 0, 0, 0, 0)]
+        now = time.perf_counter()
+        if self._check is not None:
+            msgs.append(mavlink.MAVLink_timesync_message(0, self._check.ask_port(addr, now)))
         try:
             with self._send_lock:
-                data = msg.pack(self._tx)
-                self._tx.seq = (self._tx.seq + 1) % 256
+                data = b''
+                for msg in msgs:
+                    data += msg.pack(self._tx)
+                    self._tx.seq = (self._tx.seq + 1) % 256
                 udp.sock.sendto(data, addr)
-            self._count_traffic('tx', len(data), time.perf_counter())
+            self._count_traffic('tx', len(data), now)
         except OSError as exc:
             self._send_error('UDP board request failed: %s', exc)
 
@@ -1633,6 +1645,8 @@ class MavLink:
                 sent = self._timesync_pending.pop(msg.ts1, None)
                 if sent is not None:
                     self._add_rtt(now, now - sent, 'TIMESYNC')
+                    if self._check is not None:
+                        self._check.clock_answer(key, msg.tc1 / 1e9, sent, now)
             elif mtype == 'STATUSTEXT' and target is not None and key[0] == target.sysid:
                 self._events.append(('statustext', (msg.severity, msg.text, key)))
             self._events.append(('message', (msg, now)))
