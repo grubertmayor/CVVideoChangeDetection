@@ -46,6 +46,21 @@ class StaleTcpTest(LinkCase):
         # never heard: the backoff doubles (1 s stale + 0.5, + 1.0, + 2.0), no reconnect every stale_s forever
         self.assertGreater(gaps[-1] - gaps[0], 1.0, gaps)
 
+    def test_why_nobody_answers_stays_readable_while_it_reconnects(self):
+        """S17: the window reads the status a few times a second; the reason was replaced by «closing it» at once."""
+        robot = self.robot('--quiet', listen='tcp:127.0.0.1:0')
+        robot.mute = True
+        link, rec = self.open_link('tcp_client', '127.0.0.1', robot.port, tcp_stale_reconnect_s=1.0, no_heartbeat_hint_s=1.0,
+                                   reconnect_min_s=0.2, reconnect_max_s=0.4)
+        self.assertTrue(wait_for(lambda: 'tcp_stale' in rec.hint_codes(), 5), rec.hint_codes())
+        seen, end = set(), time.perf_counter() + 4
+        while time.perf_counter() < end:
+            seen.add(link.status().hint_code)
+            time.sleep(0.02)
+        self.assertEqual(seen, {'tcp_no_heartbeat'})
+        self.assertGreaterEqual(self._accepted(robot), 3)
+        self.assertEqual(rec.hint_codes(), ['tcp_no_heartbeat', 'tcp_stale'])      # each line once in the journal
+
     def test_one_socket_per_link_and_close_really_closes(self):
         from robot import link as link_mod
         made = []

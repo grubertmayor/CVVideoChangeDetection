@@ -1765,7 +1765,12 @@ class MavLink:
                       error=fmt.get('error', ''), device=s.host, baud=s.port, text=fmt.get('text', ''),
                       proto=fmt.get('proto', 'UDP'), port=s.port)
         with self._lock:
-            self._set_hint(code, HINTS[code].format(**values))
+            if code == 'tcp_stale' and self._hint[0] == 'tcp_no_heartbeat':       # why it is silent stays the hint
+                if code not in self._causes_told:
+                    self._causes_told = self._causes_told | {code}
+                    self._events.append(('hint', (code, HINTS[code].format(**values))))
+            else:
+                self._set_hint(code, HINTS[code].format(**values))
         self._deliver()
 
     # -- events -----------------------------------------------------------------------------------
