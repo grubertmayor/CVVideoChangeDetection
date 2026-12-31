@@ -1,0 +1,121 @@
+"""The pictures of a candidate, its right answer, the made noise. Pure functions, no video, no model.
+
+A module of the other scripts, nothing to run.
+"""
+import cv2
+import numpy as np
+
+SIZE, MIN_SIDE, WIDER = 96, 24, 1.5
+MOVING, SHADOW, OUTSIDE, UNKNOWN = 255, 50, 85, 170
+OBJECT, NOISE, DOUBT = 1, 0, -1
+OBJECT_SHARE, UNKNOWN_SHARE = 0.30, 0.20
+GRAY = ('now', 'empty', 'mask', 'ago')
+COLOUR = ('now_colour', 'empty_colour')
+OUTLINE = 3                                      # px: CDnet draws a seam of 170 around every moving object (90 % are up to 3 px)
+BORDER = 2                                       # SuBSENSE has no model for the outer 2 px: its background is black there
+
+
+def square(box, wider=WIDER):
+    """(left, top, side) around the box: 1.5 x its longer side, at least 24 px, the object in the middle."""
+    x1, y1, x2, y2 = (float(v) for v in box[:4])
+    side = max(MIN_SIDE, int(np.ceil(wider * max(x2 - x1, y2 - y1))))
+    return int(np.floor((x1 + x2 - side) / 2 + 0.5)), int(np.floor((y1 + y2 - side) / 2 + 0.5)), side
+
+
+def cut(picture, place, beyond=0):
+    """The square as it is, ``beyond`` outside the picture; never shifted."""
+    left, top, side = place
+    out = np.full((side, side) + picture.shape[2:], beyond, picture.dtype)
+    x1, y1, x2, y2 = max(0, left), max(0, top), min(picture.shape[1], left + side), min(picture.shape[0], top + side)
+    if x2 > x1 and y2 > y1:
+        out[y1 - top:y2 - top, x1 - left:x2 - left] = picture[y1:y2, x1:x2]
+    return out
+
+
+def scaled(crop, exact=False):
+    """96 x 96; ``exact`` keeps the levels (a mask, a ground truth)."""
+    way = cv2.INTER_NEAREST if exact else cv2.INTER_AREA if crop.shape[0] > SIZE else cv2.INTER_LINEAR
+    return cv2.resize(crop, (SIZE, SIZE), interpolation=way)
+
+
+def truth_crop(truth, place):
+    """The same square of the ground truth; outside the picture nothing is known (85)."""
+    return scaled(cut(truth, place, OUTSIDE), exact=True)
+
+
+def without_border(background):
+    """The background with its outer 2 px taken from their neighbours."""
+    inner = background[BORDER:-BORDER, BORDER:-BORDER]
+    return cv2.copyMakeBorder(inner, BORDER, BORDER, BORDER, BORDER, cv2.BORDER_REPLICATE)
+
+
+def pixels(picture, box):
+    height, width = picture.shape[:2]
+    x1, y1, x2, y2 = (int(round(float(v))) for v in box[:4])
+    return picture[max(0, y1):min(height, y2), max(0, x1):min(width, x2)]
+
+
+def answer(truth, mask, box):
+    """(1 object, 0 noise, -1 doubtful; the numbers it comes from) of the ground truth inside the box.
+
+    CDnet draws a seam of 170 around every moving object; by the plain rule (more than 20 % of 85 / 170 is doubtful) 65 % of
+    the boxes of clean objects would be doubtful. So where the box holds a moving object, the seam up to 3 px from it is
+    not counted; without one the plain rule stays. ``unknown_share`` is always the plain number."""
+    inside, white = pixels(truth, box), pixels(mask, box) > 0
+    area, whites = max(1, inside.size), int(np.count_nonzero(white))
+    moving = inside == MOVING
+    unknown = (inside == OUTSIDE) | (inside == UNKNOWN)
+    numbers = {'object_share': np.count_nonzero(moving) / area,
+               'mask_on_object': np.count_nonzero(moving & white) / whites if whites else 0.0,
+               'unknown_share': np.count_nonzero(unknown) / area,
+               'shadow_share': np.count_nonzero(inside == SHADOW) / area}
+    numbers['unknown_far_share'] = numbers['unknown_share']
+    if moving.any() and unknown.any():
+        near = cv2.dilate(moving.astype(np.uint8), np.ones((2 * OUTLINE + 1, 2 * OUTLINE + 1), np.uint8))
+        numbers['unknown_far_share'] = np.count_nonzero(unknown & (near == 0)) / area
+    if inside.size == 0 or numbers['unknown_far_share'] > UNKNOWN_SHARE:
+        return DOUBT, numbers
+    if not moving.any():
+        return NOISE, numbers
+    return (OBJECT if numbers['mask_on_object'] >= OBJECT_SHARE else DOUBT), numbers
+
+
+def usable(truth):
+    """This frame has a real ground truth: not missing, not entirely 85 / 170."""
+    return truth is not None and bool(((truth != OUTSIDE) & (truth != UNKNOWN)).any())
+
+
+def likeness(now, empty, mask, box):
+    """(mean |now - empty| under the mask, their correlation under the mask, their correlation in the box)."""
+    a, b, white = (pixels(each, box) for each in (now, empty, mask))
+    white = white > 0
+    if not white.any():
+        return 0.0, 1.0, 1.0
+    a, b = a.astype(np.float64), b.astype(np.float64)
+    return float(np.abs(a - b)[white].mean()), correlation(a[white], b[white]), correlation(a.ravel(), b.ravel())
+
+
+def correlation(a, b):
+    a, b = a - a.mean(), b - b.mean()
+    size = float(np.sqrt((a * a).sum() * (b * b).sum()))
+    return float((a * b).sum() / size) if size > 1e-6 else 0.0
+
+
+def somebody_left(sample):
+    """An object sample turned round: the object is in the learned picture and gone from the frame. 0.3 s ago it had
+    gone already."""
+    out = dict(sample, now=sample['empty'], empty=sample['now'], ago=sample['empty'])
+    if 'now_colour' in sample:
+        out.update(now_colour=sample['empty_colour'], empty_colour=sample['now_colour'])
+    return out
+
+
+LEAST_SPREAD = 8.0                               # gray levels: a dark plain place is not blown up to noise
+
+
+def normalised(now, empty, *more):
+    """Pictures as the network gets them: minus the mean of ``empty``, divided by its standard deviation (at least 8 levels).
+    The same two numbers for all of them, so a change of the light stays visible."""
+    empty = np.asarray(empty, np.float32)
+    mean, spread = float(empty.mean()), max(LEAST_SPREAD, float(empty.std()))
+    return [(np.asarray(each, np.float32) - mean) / spread for each in (now, empty, *more)]
