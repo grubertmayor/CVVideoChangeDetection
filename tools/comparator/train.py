@@ -24,7 +24,8 @@ DEFAULTS = {'variant': 'plain', 'copies': 4,
             'batch': 128, 'epochs': 20, 'draws': 12000, 'rate': 1e-3, 'decay': 1e-2,
             'made': .25, 'doubt': .15, 'left': .10,           # shares of the batch; ``left`` («somebody left») of its real noise
             'tune': False, 'tune_rate': 1e-4, 'start': '',    # the encoder's ``high`` learns too, from the heads of run ``start``
-            'night_chance': 1.}                               # how much more often a night video is drawn
+            'night_chance': 1.,                               # how much more often a night video is drawn
+            'curve': 5}                                       # the unseen videos are also scored after every so many epochs
 HEAD_KEYS = ('grid', 'ago', 'width', 'drop', 'sharp', 'mask_channel', 'mask_weight', 'layers')
 
 
@@ -131,7 +132,8 @@ def scored(network, store, rows, size=512):
     return np.concatenate(out) if out else np.zeros(0, np.float32)
 
 
-def learn(config, real, made, learning, seed, epochs=None, note=print):
+def learn(config, real, made, learning, seed, epochs=None, note=print, look=None):
+    """``look(network, epoch)`` is called after every ``curve`` epochs."""
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     network = Network(config)
@@ -156,8 +158,10 @@ def learn(config, real, made, learning, seed, epochs=None, note=print):
             optimiser.step()
             plan.step()
             sums += [float(part.detach()) for part in parts]
-        if epoch % 5 == 4 or epoch == epochs - 1:
+        if (epoch + 1) % config['curve'] == 0 or epoch == epochs - 1:
             note('  epoch {} loss {:.3f} map {:.3f}, {:.0f} s'.format(epoch + 1, *(sums / steps), time.perf_counter() - begin))
+            if look is not None:
+                look(network, epoch + 1)
     return network
 
 
@@ -179,13 +183,15 @@ def run(name, config, seed=0, split=0, only=None):
         out = folds[number]
         learning = [v for each in folds for v in each if v not in out]
         begin = time.perf_counter()
-        network = learn(config, real, made, learning, 100 * seed + number, note=lambda line: print(name, number, line, flush=True))
         unseen = np.flatnonzero(np.isin(real.table['video'], out))
+        curve = {}
+        network = learn(config, real, made, learning, 100 * seed + number, note=lambda line: print(name, number, line, flush=True),
+                        look=lambda network, epoch: curve.update({'epoch_{}'.format(epoch): scored(network, real, unseen)}))
         seen = judged_rows([t for t in found if t['video'] in learning])
         fresh = np.flatnonzero(np.isin(made.table['video'], out))
         torch.save({'config': config, 'learned': learning, 'state': network.state_dict()}, folder / 'fold{}.pt'.format(number))
         np.savez_compressed(path, unseen=unseen, unseen_score=scored(network, real, unseen), seen=seen,
-                            seen_score=scored(network, real, seen), made=fresh, made_score=scored(network, made, fresh))
+                            seen_score=scored(network, real, seen), made=fresh, made_score=scored(network, made, fresh), **curve)
         print(name, 'fold', number, 'done, {:.0f} s'.format(time.perf_counter() - begin), flush=True)
     return summary(name, real.table, made.table, found, folds)
 
@@ -212,7 +218,12 @@ def summary(name, table, made, found, folds):
     rows, values = (np.concatenate([each[key] for each in files]) for key in ('made', 'made_score'))
     limit = np.where(made['night'][rows], out['limits'][1], out['limits'][0])
     out['made'] = {kind: float((values >= limit)[made['kind'][rows] == kind].mean()) for kind in np.unique(made['kind']).tolist()}
-    out['folds'] = len(files)
+    out['folds'], out['curve'] = len(files), {}
+    for key in sorted((k for k in files[0].files if k.startswith('epoch_')), key=lambda k: int(k[6:])):
+        then = np.full(len(scores), np.nan, np.float32)
+        for each in files:
+            then[each['unseen']] = each[key]
+        out['curve'][key[6:]] = round(measure.headline(measure.Tracks(table, then, mine))[0], 3)
     np.savez_compressed(folder / 'scores.npz', scores=scores)
     (folder / 'numbers.json').write_text(json.dumps(out), encoding='utf-8')
     return out
@@ -221,9 +232,10 @@ def summary(name, table, made, found, folds):
 def line(name, out):
     made = out['made']
     return ('{}: unseen {:.1%} (day {:.1%}, night {:.1%}; videos {}), learned from {:.1%} (day {:.1%}, night {:.1%}), folds {}; made kept: '
-            'plain {:.0%} shape {:.0%} sprite {:.0%}, made noise away: shadow {:.0%} light {:.0%} shift {:.0%}').format(
+            'plain {:.0%} shape {:.0%} sprite {:.0%}, made noise away: shadow {:.0%} light {:.0%} shift {:.0%}; by epoch {}').format(
         name, out['headline'], out['day'], out['night'], out['spread']['both'], *out['learned'], out['folds'],
-        made['plain'], made['shape'], made['sprite'], 1 - made['shadow'], 1 - made['light'], 1 - made['shift'])
+        made['plain'], made['shape'], made['sprite'], 1 - made['shadow'], 1 - made['light'], 1 - made['shift'],
+        ' '.join('{}:{:.1%}'.format(*item) for item in out['curve'].items()))
 
 
 def value(text):
