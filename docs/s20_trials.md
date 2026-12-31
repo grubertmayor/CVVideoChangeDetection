@@ -38,3 +38,13 @@ for day and night. 16 000 made samples. 5 folds by video, `python -m tools.compa
 | o20_n | o20, width 32 | 36.4% (17.1%, 55.7%) | 57.7% (40.8%, 74.6%) | 25.8%-51.9% | equal: the head is not the limit |
 | o20_f | o20, focal loss 2 (12 epochs) | 27.9% (13.6%, 42.3%) | 56.1% (36.5%, 75.6%) | 15.7%-42.8% | worse |
 | o20_m3 | o20, map loss x 3 (12 epochs) | 30.3% (13.1%, 47.4%) | 55.0% (35.3%, 74.6%) | 22.4%-45.4% | worse |
+| t20 | round 2: o20, the encoder's upper layers learn too (1e-4), 8 epochs | 36.6% (28.9%, 44.3%) | 72.6% (57.0%, 88.2%) | 25.7%-60.0% | helps by day: +11 |
+| tf | round 2: f, the encoder's upper layers learn too | 44.9% (25.9%, 63.9%) | 66.1% (49.8%, 82.4%) | 33.6%-61.0% | helps by day: +8; best mean |
+| f_l | f, half of the noise from tracks seen 8 times and more | 44.8% (17.5%, 72.2%) | 62.0% (39.2%, 84.7%) | 34.2%-58.0% | +1.5, within the spread of seeds |
+| f_s1 | f, second seed | 44.2% (18.4%, 70.1%) | 64.7% (44.2%, 85.2%) | 31.0%-57.0% | spread between seeds: about 1 |
+| f_h4 | f, 4 heads, their mean counts (10 epochs) | 38.6% (15.4%, 61.9%) | 56.7% (31.8%, 81.6%) | 24.6%-56.5% | worse: dropped |
+| f_ema | f, running average of the weights 0.998 (10 epochs) | 35.7% (13.7%, 57.7%) | 52.7% (27.3%, 78.2%) | 28.1%-52.3% | worse: dropped |
+| f8 | f, 8 changed copies per look instead of 4 | 43.8% (17.5%, 70.1%) | 61.3% (39.2%, 83.5%) | 33.7%-58.7% | equal: a frozen encoder does not need more |
+| tf8 | tf, 8 changed copies, 6 epochs; folds 0 and 1 only (tf there: 55.5% unseen, 69.5% learned) | 56.0% (34.2%, 77.8%) | 60.3% (38.7%, 81.9%) | 37.6%-70.2% | gap 14 -> 4 points, unseen equal: kept |
+| tf8d | tf8, dropout 0.4, weight decay 0.1; folds 0 and 1 | 52.7% (27.6%, 77.8%) | 57.2% (35.0%, 79.5%) | 35.7%-77.3% | no gain: the gap is closed already |
+| t208 | t20, 8 changed copies, 6 epochs; folds 0 and 1 (t20 there: 47.4%, 73.9%) | 53.8% (33.4%, 74.1%) | 70.1% (49.5%, 90.6%) | 42.4%-71.1% | helps: +6 |

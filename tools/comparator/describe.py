@@ -17,7 +17,8 @@ from tools.comparator import pictures as p
 
 ROOT = videos.WORK / 'described'
 BLOCK = 256
-VARIANTS = {'plain': {}, 'wide15': {'wider': 1.5}, 'wide20': {'wider': 2.0}, 'wide25': {'wider': 2.5}, 'wide30': {'wider': 3.0}}
+VARIANTS = {'plain': {}, 'wide15': {'wider': 1.5}, 'wide20': {'wider': 2.0}, 'wide25': {'wider': 2.5}, 'wide30': {'wider': 3.0},
+            'plain8': {}, 'wide208': {'wider': 2.0}}            # the same with 8 changed copies: --copies 8
 
 
 def files(variant, pool):

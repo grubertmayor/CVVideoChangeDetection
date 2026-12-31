@@ -1,7 +1,7 @@
 """Learning on five folds; every number comes from videos the network did not see, beside it the number on those it learned from.
 
     .bench/s20/venv/Scripts/python -m tools.comparator.train e --set grid=12 sharp=2          # one run = 5 folds; goes on after a stop
-    ... train e_s1 --seed 1 | train e_p1 --split 1 | train x --folds 0,1 | train e --show      # .bench/s20/runs/<name>/
+    ... train e_s1 --seed 1 | train e_p1 --split 1 | train x --folds 0,1 | train e --final | train e --show      # .bench/s20/runs/<name>/
 
 Reads the descriptions of ``describe.py``: the encoder's ``low`` layers are always frozen, ``high`` learns with ``--set tune=true``.
 """
@@ -23,6 +23,7 @@ DEFAULTS = {'kind': 'two',                                    # two: one descrip
             'grid': 12, 'ago': False, 'width': 64, 'drop': .2, 'sharp': 2., 'mask_channel': True, 'mask_weight': True, 'layers': 1,
             'count': 1,                                       # heads, each learning for itself; their mean counts
             'map_weight': 1., 'positive': 4., 'focal': 0., 'objects': 1.,
+            'long': 0.,                                       # share of the noise drawn from tracks that live long enough to alert
             'average': 0.,                                    # share of the old weights in a running average, 0: none
             'pool': 'made',                                   # the made samples: made (6 kinds) or made_wide (9 kinds)
             'batch': 128, 'epochs': 20, 'draws': 12000, 'rate': 1e-3, 'decay': 1e-2,
@@ -31,6 +32,7 @@ DEFAULTS = {'kind': 'two',                                    # two: one descrip
             'night_chance': 1.,                               # how much more often a night video is drawn
             'curve': 5,                                       # the unseen videos are also scored after every so many epochs
             'half': 0}                                        # 1, 2: learn only from the first / second half of the videos
+LASTING = 8                                                   # frames: half of the noise is seen once or twice and never alerts
 HEAD_KEYS = ('count', 'grid', 'ago', 'width', 'drop', 'sharp', 'mask_channel', 'mask_weight', 'layers')
 
 
@@ -139,6 +141,7 @@ class Batches:
     def __init__(self, config, real, made, learning, rng):
         self.config, self.real, self.made, self.rng = config, real, made, rng
         self.objects, self.noise = (Drawer(real.table, learning, answer) for answer in (1, 0))
+        self.lasting = Drawer(real.table, learning, 0, real.table['hits'] >= LASTING)
         self.doubt = Drawer(real.table, learning, -1, dataset.holds_object(real.table) | (real.table['answer'] == -1))
         fits = np.isin(made.table['video'], learning) & (np.isin(made.table['source'], learning) | (made.table['source'] == ''))
         self.made_rows = [np.flatnonzero(fits & (made.table['answer'] == answer)) for answer in (1, 0)]
@@ -155,7 +158,9 @@ class Batches:
         real = (size - 2 * made - doubt) // 2
         left = int(round(real * c['left']))
         parts, answers = [], []
-        for drawer, count, answer in ((self.objects, real, 1), (self.noise, real - left, 0), (self.doubt, doubt, -1)):
+        lasting = int(round((real - left) * c['long']))
+        for drawer, count, answer in ((self.objects, real, 1), (self.noise, real - left - lasting, 0), (self.lasting, lasting, 0),
+                                      (self.doubt, doubt, -1)):
             if count:
                 parts.append(self.real.take(drawer.take(count, self.rng, self.chance(drawer)), self.copies(count)))
                 answers += [answer] * count
@@ -266,6 +271,17 @@ def run(name, config, seed=0, split=0, only=None):
     return summary(name, real.table, made.table, found, folds)
 
 
+def final(name):
+    """Step 8: the settings of a finished run, learned from all videos but the exam's -> final.pt."""
+    folder = RUNS / name
+    config = json.loads((folder / 'config.json').read_text(encoding='utf-8'))
+    learning = videos.learning_videos()
+    network = learn(config, Store(config, 'learn'), Store(config, config['pool']), learning, 100 * config['seed'] + 99,
+                    note=lambda line: print(name, 'final', line, flush=True))
+    torch.save({'config': config, 'learned': learning, 'state': network.state_dict()}, folder / 'final.pt')
+    print(name, 'learned from', len(learning), 'videos')
+
+
 def summary(name, table, made, found, folds):
     """Out of fold over the finished folds, on the learning videos (mean of the folds), made samples of unseen videos."""
     folder = RUNS / name
@@ -323,6 +339,7 @@ def main():
     parser.add_argument('--split', type=int, default=0)
     parser.add_argument('--folds', default='')
     parser.add_argument('--threads', type=int, default=1)
+    parser.add_argument('--final', action='store_true', help='step 8: the settings of this finished run, from all videos')
     parser.add_argument('--show', action='store_true', help='all numbers of a finished run')
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
@@ -330,6 +347,9 @@ def main():
         out = json.loads((RUNS / args.name / 'numbers.json').read_text(encoding='utf-8'))
         print(line(args.name, out))
         print(measure.text(out))
+        return
+    if args.final:
+        final(args.name)
         return
     config = dict(DEFAULTS)
     for item in args.set:
