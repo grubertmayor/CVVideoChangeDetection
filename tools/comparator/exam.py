@@ -159,6 +159,8 @@ def own_input(look, variant):
 def ask(run):
     from tools.comparator.alerts import RUNS
     folder = RUNS / run
+    if (folder / 'exam.md').exists():
+        raise SystemExit('the exam is taken once: ' + str(folder / 'exam.md'))
     numbers = json.loads((folder / 'numbers.json').read_text(encoding='utf-8'))
     net = cv2.dnn.readNetFromONNX(str(folder / 'final.onnx'))
     lower, (variant, wide) = numbers['limits'][0], variant_of(run)

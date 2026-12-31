@@ -222,14 +222,48 @@ class Split(WatchdogTestCase):
             folds = videos.folds(split)
             self.assertEqual(sorted(v for each in folds for v in each), sorted(learning))
 
+    def test_the_first_split_stays_as_it_was(self):
+        """Every trial was compared on it; a new way of dealing must not move a video under finished networks."""
+        self.assertEqual(sorted(videos.folds(0)[0]), [
+            'badWeather/blizzard', 'cameraJitter/sidewalk', 'dynamicBackground/fountain01', 'intermittentObjectMotion/streetLight', 'nightVideos/winterStreet', 'shadow/bungalows', 'thermal/lakeSide', 'turbulence/turbulence0'])
+
+    def test_related_places_share_a_fold(self):
+        learning = videos.learning_videos()
+        for split in (1, 2, 3):
+            fold = videos.fold_of(split)
+            for group in videos.RELATED:
+                self.assertTrue(set(group) <= set(learning))
+                self.assertEqual(len({fold[video] for video in group}), 1, (split, group))
+            sizes = [len(each) for each in videos.folds(split)]
+            self.assertLessEqual(max(sizes) - min(sizes), 2, sizes)
+
     def test_night_and_categories_are_spread(self):
+        related = {video for group in videos.RELATED for video in group}
         for split in (0, 1, 2):
             for group in ([v for v in videos.learning_videos() if videos.is_night(v)],
                           *[[v for v in videos.learning_videos() if v.startswith(name + '/')] for name in
                             (*videos.NEW, 'dynamicBackground', 'shadow', 'badWeather')]):
+                if split and related & set(group):
+                    continue                                     # there the places that belong together decide
                 counts = [sum(v in group for v in each) for each in videos.folds(split)]
                 self.assertLessEqual(max(counts) - min(counts), 1, group)
         self.assertNotEqual(videos.folds(0), videos.folds(1))
+
+
+class Measuring(WatchdogTestCase):
+    def test_a_clip_gets_the_network_that_did_not_learn_from_it(self):
+        table = {'video': np.array(['a/x', 'a/x', 'b/y', 'c/z'])}
+        with tempfile.TemporaryDirectory() as folder:
+            np.savez(Path(folder) / 'fold0.npz', unseen=np.array([0, 1]))
+            np.savez(Path(folder) / 'fold3.npz', unseen=np.array([2]))
+            self.assertEqual(alerts.unseen_by(Path(folder), table), {'a/x': 0, 'b/y': 3})
+
+    def test_threshold_of_the_other_folds(self):
+        scores = np.r_[np.arange(100.) + 50, np.arange(100.)]          # the second fold scores lower
+        keep, fold = np.ones(200, bool), np.repeat((0, 1), 100)
+        limits = measure.crossed(scores, keep, fold)
+        self.assertEqual(limits[0], measure.lower_threshold(scores[100:]))
+        self.assertEqual(limits[199], measure.lower_threshold(scores[:100]))
 
 
 class Drawing(WatchdogTestCase):

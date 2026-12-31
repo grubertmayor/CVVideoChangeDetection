@@ -25,6 +25,11 @@ OLD_EXAM = tuple(CDNET_SPLITS['holdout'])
 SAME_PLACE = ()                                  # new videos that show the place of an exam video: never learned from
 NEW_NIGHT = ()                                   # new videos at night, by looking at their pictures
 FOLDS = 5
+# learning videos that look like the same place or the same day (by eye, no shared view). They share a fold in every split but
+# the first one, whose runs were finished when this was noticed
+RELATED = (('cameraJitter/sidewalk', 'intermittentObjectMotion/abandonedBox', 'intermittentObjectMotion/tramstop'),
+           ('dynamicBackground/boats', 'dynamicBackground/canoe', 'dynamicBackground/overpass'),
+           ('badWeather/blizzard', 'badWeather/snowFall'))
 
 
 def slug(video):
@@ -54,7 +59,7 @@ def is_night(video):
 
 def folds(split=0, videos=None, count=FOLDS):
     """[videos of fold 0, 1, ...]: the night videos and every category spread evenly. ``split`` 0 is the one all trials are
-    compared on, another number is another way to deal the same videos out."""
+    compared on, another number is another way to deal the same videos out, there with the ``RELATED`` ones together."""
     videos = sorted(learning_videos() if videos is None else videos)
     order = np.random.default_rng(1000 + split).permutation(len(videos))
     groups = {}
@@ -62,8 +67,14 @@ def folds(split=0, videos=None, count=FOLDS):
         video = videos[index]
         groups.setdefault('night' if is_night(video) else video.split('/')[0], []).append(video)
     out = [[] for _ in range(count)]
+    if split:
+        for related in sorted(RELATED, key=len, reverse=True):
+            together = [video for video in videos if video in related]
+            min(out, key=len).extend(together)
+            for videos_of in groups.values():
+                videos_of[:] = [video for video in videos_of if video not in together]
     for name in sorted(groups, key=lambda name: (name != 'night', -len(groups[name]), name)):
-        taken = {number: 0 for number in range(count)}
+        taken = {number: sum(video.split('/')[0] == name for video in out[number]) for number in range(count)}
         for video in groups[name]:
             place = min(range(count), key=lambda number: (taken[number], len(out[number]), number))
             out[place].append(video)

@@ -247,7 +247,13 @@ def judged_rows(found):
 def run(name, config, seed=0, split=0, only=None):
     folder = RUNS / name
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / 'config.json').write_text(json.dumps(dict(config, seed=seed, split=split)), encoding='utf-8')
+    config_path, mine = folder / 'config.json', dict(config, seed=seed, split=split)
+    if any(folder.glob('fold*.npz')):
+        before = dict(DEFAULTS, **json.loads(config_path.read_text(encoding='utf-8')))
+        changed = [key for key in mine if mine[key] != before.get(key)]
+        if changed:
+            raise SystemExit('{} is a finished run with another {}: take another name'.format(name, ', '.join(changed)))
+    config_path.write_text(json.dumps(mine), encoding='utf-8')
     real, made = Store(config, 'learn'), Store(config, config['pool'])
     found = dataset.tracks(real.table)
     folds = videos.folds(split)
@@ -268,7 +274,7 @@ def run(name, config, seed=0, split=0, only=None):
         np.savez_compressed(path, unseen=unseen, unseen_score=scored(network, real, unseen), seen=seen,
                             seen_score=scored(network, real, seen), made=fresh, made_score=scored(network, made, fresh), **curve)
         print(name, 'fold', number, 'done, {:.0f} s'.format(time.perf_counter() - begin), flush=True)
-    return summary(name, real.table, made.table, found, folds)
+    return summary(name, real.table, made.table, found, folds, split)
 
 
 def final(name):
@@ -282,7 +288,7 @@ def final(name):
     print(name, 'learned from', len(learning), 'videos')
 
 
-def summary(name, table, made, found, folds):
+def summary(name, table, made, found, folds, split=0):
     """Out of fold over the finished folds, on the learning videos (mean of the folds), made samples of unseen videos."""
     folder = RUNS / name
     files = [np.load(folder / 'fold{}.npz'.format(n)) for n in range(len(folds)) if (folder / 'fold{}.npz'.format(n)).exists()]
@@ -293,7 +299,7 @@ def summary(name, table, made, found, folds):
         scores[each['unseen']] = each['unseen_score']
     finished = ~np.isnan(scores)
     mine = [t for t in found if finished[t['looks'][0]]]
-    out = measure.numbers(table, scores, mine)
+    out = measure.numbers(table, scores, mine, split=split)
     known = []
     for each in files:
         filled = np.full(len(scores), np.nan, np.float32)
@@ -301,7 +307,8 @@ def summary(name, table, made, found, folds):
         seen = [dict(t, looks=t['early']) for t in found if (t['keep'] or t['noise']) and not np.isnan(filled[t['early'][0]])]
         known.append(measure.headline(measure.Tracks(table, filled, seen)))
     out['learned'] = np.nanmean(known, 0).tolist()
-    rows, values = (np.concatenate([each[key] for each in files]) for key in ('made', 'made_score'))
+    fresh = [np.isin(made['source'][each['made']], [*np.unique(table['video'][each['unseen']]), '']) for each in files]
+    rows, values = (np.concatenate([each[key][new] for each, new in zip(files, fresh)]) for key in ('made', 'made_score'))
     limit = np.where(made['night'][rows], out['limits'][1], out['limits'][0])
     out['made'] = {kind: float((values >= limit)[made['kind'][rows] == kind].mean()) for kind in np.unique(made['kind']).tolist()}
     out['folds'], out['curve'] = len(files), {}

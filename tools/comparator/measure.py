@@ -35,6 +35,12 @@ def upper_threshold(keep, noise, sure=SURE):
     return float(values[first]) if first < len(values) else None
 
 
+def crossed(scores, keep, fold):
+    """For every track the lower threshold that the tracks of the other folds give."""
+    limits = {number: lower_threshold(scores[keep & (fold != number)]) for number in np.unique(fold)}
+    return np.array([limits[number] for number in fold])
+
+
 def away(noise, limit):
     return float((np.asarray(noise) < limit).mean()) if len(noise) else float('nan')
 
@@ -101,7 +107,7 @@ def spread(tracks, times=1000, seed=20):
             'night': np.percentile(out[:, 1], (5, 95)).round(3).tolist()}
 
 
-def numbers(table, scores, found=None, with_spread=True):
+def numbers(table, scores, found=None, with_spread=True, split=0):
     t = Tracks(table, scores, found)
     limits = t.limits()
     both, day, night = headline(t)
@@ -109,6 +115,11 @@ def numbers(table, scores, found=None, with_spread=True):
     out = {'headline': both, 'near': near(t), 'day': day, 'night': night, 'limits': [limits[False], limits[True]],
            'tracks': {'keep': [int((t.keep & (t.night == n)).sum()) for n in (False, True)],
                       'noise': [int((t.noise & (t.night == n)).sum()) for n in (False, True)]}}
+    fold = np.array([videos.fold_of(split)[video] for video in t.video])
+    if len(np.unique(fold)) > 1:                                      # an honest second number: no threshold from its own videos
+        limit = crossed(t.early, t.keep, fold)
+        out['crossed'] = {'kept': float((t.early >= limit)[t.keep].mean()),
+                          'away': [float((t.early < limit)[t.noise & (t.night == n)].mean()) for n in (False, True)]}
     late = t.limits(t.all, t.keep_all)
     out['all_looks'] = t.away(late, scores=t.all)
     out['upper'] = upper_threshold(t.early[t.keep], t.early[t.noise])
@@ -135,6 +146,9 @@ def text(result):
         result['headline'], result['day'], result['night'], *result['all_looks'])]
     if 'spread' in result:
         lines.append('over videos, 5-95 %: both {both}, day {day}, night {night}'.format(**result['spread']))
+    if 'crossed' in result:
+        lines.append('threshold from the other folds: kept {:.1%}, away by day {:.1%}, at night {:.1%}'.format(
+            result['crossed']['kept'], *result['crossed']['away']))
     lines.append('tracks to keep (day, night) {keep}, noise {noise}'.format(**result['tracks'])
                  + '; thresholds {}, upper {}, above it {}'.format(result['limits'], result['upper'], result.get('above_upper')))
     for title, groups in result['groups'].items():
@@ -162,7 +176,7 @@ if __name__ == '__main__':
         bar()
     else:
         run = videos.WORK / 'runs' / sys.argv[1]
+        split = json.loads((run / 'config.json').read_text(encoding='utf-8')).get('split', 0)
         with np.load(run / 'scores.npz') as data:
-            result = numbers(dataset.load('learn')[0], data['scores'])
-        (run / 'numbers.json').write_text(json.dumps(result), encoding='utf-8')
+            result = numbers(dataset.load('learn')[0], data['scores'], split=split)
         print(text(result))

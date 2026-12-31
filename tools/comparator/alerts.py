@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 
 import motion_confirmer
-from tools.comparator import collect, describe, videos
+from tools.comparator import collect, dataset, describe, videos
 from tools.comparator import pictures as p
 from tools.comparator.decide import HALF, NEVER, TWICE, USUAL, Decider
 
@@ -129,6 +129,15 @@ class Gate:
         return out
 
 
+def unseen_by(folder, table):
+    """{video: number of the fold whose network never saw it}, by what the run itself kept."""
+    out = {}
+    for path in sorted(folder.glob('fold*.npz')):
+        with np.load(path) as data:
+            out.update({str(video): int(path.stem[4:]) for video in np.unique(table['video'][data['unseen']])})
+    return out
+
+
 # -- one clip
 
 def row_of(video):
@@ -214,7 +223,7 @@ def main():
         return
     cv2.setNumThreads(1)
     config = json.loads((folder / 'config.json').read_text(encoding='utf-8'))
-    fold = videos.fold_of(config['split'])
+    fold = {} if exam else unseen_by(folder, dataset.load('learn')[0])
     limits = json.loads((folder / 'numbers.json').read_text(encoding='utf-8'))
     with collect.own_folders():
         for task in collect.portion([(collect.cost(task[0], task[1]), task) for task in tasks], args.part):
