@@ -27,10 +27,14 @@ def batch(looks, rows, ago=False):
 
 def assembled(kept):
     """The whole network from what a run keeps: the learned head and, when it learned, ``high``."""
-    from tools.comparator.network import Comparator
-    from tools.comparator.train import HEAD_KEYS
+    from tools.comparator.network import Comparator, Stacked
+    from tools.comparator.train import DEFAULTS, HEAD_KEYS
     config, state = kept['config'], kept['state']
-    network = Comparator(pretrained=True, **{key: config[key] for key in HEAD_KEYS})
+    if config.get('kind') == 'stack':
+        network = Stacked(False, config['grid'], config['width'], config['drop'], config['sharp'])
+        network.load_state_dict({name[4:]: value for name, value in state.items()})
+        return network.eval()
+    network = Comparator(pretrained=True, **{key: config.get(key, DEFAULTS[key]) for key in HEAD_KEYS})
     network.head.load_state_dict({name[5:]: value for name, value in state.items() if name.startswith('head.')})
     if config['tune']:
         network.encoder.high.load_state_dict({name[5:]: value for name, value in state.items() if name.startswith('high.')})

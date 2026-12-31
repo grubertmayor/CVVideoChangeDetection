@@ -41,9 +41,9 @@ def open_files(variant, pool, count, copies, ago, mode):
 
 
 def cells(sample):
-    """Share of mask, of object and of unknown per cell of 8x8 px, 0..255."""
-    truth = sample['truth']
-    layers = (sample['mask'] > 0, truth == p.MOVING, (truth == p.OUTSIDE) | (truth == p.UNKNOWN))
+    """Share of mask, of object and of unknown per cell of 8x8 px, 0..255. The mask is the candidate's own: inside its box."""
+    truth, mask = sample['truth'], sample['mask'] > 0
+    layers = (mask & (sample['box'] > 0) if 'box' in sample else mask, truth == p.MOVING, (truth == p.OUTSIDE) | (truth == p.UNKNOWN))
     return np.stack([np.round(each.reshape(12, 8, 12, 8).mean((1, 3)) * 255) for each in layers]).astype(np.uint8)
 
 
@@ -52,19 +52,39 @@ def prepared(sample):
     return p.normalised(sample['now'], sample['empty'], sample['ago'], on=sample.get('on'))
 
 
-def on_picture(table, row):
-    return p.inside(tuple(int(v) for v in table['square'][row]), tuple(int(v) for v in table['picture'][row]))
+def layers_of(table, row, record):
+    """(where a wide look lies on the picture, where its box is); a made look has no box but its mask."""
+    place, shape = (tuple(int(v) for v in table[name][row]) for name in ('square', 'picture'))
+    if 'box' in table:
+        return p.inside(place, shape), p.own_box(place, tuple(int(v) for v in table['box'][row]), shape)
+    ys, xs = np.nonzero(record['mask'])
+    box = np.zeros_like(record['mask'])
+    box[ys.min():ys.max() + 1, xs.min():xs.max() + 1] = 255
+    return p.inside(place, shape), box
 
 
-def copies_of(record, on, night, seed, copies, variant):
-    """The plain sample and its changed copies; the same seed gives the same copies. ``on``: None, or where a wide look lies on
-    the picture."""
+def copies_of(record, layers, night, seed, copies, variant):
+    """The plain sample and its changed copies; the same seed gives the same copies. ``layers``: of a wide look."""
     if 'wider' in variant:
         sample = {name: np.array(p.middle(record[name], variant['wider'], name in ('mask', 'truth'))) for name in changes.NAMES}
-        sample['on'] = np.array(p.middle(on, variant['wider'], True))
+        for name, layer in zip(('on', 'box'), layers):
+            sample[name] = np.array(p.middle(layer, variant['wider'], True))
     else:
         sample = {name: np.array(record[name]) for name in changes.NAMES}
     return [sample] + [changes.changed(sample, np.random.default_rng((seed, copy)), night) for copy in range(1, copies)]
+
+
+def only_cells(variant, pool, copies, part):
+    """The shares per cell once more, without asking the encoder."""
+    table, looks = dataset.load_wide(pool)
+    out = open_files(variant, pool, len(looks), copies, False, 'r+')['cells']
+    number, parts = (int(v) for v in part.split('/'))
+    for first in list(range(0, len(looks), BLOCK))[number - 1::parts]:
+        rows = range(first, min(len(looks), first + BLOCK))
+        out[first:first + len(rows)] = [[cells(each) for each in copies_of(looks[i], layers_of(table, i, looks[i]), bool(table['night'][i]),
+                                                                           i, copies, VARIANTS[variant])] for i in rows]
+    out.flush()
+    print(time.strftime('%H:%M'), pool, part, 'cells done', flush=True)
 
 
 def run(variant, pool, copies, ago, part):
@@ -86,7 +106,7 @@ def run(variant, pool, copies, ago, part):
         if first in done:
             continue
         rows = range(first, min(count, first + BLOCK))
-        samples = [each for i in rows for each in copies_of(looks[i], on_picture(table, i) if 'wider' in how else None,
+        samples = [each for i in rows for each in copies_of(looks[i], layers_of(table, i, looks[i]) if 'wider' in how else None,
                                                             bool(table['night'][i]), i, copies, how)]
         ready = [prepared(each) for each in samples]
         shape = (len(rows), copies)
@@ -115,7 +135,11 @@ if __name__ == '__main__':
     parser.add_argument('--with', dest='more', default='', help='ago: also the picture 0.3 s ago')
     parser.add_argument('--part', default='1/1')
     parser.add_argument('--pools', default='', help='learn,made; learn,made_wide for the wide variants')
+    parser.add_argument('--cells', action='store_true', help='only the shares per cell, for finished descriptions')
     options = parser.parse_args()
     usual = 'learn,made_wide' if 'wider' in VARIANTS[options.variant] else 'learn,made'
     for each in (options.pools or usual).split(','):
-        run(options.variant, each, options.copies + 1, options.more == 'ago', options.part)
+        if options.cells:
+            only_cells(options.variant, each, options.copies + 1, options.part)
+        else:
+            run(options.variant, each, options.copies + 1, options.more == 'ago', options.part)

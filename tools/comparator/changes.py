@@ -73,8 +73,9 @@ def changed(sample, rng, night=False, night_share=.25):
     out = {name: moved(sample[name], place) for name in ('now', 'empty', 'ago')}
     out['mask'] = moved(sample['mask'], place, 0, exact=True)
     out['truth'] = moved(sample['truth'], place, p.OUTSIDE, exact=True)
-    if 'on' in sample:
-        out['on'] = moved(sample['on'], place, exact=True)
+    for name in ('on', 'box'):
+        if name in sample:
+            out[name] = moved(sample[name], place, exact=True)
     dx, dy = rng.uniform(-2, 2, 2)
     out['empty'] = moved(out['empty'], np.array([[1, 0, dx], [0, 1, dy]], np.float32))
     if not night and rng.random() < night_share:
@@ -262,7 +263,7 @@ def sheet(wider):
     lines = []
     for answer in (1, 0, -1):
         for i in rng.choice(np.flatnonzero(table['answer'] == answer), 4, replace=False):
-            copies = describe.copies_of(looks[i], describe.on_picture(table, i), bool(table['night'][i]), int(i), 4, {'wider': wider})
+            copies = describe.copies_of(looks[i], describe.layers_of(table, i, looks[i]), bool(table['night'][i]), int(i), 4, {'wider': wider})
             lines.append(np.hstack([show(each) for each in copies]))
     found, pictures = pool.build(80, table, looks, pool.sprites(), rng)
     order = np.argsort(found['kind'], kind='stable')

@@ -57,6 +57,13 @@ def middle(picture, wider=WIDER, exact=False):
     return crop if side == SIZE else scaled(crop, exact)
 
 
+def own_box(place, box, shape):
+    """255 where a wide look shows the box itself: a mask beside it belongs to a neighbour and must not vote."""
+    whole = np.zeros(shape[:2], np.uint8)
+    pixels(whole, box)[:] = 255
+    return wide(whole, place, exact=True)
+
+
 def inside(place, shape):
     """255 where a wide look lies on the picture of (height, width), 0 beyond it."""
     return wide(np.full(shape[:2], 255, np.uint8), place, exact=True)

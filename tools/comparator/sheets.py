@@ -23,7 +23,7 @@ def networks(run, count=5):
         if not path.exists():
             continue
         kept = torch.load(path, weights_only=False)
-        network = train.Network(kept['config'])
+        network = train.built(dict(train.DEFAULTS, **kept['config']))
         network.load_state_dict(kept['state'])
         network.eval()
         out.update({video: network for video in videos.learning_videos() if video not in kept['learned']})

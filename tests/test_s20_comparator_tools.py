@@ -11,7 +11,7 @@ import numpy as np
 
 from motion_confirmer import MotionConfirmer
 from tests import WatchdogTestCase
-from tools.comparator import alerts, changes, choose_own, dataset, measure, videos
+from tools.comparator import alerts, changes, choose_own, dataset, describe, measure, pixels, videos
 from tools.comparator import pictures as p
 from tools.comparator.decide import HALF, NEVER, TWICE, USUAL, Decider
 
@@ -90,6 +90,29 @@ class Crop(WatchdogTestCase):
                 ys, xs = np.nonzero(p.middle(p.wide(white, place, True), wider, True))
                 longest = max(xs.max() - xs.min(), ys.max() - ys.min()) + 1
                 self.assertAlmostEqual(longest, 96 / wider, delta=3)
+
+    def test_a_neighbour_has_no_vote(self):
+        box, neighbour = (100, 60, 140, 100), (150, 60, 170, 100)
+        mask = np.zeros((214, 320), np.uint8)
+        for x1, y1, x2, y2 in (box, neighbour):
+            mask[y1:y2, x1:x2] = 255
+        place = p.square(box)
+        record = {'now': p.wide(mask, place), 'empty': p.wide(mask, place), 'ago': p.wide(mask, place),
+                  'mask': p.wide(mask, place, True), 'truth': p.wide(mask, place, True)}
+        table = {'square': np.array([place]), 'picture': np.array([mask.shape]), 'box': np.array([box])}
+        plain, *changed = describe.copies_of(record, describe.layers_of(table, 0, record), False, 0, 5, {'wider': 2.0})
+        shares = describe.cells(plain)
+        self.assertGreater((plain['mask'] > 0).mean(), 1.2 * shares[0].mean() / 255)
+        self.assertAlmostEqual(shares[0].mean() / 255, .25, delta=.02)    # 1 / 2.0 of the look, both ways
+        self.assertGreater(shares[1].mean(), shares[0].mean())            # the truth still shows the neighbour
+        for each in changed:
+            self.assertLess(describe.cells(each)[0].mean() / 255, .40)
+
+    def test_stored_pictures_come_back_as_they_were(self):
+        picture = np.linspace(-8, 8, 96 * 96, dtype=np.float32).reshape(96, 96)
+        back = pixels.unpacked(pixels.packed(picture))
+        self.assertLessEqual(np.abs(back - np.clip(picture, -pixels.REACH, pixels.REACH)).max(), .5 / pixels.STEPS + 1e-4)
+        self.assertEqual(pixels.unpacked(pixels.packed(np.zeros((2, 2)))).tolist(), [[0, 0], [0, 0]])
 
     def test_beyond_the_picture_counts_for_nothing(self):
         empty = np.tile(np.array([80, 120], np.uint8), (96, 48))

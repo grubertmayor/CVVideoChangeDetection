@@ -31,3 +31,10 @@ for day and night. 16 000 made samples. 5 folds by video, `python -m tools.compa
 | e | + `sharp=2`: strong votes count more | 41.9% (17.9%, 66.0%) | 67.2% (45.2%, 89.2%) | 31.4%-54.0% | helps: +13 |
 | f | as e, grid 6x6 instead of 12x12 | 43.3% (17.6%, 69.1%) | 62.6% (41.2%, 84.1%) | 30.1%-57.6% | equal to e, learns 3.5 times faster and has a smaller gap: cheap trials use it |
 | g | as e, with the picture 0.3 s ago | 34.7% (17.8%, 51.5%) | 69.8% (54.0%, 85.5%) | 28.5%-56.8% | no gain by day, worse at night, learns the videos by heart: dropped |
+| w20 | f, looks of 2.0 x the box instead of 1.5 x, 9 made kinds | 36.3% (17.9%, 54.6%) | 63.8% (48.7%, 78.8%) | 27.3%-50.1% | no gain by day |
+| w20_s4 | w20, `sharp=4` | 38.3% (18.8%, 57.7%) | 62.3% (46.1%, 78.5%) | 28.4%-49.1% | no gain by day |
+| o20 | w20, only the mask inside the candidate's own box votes | 36.9% (18.0%, 55.7%) | 63.4% (47.9%, 79.0%) | 27.3%-49.4% | no change in the number; kept, because it is right |
+| o20_d | o20, dropout 0.4, weight decay 0.1 | 33.9% (15.3%, 52.6%) | 59.6% (39.6%, 79.7%) | 25.1%-50.9% | smaller gap, not better on unseen |
+| o20_n | o20, width 32 | 36.4% (17.1%, 55.7%) | 57.7% (40.8%, 74.6%) | 25.8%-51.9% | equal: the head is not the limit |
+| o20_f | o20, focal loss 2 (12 epochs) | 27.9% (13.6%, 42.3%) | 56.1% (36.5%, 75.6%) | 15.7%-42.8% | worse |
+| o20_m3 | o20, map loss x 3 (12 epochs) | 30.3% (13.1%, 47.4%) | 55.0% (35.3%, 74.6%) | 22.4%-45.4% | worse |
