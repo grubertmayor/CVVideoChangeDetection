@@ -9,9 +9,11 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import cv2
 import numpy as np
 
+from motion_confirmer import MotionConfirmer
 from tests import WatchdogTestCase
-from tools.comparator import changes, choose_own, dataset, measure, videos
+from tools.comparator import alerts, changes, choose_own, dataset, measure, videos
 from tools.comparator import pictures as p
+from tools.comparator.decide import HALF, NEVER, TWICE, USUAL, Decider
 
 
 def scene(box, level=200):
@@ -234,6 +236,66 @@ class Numbers(WatchdogTestCase):
         self.assertAlmostEqual(measure.away(noise, limit), .51, places=2)
         upper = measure.upper_threshold(np.r_[np.full(95, 5.), np.full(5, 1.)], np.r_[np.full(5, 5.), np.full(50, 0.)])
         self.assertEqual(upper, 1.0)
+
+
+class Rule(WatchdogTestCase):
+    """The rule between the tracker and the motion proof."""
+    picture = (320, 240)
+
+    @staticmethod
+    def state(number=1, box=(100, 100, 120, 140), **more):
+        return dict({'id': number, 'box': box, 'coasting': False, 'confirmed': False}, **more)
+
+    def test_which_sights_are_looked_at(self):
+        decider = Decider(0.0)
+        looked = []
+        for sight in range(1, 60):
+            for state in decider.looks([self.state()], self.picture, 20.0 + sight / 15):
+                looked.append(sight)
+                decider.add(state['id'], 1.0)
+        self.assertEqual(looked, [1, 3, 5, 10, 15, 20, 25, 30])
+
+    def test_nobody_is_judged_too_early_too_large_or_after_the_alert(self):
+        decider = Decider(0.0)
+        self.assertEqual(decider.looks([self.state()], self.picture, 9.9), [])
+        large = (0, 0, 64, 60)                                      # 5 % of the picture
+        self.assertEqual(decider.looks([self.state(2, large), self.state(3, confirmed=True), self.state(4, coasting=True)],
+                                       self.picture, 20.0), [])
+        decider.add(2, -5.0)
+        self.assertEqual(decider.way(2, large, self.picture), USUAL)
+        decider.reset(30.0)
+        self.assertEqual(decider.looks([self.state()], self.picture, 39.0), [])
+        self.assertIsNone(decider.score(2))
+
+    def test_new_tracks_first_and_three_in_a_frame(self):
+        decider = Decider(0.0)
+        for _ in range(4):
+            decider.looks([self.state(1)], self.picture, 20.0)
+        found = decider.looks([self.state(n) for n in range(1, 7)], self.picture, 20.1)
+        self.assertEqual([state['id'] for state in found], [2, 3, 4])
+
+    def test_the_median_of_the_last_three_decides(self):
+        decider = Decider(-1.0, 2.0, NEVER, HALF)
+        box = self.state()['box']
+        self.assertEqual(decider.way(1, box, self.picture), USUAL)   # not looked at yet
+        for score, way in ((-3, NEVER), (-3, NEVER), (0, NEVER), (0, USUAL), (3, USUAL), (3, HALF), (-9, HALF), (-9, NEVER)):
+            decider.add(1, score)
+            self.assertEqual(decider.way(1, box, self.picture), way)
+
+    def test_twice_the_way_and_nothing_else(self):
+        times = [i / 15 for i in range(16)]
+
+        def judged(speed, share):
+            confirmer = MotionConfirmer(fps=15, frame_size=self.picture)
+            boxes = [(50 + speed * t, 100, 70 + speed * t, 140) for t in times]
+            with alerts.way_of_proof(confirmer, share):
+                found = confirmer.judge(boxes, times, 0.0)['confirmed']
+            self.assertEqual(confirmer._motion, MotionConfirmer(fps=15, frame_size=self.picture)._motion)
+            return found
+
+        self.assertEqual([judged(16, share) for share in (HALF, USUAL, TWICE)], [True, True, False])    # 0.4 bodies in 1 s
+        self.assertEqual([judged(8, share) for share in (HALF, USUAL, TWICE)], [True, False, False])
+        self.assertTrue(judged(60, TWICE))
 
 
 class Sorting(WatchdogTestCase):

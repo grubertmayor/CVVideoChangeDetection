@@ -137,7 +137,7 @@ def as_coarse_as(picture, side):
 NOISE_KINDS = ('shadow', 'light', 'shift')
 
 
-def made(kind, empty, side, rng, sprite=None, foreign=None):
+def made(kind, empty, side, rng, sprite=None, foreign=None, night=False):
     """One made sample on a real ``empty`` crop that was ``side`` px wide.
 
     Objects: 'sprite' (a person or a car), 'shape' (a free shape filled with ``foreign``, a piece of another video), 'plain'
@@ -158,6 +158,7 @@ def made(kind, empty, side, rng, sprite=None, foreign=None):
         filling = (filling - inside.mean()) * gain + inside.mean() + float(rng.uniform(-20, 20))
     elif kind == 'shape':
         filling = foreign.astype(np.float32)
+        inside = filling[solid]
     elif kind == 'plain':
         step = np.linspace(-1, 1, SIZE, dtype=np.float32)
         level = float(empty[~beyond].mean() if (~beyond).any() else 100) + float(rng.choice((-1, 1)) * rng.uniform(18, 80))
@@ -167,6 +168,9 @@ def made(kind, empty, side, rng, sprite=None, foreign=None):
     else:
         turn, way = float(rng.uniform(0, 2 * np.pi)), float(rng.uniform(1, 4)) * max(1., SIZE / max(side, 1))
         filling = moved(empty, np.array([[1, 0, np.cos(turn) * way], [0, 1, np.sin(turn) * way]], np.float32))
+    if night and kind in ('sprite', 'shape'):                         # cut out by day: as dark and flat as the scene
+        around = float(empty[~beyond].mean() if (~beyond).any() else 40)
+        filling = (filling - inside.mean()) * float(rng.uniform(.2, .6)) + around + float(rng.uniform(-25, 60))
     filling = as_coarse_as(np.clip(filling, 1, 255).astype(np.float32), side)
     now = empty * (1 - alpha) + filling * alpha
     sigma = float(rng.uniform(.5, 2.5))
@@ -179,3 +183,28 @@ def made(kind, empty, side, rng, sprite=None, foreign=None):
     value = p.MOVING if kind in ('sprite', 'shape', 'plain') else p.SHADOW if kind == 'shadow' else 0
     out['truth'] = np.where(beyond, p.OUTSIDE, np.where(solid, value, 0)).astype(np.uint8)
     return out
+
+
+def sheet():
+    """Real looks with four changed copies each, then made samples; now | empty | mask | truth."""
+    from tools.comparator import dataset, made as pool, videos
+    table, looks = dataset.load('learn')
+    rng = np.random.default_rng(7)
+    show = lambda s: np.hstack([s[name] for name in ('now', 'empty', 'mask', 'truth')])  # noqa: E731
+    lines = []
+    for answer in (1, 0, -1):
+        for i in rng.choice(np.flatnonzero(table['answer'] == answer), 4, replace=False):
+            sample = {name: np.array(looks[i][name]) for name in NAMES}
+            lines.append(np.hstack([show(sample)] + [show(changed(sample, rng, bool(table['night'][i]))) for _ in range(3)]))
+    found, pictures = pool.build(48, table, looks, pool.sprites(), rng)
+    order = np.argsort(found['kind'], kind='stable')
+    for begin in range(0, 48, 4):
+        lines.append(np.hstack([show({name: pictures[name][i] for name in NAMES}) for i in order[begin:begin + 4]]))
+    print('made, line by line:', [found['kind'][order[b:b + 4]].tolist() for b in range(0, 48, 4)])
+    folder = videos.ROOT / 'screenshots' / 's20'
+    folder.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(folder / 'changes.png'), np.vstack(lines))
+
+
+if __name__ == '__main__':
+    sheet()
