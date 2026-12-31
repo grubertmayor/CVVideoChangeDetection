@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from tools.comparator import dataset, describe
+from tools.comparator import describe
 
 REACH, STEPS = 6.0, 21.0
 
@@ -41,7 +41,7 @@ def opened(variant, pool, count, copies, mode):
 
 def run(variant, pool, copies, part):
     how = describe.VARIANTS[variant]
-    table, looks = dataset.load_wide(pool) if 'wider' in how else dataset.load(pool)
+    table, looks = describe.stored(variant, pool)
     out = opened(variant, pool, len(looks), copies, 'r+')
     number, parts = (int(v) for v in part.split('/'))
     if not number:

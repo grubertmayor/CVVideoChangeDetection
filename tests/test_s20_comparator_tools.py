@@ -11,7 +11,7 @@ import numpy as np
 
 from motion_confirmer import MotionConfirmer
 from tests import WatchdogTestCase
-from tools.comparator import alerts, changes, choose_own, dataset, describe, measure, pixels, videos
+from tools.comparator import alerts, changes, choose_own, dataset, describe, exam, measure, pixels, videos
 from tools.comparator import pictures as p
 from tools.comparator.decide import HALF, NEVER, TWICE, USUAL, Decider
 
@@ -107,6 +107,31 @@ class Crop(WatchdogTestCase):
         self.assertGreater(shares[1].mean(), shares[0].mean())            # the truth still shows the neighbour
         for each in changed:
             self.assertLess(describe.cells(each)[0].mean() / 255, .40)
+
+    def test_a_look_from_the_frame_equals_the_stored_one(self):
+        rng = np.random.default_rng(3)
+        now, empty = (cv2.GaussianBlur(rng.integers(0, 255, (214, 320), np.uint8), (5, 5), 0) for _ in range(2))
+        for box in ((100, 60, 140, 100), (0, 150, 60, 214), (300, 5, 320, 25)):
+            mask = np.zeros((214, 320), np.uint8)
+            mask[box[1]:box[3], box[0]:box[2]] = 255
+            place = p.square(box)
+            table = {'square': np.array([place]), 'picture': np.array([mask.shape]), 'box': np.array([box])}
+            for variant, way in describe.VARIANTS.items():
+                cut = (lambda each, exact=False: p.wide(each, place, exact)) if 'wider' in way else (
+                    lambda each, exact=False: p.scaled(p.cut(each, place), exact))
+                record = {'now': cut(now), 'empty': cut(empty), 'ago': cut(now), 'mask': cut(mask, True), 'truth': cut(mask, True)}
+                stored = describe.inputs(variant, table, [record], [0])[0]
+                np.testing.assert_array_equal(stored, p.network_input(now, empty, mask, box, way.get('wider')))
+
+    def test_an_own_look_without_surroundings_fits_a_wide_network(self):
+        now = np.full((96, 96), 120, np.uint8)
+        now[32:64, 40:56] = 200
+        look = {'now': now, 'empty': np.full((96, 96), 120, np.uint8), 'mask': np.where(now > 150, 255, 0).astype(np.uint8)}
+        plain, wide = exam.own_input(look, 'plain'), exam.own_input(look, 'wide20')
+        self.assertEqual((plain.shape, wide.shape), ((3, 96, 96), (3, 96, 96)))
+        self.assertAlmostEqual(wide[2].mean() / plain[2].mean(), (1.5 / 2.0) ** 2, delta=.05)    # the same thing, drawn smaller
+        self.assertAlmostEqual(float(wide[0].max()), float(plain[0].max()), places=3)
+        self.assertEqual(float(np.abs(wide[:, 0]).max()), 0.0)
 
     def test_stored_pictures_come_back_as_they_were(self):
         picture = np.linspace(-8, 8, 96 * 96, dtype=np.float32).reshape(96, 96)

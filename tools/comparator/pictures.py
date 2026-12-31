@@ -69,6 +69,28 @@ def inside(place, shape):
     return wide(np.full(shape[:2], 255, np.uint8), place, exact=True)
 
 
+def network_input(now, empty, mask, box, wider=None):
+    """now, empty and the candidate's own mask, 3 x 96 x 96, out of whole frames: the one way for learning, measuring and
+    the program. ``wider``: how many times the longer side of the box is shown, with all that belongs to the wide looks;
+    None: the plain look."""
+    box = tuple(int(round(float(v))) for v in box[:4])
+    place, white = square(box), np.where(mask > 0, 255, 0).astype(np.uint8)
+    if wider is None:
+        layers = [scaled(cut(now, place)), scaled(cut(empty, place)), scaled(cut(white, place), exact=True)]
+        return looked(*layers)
+    layers = [wide(now, place), wide(empty, place), wide(white, place, True), inside(place, now.shape), own_box(place, box, now.shape)]
+    return looked(*(middle(each, wider, number > 1) for number, each in enumerate(layers)))
+
+
+def looked(now, empty, mask, on=None, own=None):
+    """The same out of pictures of 96 x 96 that are cut already."""
+    white = np.asarray(mask) > 0
+    if own is not None:
+        white = white & (np.asarray(own) > 0)
+    now, empty = normalised(np.asarray(now), np.asarray(empty), on=on)
+    return np.stack([now, empty, white.astype(np.float32)]).astype(np.float32)
+
+
 def truth_crop(truth, place):
     """The same square of the ground truth; outside the picture nothing is known (85)."""
     return scaled(cut(truth, place, OUTSIDE), exact=True)

@@ -8,21 +8,9 @@ import time
 
 import numpy as np
 
-from tools.comparator import dataset, videos
-from tools.comparator import pictures as p
+from tools.comparator import describe, videos
 
 RUNS = videos.WORK / 'runs'
-
-
-def batch(looks, rows, ago=False):
-    """Plain samples as the network gets them: now, empty, mask[, ago]."""
-    out = []
-    for row in rows:
-        record = looks[row]
-        now, empty, before = p.normalised(np.array(record['now']), np.array(record['empty']), np.array(record['ago']))
-        layers = [now, empty, (np.array(record['mask']) > 0).astype(np.float32)]
-        out.append(np.stack(layers + [before] if ago else layers))
-    return np.stack(out).astype(np.float32)
 
 
 def assembled(kept):
@@ -71,11 +59,13 @@ def main():
                 stem, worst, len(x), np.median(costs), np.percentile(costs, 95)))
         return
     import torch
-    _table, looks = dataset.load('learn')
     stems = sorted(path.stem for path in folder.glob('*.pt'))
-    rows = np.random.default_rng(500).choice(len(looks), args.count, replace=False)
     kept = [torch.load(folder / (stem + '.pt'), weights_only=False) for stem in stems]
-    x = batch(looks, rows, kept[0]['config']['ago'])
+    if kept[0]['config']['ago']:
+        raise SystemExit('the picture 0.3 s ago is a trial only: the program does not keep it')
+    variant = kept[0]['config']['variant']
+    table, looks = describe.stored(variant, 'learn')
+    x = describe.inputs(variant, table, looks, np.random.default_rng(500).choice(len(looks), args.count, replace=False))
     scores, votes = [], []
     for stem, each in zip(stems, kept):
         network = assembled(each)

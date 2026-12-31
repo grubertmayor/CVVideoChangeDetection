@@ -1,7 +1,7 @@
 """Step 8, once, when every setting is fixed: the finished network on what nobody has looked at.
 
-    python -m tools.comparator.exam looks          # the looks at 56 hands and 24 light clips: no network is asked
-    python -m tools.comparator.dataset exam        # the looks of the 9 exam videos
+    python -m tools.comparator.exam looks <run>    # the looks at 56 hands and 24 light clips: no network is asked
+    python -m tools.comparator.dataset exam        # the looks of the 9 exam videos (then ``exam wide`` for a run with wide looks)
     python -m tools.comparator.exam ask <run>      # asks final.onnx of the run with the thresholds of its numbers.json
     python -m tools.comparator.alerts <run> --videos exam
 
@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from tools import missed
-from tools.comparator import collect, dataset, measure, videos
+from tools.comparator import collect, describe, measure, videos
 from tools.comparator import pictures as p
 
 FOLDER = videos.WORK / 'exam'
@@ -31,7 +31,14 @@ def scenes():
     return [('hand', how) for how in obvious_scenes.hand_clips()] + [('light', how) for how in obvious_scenes.light_clips()]
 
 
-def looks_at(what, how, model):
+def variant_of(run):
+    """(name of the variant, does it need the surroundings) of a run."""
+    from tools.comparator.alerts import RUNS
+    name = json.loads((RUNS / run / 'config.json').read_text(encoding='utf-8'))['variant']
+    return name, 'wider' in describe.VARIANTS[name]
+
+
+def looks_at(what, how, model, wide):
     """Rows and pictures of every track of one clip, made the way the program works today."""
     from corruption import CorruptionFilter
     from tools import eval_events, obvious_bench, track_bench
@@ -48,7 +55,7 @@ def looks_at(what, how, model):
     with collect.watched(model, lambda eye, picture: holder[0].seen(eye, picture) if holder else None):
         processor = eval_events.create_processor(model, 'simple', settings)
         taker = collect.Taker('{}:{}:{}'.format(info['name'], info['seed'], model), processor, None, 1.0 / fps, Sink, None,
-                              np.random.default_rng(0))
+                              np.random.default_rng(0), wide)
         holder.append(taker)
         for number, index in enumerate(kept):
             taker.index = number
@@ -58,21 +65,25 @@ def looks_at(what, how, model):
     for row in taker.rows:
         index = kept[row['frame'] - 1]
         on = any(truth[at] is not None and missed.covers(row['box'], truth[at]) for at in range(max(0, index - 2), index + 1))
-        rows.append(dict(row, what=what, clip=info['name'], seed=info['seed'], model=model, on_hand=on))
-    return rows, np.frombuffer(b''.join(sink), collect.RECORD)
+        rows.append(dict(row, what=what, clip=info['name'], seed=info['seed'], model=model, on_hand=on, picture=frames[index].shape[:2]))
+    return rows, np.frombuffer(b''.join(sink), collect.WIDE if wide else collect.RECORD)
 
 
-def looks():
+def scenes_path(model, wide):
+    return FOLDER / 'scenes_{}{}.pkl'.format(model, '_wide' if wide else '')
+
+
+def looks(wide):
     FOLDER.mkdir(parents=True, exist_ok=True)
     cv2.setNumThreads(1)
     with collect.own_folders():
         for model in videos.MODELS:
-            path = FOLDER / 'scenes_{}.pkl'.format(model)
+            path = scenes_path(model, wide)
             if path.exists():
                 continue
             rows, records = [], []
             for what, how in scenes():
-                mine, pictures = looks_at(what, how, model)
+                mine, pictures = looks_at(what, how, model, wide)
                 rows += mine
                 records.append(pictures)
             path.write_bytes(pickle.dumps((rows, np.concatenate(records)), protocol=5))
@@ -125,31 +136,54 @@ def fixed(table, scores, limits, upper):
     return '\n'.join(lines)
 
 
+def with_nothing_around(look):
+    """A look without surroundings (the user's own were cut at 1.5 x) as a wide one: beyond it nothing is known."""
+    from tools.comparator import changes
+    first, last = (p.WIDE_SIZE - p.SIZE) // 2, (p.WIDE_SIZE + p.SIZE) // 2
+    out = {name: np.zeros((p.WIDE_SIZE, p.WIDE_SIZE), np.uint8) for name in (*changes.NAMES, 'on', 'box')}
+    for name in ('now', 'empty', 'mask'):
+        out[name][first:last, first:last] = look[name]
+    out['ago'], out['on'][first:last, first:last] = out['now'], 255
+    ys, xs = np.nonzero(out['mask'])
+    if len(ys):
+        out['box'][ys.min():ys.max() + 1, xs.min():xs.max() + 1] = 255
+    return out, (out['on'], out['box'])
+
+
+def own_input(look, variant):
+    if 'wider' in describe.VARIANTS[variant]:
+        return describe.network_input(*with_nothing_around(look), describe.VARIANTS[variant])
+    return p.looked(look['now'], look['empty'], look['mask'])
+
+
 def ask(run):
     from tools.comparator.alerts import RUNS
     folder = RUNS / run
     numbers = json.loads((folder / 'numbers.json').read_text(encoding='utf-8'))
     net = cv2.dnn.readNetFromONNX(str(folder / 'final.onnx'))
-    lower = numbers['limits'][0]
+    lower, (variant, wide) = numbers['limits'][0], variant_of(run)
 
-    def score(now, empty, mask):
-        now, empty = p.normalised(np.array(now), np.array(empty))
-        net.setInput(np.stack([now, empty, (np.array(mask) > 0).astype(np.float32)])[None])
+    def score(x):
+        net.setInput(x[None])
         return float(net.forward('score').ravel()[0])
 
-    table, pictures = dataset.load('exam')
-    scores = np.array([score(each['now'], each['empty'], each['mask']) for each in pictures], np.float32)
+    def scored(table, pictures):
+        return np.array([score(describe.inputs(variant, table, pictures, [i])[0]) for i in range(len(pictures))], np.float32)
+
+    table, pictures = describe.stored(variant, 'exam')
+    scores = scored(table, pictures)
     lines = ['# Exam of {}: thresholds {}, upper {}'.format(run, numbers['limits'], numbers['upper']), '',
              fixed(table, scores, numbers['limits'], numbers['upper']), '']
     for model in videos.MODELS:
-        rows, records = pickle.loads((FOLDER / 'scenes_{}.pkl'.format(model)).read_bytes())
-        found = hands_and_light(rows, [score(r['now'], r['empty'], r['mask']) for r in records], lower)
+        rows, records = pickle.loads(scenes_path(model, wide).read_bytes())
+        places = {name: np.array([row[name] for row in rows]) for name in ('square', 'picture', 'box')}
+        found = hands_and_light(rows, scored(places, records), lower)
         lines.append('{}: hands kept {} of {} (no alert today {}; lowest {}); light clips: alerts away {} of {}, tracks away {} of {}'.format(
             model, *found['hands'], found['no_alert'], found['lowest_hands'], *found['light_alerts'], *found['light_tracks']))
     sort = videos.OUT / 'sort'
     marks = json.loads((sort / 'answers.json').read_text(encoding='utf-8'))
     with np.load(sort / 'looks.npz') as data:
-        own = [(int(answer), score(data['now'][int(n)], data['empty'][int(n)], data['mask'][int(n)]))
+        own = [(int(answer), score(own_input({name: data[name][int(n)] for name in ('now', 'empty', 'mask')}, variant)))
                for n, answer in marks.items() if answer in (0, 1)]
     lines.append("the user's own looks (information only): objects above {} of {}, noise below {} of {}".format(
         sum(a == 1 and s >= lower for a, s in own), sum(a == 1 for a, _s in own),
@@ -163,6 +197,6 @@ def ask(run):
 if __name__ == '__main__':
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     if sys.argv[1] == 'looks':
-        looks()
+        looks(variant_of(Path(sys.argv[2]).name)[1])
     else:
         ask(Path(sys.argv[2]).name)

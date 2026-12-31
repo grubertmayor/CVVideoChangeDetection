@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 
 import motion_confirmer
-from tools.comparator import collect, videos
+from tools.comparator import collect, describe, videos
 from tools.comparator import pictures as p
 from tools.comparator.decide import HALF, NEVER, TWICE, USUAL, Decider
 
@@ -35,15 +35,12 @@ RULES = {'before': None, 'never': (NEVER, None), 'twice': (TWICE, None), 'half':
 class Net:
     """A stored network in cv2.dnn."""
 
-    def __init__(self, path):
-        self.net, self.costs = cv2.dnn.readNetFromONNX(str(path)), []
+    def __init__(self, path, wider=None):
+        self.net, self.wider, self.costs = cv2.dnn.readNetFromONNX(str(path)), wider, []
 
     def score(self, now, empty, mask, box):
         begin = time.perf_counter()
-        place = p.square(tuple(int(round(v)) for v in box[:4]))
-        now, empty = p.normalised(*(p.scaled(p.cut(each, place)) for each in (now, empty)))
-        white = p.scaled(p.cut(np.where(mask > 0, 255, 0).astype(np.uint8), place), exact=True) > 0
-        self.net.setInput(np.stack([now, empty, white.astype(np.float32)])[None])
+        self.net.setInput(p.network_input(now, empty, mask, box, self.wider)[None])
         score = float(self.net.forward('score').ravel()[0])
         self.costs.append((time.perf_counter() - begin) * 1000)
         return score
@@ -225,7 +222,7 @@ def main():
             if path.exists():
                 continue
             begin = time.perf_counter()
-            net = Net(folder / ('final.onnx' if exam else 'fold{}.onnx'.format(fold[task[0]])))
+            net = Net(folder / ('final.onnx' if exam else 'fold{}.onnx'.format(fold[task[0]])), describe.VARIANTS[config['variant']].get('wider'))
             result = run_clip(*task, net, limits['limits'], limits['upper'])
             path.write_text(json.dumps(result), encoding='utf-8')
             print(time.strftime('%H:%M'), *task, 'false', result['false'], 'missed', sum(not o['shown'] for o in result['objects']),

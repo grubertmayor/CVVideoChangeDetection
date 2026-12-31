@@ -74,6 +74,23 @@ def copies_of(record, layers, night, seed, copies, variant):
     return [sample] + [changes.changed(sample, np.random.default_rng((seed, copy)), night) for copy in range(1, copies)]
 
 
+def network_input(record, layers, variant):
+    """The plain copy of a stored look as the network gets it."""
+    sample = copies_of(record, layers, False, 0, 1, variant)[0]
+    return p.looked(sample['now'], sample['empty'], sample['mask'], sample.get('on'), sample.get('box'))
+
+
+def stored(variant, pool):
+    """(table, pictures) that a variant is made from."""
+    return dataset.load_wide(pool) if 'wider' in VARIANTS[variant] else dataset.load(pool)
+
+
+def inputs(variant, table, looks, rows):
+    """Plain samples of stored looks as the network gets them."""
+    how = VARIANTS[variant]
+    return np.stack([network_input(looks[i], layers_of(table, i, looks[i]) if 'wider' in how else None, how) for i in rows])
+
+
 def only_cells(variant, pool, copies, part):
     """The shares per cell once more, without asking the encoder."""
     table, looks = dataset.load_wide(pool)
@@ -89,7 +106,7 @@ def only_cells(variant, pool, copies, part):
 
 def run(variant, pool, copies, ago, part):
     how = VARIANTS[variant]
-    table, looks = dataset.load_wide(pool) if 'wider' in how else dataset.load(pool)
+    table, looks = stored(variant, pool)
     count = len(looks)
     out = open_files(variant, pool, count, copies, ago, 'r+')
     number, parts = (int(v) for v in part.split('/'))
