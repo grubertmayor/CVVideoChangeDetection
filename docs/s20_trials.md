@@ -5,3 +5,29 @@ fold (every video judged by a network that did not learn from it). «Learned» i
 learned from: a large gap means it learned the videos by heart. Every trial is one line, the failed ones too.
 
 Commands: `python -m tools.comparator.train <name> --set ...` (the settings are in the column «what»; all others as in `DEFAULTS`).
+
+## The samples
+
+69 013 looks from 36 learning videos (32 by day, 4 at night), both models, both levels. Tracks to keep: 1 786 by day, 117 at
+night; noise: 2 327 and 97; mixed (judged by nobody): 3 118 and 549. The night has fewer than 300 tracks to keep: one threshold
+for day and night. 16 000 made samples. 5 folds by video, `python -m tools.comparator.videos`.
+
+## The bar: simple comparison, no network
+
+| what | mean | day | night | over videos 5-95 % |
+|---|---|---|---|---|
+| mean difference under the mask | 40.6 % | 4.8 % | 76.3 % | |
+| correlation under the mask | 20.7 % | 9.5 % | 32.0 % | |
+| logistic regression: difference, two correlations, share of the mask | 39.5 % | 5.9 % | 73.2 % | 23.5-46.9 % |
+
+## Round 1: only the new layers learn, the encoder is frozen (seed 0)
+
+| name | what | unseen: mean (day, night) | learned: mean (day, night) | over videos 5-95 % | decision |
+|---|---|---|---|---|---|
+| a | no mask at all, plain mean, no map loss | 11.3% (6.1%, 16.5%) | 54.1% (37.1%, 71.2%) | 0.2%-47.0% | the mask is needed |
+| b | + mask as a channel | 12.1% (7.6%, 16.5%) | 58.2% (39.5%, 77.0%) | 0.2%-49.3% | nothing by itself |
+| c | + votes weighted by the mask | 17.7% (10.7%, 24.7%) | 61.8% (50.3%, 73.4%) | 5.2%-50.7% | helps: +6 |
+| d | + map loss | 28.5% (10.7%, 46.4%) | 66.5% (46.9%, 86.1%) | 18.0%-53.6% | helps: +11 |
+| e | + `sharp=2`: strong votes count more | 41.9% (17.9%, 66.0%) | 67.2% (45.2%, 89.2%) | 31.4%-54.0% | helps: +13 |
+| f | as e, grid 6x6 instead of 12x12 | 43.3% (17.6%, 69.1%) | 62.6% (41.2%, 84.1%) | 30.1%-57.6% | equal to e, learns 3.5 times faster and has a smaller gap: cheap trials use it |
+| g | as e, with the picture 0.3 s ago | 34.7% (17.8%, 51.5%) | 69.8% (54.0%, 85.5%) | 28.5%-56.8% | no gain by day, worse at night, learns the videos by heart: dropped |

@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 SIZE, MIN_SIDE, WIDER = 96, 24, 1.5
+WIDE_SIZE, WIDEST = 192, 3.0                      # a look with its surroundings: twice the square, at the same scale
 MOVING, SHADOW, OUTSIDE, UNKNOWN = 255, 50, 85, 170
 OBJECT, NOISE, DOUBT = 1, 0, -1
 OBJECT_SHARE, UNKNOWN_SHARE = 0.30, 0.20
@@ -32,10 +33,33 @@ def cut(picture, place, beyond=0):
     return out
 
 
-def scaled(crop, exact=False):
+def scaled(crop, exact=False, size=SIZE):
     """96 x 96; ``exact`` keeps the levels (a mask, a ground truth)."""
-    way = cv2.INTER_NEAREST if exact else cv2.INTER_AREA if crop.shape[0] > SIZE else cv2.INTER_LINEAR
-    return cv2.resize(crop, (SIZE, SIZE), interpolation=way)
+    way = cv2.INTER_NEAREST if exact else cv2.INTER_AREA if crop.shape[0] > size else cv2.INTER_LINEAR
+    return cv2.resize(crop, (size, size), interpolation=way)
+
+
+def wide_place(place):
+    """The square with its surroundings: twice as wide around the same middle, 3 x the longer side of the box."""
+    left, top, side = place
+    return left - side // 2, top - side // 2, 2 * side
+
+
+def wide(picture, place, exact=False, beyond=0):
+    return scaled(cut(picture, wide_place(place), beyond), exact, WIDE_SIZE)
+
+
+def middle(picture, wider=WIDER, exact=False):
+    """What a look ``wider`` times the box shows, 96 x 96, taken out of a ``wide`` one."""
+    side = int(round(WIDE_SIZE * wider / WIDEST))
+    first = (WIDE_SIZE - side) // 2
+    crop = picture[first:first + side, first:first + side]
+    return crop if side == SIZE else scaled(crop, exact)
+
+
+def inside(place, shape):
+    """255 where a wide look lies on the picture of (height, width), 0 beyond it."""
+    return wide(np.full(shape[:2], 255, np.uint8), place, exact=True)
 
 
 def truth_crop(truth, place):
@@ -113,9 +137,12 @@ def somebody_left(sample):
 LEAST_SPREAD = 8.0                               # gray levels: a dark plain place is not blown up to noise
 
 
-def normalised(now, empty, *more):
+def normalised(now, empty, *more, on=None):
     """Pictures as the network gets them: minus the mean of ``empty``, divided by its standard deviation (at least 8 levels).
-    The same two numbers for all of them, so a change of the light stays visible."""
+    The same two numbers for all of them, so a change of the light stays visible. ``on``: where the look lies on the picture;
+    what is beyond counts for nothing and shows no difference (0 everywhere)."""
     empty = np.asarray(empty, np.float32)
-    mean, spread = float(empty.mean()), max(LEAST_SPREAD, float(empty.std()))
-    return [(np.asarray(each, np.float32) - mean) / spread for each in (now, empty, *more)]
+    known = empty if on is None or not np.any(on) else empty[np.asarray(on) > 0]
+    mean, spread = float(known.mean()), max(LEAST_SPREAD, float(known.std()))
+    out = [(np.asarray(each, np.float32) - mean) / spread for each in (now, empty, *more)]
+    return out if on is None else [np.where(np.asarray(on) > 0, each, np.float32(0)) for each in out]

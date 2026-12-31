@@ -2,11 +2,13 @@
 
     python -m tools.comparator.collect --part 1/3                  # a third of all videos; finished runs are skipped
     python -m tools.comparator.collect --videos baseline/office    # or --own: the user's recordings, no ground truth
+    python -m tools.comparator.collect --wide --part 1/3           # the same looks with their surroundings: <run>.wide.bin
 
 One run = video x model x level. The program is used as it is: only the two factories of the models and one method of the
 processor are wrapped. Written per run, git-ignored:
 
 * datasets/comparator/raw/<run>.bin: one ``RECORD`` of pictures per look; <run>.meta.pkl: a row per look, blobs, masks;
+  <run>.wide.bin (--wide): the same looks at the same scale with twice the surroundings;
 * .bench/s20/model/<video>__<model>.pkl (preset level): what the model answered on every frame, its mask and its picture of
   the empty scene, so that «before» and «after» can be compared on one and the same run of the model.
 
@@ -43,6 +45,7 @@ FOUND_SHARE, FOUND_BOX = 0.30, 4.0
 MOST_LOOKS = 30000                               # of one run, 3 GB
 RECORD = np.dtype([(name, np.uint8, (p.SIZE, p.SIZE)) for name in (*p.GRAY, 'truth')]
                   + [(name, np.uint8, (p.SIZE, p.SIZE, 3)) for name in p.COLOUR])
+WIDE = np.dtype([(name, np.uint8, (p.WIDE_SIZE, p.WIDE_SIZE)) for name in (*p.GRAY, 'truth')])
 
 
 def loosened(settings, model, night):
@@ -140,7 +143,8 @@ def whole_object(truth, box):
 class Taker:
     """Looks of every track of one run."""
 
-    def __init__(self, run, processor, truth, seconds_per_frame, sink, objects=None, rng=None):
+    def __init__(self, run, processor, truth, seconds_per_frame, sink, objects=None, rng=None, wide=False):
+        self.wide = wide
         self.run, self.processor, self.truth, self.objects = run, processor, truth, objects or {}
         self.period, self.rng, self.sink = seconds_per_frame, rng, sink
         self.tracks, self.epoch, self.index = {}, 0, 0
@@ -218,15 +222,16 @@ class Taker:
                'share': round((box[2] - box[0]) * (box[3] - box[1]) / float(mask.size), 5),
                'sight': number, 'difference': difference, 'correlation': under_mask, 'correlation_box': in_box,
                'mask_px': int(np.count_nonzero(p.pixels(mask, box)))}
-        record = np.zeros((), RECORD)
-        for name, picture in crops.items():
-            record[name] = p.scaled(p.cut(picture, place), exact=name == 'mask')
+        record = np.zeros((), WIDE if self.wide else RECORD)
+        for name in record.dtype.names[:-1]:
+            exact = name == 'mask'
+            record[name] = p.wide(crops[name], place, exact) if self.wide else p.scaled(p.cut(crops[name], place), exact)
         if truth is not None:
             row['answer'], numbers = p.answer(truth, mask, box)
             row['whole'], row['whole_share'] = whole_object(truth, box)
             row.update({key: round(value, 4) for key, value in numbers.items()})
             row['object'] = self.object_at(box, truth) if row['answer'] == p.OBJECT else ''
-            record['truth'] = p.truth_crop(truth, place)
+            record['truth'] = p.wide(truth, place, True, p.OUTSIDE) if self.wide else p.truth_crop(truth, place)
         else:
             row['answer'] = None
             record['truth'] = p.OUTSIDE
@@ -315,23 +320,24 @@ def run_name(name, model, level):
     return '{}__{}__{}'.format(videos.slug(name), model, level)
 
 
-def run(name, model, level, night, fps, frames, truth=None, objects=None, note=None):
+def run(name, model, level, night, fps, frames, truth=None, objects=None, note=None, wide=False):
+    """``wide``: the finished run once more, only for the pictures with their surroundings; the looks must be the same ones."""
     from tools import eval_events, track_bench
-    target = RAW / (run_name(name, model, level) + '.bin')
-    meta_path = target.with_suffix('.meta.pkl')
+    target = RAW / (run_name(name, model, level) + ('.wide.bin' if wide else '.bin'))
+    meta_path = RAW / (run_name(name, model, level) + '.meta.pkl')
     if target.exists() and meta_path.exists():
         return None
     begin = time.perf_counter()
     eval_events.configure_determinism(True)
     settings = settings_for(model, level, night, fps)
     rng = np.random.default_rng(zlib.crc32('{} {} {}'.format(name, model, level).encode()))
-    holder, record = [], ModelRun() if level == 'preset' and truth is not None else None
+    holder, record = [], ModelRun() if level == 'preset' and truth is not None and not wide else None
     cv2.setRNGSeed(1)
     RAW.mkdir(parents=True, exist_ok=True)
     part = target.with_name(target.name + '.{}.part'.format(os.getpid()))
     with open(part, 'wb') as sink, watched(model, lambda eye, picture: holder[0].seen(eye, picture) if holder else None, record):
         processor = eval_events.create_processor(model, 'simple', settings)
-        taker = Taker('{}:{}:{}'.format(name, model, level), processor, truth, 1.0 / fps, sink, objects, rng)
+        taker = Taker('{}:{}:{}'.format(name, model, level), processor, truth, 1.0 / fps, sink, objects, rng, wide)
         holder.append(taker)
         count = 0
         for index, frame in enumerate(frames):
@@ -339,9 +345,16 @@ def run(name, model, level, night, fps, frames, truth=None, objects=None, note=N
             track_bench._process(processor, frame, index, index / fps)
             count += 1
         taker.end()
+    seconds = time.perf_counter() - begin
+    if wide:
+        same = lambda rows: [(row['track'], row['sight'], row['frame'], tuple(row['box'])) for row in rows]  # noqa: E731
+        if same(taker.rows) != same(pickle.loads(meta_path.read_bytes())['rows']):
+            part.unlink()
+            raise RuntimeError('{} {} {}: not the looks of the first run'.format(name, model, level))
+        part.replace(target)
+        return '{:7.0f} s  {} {} {}: wide, looks {}, {:.0f} MB'.format(seconds, name, model, level, len(taker.rows), target.stat().st_size / 1e6)
     for row in taker.rows:
         row.update(video=name, model=model, level=level, night=night)
-    seconds = time.perf_counter() - begin
     meta = {'name': name, 'model': model, 'level': level, 'night': night, 'fps': fps, 'frames': count, 'rows': taker.rows,
             'blobs': taker.blobs, 'masks': taker.masks, 'found': taker.found, 'settings': settings, 'seconds': seconds,
             'shape': processor._mask.shape if processor._mask is not None else None, 'restarts': processor.scene_resets,
@@ -383,7 +396,7 @@ def last_answered(source, natives):
     return last
 
 
-def run_video(video, model, level):
+def run_video(video, model, level, wide=False):
     from tools import eval_events
     from tools.opt.cdnet import Video
     path, gt = clip_of(video)
@@ -402,7 +415,7 @@ def run_video(video, model, level):
                 return
             yield frame
 
-    return run(video, model, level, videos.is_night(video), fps, frames(), truth, gt['objects'], {'last': last})
+    return run(video, model, level, videos.is_night(video), fps, frames(), truth, gt['objects'], {'last': last}, wide)
 
 
 def cost(video, model):
@@ -437,6 +450,7 @@ def main():
     parser.add_argument('--part', default='1/1')
     parser.add_argument('--videos', type=lambda v: [n for n in v.split(',') if n], default=[])
     parser.add_argument('--own', action='store_true')
+    parser.add_argument('--wide', action='store_true', help='finished runs once more, for the surroundings')
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     with own_folders():
@@ -450,7 +464,7 @@ def main():
                      for level in videos.LEVELS]
             work = run_video
         for task in portion(items, args.part):
-            line = work(*task)
+            line = work(*task, wide=True) if args.wide else work(*task)
             if line:
                 print(time.strftime('%H:%M'), line, flush=True)
     print(time.strftime('%H:%M'), 'part', args.part, 'done', flush=True)

@@ -72,6 +72,37 @@ class Crop(WatchdogTestCase):
         background[:, :2] = background[:, -2:] = 0
         self.assertTrue((p.without_border(background) == 120).all())
 
+    def test_a_wide_look_holds_the_usual_one(self):
+        picture = cv2.GaussianBlur(np.random.default_rng(3).integers(0, 256, (214, 320)).astype(np.uint8), (0, 0), 3)
+        for box in ((100, 60, 140, 100), (0, 0, 64, 40), (290, 180, 320, 214)):
+            place = p.square(box)
+            wide = p.wide(picture, place)
+            self.assertEqual(wide.shape, (192, 192))
+            usual = p.scaled(p.cut(picture, place))
+            on = p.middle(p.inside(place, picture.shape), 1.5, True)
+            deep = cv2.erode(on, np.ones((7, 7), np.uint8), borderValue=0) > 0
+            self.assertLess(np.abs(p.middle(wide).astype(float) - usual)[deep].max(), 12)
+            self.assertAlmostEqual(float((on > 0).mean()), float((usual > 0).mean()), delta=.03)
+            self.assertEqual(p.middle(wide, 3.0).shape, (96, 96))
+            white = np.zeros((214, 320), np.uint8)
+            white[box[1]:box[3], box[0]:box[2]] = 255
+            for wider in (1.5, 2.0, 3.0):                           # the box fills 1 / wider of the look
+                ys, xs = np.nonzero(p.middle(p.wide(white, place, True), wider, True))
+                longest = max(xs.max() - xs.min(), ys.max() - ys.min()) + 1
+                self.assertAlmostEqual(longest, 96 / wider, delta=3)
+
+    def test_beyond_the_picture_counts_for_nothing(self):
+        empty = np.tile(np.array([80, 120], np.uint8), (96, 48))
+        now = empty + 20
+        on = np.zeros((96, 96), np.uint8)
+        on[:40] = 255
+        for picture in (empty, now):
+            picture[40:] = 0
+        after, before = p.normalised(now, empty, on=on)
+        self.assertTrue(np.allclose((after - before)[:40], 1.0))    # as if the picture did not end there
+        self.assertAlmostEqual(float(before[:40].std()), 1.0, places=5)
+        self.assertTrue((after[40:] == 0).all() and (before[40:] == 0).all())
+
     def test_the_same_two_numbers_for_both_pictures(self):
         empty = np.tile(np.array([80, 120], np.uint8), (96, 48))
         now, before = p.normalised(empty + 20, empty)
@@ -159,19 +190,34 @@ class Drawing(WatchdogTestCase):
         self.empty = np.random.default_rng(1).integers(60, 200, (96, 96)).astype(np.uint8)
 
     def test_made_samples_hold_what_they_say(self):
-        foreign = np.full((96, 96), 20, np.uint8)
-        for kind in ('shape', 'plain', *changes.NOISE_KINDS):
-            for seed in range(6):
-                with self.subTest(kind=kind, seed=seed):
-                    out = changes.made(kind, self.empty, 90, np.random.default_rng(seed), foreign=foreign)
-                    self.assertEqual({v.shape for v in out.values()}, {(96, 96)})
-                    solid = out['mask'] > 0
-                    self.assertTrue(40 < solid.sum() < 64 * 72)
-                    self.assertEqual(bool((out['truth'][solid] == p.MOVING).any()), kind in ('shape', 'plain'))
-                    self.assertFalse((out['truth'] == p.MOVING)[~solid].any())
-                    inside = float(np.abs(out['now'].astype(float) - out['empty'])[solid].mean())
-                    beside = float(np.abs(out['now'].astype(float) - out['empty'])[:8].mean())
-                    self.assertGreater(inside, beside + 2)
+        for size in (96, 192):
+            empty = np.random.default_rng(1).integers(60, 200, (size, size)).astype(np.uint8)
+            for kind in (*changes.OBJECT_KINDS[1:], *changes.NOISE_KINDS):
+                for seed in range(6):
+                    with self.subTest(kind=kind, seed=seed, size=size):
+                        out = changes.made(kind, empty, 90, np.random.default_rng(seed), foreign=np.full((size, size), 20, np.uint8))
+                        self.assertEqual({v.shape for v in out.values()}, {(size, size)})
+                        white, moving = out['mask'] > 0, out['truth'] == p.MOVING
+                        self.assertTrue(40 < white.sum() < 64 * 72)
+                        difference = np.abs(out['now'].astype(float) - out['empty'])
+                        inside, beside = float(difference[white].mean()), float(difference[:8].mean())
+                        if kind in changes.OBJECT_KINDS:
+                            self.assertGreater(moving[white].mean(), .9)
+                        else:
+                            self.assertFalse(moving.any())
+                        if kind == 'part':                          # the mask caught a piece of a larger thing
+                            self.assertGreater(moving.sum(), 1.2 * white.sum())
+                        elif kind in changes.OBJECT_KINDS:
+                            self.assertFalse(moving[~white].any())
+                        if kind == 'ripple':                        # the surroundings differ as much as the place itself
+                            self.assertGreater(beside, inside / 3)
+                        elif kind != 'part':
+                            self.assertGreater(inside, beside + 2)
+
+    def test_no_shape_is_empty(self):
+        rng = np.random.default_rng(5)
+        smallest = min(int((changes.free_shape(rng, long=number % 2 == 0) > .5).sum()) for number in range(800))
+        self.assertGreaterEqual(smallest, changes.SMALLEST_SHAPE)
 
     def test_beyond_the_picture_nothing_is_drawn(self):
         self.empty[:, :30] = 0

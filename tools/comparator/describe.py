@@ -3,7 +3,8 @@
     .bench/s20/venv/Scripts/python -m tools.comparator.describe plain --part 0/3       # empty files first, then 1/3, 2/3, 3/3
     ... describe <variant> --copies 4 --with ago        # half precision, .bench/s20/described/<variant>/; a restart goes on
 
-A variant is another way of preparing the pictures (``VARIANTS``).
+A variant is another way of preparing the pictures (``VARIANTS``). ``wider``: how many times the longer side of the box a look
+shows, out of the wide looks; what lies beyond the picture then counts for nothing.
 """
 import argparse
 import json
@@ -16,7 +17,7 @@ from tools.comparator import pictures as p
 
 ROOT = videos.WORK / 'described'
 BLOCK = 256
-VARIANTS = {'plain': {}}
+VARIANTS = {'plain': {}, 'wide15': {'wider': 1.5}, 'wide20': {'wider': 2.0}, 'wide25': {'wider': 2.5}, 'wide30': {'wider': 3.0}}
 
 
 def files(variant, pool):
@@ -46,20 +47,29 @@ def cells(sample):
     return np.stack([np.round(each.reshape(12, 8, 12, 8).mean((1, 3)) * 255) for each in layers]).astype(np.uint8)
 
 
-def prepared(sample, variant='plain'):
+def prepared(sample):
     """(now, empty, ago) for the network."""
-    return p.normalised(sample['now'], sample['empty'], sample['ago'])
+    return p.normalised(sample['now'], sample['empty'], sample['ago'], on=sample.get('on'))
 
 
-def copies_of(record, night, seed, copies, variant='plain'):
-    """The plain sample and its changed copies; the same seed gives the same copies."""
-    sample = {name: np.array(record[name]) for name in changes.NAMES}
-    options = VARIANTS[variant].get('changes', {})
-    return [sample] + [changes.changed(sample, np.random.default_rng((seed, copy)), night, **options) for copy in range(1, copies)]
+def on_picture(table, row):
+    return p.inside(tuple(int(v) for v in table['square'][row]), tuple(int(v) for v in table['picture'][row]))
+
+
+def copies_of(record, on, night, seed, copies, variant):
+    """The plain sample and its changed copies; the same seed gives the same copies. ``on``: None, or where a wide look lies on
+    the picture."""
+    if 'wider' in variant:
+        sample = {name: np.array(p.middle(record[name], variant['wider'], name in ('mask', 'truth'))) for name in changes.NAMES}
+        sample['on'] = np.array(p.middle(on, variant['wider'], True))
+    else:
+        sample = {name: np.array(record[name]) for name in changes.NAMES}
+    return [sample] + [changes.changed(sample, np.random.default_rng((seed, copy)), night) for copy in range(1, copies)]
 
 
 def run(variant, pool, copies, ago, part):
-    table, looks = dataset.load(pool)
+    how = VARIANTS[variant]
+    table, looks = dataset.load_wide(pool) if 'wider' in how else dataset.load(pool)
     count = len(looks)
     out = open_files(variant, pool, count, copies, ago, 'r+')
     number, parts = (int(v) for v in part.split('/'))
@@ -76,8 +86,9 @@ def run(variant, pool, copies, ago, part):
         if first in done:
             continue
         rows = range(first, min(count, first + BLOCK))
-        samples = [each for i in rows for each in copies_of(looks[i], bool(table['night'][i]), i, copies, variant)]
-        ready = [prepared(each, variant) for each in samples]
+        samples = [each for i in rows for each in copies_of(looks[i], on_picture(table, i) if 'wider' in how else None,
+                                                            bool(table['night'][i]), i, copies, how)]
+        ready = [prepared(each) for each in samples]
         shape = (len(rows), copies)
         for place in range(3 if ago else 2):
             batch = torch.from_numpy(np.stack([each[place] for each in ready])[:, None])
@@ -103,7 +114,8 @@ if __name__ == '__main__':
     parser.add_argument('--copies', type=int, default=4, help='changed copies beside the plain one')
     parser.add_argument('--with', dest='more', default='', help='ago: also the picture 0.3 s ago')
     parser.add_argument('--part', default='1/1')
-    parser.add_argument('--pools', default='learn,made')
+    parser.add_argument('--pools', default='', help='learn,made; learn,made_wide for the wide variants')
     options = parser.parse_args()
-    for each in options.pools.split(','):
+    usual = 'learn,made_wide' if 'wider' in VARIANTS[options.variant] else 'learn,made'
+    for each in (options.pools or usual).split(','):
         run(options.variant, each, options.copies + 1, options.more == 'ago', options.part)

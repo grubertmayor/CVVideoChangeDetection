@@ -13,7 +13,7 @@ import time
 import numpy as np
 import torch
 
-from tools.comparator import dataset, describe, measure, videos
+from tools.comparator import changes, dataset, describe, measure, videos
 from tools.comparator.draw import Drawer
 from tools.comparator.network import Encoder, Head, losses
 
@@ -21,11 +21,13 @@ RUNS = videos.WORK / 'runs'
 DEFAULTS = {'variant': 'plain', 'copies': 4,
             'grid': 12, 'ago': False, 'width': 64, 'drop': .2, 'sharp': 2., 'mask_channel': True, 'mask_weight': True, 'layers': 1,
             'map_weight': 1., 'positive': 4.,
+            'pool': 'made',                                   # the made samples: made (6 kinds) or made_wide (9 kinds)
             'batch': 128, 'epochs': 20, 'draws': 12000, 'rate': 1e-3, 'decay': 1e-2,
             'made': .25, 'doubt': .15, 'left': .10,           # shares of the batch; ``left`` («somebody left») of its real noise
             'tune': False, 'tune_rate': 1e-4, 'start': '',    # the encoder's ``high`` learns too, from the heads of run ``start``
             'night_chance': 1.,                               # how much more often a night video is drawn
-            'curve': 5}                                       # the unseen videos are also scored after every so many epochs
+            'curve': 5,                                       # the unseen videos are also scored after every so many epochs
+            'half': 0}                                        # 1, 2: learn only from the first / second half of the videos
 HEAD_KEYS = ('grid', 'ago', 'width', 'drop', 'sharp', 'mask_channel', 'mask_weight', 'layers')
 
 
@@ -33,8 +35,9 @@ class Store:
     """Descriptions of one pool, read from the disk."""
 
     def __init__(self, config, pool):
-        self.table, looks = dataset.load(pool)
-        self.count = len(looks)
+        with np.load(dataset.folder(pool) / 'table.npz', allow_pickle=False) as data:
+            self.table = {name: data[name] for name in data.files}
+        self.count = len(self.table['answer'])
         self.ago = config['ago']
         self.files = describe.open_files(config['variant'], pool, self.count, config['copies'] + 1, self.ago, 'r')
 
@@ -165,6 +168,14 @@ def learn(config, real, made, learning, seed, epochs=None, note=print, look=None
     return network
 
 
+def halved(learning, half):
+    """Every other video of each category: do more videos still help?"""
+    if not half:
+        return learning
+    ordered = sorted(learning, key=lambda v: (not videos.is_night(v), v))
+    return ordered[half - 1::2]
+
+
 def judged_rows(found):
     return np.unique(np.concatenate([t['early'] for t in found if t['keep'] or t['noise']]))
 
@@ -173,7 +184,7 @@ def run(name, config, seed=0, split=0, only=None):
     folder = RUNS / name
     folder.mkdir(parents=True, exist_ok=True)
     (folder / 'config.json').write_text(json.dumps(dict(config, seed=seed, split=split)), encoding='utf-8')
-    real, made = Store(config, 'learn'), Store(config, 'made')
+    real, made = Store(config, 'learn'), Store(config, config['pool'])
     found = dataset.tracks(real.table)
     folds = videos.folds(split)
     for number in only if only is not None else range(len(folds)):
@@ -181,7 +192,7 @@ def run(name, config, seed=0, split=0, only=None):
         if path.exists():
             continue
         out = folds[number]
-        learning = [v for each in folds for v in each if v not in out]
+        learning = halved([v for each in folds for v in each if v not in out], config['half'])
         begin = time.perf_counter()
         unseen = np.flatnonzero(np.isin(real.table['video'], out))
         curve = {}
@@ -230,11 +241,11 @@ def summary(name, table, made, found, folds):
 
 
 def line(name, out):
-    made = out['made']
-    return ('{}: unseen {:.1%} (day {:.1%}, night {:.1%}; videos {}), learned from {:.1%} (day {:.1%}, night {:.1%}), folds {}; made kept: '
-            'plain {:.0%} shape {:.0%} sprite {:.0%}, made noise away: shadow {:.0%} light {:.0%} shift {:.0%}; by epoch {}').format(
-        name, out['headline'], out['day'], out['night'], out['spread']['both'], *out['learned'], out['folds'],
-        made['plain'], made['shape'], made['sprite'], 1 - made['shadow'], 1 - made['light'], 1 - made['shift'],
+    made = ' '.join('{} {:.0%}'.format(kind, share if kind in changes.OBJECT_KINDS else 1 - share) for kind, share in
+                    sorted(out['made'].items(), key=lambda item: (item[0] not in changes.OBJECT_KINDS, item[0])))
+    return ('{}: unseen {:.1%} (day {:.1%}, night {:.1%}; videos {}; near {:.1%}), learned from {:.1%} (day {:.1%}, night {:.1%}), '
+            'folds {}; made, objects kept and noise away: {}; by epoch {}').format(
+        name, out['headline'], out['day'], out['night'], out['spread']['both'], out['near'], *out['learned'], out['folds'], made,
         ' '.join('{}:{:.1%}'.format(*item) for item in out['curve'].items()))
 
 

@@ -73,6 +73,14 @@ def headline(tracks):
     return float(np.nanmean([day, night])), day, night
 
 
+def near(tracks):
+    """The same number averaged over 98 to 99.5 % kept: 19 tracks more or less decide the headline, so this one is calmer. It
+    only helps to choose what to try next."""
+    keep = tracks.early[tracks.keep]
+    found = [tracks.away({part: lower_threshold(keep, kept) for part in (False, True)}) for kept in (.98, .985, .99, .995)]
+    return float(np.nanmean(found))
+
+
 def spread(tracks, times=1000, seed=20):
     """5 % and 95 % of the headline when whole videos are drawn anew."""
     rng, names = np.random.default_rng(seed), np.unique(tracks.video)
@@ -98,7 +106,7 @@ def numbers(table, scores, found=None, with_spread=True):
     limits = t.limits()
     both, day, night = headline(t)
     kept_at = np.array([t.early[i] >= limits[bool(t.night[i])] for i in range(len(t.early))])
-    out = {'headline': both, 'day': day, 'night': night, 'limits': [limits[False], limits[True]],
+    out = {'headline': both, 'near': near(t), 'day': day, 'night': night, 'limits': [limits[False], limits[True]],
            'tracks': {'keep': [int((t.keep & (t.night == n)).sum()) for n in (False, True)],
                       'noise': [int((t.noise & (t.night == n)).sum()) for n in (False, True)]}}
     late = t.limits(t.all, t.keep_all)

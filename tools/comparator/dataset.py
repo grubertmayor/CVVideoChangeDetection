@@ -1,6 +1,7 @@
 """The raw runs of collect.py -> one table and one file of pictures, for learning and, apart from it, for the exam.
 
     python -m tools.comparator.dataset learn       # datasets/comparator/learn/{table.npz, looks.bin, colour.bin}
+    python -m tools.comparator.dataset learn wide  # after ``collect --wide``: .../learn/wide.bin, the same looks in the same order
     python -m tools.comparator.dataset exam        # only in step 8: datasets/comparator/exam/...
 
 Learning code opens the folder ``learn`` alone, so an exam video cannot slip into a batch.
@@ -17,6 +18,7 @@ from tools.comparator import videos
 GRAY = np.dtype([(name, np.uint8, (p.SIZE, p.SIZE)) for name in (*p.GRAY, 'truth')])
 COLOUR = np.dtype([(name, np.uint8, (p.SIZE, p.SIZE, 3)) for name in p.COLOUR])
 RAW_RECORD = np.dtype(GRAY.descr + COLOUR.descr)
+WIDE = np.dtype([(name, np.uint8, (p.WIDE_SIZE, p.WIDE_SIZE)) for name in (*p.GRAY, 'truth')])
 COLUMNS = ('video', 'model', 'level', 'night', 'track', 'frame', 'sight', 'early', 'spread', 'answer', 'object_share',
            'mask_on_object', 'unknown_share', 'unknown_far_share', 'shadow_share', 'whole', 'whole_share', 'share', 'mask_px',
            'difference', 'correlation', 'correlation_box', 'hits', 'born', 'last', 'alerted', 'alert_after', 'object')
@@ -80,6 +82,40 @@ def load(part):
     return table, np.memmap(folder(part) / 'looks.bin', GRAY, 'r')
 
 
+def write_wide(part):
+    """The looks with their surroundings in the order of the table, and how large the pictures were they come from."""
+    raw, (table, _looks) = videos.OUT / 'raw', load(part)
+    sizes, count = [], 0
+    with open(folder(part) / 'wide.part', 'wb') as out:
+        for video in dict.fromkeys(table['video'].tolist()):
+            for model in videos.MODELS:
+                for level in videos.LEVELS:
+                    name, rows = '{}__{}__{}'.format(videos.slug(video), model, level), 0
+                    mine = (table['video'] == video) & (table['model'] == model) & (table['level'] == level)
+                    if not mine.any():
+                        continue
+                    stored = np.memmap(raw / (name + '.wide.bin'), WIDE, 'r')
+                    if len(stored) != mine.sum() or np.flatnonzero(mine)[0] != count:
+                        raise ValueError('{}: {} wide looks, {} rows'.format(name, len(stored), int(mine.sum())))
+                    for begin in range(0, len(stored), 256):
+                        np.array(stored[begin:begin + 256]).tofile(out)
+                    rows = len(stored)
+                    sizes += [pickle.loads((raw / (name + '.meta.pkl')).read_bytes())['shape']] * rows
+                    count += rows
+    np.save(folder(part) / 'picture.npy', np.array(sizes, np.int32))
+    (folder(part) / 'wide.part').replace(folder(part) / 'wide.bin')
+    return count
+
+
+def load_wide(part):
+    """(table with ``picture``: height and width of the frame, wide pictures as a memory map)."""
+    with np.load(folder(part) / 'table.npz', allow_pickle=False) as data:
+        table = {name: data[name] for name in data.files}
+    if 'picture' not in table:
+        table['picture'] = np.load(folder(part) / 'picture.npy')
+    return table, np.memmap(folder(part) / 'wide.bin', WIDE, 'r')
+
+
 def holds_object(table):
     """Looks that must not be voted down: an object, or a doubtful box with a (nearly) whole object in it."""
     return (table['answer'] == p.OBJECT) | ((table['answer'] == p.DOUBT) & (table['object_share'] >= KEPT_OBJECT)
@@ -131,7 +167,10 @@ def summary(table):
     return '\n'.join(lines)
 
 
-def main(part):
+def main(part, wide=False):
+    if wide:
+        print(write_wide(part), 'wide looks')
+        return
     chosen = {'learn': videos.learning_videos, 'exam': videos.exam_videos}[part]()
     table, missing = write(part, chosen)
     print(len(table['answer']), 'looks; not collected:', missing or 'none')
@@ -140,4 +179,4 @@ def main(part):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1])
+    main(sys.argv[1], 'wide' in sys.argv[2:])
