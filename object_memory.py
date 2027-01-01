@@ -21,14 +21,16 @@ The rules, in the order they are applied to one frame:
    object ends, and that blob needs its own proof.
 5. A confirmed track that overlaps a visible object and moves with it is a part of it (legs and body, a car and its
    shadow): no second box, no second id. The object's box covers both.
-6. With the second look (S21) a proof does not outlive what has earned it. A raw track that hops to another
-   place is not believed for ``HOP_S`` unless it proves itself from there (a leaf or a wave is gone by then); one that is
-   left where the picture stands still has to prove itself by what it does now.
+6. With the second look (S21) a proof of motion does not outlive what has earned it. A raw track that hops to another
+   place, not on its own way, is not believed for ``HOP_S`` unless it proves itself from there (a leaf or a wave is gone by
+   then); one that is left where the picture stands still has to prove itself by what it does now. A large new object, or
+   one that came in through the edge, may stand still: its proof is spent by a hop only.
 """
 
 import math
 
-from motion_confirmer import body_size, center
+from motion_confirmer import body_size, center, velocity
+from second_look import INSTANT
 
 DEFAULT_MEMORY_S = 3.0
 REACH_BODIES = 0.5
@@ -56,6 +58,10 @@ def _ratio(first, second):
 def _distance(first, second):
     a, b = center(first), center(second)
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def _apart(first, second):
+    return first[2] < second[0] or second[2] < first[0] or first[3] < second[1] or second[3] < first[1]
 
 
 def _moved(box, speed, seconds):
@@ -242,13 +248,23 @@ class ObjectMemory:
 
     def _spent(self, raw, state):
         """Rule 6: what has earned the proof is gone."""
-        look, boxes = self.confirmer.second_look, state['boxes']
+        look = self.confirmer.second_look
         if look is None or self._now - self._proved.setdefault(raw, self._now) <= OLD_PROOF_S:
             return False
-        if len(boxes) > 1 and (boxes[-2][2] < boxes[-1][0] or boxes[-1][2] < boxes[-2][0]
-                               or boxes[-2][3] < boxes[-1][1] or boxes[-1][3] < boxes[-2][1]):
+        if self._hopped(raw, state):
             self._hops[raw] = self._now
-        return self._now - self._hops.get(raw, -math.inf) < HOP_S or look.nothing_changes(state['box'])
+        if self._now - self._hops.get(raw, -math.inf) < HOP_S:
+            return True
+        return (state.get('metrics') or {}).get('reason') not in INSTANT and look.nothing_changes(state['box'])
+
+    def _hopped(self, raw, state):
+        """The last step is neither short nor on the way the track has gone since its last hop: a thin runner, or anybody after
+        a pause of the link, leaves no two boxes that touch."""
+        times, boxes = self._after(self._hops.get(raw, -math.inf), state)
+        if len(boxes) < 3 or not _apart(boxes[-2], boxes[-1]):   # two boxes show no way yet
+            return False
+        ahead = _moved(boxes[-2][:4], velocity(times[:-1], boxes[:-1]), times[-1] - times[-2])
+        return _apart(ahead, boxes[-1])
 
     def _moves(self, raw, state):
         """The proof that a track confirmed by its size or at the edge really goes somewhere: the tracker does not judge it again."""

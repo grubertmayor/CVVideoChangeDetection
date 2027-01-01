@@ -226,15 +226,15 @@ class MotionConfirmer:
     def judge(self, boxes, times, born, small=False):
         """The decision about a track that is seen now: it moves, it is large and new, or it came in through the edge."""
         result = self._first_look(boxes, times, born, small)
-        return self._ask(result, boxes, times, (born, id(times)), small)
+        return self._ask(result, boxes, times, (born, id(times)), small, born)
 
     def prove_again(self, boxes, times, key):
         """The proof of motion for a track whose first proof is spent (``object_memory``); ``key`` names it."""
         return self._ask(self.metrics(boxes, times), boxes, times, key)
 
-    def _ask(self, result, boxes, times, key, small=False):
+    def _ask(self, result, boxes, times, key, small=False, born=math.inf):
         if self.second_look is not None:
-            result = self.last_metrics = self.second_look.judge(self, result, boxes, times, key, small)
+            result = self.last_metrics = self.second_look.judge(self, result, boxes, times, key, small, born)
         return result
 
     def _first_look(self, boxes, times, born, small):

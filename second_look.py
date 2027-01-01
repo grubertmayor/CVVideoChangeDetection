@@ -6,7 +6,8 @@ is asked too:
 * **Does anything change there at all?** The blob now is compared with the same place ``AGO_S`` ago, without the smooth part of the
   difference. Where nothing changed, it is the old place of somebody who left, or a patch of sun the model dissolves slowly; where
   it is only darker and every detail of before is still there, it is a shade. A change of the size proves nothing there, only a
-  way does, and twice the usual one. A large blob over an unchanged picture gets no instant alert either.
+  way does, and twice the usual one. A large blob, or one that came in through the edge, gets no instant alert either where the
+  picture is what it was before the blob came: it may have come and stand already.
 * **Does something always stir there?** (``second_look_restless``, off by default: it took 12 alerts from one fountain and made a few
   people later.) Tracks that end without ever becoming an object leave a mark on a map that fades within a
   minute: falling water, leaves, waves. A small track that never left such a place has to go three times the way.
@@ -22,6 +23,7 @@ import numpy as np
 
 AGO_S, AGO_SLACK_S = 0.4, 0.15        # the earlier picture, and how far from that time it may be
 AGAIN = 3                             # a held track is asked again at every third sight
+KEPT_S, THINNED_S = 1.8, 0.1          # the time before a large new blob is asked about for 1.5 s; older pictures are kept apart
 AROUND_PX = 12                        # of the picture around the box that is compared too
 SMOOTH_PX = 9                         # smoother than this is light
 WIDTH_PX = 320.0                      # all sizes are at this width; a smaller picture is taken as it is
@@ -66,9 +68,16 @@ class SecondLook:
             cell = CELL_PX * self._scale
             self._marks, self._marked_at = np.zeros((math.ceil(height / cell), math.ceil(width / cell)), np.float32), now
         self._pictures.append((now, picture.copy()))
-        while self._pictures[0][0] < now - AGO_S - AGO_SLACK_S:
+        while self._pictures[0][0] < now - KEPT_S:
             self._pictures.popleft()
+        self._thin(now - AGO_S - AGO_SLACK_S)
         self._mask = mask
+
+    def _thin(self, until):
+        """Of the pictures older than ``until`` the newest goes when it is close to the one before it."""
+        old = sum(1 for then, _picture in self._pictures if then < until)
+        if old > 1 and self._pictures[old - 1][0] - self._pictures[old - 2][0] < THINNED_S - 1e-6:
+            del self._pictures[old - 1]
 
     def learn(self, states, now):
         """After the tracker: a track that ended without ever becoming an object leaves its mark where it was. Returns
@@ -98,8 +107,8 @@ class SecondLook:
         self._held = {key: held for key, held in self._held.items() if now - held['at'] <= FORGET_S}
         return kept_back
 
-    def judge(self, confirmer, result, boxes, times, key, small=False):
-        """``result`` of the proof, or a refusal while the track ``key`` is in doubt."""
+    def judge(self, confirmer, result, boxes, times, key, small=False, born=math.inf):
+        """``result`` of the proof, or a refusal while the track ``key``, first seen at ``born``, is in doubt."""
         held = self._held.get(key)
         if not result['confirmed']:
             if held is not None:
@@ -107,7 +116,7 @@ class SecondLook:
             return result
         reason, now = result['reason'], times[-1]
         if held is None or held['sights'] % AGAIN == 0 or held['instant'] != (reason in INSTANT):
-            doubt = self._doubt(reason, boxes)
+            doubt = self._doubt(reason, boxes, born)
             if doubt is None:
                 self._held.pop(key, None)
                 return result
@@ -129,9 +138,9 @@ class SecondLook:
         change = self._change(box)
         return change is not None and change[0] < SHADE_FINE and change[1] < LARGE_SHARE
 
-    def _doubt(self, reason, boxes):
+    def _doubt(self, reason, boxes, born):
         """(times the usual way, whether a change of the size counts, why), or None."""
-        change = self._change(boxes[-1])
+        change = self._change(boxes[-1], born if reason in INSTANT else math.inf)
         if reason in INSTANT:
             same = change is not None and change[0] < self.still and change[1] < LARGE_SHARE
             return (1.0, True, 'still') if same else None
@@ -160,12 +169,19 @@ class SecondLook:
         x1, y1, x2, y2 = (int(max(0.0, float(v)) / (CELL_PX * self._scale)) for v in box[:4])
         return np.s_[y1:y2 + 1, x1:x2 + 1]
 
-    def _change(self, box):
-        """The blob against the same place ``AGO_S`` ago, or None: brightness levels of change without its smooth part, the same
-        as a share of the detail of both pictures, and the whole change."""
-        now, picture = self._pictures[-1]
-        then, before = min(self._pictures, key=lambda each: abs(now - AGO_S - each[0]))
-        if abs(now - AGO_S - then) > AGO_SLACK_S or before.shape != picture.shape:
+    def _earlier(self, born):
+        """The picture of ``AGO_S`` ago, or the last one before ``born`` when that is older; None when it is not there."""
+        ago = self._pictures[-1][0] - AGO_S
+        then, picture = min(self._pictures, key=lambda each: abs(ago - each[0]))
+        if then >= born - 1e-6:
+            return next((picture for then, picture in reversed(self._pictures) if then < born - 1e-6), None)
+        return picture if abs(ago - then) <= AGO_SLACK_S else None
+
+    def _change(self, box, born=math.inf):
+        """The blob against the same place earlier, or None: brightness levels of change without its smooth part, the same as a
+        share of the detail of both pictures, and the whole change."""
+        picture, before = self._pictures[-1][1], self._earlier(born)
+        if before is None:
             return None
         around = int(round(AROUND_PX * self._scale))
         x1, y1, x2, y2 = (int(round(float(v))) for v in box[:4])

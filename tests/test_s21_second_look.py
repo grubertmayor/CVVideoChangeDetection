@@ -167,6 +167,29 @@ class LargeTests(WatchdogTestCase):
                 with self.subTest(tracker=name, sights=sights):
                     self.assertEqual(first_alert(tracker, frames, SecondLook()), (None, None))
 
+    def test_at_five_frames_a_second_it_is_compared_with_the_time_before_it_came(self):
+        """The picture of 0.4 s ago already shows what came in and stands."""
+        street, box = scene(), (100, 0, 170, 90)
+        empty = [(street, [])] * 8
+        came = empty + [(person(street, box), [box])] * 8
+        for (name, plain), (_, asked) in zip(trackers(), trackers()):
+            with self.subTest(tracker=name):
+                alert = first_alert(plain, came, fps=5.0)
+                self.assertEqual(alert[1], 'large')
+                self.assertEqual(first_alert(asked, came, SecondLook(), fps=5.0), alert)
+        for name, tracker in trackers():
+            with self.subTest(tracker=name, what='old place'):
+                self.assertEqual(first_alert(tracker, empty + [(street, [box])] * 12, SecondLook(), fps=5.0), (None, None))
+
+    def test_few_pictures_are_kept_for_it(self):
+        look, picture = SecondLook(), scene()
+        for index in range(200):
+            look.see(picture, mask_of([]), 10.0 + index / 30.0)
+        kept = [then for then, _picture in look._pictures]
+        self.assertLessEqual(len(kept), 32)                          # 0.55 s at 30 fps, and ten a second before that
+        self.assertGreater(kept[-1] - kept[0], 1.6)
+        self.assertLess(max(b - a for a, b in zip(kept, kept[1:])), 0.15)
+
     def test_a_hand_before_the_lens_alerts_within_three_sights_as_before(self):
         street, hand = scene(), (100, 0, 170, 90)
         frames = [(street, [])] * 8 + [(person(street, hand), [hand])] * 10
@@ -291,7 +314,7 @@ class RestlessPlaceTests(WatchdogTestCase):
 class OldProofTests(WatchdogTestCase):
     """A raw track keeps its proof as long as it lives, also when what has earned it is gone."""
 
-    def alerts(self, steps, asked=True):
+    def alerts(self, steps, asked=True, reasons=None):
         """Ids that alert, for [(picture, {raw track: box, None while it coasts})]; every track has its proof after 10 sights."""
         look = SecondLook()
         memory = ObjectMemory(MotionConfirmer(frame_size=(WIDTH, HEIGHT)), memory_s=3.0)
@@ -303,7 +326,8 @@ class OldProofTests(WatchdogTestCase):
             states = []
             for number, box in boxes.items():
                 raw = raws.setdefault(number, Raw(number))
-                states.append(raw.state(now, box, len(raw.times) >= 10))
+                reason = (reasons or {}).get(number, 'motion')
+                states.append(raw.state(now, box, len(raw.times) >= (10 if reason == 'motion' else 2), reason))
             memory.update(states, now, FPS)
             found += [d['id'] for d in memory.alert_details if d['new'] and d['confirmed']]
         return found
@@ -339,6 +363,24 @@ class OldProofTests(WatchdogTestCase):
         street = scene()
         walker = [(person(street, box), {1: box}) for box in ((40 + 3 * i, 90, 64 + 3 * i, 150) for i in range(20))]
         self.assertEqual(len(self.alerts(self.walks_out() + walker)), 2)
+
+    def test_a_large_one_that_stands_where_somebody_was_lost_alerts(self):
+        """Its picture stands still because it stands, its proof is its size (S14 H)."""
+        street, first, second = scene(), (130, 65, 190, 115), (137, 65, 199, 115)
+        steps = [(person(street, first), {1: first})] * 20 + [(street, {})] * 8 + [(person(street, second), {2: second})] * 60
+        for asked in (False, True):
+            self.assertEqual(len(self.alerts(steps, asked, {2: 'large'})), 2, asked)
+
+    def test_a_thin_one_who_runs_does_not_hop(self):
+        """12 px wide and 15 px from picture to picture: no two boxes touch, and it is one way."""
+        street, steps = scene(), []
+        for index in range(18):
+            group = index if index < 11 else 22 - index                              # the other one turns back
+            body = (5 + 15 * group, 60, 65 + 15 * group, 160)
+            thin = (30 + 15 * index, 90, 42 + 15 * index, 150)
+            steps.append((person(person(street, body), thin), {1: body, 2: thin}))
+        for asked in (False, True):
+            self.assertEqual(len(self.alerts(steps, asked)), 2, asked)
 
     def beside(self, later):
         """Somebody comes, stands and goes on; the model shows an old patch beside them as a piece of them, and later alone."""
