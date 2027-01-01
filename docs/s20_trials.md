@@ -64,6 +64,8 @@ them with each other, not with the runs on all five folds.
 | tf8_p1 | tf8 on the second split | 32.5% (16.6%, 48.5%) | 62.1% (44.8%, 79.4%) | 25.1%-56.0% | below tf |
 | t208_p1 | t208 on the second split | 32.6% (17.9%, 47.4%) | 67.4% (54.4%, 80.4%) | 26.5%-48.4% | below tf |
 | tf_s1 | tf, second seed | 50.0% (28.9%, 71.1%) | 68.4% (51.6%, 85.2%) | 41.6%-60.8% | spread between seeds of a learning encoder: 5 points |
+| tf_h1 | tf, learned from one half of the videos of every fold | 28.1% (21.1%, 35.1%) | 79.1% (70.4%, 87.8%) | 18.0%-58.4% | far below all videos |
+| tf_h2 | tf, learned from the other half | 22.2% (16.6%, 27.8%) | 83.2% (73.9%, 92.5%) | 12.9%-45.1% | the same: see «Half of the videos» |
 
 **Leak check by a fresh reviewer (after round 2, before the last runs).** No exam video, hand, light clip or sorted look in learning, thresholds or numbers; every fold network learned from exactly the videos outside its fold. Repaired: videos that look like the same place or the same storm (sidewalk, tramstop, abandonedBox; boats, canoe, overpass; blizzard, snowFall) lie in different folds of the first split. That split stays, or its runs could not be compared; the second split keeps them together, so its number is the stricter one and decides. Also repaired: made samples are counted as unseen only when their sprite is unseen too, the measuring in alerts takes the network by what the run itself kept, the exam refuses to run twice. Beside the headline stands the number with the threshold taken from the other four folds.
 
@@ -113,6 +115,22 @@ Hands of `obvious_bench`: 56 of 56 above the lower threshold with SuBSENSE and w
 
 `tf_s1`, rule «never»: 194 -> 184 false, 136 -> 136 missed. So out of fold the small gain repeats (4-5%); in the exam there is none.
 
+## Half of the videos against all (asked by the user)
+
+`tf` learned from one half of the learning videos of every fold, judged on the same unseen videos.
+
+| learned from | unseen: mean (day, night) | learned |
+|---|---|---|
+| all | 44.9% (25.9%, 63.9%), second seed 50.0% (28.9%, 71.1%) | 66.1%, 68.4% |
+| one half | 28.1% (21.1%, 35.1%) | 79.1% |
+| the other half | 22.2% (16.6%, 27.8%) | 83.2% |
+
+Twice the videos bring about 22 points, far more than the spread between seeds (5), and the gap between learned and unseen shrinks from 51-61 to 18-21 points. No other trial of the free search came near that: new videos will still help, other networks hardly.
+
+## Time of a look
+
+`final.onnx`, i5-6200U, otherwise idle, 1000 looks, the whole process held on one core: 2.3 ms median, 3.2 p95 through OpenVINO in `cv2.dnn`; 5.4 and 7.2-8.4 by OpenCV's own way, which would miss the 5 ms. Without that limit OpenVINO takes two threads and 2.2 ms. Cutting and normalising the look costs 1.7 ms more. Largest difference from PyTorch over 500 samples: 1.1e-4.
+
 ## Decision (step 9)
 
 | goal | out of fold | exam | reached |
@@ -121,12 +139,13 @@ Hands of `obvious_bench`: 56 of 56 above the lower threshold with SuBSENSE and w
 | at least a third fewer false alerts | 194 -> 187 (-4%) | 54 -> 54 (0%) | no |
 | not one more missed object | 136 -> 136 | 31 -> 31 | yes |
 | at least 54 of 56 hands kept | | 56 and 56 | yes |
+| at most 5 ms per look | 2.3 ms, p95 3.2 (one core, idle PC) | | yes |
 
 Not built in. The table asks for fewer false alerts out of fold and in the exam; in the exam nothing changed, so not even the row «built in, but off» holds. The program is as it was.
 
 Why, in plain words (read off the numbers of step 7 and the sheets; not measured by a trial of its own):
 - The threshold has to keep 99% of the objects. The hardest hundredth are pieces of large objects that the background seems to have learned already, strips at the edge of the picture, somebody dark in the dark: there «now» and «empty» hardly differ. They pull the threshold so low that only the easy noise lies below it.
 - The easy noise lives for a frame or two and never alerted. What does alert today is reflections of people, warm traces, water, leaves: new things with a shape of their own, and that is just what the network was taught to look for.
-- More learning, a larger network and other samples only taught it the known videos by heart.
+- More learning, a larger network and other made samples only taught it the known videos by heart.
 
 The sheets of the 30 worst mistakes of each kind: `screenshots/s20/tf_noise_taken_for_object.png`, `tf_object_taken_for_noise.png`. Noise taken for an object: reflections, warm traces and passing people's shine 8, water 6, leaves 4, sunlight at a door or a wall 5, snow 2, others 5. Objects taken for noise: a piece of something large that hardly differs from «empty» 14; a strip at the edge 4; dark on dark 5; nothing marked in the look that is shown (85 or 170 in the ground truth) 4; others 3. Counted by eye; no clearly wrong ground truth among them.
