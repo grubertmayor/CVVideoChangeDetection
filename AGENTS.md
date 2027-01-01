@@ -56,7 +56,7 @@ Ukrainian.
   `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
   holds parameter optimisation. `tools/comparator/` trains and measures a small network that compares «now» with the empty scene (S20): samples,
   folds by video, learning in an own environment, numbers in alerts, the exam. It is NOT built into the program: on the exam videos it
-  changed no alert; numbers and the 40 trials in `docs/s20_trials.md`.
+  changed no alert; numbers and every trial in `docs/s20_trials.md`.
 - `tests/`: unittest suite; tests subclass `tests.WatchdogTestCase` (90 s watchdog).
 - `docs/`: user guides (`ui_guide.md`, `robot_*.md`, `weak_link_setup.md`), plans, task prompts, progress
   (`ui_progress.md`), deferred tasks (`backlog.md`).

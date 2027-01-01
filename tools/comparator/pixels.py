@@ -36,6 +36,7 @@ def opened(variant, pool, count, copies, mode):
     if mode != 'r' and (not path.exists() or path.stat().st_size != np.prod(shape, dtype=np.int64)):
         path.parent.mkdir(parents=True, exist_ok=True)
         np.memmap(path, np.uint8, 'w+', shape=shape).flush()
+        describe.forget(path.parent, 'pixels_*.json')
     return np.memmap(path, np.uint8, mode, shape=shape)
 
 

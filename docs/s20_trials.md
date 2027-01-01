@@ -124,9 +124,9 @@ Hands of `obvious_bench`: 56 of 56 above the lower threshold with SuBSENSE and w
 
 Not built in. The table asks for fewer false alerts out of fold and in the exam; in the exam nothing changed, so not even the row «built in, but off» holds. The program is as it was.
 
-Why, in plain words:
-- The threshold has to keep 99% of the objects. The hardest hundredth are pieces of large objects that the background has learned already, strips at the edge of the picture, somebody dark in the dark: there «now» and «empty» hardly differ. They pull the threshold so low that only the easy noise lies below it.
+Why, in plain words (read off the numbers of step 7 and the sheets; not measured by a trial of its own):
+- The threshold has to keep 99% of the objects. The hardest hundredth are pieces of large objects that the background seems to have learned already, strips at the edge of the picture, somebody dark in the dark: there «now» and «empty» hardly differ. They pull the threshold so low that only the easy noise lies below it.
 - The easy noise lives for a frame or two and never alerted. What does alert today is reflections of people, warm traces, water, leaves: new things with a shape of their own, and that is just what the network was taught to look for.
 - More learning, a larger network and other samples only taught it the known videos by heart.
 
-The sheets of the 30 worst mistakes of each kind: `screenshots/s20/tf_noise_taken_for_object.png`, `tf_object_taken_for_noise.png`. Noise taken for an object: reflections, warm traces and passing people's shine 8, water 7, leaves 4, sunlight at a door or a wall 5, snow 2, others 4. Objects taken for noise: a piece of something large, mostly in the background already, 14; a strip at the edge 4; dark on dark 5; nothing marked in the look that is shown (85 or 170 in the ground truth) 4; others 3. Counted by eye; no clearly wrong ground truth among them.
+The sheets of the 30 worst mistakes of each kind: `screenshots/s20/tf_noise_taken_for_object.png`, `tf_object_taken_for_noise.png`. Noise taken for an object: reflections, warm traces and passing people's shine 8, water 6, leaves 4, sunlight at a door or a wall 5, snow 2, others 5. Objects taken for noise: a piece of something large that hardly differs from «empty» 14; a strip at the edge 4; dark on dark 5; nothing marked in the look that is shown (85 or 170 in the ground truth) 4; others 3. Counted by eye; no clearly wrong ground truth among them.

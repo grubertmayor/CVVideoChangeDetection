@@ -25,6 +25,12 @@ def files(variant, pool):
     return ROOT / variant / pool
 
 
+def forget(folder, marks):
+    """Files made anew are empty: nothing of them is done."""
+    for path in folder.glob(marks):
+        path.unlink()
+
+
 def open_files(variant, pool, count, copies, ago, mode):
     folder = files(variant, pool)
     folder.mkdir(parents=True, exist_ok=True)
@@ -37,6 +43,7 @@ def open_files(variant, pool, count, copies, ago, mode):
             continue
         if mode != 'r' and (not path.exists() or path.stat().st_size != np.prod(shape, dtype=np.int64) * np.dtype(kind).itemsize):
             np.memmap(path, kind, 'w+', shape=shape).flush()
+            forget(folder, 'done_*_ago.json' if name.endswith('ago') else 'done_*.json')
         out[name] = np.memmap(path, kind, mode, shape=shape)
     return out
 

@@ -260,7 +260,8 @@ class Taker:
             numbers = np.bincount(inside.ravel(), minlength=2)
             numbers[0] = 0
             own = np.zeros_like(moving)
-            own[y1:y2, x1:x2] = inside == int(numbers.argmax())
+            if numbers.any():                                          # else too small for the small truth: not found
+                own[y1:y2, x1:x2] = inside == int(numbers.argmax())
             size = max(1, int(np.count_nonzero(own)))
             white = (own > 0) & (mask > 0)
             note = self.found.setdefault(str(name), {'frames': 0, 'in_mask': 0, 'found': 0, 'first_found': None, 'px': []})

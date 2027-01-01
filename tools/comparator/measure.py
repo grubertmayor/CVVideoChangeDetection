@@ -45,6 +45,11 @@ def away(noise, limit):
     return float((np.asarray(noise) < limit).mean()) if len(noise) else float('nan')
 
 
+def judged(found, scores):
+    """The tracks of the finished folds. The others have no score yet (NaN) and would count as lost objects."""
+    return [t for t in found if not np.isnan(scores[t['looks'][0]])]
+
+
 class Tracks:
     """The tracks of a table with one score each."""
 
@@ -178,5 +183,6 @@ if __name__ == '__main__':
         run = videos.WORK / 'runs' / sys.argv[1]
         split = json.loads((run / 'config.json').read_text(encoding='utf-8')).get('split', 0)
         with np.load(run / 'scores.npz') as data:
-            result = numbers(dataset.load('learn')[0], data['scores'], split=split)
+            table, scores = dataset.load('learn')[0], data['scores']
+        result = numbers(table, scores, judged(dataset.tracks(table), scores), split=split)
         print(text(result))

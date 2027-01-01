@@ -297,8 +297,7 @@ def summary(name, table, made, found, folds, split=0):
     scores = np.full(len(table['answer']), np.nan, np.float32)
     for each in files:
         scores[each['unseen']] = each['unseen_score']
-    finished = ~np.isnan(scores)
-    mine = [t for t in found if finished[t['looks'][0]]]
+    mine = measure.judged(found, scores)
     out = measure.numbers(table, scores, mine, split=split)
     known = []
     for each in files:

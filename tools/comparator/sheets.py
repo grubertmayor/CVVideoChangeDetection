@@ -85,7 +85,7 @@ def main():
     table, looks = dataset.load('learn')
     with np.load(train.RUNS / args.run / 'scores.npz') as data:
         scores = data['scores']
-    found = [t for t in dataset.tracks(table) if not np.isnan(scores[t['looks'][0]])]
+    found = measure.judged(dataset.tracks(table), scores)
     for t in found:                              # the same place at the same time is one mistake, whatever model saw it
         x1, y1, x2, y2 = table['box'][t['early'][0]]
         t['key'] = (int(table['frame'][t['early'][0]]) // 60, int(x1 + x2) // 80, int(y1 + y2) // 80)

@@ -270,6 +270,38 @@ class Looks(WatchdogTestCase):
             self.assertGreater(int((record['mask'] > 0).sum()), 1000)
 
 
+    def test_an_object_without_a_pixel_is_not_found(self):
+        """Too small for the small ground truth: the background in its box must not stand in for it."""
+        taker = collect.Taker.__new__(collect.Taker)
+        taker.objects, taker.index, taker.found = {'1': [(10, 10, 14, 14, 'far'), (50, 50, 60, 60, 'near')]}, 0, {}
+        truth, mask = np.zeros((100, 100), np.uint8), np.full((100, 100), 255, np.uint8)
+        truth[50:60, 50:60] = p.MOVING
+        taker.look_for_objects(truth, mask, [(10, 10, 14, 14), (50, 50, 60, 60)])
+        seen = {name: (note['frames'], note['in_mask'], note['found']) for name, note in taker.found.items()}
+        self.assertEqual(seen, {'far': (1, 0, 0), 'near': (1, 1, 1)})
+
+
+class Stored(WatchdogTestCase):
+    def test_files_made_anew_are_filled_anew(self):
+        """Another number of copies empties the files: what was noted as done has to go with them."""
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(describe, 'ROOT', Path(folder)):
+            place = describe.files('plain', 'learn')
+            opened = describe.open_files('plain', 'learn', 2, 3, False, 'r+')
+            opened['cells'][:] = 7
+            del opened
+            marks = [place / 'done_2_looks_1_1.json', place / 'pixels_2_1_1.json']
+            pixels.opened('plain', 'learn', 2, 3, 'r+')
+            for mark in marks:
+                mark.write_text('[0]')
+            self.assertEqual(int(describe.open_files('plain', 'learn', 2, 3, False, 'r+')['cells'].min()), 7)
+            pixels.opened('plain', 'learn', 2, 3, 'r+')
+            self.assertTrue(all(mark.exists() for mark in marks))       # the same size: a restart goes on
+            describe.open_files('plain', 'learn', 2, 5, False, 'r+')
+            self.assertEqual([mark.exists() for mark in marks], [False, True])
+            pixels.opened('plain', 'learn', 2, 5, 'r+')
+            self.assertFalse(marks[1].exists())
+
+
 class Measuring(WatchdogTestCase):
     def test_outside_the_marked_area_nothing_is_a_false_alert(self):
         """intermittentObjectMotion/streetLight marks a bridge only; the cars on the road beside it are no false alerts."""
@@ -391,6 +423,11 @@ class Numbers(WatchdogTestCase):
         found = {t['name']: t for t in dataset.tracks(table)}
         self.assertEqual([n for n in found if found[n]['keep']], ['merged', 'object'])
         self.assertEqual([n for n in found if found[n]['noise']], ['noise'])
+
+    def test_tracks_of_folds_that_are_not_learned_yet_do_not_count(self):
+        found = [{'looks': [n], 'early': [n], 'keep': n % 2 == 0, 'noise': n % 2 == 1} for n in range(6)]
+        scores = np.array([1, -1, 2, -2, np.nan, np.nan], np.float32)
+        self.assertEqual([t['looks'][0] for t in measure.judged(found, scores)], [0, 1, 2, 3])
 
     def test_threshold_keeps_99_of_100(self):
         keep, noise = np.arange(1000, dtype=float), np.linspace(-500, 500, 1001)
