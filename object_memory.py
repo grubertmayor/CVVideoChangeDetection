@@ -21,6 +21,9 @@ The rules, in the order they are applied to one frame:
    object ends, and that blob needs its own proof.
 5. A confirmed track that overlaps a visible object and moves with it is a part of it (legs and body, a car and its
    shadow): no second box, no second id. The object's box covers both.
+6. With the second look (S21) a proof does not outlive what has earned it. A raw track that hops to another
+   place is not believed for ``HOP_S`` unless it proves itself from there (a leaf or a wave is gone by then); one that is
+   left where the picture stands still has to prove itself by what it does now.
 """
 
 import math
@@ -32,6 +35,8 @@ REACH_BODIES = 0.5
 SIZE_RATIO = 3.0
 SAME_RATIO = 1.6                      # a blob of this size ratio in the object's place is the object
 SHRINK_PER_S = 0.8                    # the remembered whole size: half of the object may be hidden
+OLD_PROOF_S = 0.2                     # a younger proof belongs to what is seen now
+HOP_S = 0.4
 STILL_S = 2.5
 STILL_BODIES = 0.35
 GAP_S = 0.3                           # a shorter time without a box is not worth a word
@@ -96,13 +101,14 @@ class ObjectMemory:
         self._parts = {}              # raw id -> object id, raw tracks that are a piece of a visible object
         self._since = {}              # raw id -> only observations from this time count as its own proof
         self._numbers = {}            # raw id -> the id it gets if it is confirmed (event pictures look back by it)
+        self._proved, self._hops = {}, {}      # raw id -> when its proof was seen first, when it hopped after that (rule 6)
         self._now = None
         self.confirmed_tracks, self.observed_tracks = {}, {}
         self.active_ids, self.alert_details, self.lost, self.returned, self.ended = [], [], {}, [], []
 
     def forget_tracks(self):
         """The raw tracker starts over (its ids too); the objects stay and are looked for."""
-        self._owner, self._parts, self._since, self._numbers = {}, {}, {}, {}
+        self._owner, self._parts, self._since, self._numbers, self._proved, self._hops = {}, {}, {}, {}, {}, {}
         for item in self.objects.values():
             item.update(raw=None, refused=set())
 
@@ -132,7 +138,7 @@ class ObjectMemory:
         return self.confirmed_tracks
 
     def _forget_ended_tracks(self, states):
-        for table in (self._owner, self._parts, self._since, self._numbers):
+        for table in (self._owner, self._parts, self._since, self._numbers, self._proved, self._hops):
             for raw in [r for r in table if r not in states]:
                 del table[raw]
 
@@ -222,10 +228,27 @@ class ObjectMemory:
 
     def _proof(self, raw, state):
         """The raw track's own proof, or None. One that was separated proves itself from there on."""
-        if raw not in self._since:
-            return dict(state.get('metrics') or {}) if state['confirmed'] else None
-        metrics = self._since_reset(raw, state)
+        if raw in self._since:
+            metrics = self._since_reset(raw, state)
+        elif not state['confirmed']:
+            return None
+        elif self._spent(raw, state):
+            hop = self._hops.get(raw, -math.inf)
+            times, boxes = self._after(hop if self._now - hop < HOP_S else -math.inf, state)
+            metrics = self.confirmer.prove_again(boxes, times, ('again', raw))
+        else:
+            metrics = dict(state.get('metrics') or {}, confirmed=True)
         return metrics if metrics['confirmed'] else None
+
+    def _spent(self, raw, state):
+        """Rule 6: what has earned the proof is gone."""
+        look, boxes = self.confirmer.second_look, state['boxes']
+        if look is None or self._now - self._proved.setdefault(raw, self._now) <= OLD_PROOF_S:
+            return False
+        if len(boxes) > 1 and (boxes[-2][2] < boxes[-1][0] or boxes[-1][2] < boxes[-2][0]
+                               or boxes[-2][3] < boxes[-1][1] or boxes[-1][3] < boxes[-2][1]):
+            self._hops[raw] = self._now
+        return self._now - self._hops.get(raw, -math.inf) < HOP_S or look.nothing_changes(state['box'])
 
     def _moves(self, raw, state):
         """The proof that a track confirmed by its size or at the edge really goes somewhere: the tracker does not judge it again."""
@@ -233,9 +256,13 @@ class ObjectMemory:
         return metrics if metrics['confirmed'] and metrics['reason'] == 'motion' else None
 
     def _since_reset(self, raw, state):
-        since = self._since.get(raw, -math.inf)
+        times, boxes = self._after(self._since.get(raw, -math.inf), state)
+        return self.confirmer.metrics(boxes, times)
+
+    @staticmethod
+    def _after(since, state):
         kept = [(t, b) for t, b in zip(state['times'], state['boxes']) if t >= since]
-        return self.confirmer.metrics([b for _, b in kept], [t for t, _ in kept])
+        return [t for t, _ in kept], [b for _, b in kept]
 
     def _judge(self, raw, state, now, frame):
         item = self.objects.get(self._owner.get(raw))

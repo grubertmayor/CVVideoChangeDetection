@@ -30,6 +30,7 @@ class FakeWorker(QObject):
     errorOccurred = Signal(str)
     alertRaised = Signal(str)
     shadowsDropped = Signal(str)
+    objectHeld = Signal(str)
     cameraTurned = Signal(str)
     sampleDone = Signal(str, int, str)
     finished = Signal()

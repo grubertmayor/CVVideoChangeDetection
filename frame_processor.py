@@ -37,6 +37,8 @@ from camera_turned import CameraTurned
 from light_switched import LightSwitched
 from mask_cleaner import DEFAULTS as CLEAN_DEFAULTS
 from mask_cleaner import MaskCleaner
+from second_look import DEFAULTS as SECOND_DEFAULTS
+from second_look import SecondLook
 from shadow_filter import DEFAULTS as SHADOW_DEFAULTS
 from shadow_filter import ShadowFilter
 
@@ -735,6 +737,8 @@ class BaseProcessor:
         self._light_seen_at = None       # clock time of the last frame the empty scene was learned from
         self.light_counts = {'dropped': 0, 'doubt': 0}
         self._cleaner = MaskCleaner()
+        self._second_look = SecondLook()
+        self.held_tracks = []            # (object number, why) of this frame: kept back by the second look
         self._turned = CameraTurned()
         self.camera_turned = False       # on this frame; the background is learned anew
         self.clean_counts = {}           # parts of the mask removed by each step of mask_cleaner
@@ -817,6 +821,7 @@ class BaseProcessor:
         self._light.reset()
         self._cleaner.reset()
         self._turned.reset()
+        self._second_look.reset()
         self._light_switched.reset()
         self.calibration_active = self.warmup_active
         self.calibration_count = 0
@@ -1267,6 +1272,23 @@ class BaseProcessor:
             alive = getter() if callable(getter) else None
         return alive if isinstance(alive, dict) else {}
 
+    def _asked_again(self, confirmer, bgr_frame, now):
+        """The second look, ready for this frame, or None: switched off, no mask kept, or a tracker without the shared proof."""
+        if not isinstance(confirmer, MotionConfirmer):
+            return None
+        second = self._second_look
+        if self._mask is None or not self._second_setting('second_look_enabled'):
+            confirmer.second_look = None
+            second.reset()
+            return None
+        second.still, second.restless = (float(self._second_setting(key)) for key in ('second_look_still', 'second_look_restless'))
+        second.see(bgr_frame, self._mask, now)
+        confirmer.second_look = second
+        return second
+
+    def _second_setting(self, key):
+        return self.settings.get(key, SECOND_DEFAULTS[key])
+
     def _update_tracking(self, bgr_frame, frame_idx, timer, timestamp=None):
         if timestamp is not None:
             self._tick(timestamp, frame_idx)
@@ -1277,6 +1299,7 @@ class BaseProcessor:
         confirmer = getattr(self.tracker, 'motion_confirmer', None)
         if isinstance(confirmer, MotionConfirmer):               # a settings change makes a new one
             confirmer.quiet_since, confirmer.jump = self._quiet_since, self._jump
+        second = self._asked_again(confirmer, bgr_frame, now)
         small = [getattr(b, 'small', False) for b in self.blobs]
         self.tracker.update(boxes, frame_idx, now, **({'small': small} if any(small) else {}))
         elapsed = 0.0 if self._tracked_at is None else now - self._tracked_at
@@ -1287,6 +1310,7 @@ class BaseProcessor:
 
         tracking_frame = self._tracking_frame_index(frame_idx)
         states = self._native_track_states()
+        held = second.learn(states, now) if second is not None and states is not None else []
         memory = self._object_memory()
         legacy_new_ids = []
         if states is None:
@@ -1321,6 +1345,8 @@ class BaseProcessor:
             observed = dict(memory.observed_tracks)
             active_ids = memory.active_ids
             self.alert_details = list(memory.alert_details)
+        numbers = {detail.get('raw_id'): detail['id'] for detail in self.alert_details}
+        self.held_tracks = [(numbers[raw], why) for raw, why in held if raw in numbers]        # a piece of an object is none
 
         ignored_ids = set()
         confirmed_tracks = {}
@@ -1437,6 +1463,7 @@ class BaseProcessor:
         light, self.light_counts = self.light_counts, {'dropped': 0, 'doubt': 0}     # of this frame only
         cleaned, self.clean_counts = self.clean_counts, {}
         turned, self.camera_turned = self.camera_turned, False
+        held, self.held_tracks = self.held_tracks, []
         result = {
             'frame': output,
             'detection_enabled': self.detection_enabled,
@@ -1457,6 +1484,7 @@ class BaseProcessor:
             'light': light,
             'cleaned': cleaned,
             'camera_turned': turned,
+            'held': held,
             'box_gaps': list(self.box_gaps),
             'box_lost': list(self.box_lost),
             'active_ids': list(self.active_ids),

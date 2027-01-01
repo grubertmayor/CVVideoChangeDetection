@@ -177,7 +177,7 @@ class SettingTests(WatchdogTestCase):
             self.assertEqual(preset[KEY], value, name)
 
     def test_values_saved_from_a_night_preset_before_the_rules_existed_leave_them_off(self):
-        new = {KEY: 0, 'light_switch_guard_enabled': False}
+        new = {KEY: 0, 'light_switch_guard_enabled': False, 'second_look_enabled': False}            # the last one: S21
         for name in ('subsense_night', 'gsoc_night', 'subsense_day', 'gsoc_day'):
             with self.subTest(name=name):
                 old = json.loads((ROOT / 'presets' / (name + '.json')).read_text(encoding='utf-8'))
@@ -204,14 +204,15 @@ class SettingTests(WatchdogTestCase):
             old = json.loads((ROOT / 'presets' / 'gsoc_night.json').read_text(encoding='utf-8'))
             store = QSettings(path, QSettings.Format.IniFormat)
             for key, value in old.items():
-                if key not in ('meta', KEY, 'light_switch_guard_enabled'):
+                if key not in ('meta', KEY, 'light_switch_guard_enabled', 'second_look_enabled'):
                     store.setValue(key, value)
             store.sync()
             with patch.dict('os.environ', FRAMEGUARD_SETTINGS_FILE=path):
                 for _start in range(2):
                     window = app.MainWindow()
                     self.addCleanup(window.close)
-                    self.assertEqual((window.settings_values[KEY], window.settings_values['light_switch_guard_enabled']), (0, False))
+                    self.assertEqual([window.settings_values[key] for key in (KEY, 'light_switch_guard_enabled', 'second_look_enabled')],
+                                     [0, False, False])
                     window.settings_store.sync()
 
 

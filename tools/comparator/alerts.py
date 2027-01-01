@@ -120,7 +120,7 @@ class Gate:
         way = USUAL if number is None else self.decider.way(number, boxes[-1], self.picture)
         if way == NEVER:
             self.held.add(number)
-            return motion_confirmer.MotionConfirmer._reject('held')
+            return motion_confirmer.MotionConfirmer.refuse('held')
         with way_of_proof(self.confirmer, way):
             return self._judge(boxes, times, born, small)
 
