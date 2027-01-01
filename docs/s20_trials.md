@@ -55,5 +55,23 @@ for day and night. 16 000 made samples. 5 folds by video, `python -m tools.compa
 | tf8 | tf, 8 changed copies, 6 epochs, all folds | 43.1% (24.3%, 61.9%) | 62.4% (42.4%, 82.4%) | 24.6%-59.6% | equal to tf; on folds 0 and 1 it closed the gap from 14 to 4 points |
 | t208 | t20, 8 changed copies, 6 epochs, all folds | 36.3% (25.1%, 47.4%) | 66.4% (51.0%, 81.7%) | 27.0%-56.2% | equal to t20 |
 | tf8m | tf8, 40% made samples instead of 25%, all folds | 37.9% (22.3%, 53.6%) | 60.3% (37.1%, 83.4%) | 29.4%-58.6% | not better |
+| f_p1 | f on the second split (related places together) | 34.1% (15.7%, 52.6%) | 65.2% (46.8%, 83.6%) | 16.7%-56.8% | the stricter number |
+| tf_p1 | tf on the second split | 39.7% (20.7%, 58.8%) | 69.7% (55.2%, 84.2%) | 33.8%-57.2% | best there too: the final candidate |
+| tf8_p1 | tf8 on the second split | 32.5% (16.6%, 48.5%) | 62.1% (44.8%, 79.4%) | 25.1%-56.0% | below tf |
+| t208_p1 | t208 on the second split | 32.6% (17.9%, 47.4%) | 67.4% (54.4%, 80.4%) | 26.5%-48.4% | below tf |
+| tf_s1 | tf, second seed | 50.0% (28.9%, 71.1%) | 68.4% (51.6%, 85.2%) | 41.6%-60.8% | spread between seeds of a learning encoder: 5 points |
 
 **Leak check by a fresh reviewer (after round 2, before the last runs).** No exam video, hand, light clip or sorted look in learning, thresholds or numbers; every fold network learned from exactly the videos outside its fold. Repaired: videos that look like the same place or the same storm (sidewalk, tramstop, abandonedBox; boats, canoe, overpass; blizzard, snowFall) lie in different folds of the first split. That split stays, or its runs could not be compared; the second split keeps them together, so its number is the stricter one and decides. Also repaired: made samples are counted as unseen only when their sprite is unseen too, the measuring in alerts takes the network by what the run itself kept, the exam refuses to run twice. Beside the headline stands the number with the threshold taken from the other four folds.
+
+## In terms of alerts, out of fold (step 7)
+
+`tf`, each clip with the network of the fold that did not learn from it; 36 clips, SuBSENSE and GSOC, Simple and OC-SORT; the same stored masks before and after.
+
+| rule below the lower threshold | false alerts | missed objects | time to alert, median |
+|---|---|---|---|
+| none (the present program) | 194 | 136 of 1372 | 0.60 s |
+| never an alert while the score stays low | 187 | 136 | 0.60 s |
+| twice the way | 190 | 136 | 0.60 s |
+| twice the way, and half the way above the upper threshold | 190 | 136 | 0.60 s |
+
+Chosen: never. The upper threshold lies so high (5.2; 0.2% of the objects reach it) that it does nothing. Why so little: the noise that falls away is mostly seen once or twice and would not have alerted; of the 68 noise tracks that do alert only 3 lie below the threshold. 109 of the 194 come from two thermal videos, reflections of people in a wall and a floor and warm traces, which look like people.

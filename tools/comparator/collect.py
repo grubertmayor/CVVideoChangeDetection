@@ -223,7 +223,7 @@ class Taker:
                'sight': number, 'difference': difference, 'correlation': under_mask, 'correlation_box': in_box,
                'mask_px': int(np.count_nonzero(p.pixels(mask, box)))}
         record = np.zeros((), WIDE if self.wide else RECORD)
-        for name in record.dtype.names[:-1]:
+        for name in (name for name in record.dtype.names if name != 'truth'):
             exact = name == 'mask'
             record[name] = p.wide(crops[name], place, exact) if self.wide else p.scaled(p.cut(crops[name], place), exact)
         if truth is not None:

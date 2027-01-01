@@ -12,7 +12,7 @@ import numpy as np
 
 from motion_confirmer import MotionConfirmer
 from tests import WatchdogTestCase
-from tools.comparator import alerts, changes, choose_own, dataset, describe, exam, measure, pixels, videos
+from tools.comparator import alerts, changes, choose_own, collect, dataset, describe, exam, measure, pixels, videos
 from tools.comparator import pictures as p
 from tools.comparator.decide import HALF, NEVER, TWICE, USUAL, Decider
 
@@ -249,6 +249,25 @@ class Split(WatchdogTestCase):
                 counts = [sum(v in group for v in each) for each in videos.folds(split)]
                 self.assertLessEqual(max(counts) - min(counts), 1, group)
         self.assertNotEqual(videos.folds(0), videos.folds(1))
+
+
+class Looks(WatchdogTestCase):
+    def test_a_look_of_both_kinds_holds_every_picture(self):
+        """The exam cuts plain looks after the wide ones were added: each kind has its own order of pictures."""
+        frame, gray = np.full((120, 160, 3), 90, np.uint8), np.full((120, 160), 90, np.uint8)
+        mask = np.zeros((120, 160), np.uint8)
+        mask[40:80, 60:90] = 255
+        for wide, kind in ((False, collect.RECORD), (True, collect.WIDE)):
+            taker = collect.Taker.__new__(collect.Taker)
+            taker.eye = mock.Mock(background=lambda: gray)
+            taker.processor = mock.Mock()
+            taker.processor._light.background = frame.astype(np.float32)
+            taker.index, taker.period, taker.inputs, taker.wide = 20, 1 / 30, [(11, gray), (20, gray + 50)], wide
+            _row, record = taker.look((60, 40, 90, 80), frame, mask, None, 0)
+            self.assertEqual(record.dtype, kind)
+            self.assertEqual((int(record['now'].max()), int(record['empty'].max()), int(record['ago'].max())), (140, 90, 90))
+            self.assertTrue((record['truth'] == p.OUTSIDE).all())
+            self.assertGreater(int((record['mask'] > 0).sum()), 1000)
 
 
 class Measuring(WatchdogTestCase):

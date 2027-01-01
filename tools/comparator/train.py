@@ -280,7 +280,7 @@ def run(name, config, seed=0, split=0, only=None):
 def final(name):
     """Step 8: the settings of a finished run, learned from all videos but the exam's -> final.pt."""
     folder = RUNS / name
-    config = json.loads((folder / 'config.json').read_text(encoding='utf-8'))
+    config = dict(DEFAULTS, **json.loads((folder / 'config.json').read_text(encoding='utf-8')))
     learning = videos.learning_videos()
     network = learn(config, Store(config, 'learn'), Store(config, config['pool']), learning, 100 * config['seed'] + 99,
                     note=lambda line: print(name, 'final', line, flush=True))
