@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import cv2
@@ -251,6 +252,22 @@ class Split(WatchdogTestCase):
 
 
 class Measuring(WatchdogTestCase):
+    def test_outside_the_marked_area_nothing_is_a_false_alert(self):
+        """intermittentObjectMotion/streetLight marks a bridge only; the cars on the road beside it are no false alerts."""
+        from tools import track_real
+        gt = {'events': [], 'objects': {}, 'dontcare': {}, 'eval_first': 1, 'eval_last': 20, 'size': [320, 240], 'video': 'x', 'step': 1, 'fps': 30.0}
+        with tempfile.TemporaryDirectory() as folder:
+            folder, name = Path(folder), 'intermittentObjectMotion_streetLight'
+            (folder / (name + '.gt.json')).write_text(json.dumps(gt), encoding='utf-8')
+            area = np.zeros((240, 320), np.uint8)
+            area[:, 200:] = 255
+            cv2.imwrite(str(folder / (name + '.roi.png')), area)
+            with mock.patch.object(alerts.collect, 'clip_of', return_value=(folder / (name + '.mp4'), gt)), \
+                    mock.patch.object(track_real, 'CLIPS', folder):
+                row, _folder = alerts.row_of('intermittentObjectMotion/streetLight')
+                steps = [(9, [(10, 10, 40, 40), (250, 10, 290, 40)], [1, 2], [1, 2])]
+                self.assertEqual(track_real.score(row, steps, (320, 240))['false'], 1)
+
     def test_a_clip_gets_the_network_that_did_not_learn_from_it(self):
         table = {'video': np.array(['a/x', 'a/x', 'b/y', 'c/z'])}
         with tempfile.TemporaryDirectory() as folder:

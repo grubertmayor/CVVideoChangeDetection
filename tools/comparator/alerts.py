@@ -148,7 +148,8 @@ def row_of(video):
     if not videos.is_new(video):
         return next(row for row in track_real.clip_rows([videos.slug(video)])), track_real.CLIPS
     path, gt = collect.clip_of(video)
-    return label_row('cdnet/' + path.name, gt, gt['fps'], 'new', videos.is_night(video), 'cdnet', {'gt': path.stem + '.gt.json'}), videos.NEW_CLIPS
+    return label_row('cdnet/' + path.name, gt, gt['fps'], 'new', videos.is_night(video), 'cdnet', 
+                     {'gt': path.stem + '.gt.json', 'roi': path.stem + '.roi.png'}), videos.NEW_CLIPS
 
 
 def run_clip(video, model, tracker, rule, net, limits, upper):

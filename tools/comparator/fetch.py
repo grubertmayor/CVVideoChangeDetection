@@ -116,9 +116,11 @@ def clips():
         entry, video = table[name], opened(name)
         path = videos.NEW_CLIPS / (build.slug(name) + '.mp4')
         gt = path.with_suffix('.gt.json')
+        natives, size = video.stepped(entry['step']), build.processing_size(video.shape)
+        area = cv2.resize(video.roi.astype(np.uint8) * 255, size, interpolation=cv2.INTER_NEAREST)
+        cv2.imwrite(str(path.with_suffix('.roi.png')), area)               # outside it an alert is neither right nor false
         if path.is_file() and gt.is_file():
             continue
-        natives, size = video.stepped(entry['step']), build.processing_size(video.shape)
         payload, _roi = build._gt_payload(video, natives, size, entry['fps'],
                                           {'video': name, 'step': entry['step'], 'fps': entry['fps']})
         write_h264(build._resized_frames(video, natives, size), path, entry['fps'])
