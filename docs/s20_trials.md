@@ -75,3 +75,7 @@ for day and night. 16 000 made samples. 5 folds by video, `python -m tools.compa
 | twice the way, and half the way above the upper threshold | 190 | 136 | 0.60 s |
 
 Chosen: never. The upper threshold lies so high (5.2; 0.2% of the objects reach it) that it does nothing. Why so little: the noise that falls away is mostly seen once or twice and would not have alerted; of the 68 noise tracks that do alert only 3 lie below the threshold. 109 of the 194 come from two thermal videos, reflections of people in a wall and a floor and warm traces, which look like people.
+
+## Fixed before the exam (2027-01-01, 07:10)
+
+Network `tf`: looks of 1.5 x the box, 6x6 votes, width 64, `sharp=2`, map loss 1, encoder's upper layers at 1e-4, the rest at 5e-4, 8 epochs, 4 changed copies, seed 0; `final` learned from all 36 videos. Lower threshold -2.408 (99% of the tracks to keep, out of fold), one for day and night, because the night has 117 tracks to keep and not 300. Upper threshold 5.250: not used. Rule: no alert while the median of the last three looks is below the lower threshold. Nothing of it changes after the exam.
