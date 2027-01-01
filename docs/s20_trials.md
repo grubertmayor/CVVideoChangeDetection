@@ -20,7 +20,11 @@ for day and night. 16 000 made samples. 5 folds by video, `python -m tools.compa
 | correlation under the mask | 20.7 % | 9.5 % | 32.0 % | |
 | logistic regression: difference, two correlations, share of the mask | 39.5 % | 5.9 % | 73.2 % | 23.5-46.9 % |
 
-## Round 1: only the new layers learn, the encoder is frozen (seed 0)
+## Rounds 1 to 3
+
+Round 1 is a to g: only the new layers learn, the encoder is frozen. Round 2 is t20 and tf: the encoder's upper layers learn too. All
+others are the free search of round 3. Seed 0 and the first split, if nothing else is said. «Folds 0 and 1» are a screening: compare
+them with each other, not with the runs on all five folds.
 
 | name | what | unseen: mean (day, night) | learned: mean (day, night) | over videos 5-95 % | decision |
 |---|---|---|---|---|---|
@@ -79,3 +83,50 @@ Chosen: never. The upper threshold lies so high (5.2; 0.2% of the objects reach 
 ## Fixed before the exam (2027-01-01, 07:10)
 
 Network `tf`: looks of 1.5 x the box, 6x6 votes, width 64, `sharp=2`, map loss 1, encoder's upper layers at 1e-4, the rest at 5e-4, 8 epochs, 4 changed copies, seed 0; `final` learned from all 36 videos. Lower threshold -2.408 (99% of the tracks to keep, out of fold), one for day and night, because the night has 117 tracks to keep and not 300. Upper threshold 5.250: not used. Rule: no alert while the median of the last three looks is below the lower threshold. Nothing of it changes after the exam.
+
+## The exam (step 8, once, 2027-01-01)
+
+`final.onnx` of `tf` on 9 videos that no network had seen, thresholds and rule as fixed above.
+
+| part | tracks to keep | kept | noise | away |
+|---|---|---|---|---|
+| all 9 | 434 | 98.4% | 776 | 11.1% |
+| day | 250 | 99.2% | 726 | 7.7% |
+| night | 184 | 97.3% | 50 | 60.0% |
+| the 5 old videos | 280 | 98.2% | 395 | 14.7% |
+| the 4 new ones | 154 | 98.7% | 381 | 7.3% |
+| lower than 16 px | 113 | 97.3% | 558 | 12.4% |
+| 16-40 px | 184 | 97.8% | 196 | 7.7% |
+| higher | 137 | 100.0% | 22 | 9.1% |
+| cameraJitter/traffic (perhaps the road of baseline/highway) | 29 | 93.1% | 343 | 5.8% |
+| nightVideos/bridgeEntry (light like winterStreet) | 12 | 83.3% | 24 | 87.5% |
+
+| in alerts (9 clips, both models, both trackers) | before | with the network |
+|---|---|---|
+| false alerts | 54 | 54 |
+| missed objects | 31 of 656 | 31 of 656 |
+| time to alert, median | 0.60 s | 0.60 s |
+
+Hands of `obvious_bench`: 56 of 56 above the lower threshold with SuBSENSE and with GSOC (lowest -0.64 and -1.40, the threshold is -2.41). Its light and shadow clips: 0 of 63 alerts would fall away. The user's own sorted looks, for information only: 50 of 54 objects above the threshold, 2 of 5 pieces of noise below it.
+
+## Second seed in alerts, out of fold
+
+`tf_s1`, rule «never»: 194 -> 184 false, 136 -> 136 missed. So out of fold the small gain repeats (4-5%); in the exam there is none.
+
+## Decision (step 9)
+
+| goal | out of fold | exam | reached |
+|---|---|---|---|
+| at least 40% of the noise away by day at 99% kept | 25.9% (second seed 28.9%, second split 20.7%) | 7.7% | no |
+| at least a third fewer false alerts | 194 -> 187 (-4%) | 54 -> 54 (0%) | no |
+| not one more missed object | 136 -> 136 | 31 -> 31 | yes |
+| at least 54 of 56 hands kept | | 56 and 56 | yes |
+
+Not built in. The table asks for fewer false alerts out of fold and in the exam; in the exam nothing changed, so not even the row «built in, but off» holds. The program is as it was.
+
+Why, in plain words:
+- The threshold has to keep 99% of the objects. The hardest hundredth are pieces of large objects that the background has learned already, strips at the edge of the picture, somebody dark in the dark: there «now» and «empty» hardly differ. They pull the threshold so low that only the easy noise lies below it.
+- The easy noise lives for a frame or two and never alerted. What does alert today is reflections of people, warm traces, water, leaves: new things with a shape of their own, and that is just what the network was taught to look for.
+- More learning, a larger network and other samples only taught it the known videos by heart.
+
+The sheets of the 30 worst mistakes of each kind: `screenshots/s20/tf_noise_taken_for_object.png`, `tf_object_taken_for_noise.png`. Noise taken for an object: reflections, warm traces and passing people's shine 8, water 7, leaves 4, sunlight at a door or a wall 5, snow 2, others 4. Objects taken for noise: a piece of something large, mostly in the background already, 14; a strip at the edge 4; dark on dark 5; nothing marked in the look that is shown (85 or 170 in the ground truth) 4; others 3. Counted by eye; no clearly wrong ground truth among them.
