@@ -54,7 +54,9 @@ Ukrainian.
   (fake robot, `robot_net.py` many robots at once with a count of what the wrong ones received, `robot_soak.py` long random runs of it, `sitl_net.py` three real ArduPilots with one number, lossy relay, bench cameras, SITL scripts, `fit_link.py` link numbers from ride records, `link_model.py`
   the Starlink link model, `tcp_model.py` TCP with congestion control over it, `link_bench.py` video + control);
   `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
-  holds parameter optimisation.
+  holds parameter optimisation. `tools/comparator/` trains and measures a small network that compares «now» with the empty scene (S20): samples,
+  folds by video, learning in an own environment, numbers in alerts, the exam. It is NOT built into the program: on the exam videos it
+  changed no alert; numbers and every trial in `docs/s20_trials.md`.
 - `tests/`: unittest suite; tests subclass `tests.WatchdogTestCase` (90 s watchdog).
 - `docs/`: user guides (`ui_guide.md`, `robot_*.md`, `weak_link_setup.md`), plans, task prompts, progress
   (`ui_progress.md`), deferred tasks (`backlog.md`).
