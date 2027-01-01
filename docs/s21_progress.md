@@ -27,3 +27,114 @@ OC-SORT, on the stored masks of S20, so chance in the models cannot look like a 
 - No reflection was clear enough to be allowed.
 - `streetCornerAtNight` 443 is the light of a car on the road ahead of it, the car is in the picture: left false (in doubt).
 - Two tracks hop: the proof was earned by something large or moving, the alert came on a small patch elsewhere.
+
+His street (20 minutes of his own camera): 13 alerts with GSOC, 4 with SuBSENSE, the same in both trackers. By eye **none is false**: 4 events
+are cars, 10 events of GSOC are the plate with numbers that the program itself draws on the recorded screen. So the cars have to stay and
+nothing can be won there. The marks of that recording stay on this PC.
+
+## 2. What is asked before an alert
+
+`second_look.py`, behind the proof of motion, for both trackers; rule 6 in `object_memory.py`. Never a veto.
+
+1. **Does anything change there?** The blob against the same place 0.4 s ago, without the smooth part of the difference («fine change»,
+   brightness levels). Below 2.5 levels and with the whole change below 5: the picture stands still (old place, sun the model dissolves).
+   Below 7 levels and below 40 % of the detail of both pictures: a shade. Then a change of the size is no proof at all and a motion needs
+   twice the way. This is stricter than the «twice the way» of the task: a box that dissolves passes twice the change of its size at once.
+   `large` and `entered` are asked too (12 of the 78 came that way): refused only when the fine change is below 2.5 and below 15 % of the detail.
+   They are compared with the picture before the blob came, when that is older than 0.4 s.
+2. **Is the proof still true?** A raw track keeps its proof as long as it lives. A track that hopped to a place its last box does not touch,
+   and not on its own way, is not believed for 0.4 s unless it proves itself there; one that is left where nothing changes has to prove
+   itself by what it does now, unless it was proven by being large or by coming in through the edge.
+3. **Does something always stir there?** Built, tested, **off** (`second_look_restless` = 0), see below.
+
+Off in the night presets, as the rules of S16: by night it removed none of the 6 false alerts, and with the map of
+restless places two cars were lost there.
+
+## 3. Ideas, each alone (trackers replayed on the stored masks, 28 day videos)
+
+| idea | false alerts | events | lost | later by > 1 s | decision |
+|---|---|---|---|---|---|
+| present program | 72 | 36 | | | |
+| 1 the picture stands still | 50 | 25 | 0 | 0 | **on** |
+| - without the question to `large` / `entered` | | +2 (office, cubicle) | 0 | 0 | so the question stays |
+| B restless place alone, three times the way | 56 | 32 | 0 | 1 (1.27 s) | built, off: 3 of the 4 events are one fountain |
+| 1 + B | 38 | 22 | 0 | 1 | |
+| C the proof is still true, with 1 | 44 | 20 | 0 | 1 (3.67 s) | **on**: 5 events in 4 videos |
+| A newness, n < 9 and n < 14 | 76 of 78 | 39 of 40 | 0 | 0 | dropped: one event |
+| A newness, n < 20 | 76 of 78 | 39 of 40 | 2 | 1 (2.33 s) | dropped |
+
+Dropped on the way: twice the way for everything (4 objects lost, water stays); the look of the blob travels with the box (cars and water
+alike); a map of the lit cells (cars look like water); light without an edge as a reason for doubt (it took one blurred hand of the 56 for
+light); pieces of people do not count as unrest (nothing gained); the old proof always has to hold for now (5 objects lost).
+D (optical flow) was not needed, the goal was reached before it.
+
+Decisions taken without asking: the tests go through the trackers, the object memory and the shared processor with boxes drawn by hand; the
+map of restless places stays in the code behind a value that is off, because it is better on water and worse in the time to alert.
+
+## 4. What the review of the diff found
+
+Four defects, each shown by a test that failed first, all corrected (2002a81, 2595391):
+
+| found | what would have happened |
+|---|---|
+| the proof of a large object was spent when it stood still | somebody large who stops where an object was lost a moment ago: no alert |
+| every step without a touch was a hop | a thin runner, or anybody at a low frame rate: no alert as long as they run |
+| large objects were compared with the picture of 0.4 s ago | at 5 fps that picture shows them already: no alert |
+| `compare` did not notice a missing run without objects | an unfinished run of the street would have looked like a gain |
+
+The corrections gave back one event (two alerts of `copyMachine`, old places of a person, proof `large`): 24 -> 25 of 40. Kept so: a missed
+object is worse than a false alert. The table of section 3 was measured before them.
+
+## 5. What the benches found
+
+`room_bench` found a fifth defect: an arm that comes in within 0.2 s and **stands** was held back for good (`edge_0`, `edge_1`, SuBSENSE). The
+model forgets the arm after 2 s, its box shrinks over a still picture, exactly as an old place does. So the place is compared with the
+empty scene the program keeps anyway (f134809): where the share of changed detail is above 0.87 (and the fine change above 5), hardly
+anything of the scene is left, somebody stands there, and no question is asked. Over 15 work videos the doubts at the false alerts had a share of
+0.16 to 0.85; the doubts above that (0.89 to 0.99, such as the bags on `sofa`) were at no false alert, and the arm has 0.995. 0.87 lies
+between. It cost no event. A small object with a pattern of its own
+before a place with detail stays in doubt (share about 0.7): by this number it cannot be told from an old place.
+
+`edge_0` alerts again on the same frame as before. `edge_1` is chance in the model: 10 repeats each, found 2 times with the rule, once without.
+
+## 6. The numbers that decide (the program as merged, stored masks, rule off -> on)
+
+| what | before | after |
+|---|---|---|
+| false alerts, 32 work videos, 4 pairs | 78 | **52** |
+| false events | 40 | **25** (-37.5 %) |
+| missed objects of 1280 | 128 | 128; **lost by name 0**, won 0 |
+| objects without an alert of their own, shown in the box of another one | | 8 more, 1 fewer |
+| time to alert, median / p90 | 0.54 / 2.61 s | 0.53 / 2.53 s |
+| later by more than 1 s | | `baseline/highway` c19, GSOC OC-SORT: 1.5 -> 5.2 s |
+| hands, every pair | 56 / 56 | 56 / 56, none later by a frame; 258 -> 247 alerts |
+| `room_bench` edge (24), found: SuBSENSE Simple, OC-SORT, GSOC both | 23, 24, 24 | 23, 23, 24 (the difference is `edge_1`, chance) |
+| `track_bench --full`, 200 runs | | every number the same |
+| `obvious_bench --what light,light_room`, alerts | 820 | 813: fewer, but hardly; all of it shade of leaves |
+| his street, SuBSENSE / GSOC | 4 / 13 | 4 / 13, the same alerts on the same frames |
+| added per frame, p50 / p95 / largest p95 by night with it switched on | | 0.08 / 0.18 / 0.90 ms |
+
+The 8 objects without an own alert: 5 cars on `baseline/highway` with OC-SORT, 2 on `cameraJitter/boulevard`, 1 in `badWeather/blizzard`. Each was
+inside the box of an object that had alerted, so the alarm was already sounding.
+
+| cause | events before | after | alerts before | after |
+|---|---|---|---|---|
+| sun or cloud | 8 | 1 | 14 | 2 |
+| water | 7 | 7 | 21 | 21 |
+| shade of a person | 6 | 5 | 9 | 7 |
+| snow | 4 | 3 | 10 | 8 |
+| old place of an object | 4 | 2 | 8 | 3 |
+| headlight glow (rule off by night) | 4 | 4 | 6 | 6 |
+| a track that hops | 2 | 0 | 2 | 0 |
+| leaves | 2 | 2 | 4 | 4 |
+| shimmer of hot air | 2 | 1 | 3 | 1 |
+| shaking camera | 1 | 0 | 1 | 0 |
+
+The gain comes from 9 videos; the largest part from one: `shadow/cubicle` 7 -> 1 events. Without that video 33 -> 24 (-27 %).
+
+**The threshold with each video left out** (28 day videos, replayed trackers, before the correction of section 5): `second_look_still` 1.5 / 2 / 2.5 /
+3 / 4 leaves 22 / 21 / 21 / 20 / 20 events of 36 and loses no object at any value. Chosen without the video in question it is 3.0 in 27 of 28
+cases and 2.5 once; the events on the videos left out add up to 21. So the value hardly matters between 2 and 4; 2.5 stays, the more careful one.
+
+**F, the shaking videos** with the real model, `wind_stabilization` off -> on: `badminton` and `sidewalk` no false alert and nothing missed either way;
+`boulevard` with GSOC 0 -> 3 false alerts and 0 -> 3 cars missed (c30, c31, c33), with SuBSENSE the same. It stays off.

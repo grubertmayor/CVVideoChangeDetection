@@ -32,6 +32,8 @@ Ukrainian.
 - `shadow_filter.py`: blobs that are only sun or shadow are dropped before the tracker (own picture of the empty scene).
 - `mask_cleaner.py`: before the blobs are built, trails, soft shade, smooth shadows and the old place of somebody who left
   leave the mask, against that same picture. `camera_turned.py`: a turned camera makes the detector learn the scene anew.
+- `second_look.py`: the last question before an alert, over the picture (S21): does anything change there at all; a track that
+  hopped or was left behind has its rule in `object_memory.py`.
 - `sample_recorder.py`: «Записати приклад», the frames the detector got, into `logs/samples/` (git-ignored).
 - `alarm.py`, `event_snapshots.py`: alarm sound backends, per-track event screenshots.
 - `rtsp_secrets.py`, `video_stats.py`, `video_advice.py`: camera password handling, stream statistics, link advice.
@@ -56,7 +58,8 @@ Ukrainian.
   `tools/sim/traces/` holds reduced link traces of real rides (time, RTT, loss, episode; no addresses). `tools/relay/` holds the relay and SRT gateway. `tools/opt/`
   holds parameter optimisation. `tools/comparator/` trains and measures a small network that compares «now» with the empty scene (S20): samples,
   folds by video, learning in an own environment, numbers in alerts, the exam. It is NOT built into the program: on the exam videos it
-  changed no alert; numbers and every trial in `docs/s20_trials.md`.
+  changed no alert; numbers and every trial in `docs/s20_trials.md`. `false_alerts.py` (S21) is the catalogue of the false alerts on the
+  real videos: events, causes by eye (`false_alert_marks.json`, text only), before and after by object name, strips of pictures.
 - `tests/`: unittest suite; tests subclass `tests.WatchdogTestCase` (90 s watchdog).
 - `docs/`: user guides (`ui_guide.md`, `robot_*.md`, `weak_link_setup.md`), plans, task prompts, progress
   (`ui_progress.md`), deferred tasks (`backlog.md`).
@@ -192,6 +195,14 @@ Detector:
 - Most of the picture on another place for 1 s, in all four quarters, and standing still: «Камеру зрушено, вчу фон заново».
   An object close to the lens never does that (S15 D4).
 - A missed object is counted without boxes larger than half the picture (S15 D5).
+- The picture is asked once more before an alert (`second_look_enabled`, «Перепитувати перед тривогою», S21): on by day, off in the
+  night presets, where it gained nothing. Where nothing changed within 0.4 s, or only a shade fell, a size or a change of the size is
+  no proof and a motion needs twice the way; where hardly any detail of the empty scene is left, somebody came and stands: no question.
+  A large object, or one that came in through the edge, is compared with the picture before
+  it came, and keeps its proof while it stands. A track that hopped off its own way is not believed for 0.4 s. Never a veto: it is
+  asked again. Off is exactly the program before. The question about a restless place (`second_look_restless`) stays 0: better on
+  water, later for people.
+- Shade or reflection of a person, vehicle or bird is no false alert; every other alert without an object is (S21).
 - «Записати приклад» keeps at most 60 MB in memory and writes to the disk only after the button; the pictures stay on this
   PC, `sample.json` holds no address and no password (S15 R).
 - OC-SORT ties a blob by overlap (or by the share of the smaller box) first and by the distance of the centres last, and
