@@ -77,7 +77,7 @@ def marks():
 
 def judged(alert, known):
     """The alert with what the eye said about it: another kind, or the cause."""
-    if alert['kind'] in ('object', 'ignored'):
+    if alert['kind'] != 'false':
         return alert
     for mark in known:
         x, y = (alert['box'][0] + alert['box'][2]) / 2, (alert['box'][1] + alert['box'][3]) / 2

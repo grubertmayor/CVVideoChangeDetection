@@ -70,7 +70,8 @@ class Marks(WatchdogTestCase):
     def test_a_cause_is_noted_and_objects_are_never_marked(self):
         marked = fa.judged(alert(frame=250), self.MARKS)
         self.assertEqual((marked['kind'], marked['cause']), ('false', 'water'))
-        self.assertEqual(fa.judged(alert(kind='object'), self.MARKS)['kind'], 'object')
+        for kind in ('object', 'ignored', 'shadow'):
+            self.assertEqual(fa.judged(alert(frame=250, kind=kind), self.MARKS)['kind'], kind)
 
 
 class Lost(WatchdogTestCase):
