@@ -39,6 +39,14 @@ def person(picture, box):
     return picture
 
 
+def plain(picture, box):
+    """Somebody in a coat of one colour."""
+    x1, y1, x2, y2 = (int(round(v)) for v in box)
+    picture = picture.copy()
+    picture[y1:y2, x1:x2] = (30, 40, 50)
+    return picture
+
+
 def mask_of(boxes, size=(HEIGHT, WIDTH)):
     mask = np.zeros(size, np.uint8)
     for box in boxes:
@@ -53,13 +61,13 @@ def asks_the_place():
     return look
 
 
-def first_alert(tracker, frames, look=None, fps=FPS, start=10.0):
+def first_alert(tracker, frames, look=None, fps=FPS, start=10.0, empty=None):
     """(seconds to the first confirmation, its reason) for [(picture, boxes)]; (None, None) without one."""
     tracker.set_capture_fps(fps)
     for index, (picture, boxes) in enumerate(frames):
         now = start + index / fps
         if look is not None:
-            look.see(picture, mask_of(boxes, picture.shape[:2]), now)
+            look.see(picture, mask_of(boxes, picture.shape[:2]), now, empty)
             tracker.motion_confirmer.second_look = look
         tracker.update(boxes, index, now)
         states = tracker.get_track_states()
@@ -94,6 +102,20 @@ class StillPictureTests(WatchdogTestCase):
         for name, tracker in trackers(large_object_min_pct=0.0):
             with self.subTest(tracker=name, second_look='on'):
                 self.assertEqual(first_alert(tracker, frames, SecondLook()), (None, None))
+
+    def test_somebody_who_stands_while_the_model_forgets_them_is_an_object(self):
+        """An arm that came in and stands changes nothing any more, as an old place does. But the empty scene looks different."""
+        street, boxes = scene(), list(dissolving())
+        body = boxes[0]
+        for size in (1, 2):
+            big = lambda picture: cv2.resize(picture, None, fx=size, fy=size, interpolation=cv2.INTER_CUBIC)  # noqa: E731
+            for stands, reason in ((plain(street, body), 'shrink'), (street, None)):
+                frames = [(big(stands), [tuple(size * v for v in box)]) for box in boxes]
+                for name, tracker in trackers(large_object_min_pct=0.0):
+                    with self.subTest(tracker=name, size=size, reason=reason):
+                        tracker.set_frame_size(size * WIDTH, size * HEIGHT)
+                        found = first_alert(tracker, frames, SecondLook(), empty=street.astype(np.float32))
+                        self.assertEqual(found[1], reason)
 
     def test_a_shade_that_spreads_over_a_wall_with_detail_is_no_object(self):
         """Much darker than before, yet every stone of the wall is still there."""
@@ -322,7 +344,7 @@ class OldProofTests(WatchdogTestCase):
         raws, found = {}, []
         for index, (picture, boxes) in enumerate(steps):
             now = 10.0 + index / FPS
-            look.see(picture, mask_of([box for box in boxes.values() if box is not None]), now)
+            look.see(picture, mask_of([box for box in boxes.values() if box is not None]), now, scene().astype(np.float32))
             states = []
             for number, box in boxes.items():
                 raw = raws.setdefault(number, Raw(number))
@@ -400,6 +422,10 @@ class OldProofTests(WatchdogTestCase):
         self.assertEqual(len(self.alerts(steps, asked=False)), 2)
         self.assertEqual(len(self.alerts(steps)), 1)
 
+    def test_somebody_who_is_left_standing_there_alerts(self):
+        steps = self.beside(lambda picture, box, index: (plain(picture, (box[0] - 8, box[1] - 8, box[2] + 8, box[3] + 8)), box))
+        self.assertEqual(len(self.alerts(steps)), 2)
+
     def test_somebody_who_was_taken_for_a_piece_and_goes_the_other_way_alerts(self):
         def second(picture, box, index):
             other = (box[0] - 3 * index, box[1], box[2] - 3 * index, box[3])
@@ -433,11 +459,12 @@ class SettingsTests(WatchdogTestCase):
 class ProgramTests(WatchdogTestCase):
     """The second look behind the shared processor, with blobs by hand, and what the window says about it."""
 
-    def run_processor(self, frames, tracker, **settings):
+    def run_processor(self, frames, tracker, empty=None, **settings):
         """[(result of the tracker stage)] as (held, new) for [(picture, boxes)]."""
         processor = BaseProcessor(dict(app.DEFAULT_SETTINGS, tracker_type=tracker, _capture_fps=FPS, **settings))
         processor.detection_enabled, out = True, []
         processor._object_memory()._next_id = 7                    # the program has seen six objects before
+        processor._light.background = empty
         for index, (picture, boxes) in enumerate(frames):
             processor._mask = mask_of(boxes)
             processor.blobs[:] = [Mock(minX=b[0], minY=b[1], maxX=b[2], maxY=b[3], area=500, fill=0.8, small=False) for b in boxes]
@@ -448,6 +475,16 @@ class ProgramTests(WatchdogTestCase):
     def dissolving_patch(self):
         """A patch of sun the model dissolves from its sides: its box shrinks, the picture stands still."""
         return [(scene(), [])] * 8 + [(scene(), [(100 + 2 * i, 60, 190 - 2 * i, 120)]) for i in range(20)]
+
+    def test_the_processor_knows_the_empty_scene(self):
+        boxes = list(dissolving())
+        body = plain(scene(), boxes[0])
+        for tracker in ('simple', 'ocsort'):
+            for stands, alerts in ((body, [[7]]), (scene(), [])):
+                with self.subTest(tracker=tracker, alerts=alerts):
+                    found = self.run_processor([(scene(), [])] * 8 + [(stands, [box]) for box in boxes],
+                                               tracker, empty=scene().astype(np.float32), large_object_min_pct=0.0)
+                    self.assertEqual([new for _held, new in found if new], alerts)
 
     def test_the_processor_asks_and_names_what_it_holds(self):
         for tracker in ('simple', 'ocsort'):

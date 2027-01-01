@@ -6,7 +6,8 @@ is asked too:
 * **Does anything change there at all?** The blob now is compared with the same place ``AGO_S`` ago, without the smooth part of the
   difference. Where nothing changed, it is the old place of somebody who left, or a patch of sun the model dissolves slowly; where
   it is only darker and every detail of before is still there, it is a shade. A change of the size proves nothing there, only a
-  way does, and twice the usual one. A large blob, or one that came in through the edge, gets no instant alert either where the
+  way does, and twice the usual one. Somebody who came and stands changes nothing either, but hardly any detail of the empty scene is
+  left there: that is an object, and no question is asked. A large blob, or one that came in through the edge, gets no instant alert either where the
   picture is what it was before the blob came: it may have come and stand already.
 * **Does something always stir there?** (``second_look_restless``, off by default: it took 12 alerts from one fountain and made a few
   people later.) Tracks that end without ever becoming an object leave a mark on a map that fades within a
@@ -32,6 +33,7 @@ INSTANT = ('large', 'entered')        # proofs without a way
 FLAT_LIGHT = 5.0                      # brightness levels a flat place may change as a whole and still be the same
 SHADE_FINE, SHADE_SHARE = 7.0, 0.4    # fine change up to this, and up to this share of the detail of both pictures: a shade
 LARGE_SHARE = 0.15                    # the same for a large blob that would alert at once: only an old place is that similar
+STANDS_FINE, STANDS_SHARE = 5.0, 0.87 # fine difference from the empty scene and its share of the detail: an object stands there
 CELL_PX = 4                           # of the map of restless places
 FADES_S = 60.0                        # a mark on the map falls to a third in this time
 SPLASH_SHARE = 0.02                   # of the picture; something larger is asked no question about its place
@@ -54,13 +56,13 @@ class SecondLook:
 
     def reset(self):
         """A new scene, or switched off."""
-        self._pictures, self._mask, self._scale = deque(), None, 1.0
+        self._pictures, self._mask, self._scale, self._empty = deque(), None, 1.0, None
         self._held, self._told = {}, set()
         self._marks, self._marked_at = None, 0.0        # the map of restless places and its time
         self._ways = {}                                 # number of a track that is no object yet -> [sights, cells it was in]
 
-    def see(self, picture, mask, now):
-        """The frame the blobs of this frame were found in, and their mask."""
+    def see(self, picture, mask, now, empty=None):
+        """The frame the blobs of this frame were found in, their mask, and the picture of the empty scene, if there is one."""
         if self._marks is None or self._pictures and self._pictures[-1][1].shape != picture.shape:
             self.reset()
             height, width = picture.shape[:2]
@@ -71,7 +73,7 @@ class SecondLook:
         while self._pictures[0][0] < now - KEPT_S:
             self._pictures.popleft()
         self._thin(now - AGO_S - AGO_SLACK_S)
-        self._mask = mask
+        self._mask, self._empty = mask, empty
 
     def _thin(self, until):
         """Of the pictures older than ``until`` the newest goes when it is close to the one before it."""
@@ -136,15 +138,15 @@ class SecondLook:
         """Nearly all the detail at ``box`` is what it was ``AGO_S`` ago. Stricter than a doubt: night lights touch half of the
         picture."""
         change = self._change(box)
-        return change is not None and change[0] < SHADE_FINE and change[1] < LARGE_SHARE
+        return change is not None and change[0] < SHADE_FINE and change[1] < LARGE_SHARE and not self._stands(box)
 
     def _doubt(self, reason, boxes, born):
         """(times the usual way, whether a change of the size counts, why), or None."""
         change = self._change(boxes[-1], born if reason in INSTANT else math.inf)
         if reason in INSTANT:
-            same = change is not None and change[0] < self.still and change[1] < LARGE_SHARE
+            same = change is not None and change[0] < self.still and change[1] < LARGE_SHARE and not self._stands(boxes[-1])
             return (1.0, True, 'still') if same else None
-        still = change is not None and self._same_picture(*change)
+        still = change is not None and self._same_picture(*change) and not self._stands(boxes[-1])
         if self._restless(boxes):
             return RESTLESS_WAY, not still, 'restless'
         return (STILL_WAY, False, 'still') if still else None
@@ -180,18 +182,33 @@ class SecondLook:
     def _change(self, box, born=math.inf):
         """The blob against the same place earlier, or None: brightness levels of change without its smooth part, the same as a
         share of the detail of both pictures, and the whole change."""
-        picture, before = self._pictures[-1][1], self._earlier(born)
-        if before is None:
-            return None
-        around = int(round(AROUND_PX * self._scale))
+        before = self._earlier(born)
+        return None if before is None else self._difference(box, before)
+
+    def _stands(self, box):
+        """Hardly any detail of the empty scene is left at ``box``. Somebody's old place, sun and shade keep some of it."""
+        found = None if self._empty is None else self._difference(box, self._empty)
+        return found is not None and found[0] > STANDS_FINE and found[1] > STANDS_SHARE
+
+    def _difference(self, box, other):
+        """The blob in the picture of now against the same place of ``other``, which may have another size; None outside."""
+        picture = self._pictures[-1][1]
+        (height, width), around = picture.shape[:2], int(round(AROUND_PX * self._scale))
         x1, y1, x2, y2 = (int(round(float(v))) for v in box[:4])
-        part = np.s_[max(0, y1 - around):y2 + around, max(0, x1 - around):x2 + around]
-        if not self._mask[part].size:
+        x1, y1, x2, y2 = max(0, x1 - around), max(0, y1 - around), min(width, x2 + around), min(height, y2 + around)
+        if x1 >= x2 or y1 >= y2:
             return None
-        inside = self._small(self._mask[part], cv2.INTER_NEAREST) > 0
+        inside = self._small(self._mask[y1:y2, x1:x2], cv2.INTER_NEAREST) > 0
         if not inside.any():
             return None
-        now_grey, then_grey = (self._grey(self._small(each[part], cv2.INTER_AREA)) for each in (picture, before))
+        now_grey = self._grey(self._small(picture[y1:y2, x1:x2], cv2.INTER_AREA))
+        if other.shape == picture.shape:
+            then = self._small(other[y1:y2, x1:x2], cv2.INTER_AREA)
+        else:
+            down, right = other.shape[0] / height, other.shape[1] / width
+            then = other[int(y1 * down):max(int(y1 * down) + 1, round(y2 * down)), int(x1 * right):max(int(x1 * right) + 1, round(x2 * right))]
+            then = cv2.resize(then, now_grey.shape[::-1], interpolation=cv2.INTER_AREA)
+        then_grey = self._grey(then)
         whole = now_grey - then_grey
         fine = float(self._fine(whole)[inside].mean())
         detail = float((self._fine(now_grey) + self._fine(then_grey))[inside].mean())

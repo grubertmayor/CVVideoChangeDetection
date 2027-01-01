@@ -1282,7 +1282,7 @@ class BaseProcessor:
             second.reset()
             return None
         second.still, second.restless = (float(self._second_setting(key)) for key in ('second_look_still', 'second_look_restless'))
-        second.see(bgr_frame, self._mask, now)
+        second.see(bgr_frame, self._mask, now, self._light.background)
         confirmer.second_look = second
         return second
 
