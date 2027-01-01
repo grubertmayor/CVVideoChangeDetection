@@ -85,6 +85,14 @@ class Lost(WatchdogTestCase):
         self.assertEqual(found['won'], [('a/b', 'gsoc', 'simple', 'c2')])
         self.assertEqual(found['later'], [('a/b', 'gsoc', 'simple', 'c3', 0.5, 1.6)])
 
+    def test_a_missing_run_without_objects_is_an_error_too(self):
+        """The street has no list of objects: a run that is not there must not look like a gain."""
+        street = [{'video': fa.STREET, 'model': 'gsoc', 'tracker': t, 'objects': [], 'alerts': []} for t in ('simple', 'ocsort')]
+        with self.assertRaises(ValueError):
+            fa.compared(street, street[:1])
+        with self.assertRaises(ValueError):
+            fa.compared(street, [])
+
     def test_runs_without_a_partner_are_an_error(self):
         with self.assertRaises(ValueError):
             fa.compared([self.run_of(c1=0.5)], [])

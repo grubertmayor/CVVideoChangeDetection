@@ -251,7 +251,11 @@ def objects_of(rows):
 
 
 def compared(before, after):
-    """Objects by name: lost, won, later by more than a second; the times to the alert."""
+    """Objects by name: lost, won, later by more than a second; the times to the alert. An unfinished run is an error: its
+    missing clips would look like alerts that are gone."""
+    clips = [{(r['video'], r['model'], r['tracker']) for r in rows} for rows in (before, after)]
+    if clips[0] != clips[1] or not clips[0]:
+        raise ValueError('the two runs do not hold the same clips, {} and {}: {}'.format(*map(len, clips), sorted(clips[0] ^ clips[1])[:5]))
     first, second = objects_of(before), objects_of(after)
     if set(first) != set(second):
         raise ValueError('the two runs do not hold the same clips: {}'.format(sorted(set(first) ^ set(second))[:5]))
@@ -306,7 +310,7 @@ def comparison(before, after):
     found = compared(before, after)
     count = lambda rows: (sum(a['kind'] == 'false' for r in rows for a in r['alerts']),  # noqa: E731
                           len(events([a for r in rows for a in r['alerts']])))
-    lines = ['false alerts {} -> {}, events {} -> {}'.format(*(v for pair in zip(count(before), count(after)) for v in pair)),
+    lines = ['{} clips; false alerts {} -> {}, events {} -> {}'.format(len(before), *(v for pair in zip(count(before), count(after)) for v in pair)),
              'missed {} -> {} of {}; lost {}, won {}; own alert lost {}, won {}'.format(
                  *found['missed'], found['objects'], len(found['lost']), len(found['won']), len(found['own_lost']), len(found['own_won']))]
     if all(found['times']):
