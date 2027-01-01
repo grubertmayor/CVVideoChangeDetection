@@ -26,6 +26,7 @@ import motion_confirmer
 from tools.comparator import collect, dataset, describe, videos
 from tools.comparator import pictures as p
 from tools.comparator.decide import HALF, NEVER, TWICE, USUAL, Decider
+from tools.comparator.export import opened
 
 RUNS = videos.WORK / 'runs'
 RULES = {'before': None, 'never': (NEVER, None), 'twice': (TWICE, None), 'half': (USUAL, HALF), 'never+half': (NEVER, HALF),
@@ -36,7 +37,7 @@ class Net:
     """A stored network in cv2.dnn."""
 
     def __init__(self, path, wider=None):
-        self.net, self.wider, self.costs = cv2.dnn.readNetFromONNX(str(path)), wider, []
+        self.net, self.wider, self.costs = opened(path), wider, []
 
     def score(self, now, empty, mask, box):
         begin = time.perf_counter()

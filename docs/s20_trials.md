@@ -45,15 +45,15 @@ for day and night. 16 000 made samples. 5 folds by video, `python -m tools.compa
 | f_h4 | f, 4 heads, their mean counts (10 epochs) | 38.6% (15.4%, 61.9%) | 56.7% (31.8%, 81.6%) | 24.6%-56.5% | worse: dropped |
 | f_ema | f, running average of the weights 0.998 (10 epochs) | 35.7% (13.7%, 57.7%) | 52.7% (27.3%, 78.2%) | 28.1%-52.3% | worse: dropped |
 | f8 | f, 8 changed copies per look instead of 4 | 43.8% (17.5%, 70.1%) | 61.3% (39.2%, 83.5%) | 33.7%-58.7% | equal: a frozen encoder does not need more |
-| tf8 | tf, 8 changed copies, 6 epochs; folds 0 and 1 only (tf there: 55.5% unseen, 69.5% learned) | 56.0% (34.2%, 77.8%) | 60.3% (38.7%, 81.9%) | 37.6%-70.2% | gap 14 -> 4 points, unseen equal: kept |
 | tf8d | tf8, dropout 0.4, weight decay 0.1; folds 0 and 1 | 52.7% (27.6%, 77.8%) | 57.2% (35.0%, 79.5%) | 35.7%-77.3% | no gain: the gap is closed already |
-| t208 | t20, 8 changed copies, 6 epochs; folds 0 and 1 (t20 there: 47.4%, 73.9%) | 53.8% (33.4%, 74.1%) | 70.1% (49.5%, 90.6%) | 42.4%-71.1% | helps: +6 |
 | s20 | one network for both pictures and the mask, every layer learns (`kind=stack`), 10 epochs; folds 0 and 1 | 24.6% (19.6%, 29.6%) | 88.3% (81.7%, 95.0%) | 14.0%-75.8% | better at 90-98% kept, worse at 99%: dropped, though it needs 3.3 ms per look instead of 5.3 |
 | tf8r | tf8, learns harder (rate 1e-3, encoder 3e-4, 8 epochs); folds 0 and 1 | 48.2% (33.4%, 63.0%) | 69.7% (56.6%, 82.9%) | 24.9%-71.1% | worse: the gap opens again |
 | t208r | t208, learns harder; folds 0 and 1 | 40.6% (25.7%, 55.6%) | 73.6% (64.3%, 82.9%) | 16.0%-73.5% | worse, the same way |
 | tf8w | tf8r with a larger head: width 128, 2 layers; folds 0 and 1 | 40.3% (25.1%, 55.6%) | 74.0% (61.4%, 86.6%) | 23.7%-68.0% | worse: a larger network only learns the videos by heart |
 | tf8l | tf8, half of the noise from tracks seen 8 times and more; folds 0 and 1 | 49.7% (29.1%, 70.4%) | 57.9% (35.3%, 80.4%) | 35.5%-74.1% | no gain |
-| tf8m | tf8, 40% made samples instead of 25%; folds 0 and 1 | 50.3% (26.6%, 74.1%) | 63.9% (40.3%, 87.5%) | 36.8%-71.8% | no gain at 99%, equal around it |
 | t208d | t208, dropout 0.4, weight decay 0.1; folds 0 and 1 | 47.4% (24.4%, 70.4%) | 68.9% (47.0%, 90.8%) | 39.4%-70.2% | no gain; seven trials in a row without one: the search ends here |
+| tf8 | tf, 8 changed copies, 6 epochs, all folds | 43.1% (24.3%, 61.9%) | 62.4% (42.4%, 82.4%) | 24.6%-59.6% | equal to tf; on folds 0 and 1 it closed the gap from 14 to 4 points |
+| t208 | t20, 8 changed copies, 6 epochs, all folds | 36.3% (25.1%, 47.4%) | 66.4% (51.0%, 81.7%) | 27.0%-56.2% | equal to t20 |
+| tf8m | tf8, 40% made samples instead of 25%, all folds | 37.9% (22.3%, 53.6%) | 60.3% (37.1%, 83.4%) | 29.4%-58.6% | not better |
 
 **Leak check by a fresh reviewer (after round 2, before the last runs).** No exam video, hand, light clip or sorted look in learning, thresholds or numbers; every fold network learned from exactly the videos outside its fold. Repaired: videos that look like the same place or the same storm (sidewalk, tramstop, abandonedBox; boats, canoe, overpass; blizzard, snowFall) lie in different folds of the first split. That split stays, or its runs could not be compared; the second split keeps them together, so its number is the stricter one and decides. Also repaired: made samples are counted as unseen only when their sprite is unseen too, the measuring in alerts takes the network by what the run itself kept, the exam refuses to run twice. Beside the headline stands the number with the threshold taken from the other four folds.

@@ -21,6 +21,7 @@ import numpy as np
 from tools import missed
 from tools.comparator import collect, describe, measure, videos
 from tools.comparator import pictures as p
+from tools.comparator.export import opened
 
 FOLDER = videos.WORK / 'exam'
 EARLY = (1, 3, 5)
@@ -162,7 +163,7 @@ def ask(run):
     if (folder / 'exam.md').exists():
         raise SystemExit('the exam is taken once: ' + str(folder / 'exam.md'))
     numbers = json.loads((folder / 'numbers.json').read_text(encoding='utf-8'))
-    net = cv2.dnn.readNetFromONNX(str(folder / 'final.onnx'))
+    net = opened(folder / 'final.onnx')
     lower, (variant, wide) = numbers['limits'][0], variant_of(run)
 
     def score(x):

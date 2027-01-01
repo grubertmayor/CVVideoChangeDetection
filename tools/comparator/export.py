@@ -35,6 +35,24 @@ def export(network, path, x):
                       input_names=['x'], output_names=['score', 'votes'])
 
 
+def opened(path, quick=True):
+    """The stored network in cv2.dnn: through OpenVINO where this OpenCV has it (half the time of its own way, the same numbers),
+    with the first, slow answer behind it."""
+    import cv2
+    ways = [cv2.dnn.DNN_BACKEND_INFERENCE_ENGINE] if quick else []
+    for way in [*ways, cv2.dnn.DNN_BACKEND_OPENCV]:
+        try:
+            net = cv2.dnn.readNetFromONNX(str(path))
+            net.setPreferableBackend(way)
+            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            net.setInput(np.zeros((1, 3, 96, 96), np.float32))
+            net.forward('score')
+            return net
+        except cv2.error:
+            if way == cv2.dnn.DNN_BACKEND_OPENCV:
+                raise
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('run')
@@ -47,16 +65,16 @@ def main():
         cv2.setNumThreads(1)
         with np.load(folder / 'export.npz') as data:
             x, stems, scores, votes = data['x'], data['stems'], data['score'], data['votes']
-        for stem, score, vote in zip(stems, scores, votes):
-            net, costs, worst = cv2.dnn.readNetFromONNX(str(folder / '{}.onnx'.format(stem))), [], 0.0
+        for stem, score, vote, quick in [(*each, quick) for each in zip(stems, scores, votes) for quick in (True, False)]:
+            net, costs, worst = opened(folder / '{}.onnx'.format(stem), quick), [], 0.0
             for number, sample in enumerate(x):
                 begin = time.perf_counter()
                 net.setInput(sample[None])
                 mine = net.forward(['score', 'votes'])
                 costs.append((time.perf_counter() - begin) * 1000)
                 worst = max(worst, abs(float(mine[0].ravel()[0]) - float(score[number])), float(np.abs(mine[1][0, 0] - vote[number]).max()))
-            print('{}: largest difference {:.2e} over {} samples; {:.2f} ms per look, p95 {:.2f}'.format(
-                stem, worst, len(x), np.median(costs), np.percentile(costs, 95)))
+            print('{}, {}: largest difference {:.2e} over {} samples; {:.2f} ms per look, p95 {:.2f}'.format(
+                stem, 'OpenVINO' if quick else "OpenCV's own way", worst, len(x), np.median(costs), np.percentile(costs, 95)))
         return
     import torch
     stems = sorted(path.stem for path in folder.glob('*.pt'))
