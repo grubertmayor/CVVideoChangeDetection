@@ -1,0 +1,37 @@
+"""The learner as a process of its own beside the detector."""
+import unittest
+
+import numpy as np
+
+from tests import WatchdogTestCase
+from tools.acontrario import evaluate, load
+
+
+def street(count=150):
+    """A noisy picture; from frame 90 on a dark box goes through it."""
+    rng = np.random.default_rng(0)
+    for index in range(count):
+        frame = np.clip(rng.normal(150, 2, (120, 160, 3)), 0, 255).astype(np.uint8)
+        if index >= 90:
+            left = 2 * (index - 90)
+            frame[40:80, left:left + 20] = 40
+        yield frame
+
+
+class Beside(WatchdogTestCase):
+    def test_the_detector_gets_what_the_other_process_learned(self):
+        got = load.run(street(), 15.0, evaluate.Setting(looks='hand'), beside=True, real_time=False, patient=True)
+        self.assertEqual(len(got.ms), 150 - load.NOT_COUNTED)
+        self.assertGreater(got.renewed, 5)                          # models that came over
+        self.assertGreater(got.scored, 20)                          # sights of the box that got a score
+        self.assertGreater(got.x, 1.0)                              # the largest of them: nothing like it was learned
+        self.assertGreater(got.learner_share, 0.0)
+
+    def test_alone(self):
+        got = load.run(street(60), 15.0, evaluate.Setting(looks='hand'), beside=False, real_time=False)
+        self.assertEqual((got.renewed, got.scored), (0, 0))
+        self.assertGreater(np.median(got.ms), 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

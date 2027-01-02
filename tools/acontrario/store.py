@@ -141,7 +141,7 @@ def _save(path, values):
     part.replace(path)
 
 
-def _weighed(looks, weights):
+def weighed(looks, weights):
     if weights is None or not len(looks):
         return looks
     return looks @ weights if weights.ndim == 2 else looks * weights
@@ -157,7 +157,7 @@ class Recorded:
             looks_ = np.load(_looks_path(clip, kept, colour, smallest))
             weights = VIEWS[view].weights() if callable(VIEWS[view].weights) else VIEWS[view].weights
             self.weights.append(None if weights is None else np.array(weights, np.float32))
-            self.views.append((sights_in(clip, view, colour, smallest, tracker), _weighed(looks_, self.weights[-1])))
+            self.views.append((sights_in(clip, view, colour, smallest, tracker), weighed(looks_, self.weights[-1])))
             path = clip.folder / 'pictures_{}.npy'.format(kept)
             if path.exists():
                 numbers = np.load(clip.folder / 'pictures_{}_frames.npy'.format(kept))
@@ -177,7 +177,7 @@ class Recorded:
         return self.views[0][0]
 
     def picture(self, index):
-        return tuple(_weighed(pictures[at[index]], weights) for (pictures, at), weights in zip(self.pictures, self.weights))
+        return tuple(weighed(pictures[at[index]], weights) for (pictures, at), weights in zip(self.pictures, self.weights))
 
     def batch(self, first, last):
         """The sights of the frames first ... last - 1."""
