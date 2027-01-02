@@ -24,7 +24,9 @@ def learned(video, setting, lengths=(LEARNED_S,), begin=0):
     if not all(path.exists() for path in paths.values()):
         clip, about = clips.long_clip(video), (setting.colour, setting.smallest)
         store.extract(clip, setting.looks, [about])
-        found = evaluate.learn(store.Recorded(clip, *about, setting.looks), setting, begin, lengths)
+        found, seen = evaluate.learn(store.Recorded(clip, *about, setting.looks), setting, begin, lengths, None if begin else clip.count)
+        if not begin:                                  # the same run is the live one
+            evaluate.keep(clip.folder / 'seen_{}.npz'.format(setting.key()), seen)
         for length, each in found.items():
             paths[length].write_bytes(pickle.dumps(each, protocol=5))
     return {length: pickle.loads(path.read_bytes()) for length, path in paths.items()}

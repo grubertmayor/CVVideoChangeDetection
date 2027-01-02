@@ -74,9 +74,10 @@ class Exam(WatchdogTestCase):
     def test_learned_on_one_clip_and_asked_on_another(self):
         box = (0, 0, 20, 20)
         leaves = [(n, 30 + 20 * n, 12, box) for n in range(10, 50)]
-        known = evaluate.learn(self.recorded(*leaves), evaluate.Setting(), 0, (30, 55))
+        known, seen = evaluate.learn(self.recorded(*leaves), evaluate.Setting(), 0, (30, 55), 900)
         self.assertEqual(sorted(known), [30, 55])
         self.assertGreater(len(known[55].scene.noise), len(known[30].scene.noise))
+        self.assertEqual(len(seen.x), 33 * 12 + 10)                           # the run went on to frame 900
         piece = self.recorded((8, 100, 30, box), (9, 300, 30, box))
         found = evaluate.ask(piece, known[55])
         self.assertGreater(found.x[piece.sights.track == 9].min(), 5)

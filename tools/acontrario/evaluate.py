@@ -67,14 +67,15 @@ class Learned:
         return float(rows.noise_factor(self.sights, self.seen, rule, [self.until])[0])
 
 
-def learn(recorded, setting, begin, lengths):
-    """{seconds of learning: Learned}, all of one run that starts at the second ``begin``."""
+def learn(recorded, setting, begin, lengths, last=None):
+    """({seconds of learning: Learned}, scores) of one run that starts at the second ``begin`` and ends behind the longest time, or at
+    the frame ``last``."""
     fps = recorded.clip.fps
     first = int(round(begin * fps))
-    last = min(recorded.clip.count, first + int(round((max(lengths) + 1) * fps)))
+    last = last or min(recorded.clip.count, first + int(round((max(lengths) + 1) * fps)))
     seen, frozen = store.watch(recorded, setting.scene, first, last, lengths)
     mine = store.cut(recorded.sights, first, last)
-    return {seconds: Learned(scene, mine, seen, begin + seconds) for seconds, scene in frozen.items()}
+    return {seconds: Learned(scene, mine, seen, begin + seconds) for seconds, scene in frozen.items()}, seen
 
 
 def ask(recorded, learned):
