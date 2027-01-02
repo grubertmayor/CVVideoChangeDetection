@@ -47,7 +47,10 @@ def own_folder():
 
 
 def masks(clip, colour=None):
-    """``colour``: the colour threshold, None for the one of our preset, 'author' for the authors' own values."""
+    """``colour``: the colour threshold; the one of our day preset means our preset, at night that of the night (None: the same);
+    'author' for the authors' own values."""
+    if colour == bare.model_settings(False)['subsense_min_color_dist_threshold']:
+        colour = None
     settings = bare.model_settings(clip.night, **({'author': True} if colour == 'author' else {'colour': colour}))
     name = 'author' if colour == 'author' else settings['subsense_min_color_dist_threshold']
     with own_folder():

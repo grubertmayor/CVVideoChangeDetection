@@ -87,5 +87,16 @@ class Extract(WatchdogTestCase):
         self.assertEqual(store.stretched(thin, (320, 240), (32, 32)).cells.tolist(), [[8, 8]])           # never nothing
 
 
+class NightAndDay(WatchdogTestCase):
+    def test_the_usual_threshold_is_that_of_our_preset(self):
+        """25 by day is 30 at night; another threshold is taken as it is."""
+        used = []
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(clips, 'WORK', Path(folder)), \
+                mock.patch.object(bare, 'record', lambda path, frames, settings: used.append((path.name, settings['subsense_min_color_dist_threshold'])) or []):
+            for night, colour in ((False, 25), (True, 25), (True, None), (True, 20)):
+                store.masks(clips.Clip('one', 15.0, night, (160, 120), 0, list, None), colour)
+        self.assertEqual(used, [('masks_25.pkl', 25), ('masks_30.pkl', 30), ('masks_30.pkl', 30), ('masks_20.pkl', 20)])
+
+
 if __name__ == '__main__':
     unittest.main()
