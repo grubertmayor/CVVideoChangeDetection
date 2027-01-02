@@ -11,7 +11,7 @@ from tools.opt.splits import CDNET_SPLITS, NIGHT_VIDEOS
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'datasets' / 'comparator'
 WORK = ROOT / '.bench' / 's20'
-CDNET = ROOT / 'datasets' / 'cdnet2014'
+CDNET = ROOT / 'datasets' / 'dataset'
 NEW_CLIPS = OUT / 'clips'                        # clips of the new categories, made like datasets/clips/cdnet
 MODELS, LEVELS = ('subsense', 'gsoc'), ('preset', 'loose')
 

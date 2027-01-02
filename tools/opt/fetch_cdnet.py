@@ -1,5 +1,5 @@
 """Download (or verify a manual download of) the CDnet 2014 categories used
-by the optimization harness into datasets/cdnet2014/<category>/<video>/.
+by the optimization harness into datasets/dataset/<category>/<video>/.
 
 Source: https://changedetection.net (no licence text; the site asks to
 acknowledge www.changedetection.net and cite Wang et al., "CDnet 2014: An
@@ -22,7 +22,7 @@ from collections import namedtuple
 from pathlib import Path
 
 BASE_URL = 'https://changedetection.net/static/dataset/'
-DEFAULT_ROOT = Path('datasets') / 'cdnet2014'
+DEFAULT_ROOT = Path('datasets') / 'dataset'
 
 CATEGORIES = {
     'dynamicBackground': ['boats', 'canoe', 'fall', 'fountain01', 'fountain02', 'overpass'],
