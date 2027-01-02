@@ -31,7 +31,7 @@ def masks(clip, colour=None):
     settings = bare.model_settings(clip.night, **({'author': True} if colour == 'author' else {'colour': colour}))
     name = 'author' if colour == 'author' else settings['subsense_min_color_dist_threshold']
     with own_folder():
-        return bare.record(clip.folder / 'masks_{}.pkl'.format(name), clip.frames, settings)
+        return bare.record(clip.folder / 'masks_{}.pkl'.format(name), clip.frames, settings)[:clip.count]
 
 
 def sights(clip, colour=25, smallest=80, cell=bare.CELL, **tracker):

@@ -1,0 +1,44 @@
+# S22 progress: SuBSENSE + a contrario + rank CUSUM + bare tracker
+
+State for a restart. Spec: `docs/s22-acontrario-cusum-trial-prompt.md` (not in git). Code `tools/acontrario/`, tests `tests/test_acontrario_*.py`,
+records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). Start commit: f011de6.
+
+## State
+
+- Gate: 1-5, 8 passed, 6 in the simpler form, 7 and 9 next.
+- Best setting: the starting point of the task, E+ with 5 x median and C > 2 h.
+- Rounds: 0. Without a gain: 0/6. Families tried: none.
+- Next: gate 7 on the street, the long videos, then all rows on all clips.
+
+## Gates
+
+| gate | result |
+|---|---|
+| 1 tail | passed: worst error 5.7e-14 for d = 1..16; r2 = 1e5, d = 6: -49979.05 |
+| 2 p-value | passed: K = 1 equals chi2; K = 4, d = 3: ratio 1.00-1.52, median 1.05, never below the exact value |
+| 3 learner | passed: unseen drawn data within 0.02 % of batch EM. Street, 12:15-13:30, not learned: ln likelihood 5 s -16.89, 15 s -16.43, 30 s -16.25, 1 min -16.13, 2 min -16.08, 4 min -16.18, 8 min -16.27, 11 min -16.16; share of cells with p <= 0.01: 0.0025-0.0032 |
+| 4 NFA | passed: 1000 random cases; n = 20 on 80x60: 2.0 / 4.1 / 71.5 / 186 within 3 % |
+| 5 CUSUM | passed: k = 0.5825; limits by an exact recursion, 1 in 20 000: 0.417 0.830 1.214 1.554 1.852 2.114 2.346 2.554 ... 4.503; mean run 307, delay 16.9 / 17.9, correlation 0.5 / 0.8: 82 / 46 |
+| 6 score and rank | **simpler form**, see below |
+| 8 frame | passed: «our pipeline» equals the program's bench on fountain01 (5 false, 1 of 4 missed) and overpass (2 false, 0 of 2), same frames, same times; masks recorded anew equal the stored ones, 513 of 513. Bare row by hand on fountain01, frames 301-500: 12 alerts, the same 12 |
+
+**Gate 6.** Hand-made features, sharing 9x9, K 48:
+
+| | noise x, median / 95 % | objects x, 10 % / median | noise U, median | objects with U >= 0.95, first 5 s / whole stay |
+|---|---|---|---|---|
+| fountain01 | 0.27 / 0.62 | 0.24 / 0.43 | 0.56 | 0.78 / 0.80 |
+| overpass | 0.24 / 0.60 | 1.42 / 3.99 | 0.31 | 0.99 / 0.46 |
+
+- overpass: who stays longer than 5 s without going through becomes noise (rule 2.6), so the rank of the later pieces falls. Before
+  that, which is when the alert comes, 99 % are above 0.95. The noise median is low because far cars behind the trees are in the history.
+- fountain01: cars of 13 px before a row of parked cars look like the place. Three repairs: narrower sharing (5x5, 3x3, 1x1), other
+  hand-made numbers (stronger colour, signed slopes, halves of the cell) and K 96, the network (x better: 55 % instead of 27 % of the
+  objects above 95 % of the noise; U worse: 0.75 and 0.90 on overpass). None reaches 0.90. Hand-made ones stay, the network comes back as a round.
+
+## Decisions
+
+- No `if __name__ == '__main__'` in the modules: `ui/coverage.py` would have to list them and the window must not change.
+- snowFall: the second half of the marked part has no answer («unknown» all over). Only the answered half is used: 95 s instead of 190.
+- Free places for the mosaic: fountain 160x120, snow 160x97, water 160x64, the rest mirrored.
+- The bare tracker joins blobs up to 160 px apart after 3 missed frames (its gate grows with the gap); the program's guard against
+  that lives in `object_memory.py` and is not part of this trial.

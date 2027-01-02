@@ -41,12 +41,21 @@ def last_open(row):
     return row['eval_first'] + int(OPEN_SHARE * (row['eval_last'] - row['eval_first'] + 1)) - 1
 
 
+def answered(row, video, step):
+    """The row without the end that comes without an answer: in some videos half of the marked part is «unknown» all over."""
+    from tools.comparator import collect
+    from tools.opt import cdnet
+    source = cdnet.Video(video)
+    return until(row, collect.last_answered(source, source.stepped(step)[:row['eval_last']]))
+
+
 def cdnet(video):
     from tools import false_alerts
     from tools.opt import evaluate
     name = video.replace('/', '_')
     row = next(row for row in track_real.clip_rows([name]))
     gt = evaluate.load_gt(row, track_real.CLIPS)
+    whole, row = row, answered(row, video, gt['step'])
     row = until(row, last_open(row) if video in IN_MOSAIC else row['eval_last'])
     path, size = track_real.CLIPS / row['clip'], tuple(gt['size'])
 
@@ -56,7 +65,7 @@ def cdnet(video):
                 return
             yield frame
     return Clip(name, float(row['fps']), bool(row['night']), size, int(row['eval_last']), frames,
-                Truth(row, gt, size, false_alerts._truth_of(video, gt)), CAUSES.get(video, ''), {'video': video})
+                Truth(row, gt, size, false_alerts._truth_of(video, gt)), CAUSES.get(video, ''), {'video': video, 'row': whole})
 
 
 def work_clips():
