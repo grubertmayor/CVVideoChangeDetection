@@ -73,6 +73,7 @@ class SendTest(SenderBase):
             n += 1
             self.aux.update(control(прожектор=min(1.0, n / 25)), armed=True)
             time.sleep(0.04)
+        self.aux.update(control(прожектор=1.0), armed=True)               # a busy PC does not get 25 turns into the second
         time.sleep(0.2)
         sent = self.servo_cmds(10)
         self.assertTrue(5 <= len(sent) <= 12, sent)                       # 10 Hz at most, not 25
