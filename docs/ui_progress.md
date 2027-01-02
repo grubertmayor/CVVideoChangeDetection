@@ -313,3 +313,5 @@ Nothing of it is built into the program. Gates, every round, tables: `docs/s22_p
 
 - Gates 8dd7ac5 to 35f67e4, rounds 21e0890 to 6adadf5 and ac0dcb1, review a7d029e, setting frozen 5c9c77a, work data be9c985, sealed run 2bfd5fd.
 - False / missed on the work data: bare SuBSENSE 67 / 5, our program 8 / 11, the trial 2 / 4. Sealed data, once: 44 / 13, 3 / 22, 1 / 22.
+- Full suite in parts of 15 files, each in its own process (one long process was stopped by the system for low memory): 3189 tests, 1
+  skipped, 3 red only because of how it was started (`FRAMEGUARD_RUNS_DIR` set, output in cp1251); started the usual way all three pass.
