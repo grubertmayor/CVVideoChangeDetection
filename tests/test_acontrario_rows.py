@@ -64,6 +64,11 @@ class Rows(WatchdogTestCase):
         self.assertEqual((young['B'], young['D'], young['E']), (3, 3, 3))
         self.assertIsNone(alerts([1] * 40, [1] * 40, known=19)['E'])
 
+    def test_row_f_waits_for_the_proof_of_motion(self):
+        sights, seen = track([10] * 30, [1] * 30)
+        for proof, frame in (({1: 90}, 102), ({1: 110}, 110), ({}, None)):
+            self.assertEqual(rows.decide(sights, seen, rows.Rule(), 1.0, ('F',), proof)['F'].get(1), frame)
+
     def test_factor_raises_every_limit(self):
         got = alerts([10] * 60, [1] * 60, factor=2.0)
         needed = next(t for t in range(1, 99) if t * (1 - rank_cusum.K) > 2 * H[min(t, 24) - 1])

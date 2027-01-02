@@ -104,12 +104,14 @@ class SightCount:
         return {'confirmed': len(times) >= self.needed, 'reason': 'seen', 'points': len(times)}
 
 
-def tracker_for(fps, night=False, rule=None, size=(320, 240), **values):
-    """The program's simple tracker with the values of our presets; ``values``: other ones, for the trials."""
+def tracker_for(fps, night=False, rule=None, size=(320, 240), proof=False, **values):
+    """The program's simple tracker with the values of our presets; ``values``: other ones, for the trials. ``proof``: with its
+    own proof of motion instead of ``rule``."""
     tracker = frame_processor.SimpleTracker()
     preset = {key: value for key, value in _preset(night).items() if key.startswith('tracker_')}
     tracker.update_settings(dict(preset, _capture_fps=fps, **values))
-    tracker.motion_confirmer = rule or SightCount(float('inf'))
+    if not proof:
+        tracker.motion_confirmer = rule or SightCount(float('inf'))
     tracker.motion_confirmer.configure(fps=fps)
     tracker.set_frame_size(*size)
     return tracker
@@ -180,6 +182,18 @@ def follow(masks, fps, night=False, smallest=SMALLEST, cell=CELL, **values):
 
 
 # -- what alerts
+
+def proofs(sights, night=False, **values):
+    """{track: frame} at which the program's proof of motion speaks for the track. The tracks are the same: who belongs to whom does
+    not depend on what is proven."""
+    rows, cols = sights.grid
+    tracker, out = tracker_for(sights.fps, night, size=(cols * CELL, rows * CELL), proof=True, **values), {}
+    at = np.searchsorted(sights.frame, np.arange(sights.count + 1))
+    for index in range(WARMUP, sights.count):
+        tracker.update([tuple(box) for box in sights.box[at[index]:at[index + 1]].tolist()], index, index / sights.fps)
+        out.update({number: index for number in tracker._newly_confirmed_ids})
+    return out
+
 
 def counted(sights, needed):
     """{track: frame of its alert}: seen in ``needed`` analysed frames."""

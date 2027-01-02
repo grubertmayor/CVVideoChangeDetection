@@ -125,5 +125,23 @@ class Recording(WatchdogTestCase):
         self.assertEqual((author['subsense_bg_samples'], author['subsense_required_bg_samples']), (50, 2))
 
 
+class MotionProof(WatchdogTestCase):
+    def test_who_goes_is_proven_and_who_shakes_is_not(self):
+        """Row F: when would the program's own proof of motion have spoken, track by track."""
+        rng = np.random.default_rng(0)
+        masks = np.zeros((90, 240, 320), np.uint8)
+        for index in range(30, 90):
+            x = 20 + 3 * (index - 30)
+            masks[index, 40:80, x:x + 20] = 255
+            y = 160 + int(rng.integers(-2, 3))
+            masks[index, y:y + 20, 200:220] = 255
+        sights = bare.follow(masks, 15.0)
+        proven = bare.proofs(sights)
+        walker, shaker = (next(int(t) for t, mine in sights.tracks().items() if sights.box[mine[0]][1] in rows_) for rows_ in ((40,), range(150, 170)))
+        self.assertIn(walker, proven)
+        self.assertTrue(33 <= proven[walker] <= 50, proven)
+        self.assertNotIn(shaker, proven)
+
+
 if __name__ == '__main__':
     unittest.main()

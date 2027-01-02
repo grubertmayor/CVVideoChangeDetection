@@ -1,7 +1,7 @@
 """What alerts, out of the recorded scores: every row of the table decides on the same sights.
 
-A: seen 3 times. A15: 15 times. B: A and a contrario. C: A and CUSUM. D: both. E: both, or CUSUM far above its limit. While there is no
-model yet every row is A; while hardly any noise is known, D and E are a contrario alone and C is A.
+A: seen 3 times. A15: 15 times. B: A and a contrario. C: A and CUSUM. D: both. E: both, or CUSUM far above its limit. F: E and our
+proof of motion. While there is no model yet every row is A; while hardly any noise is known, D and E are a contrario alone and C is A.
 """
 from dataclasses import dataclass
 
@@ -103,8 +103,9 @@ def live_factor(sights, seen, rule, every_s=5.0, order=None, share=None):
     return noise_factor(sights, seen, rule, at, order, share)[(sights.frame / sights.fps // every_s).astype(int)]
 
 
-def decide(sights, seen, rule=Rule(), factor=None, chosen=ROWS):
-    """{row: {track: frame of its alert}}. ``factor``: how much the limits are raised, one number or one per sight; None: live."""
+def decide(sights, seen, rule=Rule(), factor=None, chosen=ROWS, proof=None):
+    """{row: {track: frame of its alert}}. ``factor``: how much the limits are raised, one number or one per sight; None: live.
+    ``proof``: {track: frame} of the program's proof of motion, for row F."""
     order = Order(sights)
     x, rank, middle, known = (np.asarray(each)[order.by_track] for each in (seen.x, seen.rank, seen.middle, seen.known))
     share = over_limit(order, rank, rule)
@@ -122,4 +123,7 @@ def decide(sights, seen, rule=Rule(), factor=None, chosen=ROWS):
         'D': enough & (no_model | (strange & (no_noise | lasting))),
         'E': enough & (no_model | (strange & (no_noise | lasting)) | (long & ~no_noise)),
     }
+    if 'F' in chosen:
+        never = np.iinfo(np.int64).max
+        flags['F'] = flags['E'] & (order.frame >= np.array([proof.get(number, never) for number in order.track.tolist()], np.int64))
     return {name: order.first_true(flags[name]) for name in chosen}
