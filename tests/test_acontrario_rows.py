@@ -7,17 +7,17 @@ import numpy as np
 from tests import WatchdogTestCase
 from tools.acontrario import rank_cusum, rows
 from tools.acontrario.bare import Sights
-from tools.acontrario.scene import Seen
+from tools.acontrario.scene import SceneOptions, Seen
 
 H = rank_cusum.limits()
 
 
-def track(x, rank, middle=0.6, known=200, number=1, first=100):
+def track(x, rank, middle=0.6, known=200, number=1, first=100, tail=0.6):
     """(Sights, Seen) of one track seen in every frame."""
     n = len(x)
     sights = Sights(np.arange(first, first + n), np.full(n, number), np.tile([10, 10, 30, 30], (n, 1)), np.full(n, 400), np.arange(n + 1),
                     np.zeros((n, 2), int), 15.0, (60, 80), first + n)
-    return sights, Seen(np.array(x, float), np.array(rank, float), np.full(n, float(middle)), np.full(n, known))
+    return sights, Seen(np.array(x, float), np.array(rank, float), np.tile([middle, tail, tail, tail], (n, 1)), np.full(n, known))
 
 
 def alerts(x, rank, rule=rows.Rule(), factor=1.0, **about):
@@ -52,6 +52,12 @@ class Rows(WatchdogTestCase):
         self.assertIsNone(alerts([5] * 9, [1] * 9, middle=1.1)['B'])                       # c_f = 5.5
         self.assertEqual(alerts([5] * 9, [1] * 9, rows.Rule(factor=3), middle=1.1)['B'], 3)
         self.assertEqual(alerts([5] * 9, [1] * 9, middle=1.1, known=99)['B'], 3)           # too little noise so far: 3
+
+    def test_limit_may_follow_a_higher_part_of_the_noise(self):
+        """Shadows: half of the noise is weak, the rest is not. c_f = 1.5 x the 80 % quantile = 3, not 1.5 x the median."""
+        rule = rows.Rule(factor=1.5, level=.8, scene=SceneOptions(limit_range=(.3, 6)))
+        self.assertIsNone(alerts([2.9] * 9, [1] * 9, rule, middle=0.4, tail=2.0)['B'])
+        self.assertEqual(alerts([3.1] * 9, [1] * 9, rule, middle=0.4, tail=2.0)['B'], 3)
 
     def test_three_of_the_last_five(self):
         self.assertEqual(alerts([9, 0, 9, 0, 9, 0], [1] * 6)['B'], 5)
@@ -88,10 +94,10 @@ class NoiseFactor(WatchdogTestCase):
         parts.append(walker)
         sights = Sights(*(np.concatenate([getattr(s, name) for s, _ in parts]) for name in ('frame', 'track', 'box', 'area')),
                         np.arange(sum(len(s) for s, _ in parts) + 1), np.zeros((188, 2), int), 15.0, (60, 80), 1000)
-        seen = Seen(*(np.concatenate([getattr(s, name) for _, s in parts]) for name in ('x', 'rank', 'middle', 'known')))
+        seen = Seen(*(np.concatenate([getattr(s, name) for _, s in parts]) for name in ('x', 'rank', 'noise', 'known')))
         order = np.argsort(sights.frame, kind='stable')
         sights = Sights(sights.frame[order], sights.track[order], sights.box[order], sights.area[order], sights.begin, sights.cells, 15.0, (60, 80), 1000)
-        seen = Seen(*(getattr(seen, name)[order] for name in ('x', 'rank', 'middle', 'known')))
+        seen = Seen(*(getattr(seen, name)[order] for name in ('x', 'rank', 'noise', 'known')))
         rule = rows.Rule(ratio=1.5)
         worst = [max(t * (r - rank_cusum.K) / H[t - 1] for t in range(1, 7)) for r in 0.60 + 0.01 * np.arange(30)]
         factor = rows.noise_factor(sights, seen, rule, at=[0, 60])

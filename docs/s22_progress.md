@@ -52,3 +52,17 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
   stay, at 15 / 40 they do alert.
 - fountain01, highway: a track of less than 5 s is over before its noise is known, so the whole clip is «little noise» or has a history
   of real cars only. This is the price of short clips.
+
+## ResNet-50 against the light features (offline)
+
+VICReg weights (MIT licence), stages 1 and 2 at 256 x 256, PCA 24, K 128; one NFA out of both stages. 244 ms per picture against 9 (net)
+and 1.5 (hand-made). 25 / 80. x of the noise and of the objects, share of the object sights above 95 % of the noise:
+
+| | fountain01 noise 50 / 95 % | objects 50 % | above | overpass noise | objects | above | M, 5 min, noise |
+|---|---|---|---|---|---|---|---|
+| ResNet-50 | 0.43 / 0.88 | 1.58 | 0.73 | 0.32 / 0.70 | 4.21 | 0.99 | 0.69 / 1.63 |
+| hand-made, K 48 | 0.27 / 0.62 | 0.45 | 0.23 | 0.22 / 0.61 | 4.22 | 0.99 | 0.37 / 1.22 |
+| small network, K 48 | 0.19 / 0.54 | 0.46 | 0.43 | 0.10 / 0.41 | 2.38 | 0.92 | 0.22 / 0.84 |
+| both light ones | 0.25 / 0.51 | 0.47 | 0.43 | 0.18 / 0.54 | 3.78 | 0.98 | 0.31 / 1.10 |
+
+Row B: no false alert with any of them; fountain01 loses all 4 cars with any of them, because c_f stays 3 until 100 noise sights are known.

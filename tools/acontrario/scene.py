@@ -16,6 +16,7 @@ from tools.acontrario import nfa
 from tools.acontrario.learner import Learner, Options
 
 SIGHTS_THROUGH, WAY_THROUGH = 6, 1.5            # a track went through: so many sights, so many times its longer side
+LEVELS = (.5, .8, .9, .95)                      # quantiles of the noise that are kept
 MARGIN = 1                                      # cells around it that are not learned either
 
 
@@ -57,10 +58,11 @@ class Batch:
 
 @dataclass
 class Seen:
-    """Per sight: the score, its rank in the noise, the median of the noise and how many noise sights there are. NaN: no model yet."""
+    """Per sight: the score, its rank in the noise, the noise itself (its quantiles ``LEVELS``) and how many noise sights there are.
+    NaN: no model yet."""
     x: np.ndarray
     rank: np.ndarray
-    middle: np.ndarray
+    noise: np.ndarray
     known: np.ndarray
 
 
@@ -81,7 +83,7 @@ class Noise:
         self.options = options
         self.entries = deque()                  # (time, place, one (cells, looks) per view, or None)
         self.values = deque()
-        self._sorted, self._all = None, None
+        self._sorted, self._all, self._quantiles = None, None, None
 
     def __len__(self):
         return len(self.entries)
@@ -105,7 +107,7 @@ class Noise:
 
     def _sort(self):
         if self._sorted is None:
-            self._sorted, self._all = {}, sorted(self.values)
+            self._sorted, self._all, self._quantiles = {}, sorted(self.values), None
             for (_when, place, _look), x in zip(self.entries, self.values):
                 self._sorted.setdefault(place, []).append(x)
             for each in self._sorted.values():
@@ -121,17 +123,19 @@ class Noise:
         return (1 + below + (bisect.bisect_right(mine, x) - below) / 2) / (len(mine) + 1)
 
     @property
-    def middle(self):
+    def quantiles(self):
         self._sort()
-        return float(np.median(self._all)) if self._all else np.nan
+        if self._quantiles is None:
+            self._quantiles = np.quantile(self._all, LEVELS) if self._all else np.full(len(LEVELS), np.nan)
+        return self._quantiles
 
     def limit(self, factor):
-        return float(limit(self.middle, len(self), factor, self.options))
+        return float(limit(self.quantiles[0], len(self), factor, self.options))
 
 
-def limit(middle, known, factor, options=SceneOptions()):
-    """c_f of the scene: ``factor`` times the median of the noise. Never a high quantile: a few objects in the noise spoil it."""
-    return np.where(np.asarray(known) >= options.limit_least, np.clip(factor * np.nan_to_num(middle), *options.limit_range), options.limit_first)
+def limit(level, known, factor, options=SceneOptions()):
+    """c_f of the scene: ``factor`` times the median of the noise, or times another of its quantiles."""
+    return np.where(np.asarray(known) >= options.limit_least, np.clip(factor * np.nan_to_num(level), *options.limit_range), options.limit_first)
 
 
 class Schedule:
@@ -246,7 +250,7 @@ class Scene:
     def see(self, now, batch):
         """Scores of these sights by what is known so far; the blobs themselves are kept to become noise later."""
         count = len(batch.track)
-        out = Seen(*(np.full(count, np.nan) for _ in range(3)), np.full(count, len(self.noise)))
+        out = Seen(np.full(count, np.nan), np.full(count, np.nan), np.full((count, len(LEVELS)), np.nan), np.full(count, len(self.noise)))
         places = [self._place(box) for box in batch.box]
         looks = [[part.of(i) for part in batch.parts] for i in range(count)]
         for i in range(count):
@@ -262,7 +266,7 @@ class Scene:
             out.x = self._scores(looks)
             if len(self.noise):
                 out.rank = np.array([self.noise.rank(place, x) for place, x in zip(places, out.x)])
-                out.middle[:] = self.noise.middle
+                out.noise[:] = self.noise.quantiles
         return out
 
     def _place(self, box):

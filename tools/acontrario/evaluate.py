@@ -84,13 +84,13 @@ def ask(recorded, learned):
 
 def keep(path, seen):
     with open(path.with_suffix('.part'), 'wb') as sink:
-        np.savez(sink, x=seen.x, rank=seen.rank, middle=seen.middle, known=seen.known)
+        np.savez(sink, x=seen.x, rank=seen.rank, noise=seen.noise, known=seen.known)
     path.with_suffix('.part').replace(path)
 
 
 def kept(path):
     with np.load(path) as data:
-        return Seen(*(data[name] for name in ('x', 'rank', 'middle', 'known')))
+        return Seen(*(data[name] for name in ('x', 'rank', 'noise', 'known')))
 
 
 # -- why
@@ -128,7 +128,7 @@ def evidence(sights, seen, rule, factor, track, frame):
     raised = factor[i] if np.ndim(factor) else factor
     phase = 'no model' if np.isnan(seen.x[i]) else 'little noise' if seen.known[i] < rule.least else 'full'
     return {'track': int(track), 'frame': int(frame) + 1, 'box': sights.box[i].tolist(), 'sights': len(here), 'x': round(float(seen.x[i]), 2),
-            'c_f': round(float(limit(seen.middle[i], seen.known[i], rule.factor, rule.scene)), 2), 'U': round(float(seen.rank[i]), 3),
+            'c_f': round(float(limit(rule.of_noise(seen.noise)[i], seen.known[i], rule.factor, rule.scene)), 2), 'U': round(float(seen.rank[i]), 3),
             'm': int(seen.known[i]), 'C/h': round(float(share[here[-1]] / raised), 2), 'phase': phase}
 
 

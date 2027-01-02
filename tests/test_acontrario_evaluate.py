@@ -22,7 +22,7 @@ def sights(*tracks):
 def seen(given, **by_track):
     """x and U of every sight: {'t1': (x, U)}."""
     values = np.array([by_track['t{}'.format(t)] for t in given.track], float)
-    return Seen(values[:, 0], values[:, 1], np.full(len(given), .6), np.full(len(given), 500))
+    return Seen(values[:, 0], values[:, 1], np.full((len(given), 4), .6), np.full(len(given), 500))
 
 
 class Why(WatchdogTestCase):

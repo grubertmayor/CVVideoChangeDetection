@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from tools.acontrario import nfa, rank_cusum
-from tools.acontrario.scene import SceneOptions, limit, went_through
+from tools.acontrario.scene import LEVELS, SceneOptions, limit, went_through
 
 SEEN = 3
 ROWS = ('A', 'A15', 'B', 'C', 'D', 'E')
@@ -16,7 +16,8 @@ ROWS = ('A', 'A15', 'B', 'C', 'D', 'E')
 
 @dataclass(frozen=True)
 class Rule:
-    factor: float = 5.0                  # c_f = factor x median of the noise
+    factor: float = 5.0                  # c_f = factor x median of the noise ...
+    level: float = 0.5                   # ... or another quantile of it, one of scene.LEVELS
     soft: float = 2.0                    # E: C above soft x its limit needs no a contrario
     k: float = rank_cusum.K
     arl: int = 20000
@@ -28,6 +29,9 @@ class Rule:
     wait_s: float = 5.0
     history_s: float = 900.0
     scene: SceneOptions = SceneOptions()
+
+    def of_noise(self, quantiles):
+        return quantiles[:, LEVELS.index(self.level)]
 
 
 class Order:
@@ -107,13 +111,13 @@ def decide(sights, seen, rule=Rule(), factor=None, chosen=ROWS, proof=None):
     """{row: {track: frame of its alert}}. ``factor``: how much the limits are raised, one number or one per sight; None: live.
     ``proof``: {track: frame} of the program's proof of motion, for row F."""
     order = Order(sights)
-    x, rank, middle, known = (np.asarray(each)[order.by_track] for each in (seen.x, seen.rank, seen.middle, seen.known))
+    x, rank, level, known = (np.asarray(each)[order.by_track] for each in (seen.x, seen.rank, rule.of_noise(seen.noise), seen.known))
     share = over_limit(order, rank, rule)
     if factor is None:
         factor = live_factor(sights, seen, rule, order=order, share=share)
     share = share / (np.asarray(factor)[order.by_track] if np.ndim(factor) else factor)
     enough, no_model, no_noise = order.place >= SEEN - 1, np.isnan(x), known < rule.least
-    strange = order.recent(np.nan_to_num(x, nan=-np.inf) > limit(middle, known, rule.factor, rule.scene), nfa.SIGHTS) >= nfa.NEEDED
+    strange = order.recent(np.nan_to_num(x, nan=-np.inf) > limit(level, known, rule.factor, rule.scene), nfa.SIGHTS) >= nfa.NEEDED
     lasting, long = share > 1, share > rule.soft
     flags = {
         'A': enough,

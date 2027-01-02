@@ -188,7 +188,7 @@ def watch(recorded, options=SceneOptions(), begin=0, end=None, freeze_at=()):
         while left and index - begin >= left[0] * clip.fps - 1e-6:
             frozen[left.pop(0)] = scene.frozen()
     parts.append(scene.see(end / clip.fps, recorded.batch(done, end)))
-    seen = Seen(*(np.concatenate([getattr(part, name) for part in parts]) for name in ('x', 'rank', 'middle', 'known')))
+    seen = Seen(*(np.concatenate([getattr(part, name) for part in parts]) for name in ('x', 'rank', 'noise', 'known')))
     return seen, frozen
 
 
