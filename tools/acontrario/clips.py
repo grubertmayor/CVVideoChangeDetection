@@ -9,8 +9,8 @@ from tools.acontrario.truth import Truth
 
 WORK = track_real.ROOT / '.bench' / 's22'
 OPEN_SHARE = 0.8                       # of the marked part of a clip the mosaic is made of: the rest is its sealed end
-CAUSES = {'dynamicBackground/fountain01': 'fountain', 'dynamicBackground/overpass': 'leaves', 'shadow/cubicle': 'shadows',
-          'dynamicBackground/boats': 'water', 'badWeather/snowFall': 'snow'}
+CAUSES = {'dynamicBackground/fountain01': 'fountain', 'dynamicBackground/overpass': 'leaves', 'baseline/highway': 'branches', 'shadow/cubicle': 'shadows',
+          'dynamicBackground/boats': 'water', 'dynamicBackground/canoe': 'water', 'badWeather/snowFall': 'snow'}     # canoe: boats has no false alert at 25 / 80
 IN_MOSAIC = ('dynamicBackground/boats', 'badWeather/snowFall', 'dynamicBackground/fountain01')
 SEALED = ('dynamicBackground/fall', 'dynamicBackground/fountain02', 'badWeather/wetSnow', 'nightVideos/winterStreet')
 
@@ -26,6 +26,7 @@ class Clip:
     truth: Truth
     cause: str = ''
     about: dict = field(default_factory=dict)
+    begins: tuple = (0,)               # seconds at which learning may start; () for an exam piece: nothing is learned from it
 
     @property
     def folder(self):
@@ -138,7 +139,7 @@ def long_clip(name, sealed=False):
                 return
             yield frame
     return Clip(name + ('_sealed' if sealed else ''), float(lv.FPS), False, (lv.WIDTH, lv.HEIGHT), count, frames, truth,
-                {'S': 'branches', 'M': 'everything'}[video], {'begin': first - 1})
+                {'S': 'branches', 'M': 'everything'}[video], {'begin': first - 1}, () if piece else (0, 300, 600))
 
 
 # -- drawn hands and drawn light of the program's own bench

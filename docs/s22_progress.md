@@ -5,10 +5,10 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
 
 ## State
 
-- Gate: 1-5, 8 passed, 6 in the simpler form, 7 and 9 next.
+- Gate: 1-5, 7, 8 passed, 6 in the simpler form, 9 in work.
 - Best setting: the starting point of the task, E+ with 5 x median and C > 2 h.
 - Rounds: 0. Without a gain: 0/6. Families tried: none.
-- Next: gate 7 on the street, the long videos, then all rows on all clips.
+- Next: masks of the long videos, all rows on all clips, then the rounds.
 
 ## Gates
 
@@ -20,6 +20,7 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
 | 4 NFA | passed: 1000 random cases; n = 20 on 80x60: 2.0 / 4.1 / 71.5 / 186 within 3 % |
 | 5 CUSUM | passed: k = 0.5825; limits by an exact recursion, 1 in 20 000: 0.417 0.830 1.214 1.554 1.852 2.114 2.346 2.554 ... 4.503; mean run 307, delay 16.9 / 17.9, correlation 0.5 / 0.8: 82 / 46 |
 | 6 score and rank | **simpler form**, see below |
+| 7 learning not spoiled | passed: the same person every 15 s for 4 min on the street, 15 passes: the next one keeps 98 % of the score at full contrast, 99 % at half |
 | 8 frame | passed: «our pipeline» equals the program's bench on fountain01 (5 false, 1 of 4 missed) and overpass (2 false, 0 of 2), same frames, same times; masks recorded anew equal the stored ones, 513 of 513. Bare row by hand on fountain01, frames 301-500: 12 alerts, the same 12 |
 
 **Gate 6.** Hand-made features, sharing 9x9, K 48:
@@ -42,3 +43,11 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
 - Free places for the mosaic: fountain 160x120, snow 160x97, water 160x64, the rest mirrored.
 - The bare tracker joins blobs up to 160 px apart after 3 missed frames (its gate grows with the gap); the program's guard against
   that lives in `object_memory.py` and is not part of this trial.
+- The street is a recording of the screen: at times the program itself writes a plate upper right and lower right («втрати ...», S21 knew
+  the upper one). 18 of the 23 bare alerts in minutes 0-18 were these plates. Both places are painted over for good, as the clock was.
+  What is left are three dark cars (frames 1409-1483, 4875-4939, 6710-6900), marked by eye and by difference to the median picture.
+- Without the plates bare SuBSENSE has no false alert on the street and none on `boats` at 25 / 80. As the task says, one more video of
+  the cause comes in: `baseline/highway` for branches (2 bare false alerts), `dynamicBackground/canoe` for water. The street and boats
+  stay, at 15 / 40 they do alert.
+- fountain01, highway: a track of less than 5 s is over before its noise is known, so the whole clip is «little noise» or has a history
+  of real cars only. This is the price of short clips.

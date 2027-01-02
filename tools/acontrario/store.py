@@ -9,6 +9,7 @@ from tools.acontrario import bare, features
 from tools.acontrario.scene import Batch, Scene, SceneOptions, Schedule, Seen
 
 COLOURS, SMALLEST = (25, 20, 15), (80, 40)
+SHORT_S = 250                         # what starts later than the clip is only learned from for so long
 LOOKS = {'hand': (lambda: features.hand_made, features.CELL), 'net': (features.Network, features.NETWORK_CELL)}     # maker, cell in px
 
 
@@ -50,27 +51,30 @@ def _looks_path(clip, looks, colour, smallest, about=''):
     return clip.folder / 'looks_{}_{}_{}{}.npy'.format(looks, colour, smallest, about)
 
 
-def extract(clip, looks='hand', chosen=None, begins=(0,)):
-    """One pass over the pictures: the features of every sight's cells and of the pictures to learn from. ``begins``: the seconds
-    at which learning may start (the first 5 s are taken more often)."""
+def extract(clip, looks='hand', chosen=None):
+    """One pass over the pictures: the features of every sight's cells and of the pictures to learn from (in the first 5 s after
+    each of ``clip.begins`` they are taken more often)."""
     chosen = chosen or [(colour, smallest) for colour in COLOURS for smallest in SMALLEST]
     make, cell = LOOKS[looks]
     wanted = {key: sights(clip, *key, cell) for key in chosen if not _looks_path(clip, looks, *key).exists()}
     pictures = clip.folder / 'pictures_{}.npy'.format(looks)
-    numbers = sorted({index for begin in begins for index in learned_frames(clip, begin=int(round(begin * clip.fps)))})
-    learn = not pictures.exists() and bool(begins)
+    numbers = sorted({index for begin in clip.begins for index in learned_frames(clip, begin=int(round(begin * clip.fps)))
+                      if not begin or index < (begin + SHORT_S) * clip.fps})
+    learn = not pictures.exists() and bool(clip.begins)
     if not wanted and not learn:
         return
-    describe = make()
+    describe, unfinished = make(), pictures.with_suffix('.part')
     at = {key: np.searchsorted(each.frame, np.arange(clip.count + 1)) for key, each in wanted.items()}
-    out, kept, mine = {key: [] for key in wanted}, [], set(numbers)
+    out, kept, place = {key: [] for key in wanted}, None, {index: i for i, index in enumerate(numbers)}
     for index, frame in enumerate(clip.frames()):
         busy = [key for key in wanted if at[key][index] < at[key][index + 1]]
-        if not busy and not (learn and index in mine):
+        if not busy and not (learn and index in place):
             continue
         cells = describe(frame)
-        if learn and index in mine:
-            kept.append(cells)
+        if learn and index in place:
+            if kept is None:
+                kept = np.lib.format.open_memmap(unfinished, mode='w+', dtype=np.float32, shape=(len(numbers), *cells.shape))
+            kept[place[index]] = cells
         for key in busy:
             part = wanted[key].cells[wanted[key].begin[at[key][index]]:wanted[key].begin[at[key][index + 1]]]
             out[key].append(cells[part[:, 0], part[:, 1]])
@@ -78,7 +82,9 @@ def extract(clip, looks='hand', chosen=None, begins=(0,)):
         _save(_looks_path(clip, looks, *key), np.concatenate(each) if each else np.zeros((0, 6), np.float32))
     if learn:
         _save(clip.folder / 'pictures_{}_frames.npy'.format(looks), np.array(numbers))
-        _save(pictures, np.array(kept))
+        kept.flush()
+        del kept
+        unfinished.replace(pictures)
 
 
 def _save(path, values):

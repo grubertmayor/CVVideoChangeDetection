@@ -104,10 +104,17 @@ def tiles(video):
     return np.array([tile_of(track_bench.small(source.frame(native)), place) for native in natives]), place
 
 
+def painted(picture):
+    """The street without the two plates that the program itself writes on the recorded screen at times (S21 knew the upper one)."""
+    out = picture[:HEIGHT].copy()
+    out[:29, 192:], out[225:, 250:] = (230, 230, 210), (60, 70, 60)
+    return out
+
+
 def street(first, last):
     from tools import false_alerts
     for picture in false_alerts.street_frames(STREET_START_S + first / FPS, (last - first) / FPS):
-        yield picture[:HEIGHT].copy()
+        yield painted(picture)
 
 
 class Mosaic:

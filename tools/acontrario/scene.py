@@ -132,16 +132,19 @@ class Schedule:
     """When a picture is taken to learn from: ``start_pictures`` in the first seconds, then one every ``every_s``."""
 
     def __init__(self, options):
-        self.options, self.begin, self.last = options, None, None
+        self.options, self.begin, self.number = options, None, 0
+
+    def _due(self):
+        o = self.options
+        early = self.number < o.start_pictures
+        return self.begin + (self.number * o.start_s / o.start_pictures if early else o.start_s + (self.number - o.start_pictures) * o.every_s)
 
     def wants(self, now):
-        if self.begin is None:
-            return True
-        early = self.last - self.begin < self.options.start_s - 1e-6
-        return now - self.last >= (self.options.start_s / self.options.start_pictures if early else self.options.every_s) - 1e-6
+        return self.begin is None or now >= self._due() - 1e-6
 
     def took(self, now):
-        self.begin, self.last = now if self.begin is None else self.begin, now
+        self.begin = now if self.begin is None else self.begin
+        self.number += 1
 
     @classmethod
     def frames(cls, options, fps, begin, end):

@@ -36,7 +36,7 @@ def asked(name, setting, length=LEARNED_S, begin=0):
     known = learned(name[0], setting, (length,), begin)[length]
     path = clip.folder / 'asked_{}_{}_{}.npz'.format(setting.key(), begin, length)
     if not path.exists():
-        store.extract(clip, setting.looks, [(setting.colour, setting.smallest)], begins=())
+        store.extract(clip, setting.looks, [(setting.colour, setting.smallest)])
         evaluate.keep(path, evaluate.ask(store.Recorded(clip, setting.colour, setting.smallest, setting.looks), known))
     return evaluate.judged(clip, setting), evaluate.kept(path), known
 
@@ -83,6 +83,18 @@ def ours(name):
         from tools import track_real
         masks = track_real.masks(clip.about['row'], 'subsense', track_real.CACHE)
     return truth.judge(sights, clip.truth, None if masks is None else lambda index: masks[index]).score(alerts)
+
+
+def scan(names, setting, rules, chosen=('A', 'E')):
+    """{name: [{row: (false, [names of missed], objects)} per rule]}: other values behind the same scores."""
+    out = {}
+    for name in names:
+        ready = prepared(name, setting)
+        out[name] = []
+        for rule in rules:
+            got = scored(name, setting.but(**rule), chosen, ready)
+            out[name].append({row: (len(each['false']), [o['id'] for o in each['objects'] if not o['shown']], len(each['objects'])) for row, each in got.items()})
+    return out
 
 
 # -- sums and targets

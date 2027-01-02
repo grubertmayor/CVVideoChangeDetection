@@ -52,6 +52,18 @@ class FreePlace(WatchdogTestCase):
         self.assertTrue((np.abs(np.diff(tile[:, 0, 0].astype(int))) <= 1).all())     # mirrored at the seam: no edge of its own
 
 
+class Street(WatchdogTestCase):
+    def test_the_plates_of_the_program_never_show(self):
+        """The recording is one of the screen: at times the program writes «втрати» on it, upper right and lower right."""
+        rng = np.random.default_rng(0)
+        calm = rng.integers(0, 255, (262, 320, 3), np.uint8)
+        plate = calm.copy()
+        plate[0:28, 193:320], plate[226:262, 252:320] = (60, 40, 40), (30, 30, 130)
+        np.testing.assert_array_equal(lv.painted(calm), lv.painted(plate))
+        self.assertEqual(lv.painted(calm).shape, (240, 320, 3))
+        np.testing.assert_array_equal(lv.painted(calm)[30:220], calm[30:220])
+
+
 class Objects(WatchdogTestCase):
     def test_plan_of_one_version(self):
         for version in (1, 2, 3):
