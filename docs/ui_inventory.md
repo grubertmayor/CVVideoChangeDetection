@@ -140,6 +140,9 @@
 | configuration | NoWheelDoubleSpinBox | large_object_min_pct | large_object_min_pct |  | large_object_min_pct: Великий новий об’єкт (% кадру) | Детектор → Трекінг |
 | configuration | QCheckBox | edge_entry_enabled | edge_entry_enabled |  | edge_entry_enabled: Ловити об’єкти, що заходять з краю | Детектор → Трекінг |
 | configuration | QCheckBox | tracker_edge_proof_enabled | tracker_edge_proof_enabled |  | tracker_edge_proof_enabled: Ловити об’єкти, що виходять з-за перешкоди | Детектор → Трекінг |
+| configuration | QCheckBox | second_look_enabled | second_look_enabled |  | second_look_enabled: Перепитувати перед тривогою | Детектор → Трекінг |
+| configuration | NoWheelDoubleSpinBox | second_look_still | second_look_still |  | second_look_still: Перепитування: нерухома картинка | Детектор → Трекінг |
+| configuration | NoWheelDoubleSpinBox | second_look_restless | second_look_restless |  | second_look_restless: Перепитування: неспокійне місце | Детектор → Трекінг |
 | configuration | NoWheelDoubleSpinBox | tracker_shift_w040 | tracker_shift_w040 |  | tracker_shift_w040: Доказ руху за 0,4 с: зсув | Детектор → Трекінг |
 | configuration | NoWheelDoubleSpinBox | tracker_t_w040 | tracker_t_w040 |  | tracker_t_w040: Доказ руху за 0,4 с: певність | Детектор → Трекінг |
 | configuration | NoWheelDoubleSpinBox | tracker_straight_w040 | tracker_straight_w040 |  | tracker_straight_w040: Доказ руху за 0,4 с: прямолінійність | Детектор → Трекінг |

@@ -298,3 +298,11 @@ Numbers and open limits: `docs/s17_progress.md`.
 ## Test of 100 DISARM toggles (branch feature/disarm-test)
 
 - The baseline is taken after the last press is handled d68af2c; the program is unchanged. The full suite was not run.
+
+## S21: fewer false alerts on the real videos, «Перепитувати перед тривогою» (branch feature/s21-false-alerts)
+
+Numbers and open limits: `docs/s21_progress.md`.
+- Catalogue ea6e20b, 193eaec; the second look 0f6ea43; found by the review 2002a81, 2595391; found by `room_bench` f134809; documents 0d97c6c;
+  red tests 1c10116, 7015f3c.
+- False events on 32 work videos 40 -> 25, on 8 check videos 37 -> 37, no object lost. Full suite: 3065 tests, 4 red, repaired one by one.
+

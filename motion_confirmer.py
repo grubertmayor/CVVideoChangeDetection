@@ -158,6 +158,7 @@ class MotionConfirmer:
                  large_min_pct=DEFAULT_LARGE_MIN_PCT, edge_proof=True, edge_entry=False):
         self.quiet_since = -math.inf
         self.jump = (math.inf, -math.inf)
+        self.second_look = None                              # asks about the picture before a track is confirmed (S21)
         self.large_min_pct, self.edge_proof, self.edge_entry = DEFAULT_LARGE_MIN_PCT, True, False
         self.thresholds = dict(DEFAULTS)
         self.last_metrics = {}
@@ -209,21 +210,35 @@ class MotionConfirmer:
         return max(MIN_POINTS, self.min_hits)
 
     @staticmethod
-    def _reject(reason='insufficient_history'):
+    def refuse(reason='insufficient_history'):
         return {'confirmed': False, 'reason': reason, 'points': 0, 'window': 0.0, 'speed': 0.0, 't_stat': 0.0,
                 'net_body': 0.0, 'straightness': 0.0, 'max_step': 0.0, 'body': 0.0, 'growth': 0.0, 'conditions': {}}
 
     def is_confirmed(self, boxes, times=None):
         return bool(self.metrics(boxes, times)['confirmed'])
 
-    def metrics(self, boxes, times=None, small=False):
-        """The decision and the numbers of the window that proved it (else of the window nearest to a proof)."""
-        self.last_metrics = self._decide(boxes, times, small)
+    def metrics(self, boxes, times=None, small=False, way=1.0):
+        """The decision and the numbers of the window that proved it (else of the window nearest to a proof). ``way``: how many
+        times the usual way, or change of the size, is asked for."""
+        self.last_metrics = self._decide(boxes, times, small, way)
         return dict(self.last_metrics)
 
     def judge(self, boxes, times, born, small=False):
         """The decision about a track that is seen now: it moves, it is large and new, or it came in through the edge."""
-        result = self.metrics(boxes, times, small) if len(times) >= self.required_observations else self._reject()
+        result = self._first_look(boxes, times, born, small)
+        return self._ask(result, boxes, times, (born, id(times)), small, born)
+
+    def prove_again(self, boxes, times, key):
+        """The proof of motion for a track whose first proof is spent (``object_memory``); ``key`` names it."""
+        return self._ask(self.metrics(boxes, times), boxes, times, key)
+
+    def _ask(self, result, boxes, times, key, small=False, born=math.inf):
+        if self.second_look is not None:
+            result = self.last_metrics = self.second_look.judge(self, result, boxes, times, key, small, born)
+        return result
+
+    def _first_look(self, boxes, times, born, small):
+        result = self.metrics(boxes, times, small) if len(times) >= self.required_observations else self.refuse()
         if small:
             return result
         if not result['confirmed'] and self._large_and_new(boxes, times, born):
@@ -287,16 +302,16 @@ class MotionConfirmer:
                 return True
         return False
 
-    def _decide(self, boxes, times, small=False):
+    def _decide(self, boxes, times, small=False, way=1.0):
         if times is None:
             times = [index / self.fps for index in range(len(boxes))]
         seen = [(t, b) for t, b in zip(times, boxes) if b is not None]
         if len(seen) < self.required_observations:
-            return self._reject()
+            return self.refuse()
         since = seen[-1][0] - self.history_s
         seen = [item for item in seen if item[0] >= since]
         if len(seen) < self.required_observations:
-            return self._reject()
+            return self.refuse()
         t = np.array([item[0] for item in seen], dtype=np.float64)
         b = np.array([item[1][:4] for item in seen], dtype=np.float64)
         x, y = (b[:, 0] + b[:, 2]) / 2.0, (b[:, 1] + b[:, 3]) / 2.0
@@ -305,7 +320,7 @@ class MotionConfirmer:
         jump = _jumps(t, x, y, size)
         best = None
         for window, shift, t_min, straight in self._motion_small if small else self._motion:
-            result = self._moves(window, shift, t_min, straight, t, x, y, size, jump)
+            result = self._moves(window, shift * way, t_min, straight, t, x, y, size, jump)
             if result is None:
                 continue
             if result['confirmed']:
@@ -313,17 +328,17 @@ class MotionConfirmer:
             if best is None or sum(result['conditions'].values()) > sum(best['conditions'].values()):
                 best = result
         if small:
-            return best if best is not None else self._reject('window_too_short')
-        result = self._steady_edge(t, x, b, h, size) if self.edge_proof else None
+            return best if best is not None else self.refuse('window_too_short')
+        result = self._steady_edge(t, x, b, h, size, way) if self.edge_proof else None
         if result is not None:
             return result
         for window, change, t_min in self._growth:
-            result = self._grows(window, change, t_min, t, w, h, size)
+            result = self._grows(window, change * way, t_min, t, w, h, size)
             if result is not None:
                 return result
-        return best if best is not None else self._reject('window_too_short')
+        return best if best is not None else self.refuse('window_too_short')
 
-    def _steady_edge(self, t, x, b, h, size):
+    def _steady_edge(self, t, x, b, h, size, way=1.0):
         """The same proof with the upper or the lower edge in place of the centre, else None."""
         high = h.tolist()
         if max(high) < GREW * min(high):
@@ -331,6 +346,7 @@ class MotionConfirmer:
         # a few numbers are faster without numpy, and most tracks end at one of these cheap tests
         times, xs, body, sides = t.tolist(), x.tolist(), size.tolist(), None
         for window, shift, t_min, straight in self._motion:
+            shift *= way
             first = bisect.bisect_left(times, times[-1] - window - 1e-6)
             n = len(times) - first
             if n < MIN_POINTS or max(high[first:]) < GREW * min(high[first:]):
@@ -356,7 +372,7 @@ class MotionConfirmer:
             return None
         x, y, body = x[first:], y[first:], float(size[first:].mean())
         net = math.hypot(x[-1] - x[0], y[-1] - y[0])
-        result = dict(self._reject('none'), points=n, window=window, net_body=net / body, body=body,
+        result = dict(self.refuse('none'), points=n, window=window, net_body=net / body, body=body,
                       max_step=float(jump[first:].max()))
         conditions = result['conditions'] = {'net_body': result['net_body'] >= shift,
                                              'max_step': result['max_step'] <= self.max_step_bodies}
@@ -398,5 +414,5 @@ class MotionConfirmer:
         for side in (wide, high):
             if float(centred @ (side - side.mean())) / spread * slope < self.thresholds['tracker_growth_sides'] * slope * slope:
                 return None
-        return dict(self._reject('growth' if slope > 0 else 'shrink'), confirmed=True, points=n, window=window, body=body,
+        return dict(self.refuse('growth' if slope > 0 else 'shrink'), confirmed=True, points=n, window=window, body=body,
                     t_stat=strength, growth=slope * span, conditions={'growth': True})

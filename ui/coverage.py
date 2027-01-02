@@ -50,7 +50,12 @@ CONSOLE_ONLY = ('tools/opt', 'presets', 'eval_events', 'eval_corruption', 'eval_
                 # S12: the link model (fit from ride records)
                 'fit_link', 'link_model', 'link_bench',
                 # S17: the virtual network of many robots, its long runs, three SITL rovers with one number
-                'robot_net', 'robot_soak', 'sitl_net')
+                'robot_net', 'robot_soak', 'sitl_net',
+                # S20: tools/comparator, training and measuring the comparator network; not part of the program
+                'alerts', 'changes', 'choose_own', 'collect', 'dataset', 'describe', 'exam', 'export', 'fetch', 'made', 'measure',
+                'pixels', 'sheets', 'sort_window', 'train', 'videos',
+                # S21: the catalogue of the false alerts on the real videos
+                'false_alerts')
 
 # pixi tasks that are another name of a tool above
 PIXI_ALIASES = {'run': 'app', 'run_webcam': 'app'}

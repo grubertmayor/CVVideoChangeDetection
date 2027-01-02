@@ -8,6 +8,7 @@
 The scenes come from tools.track_scenes and run through the same processors as the app. What the background model found
 (blobs per frame) is kept in ``--cache``: another tracker setting on the same scenes needs seconds, not minutes.
 ``--full`` runs the whole processor on every frame instead (brightness changes: the model itself is under test).
+Stored blobs carry no picture, so what the picture is asked before an alert (``second_look.py``, S21) is under test only there.
 
 «пропущено» counts the objects the alarm never went off on: no box of an alerted identity ever covered them (tools.missed).
 «без власної тривоги» also counts a person who walked beside another one inside the same alerted box.

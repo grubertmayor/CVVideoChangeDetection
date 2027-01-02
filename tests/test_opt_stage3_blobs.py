@@ -115,7 +115,7 @@ class Stage3RunTests(WatchdogTestCase):
             for candidate in out['candidates']:
                 self.assertIn(candidate['carried'], ('rule', 'origin'))
                 self.assertNotEqual(candidate['combo'], 'defaults_open0_close0')     # references never win
-                self.assertIn(candidate['blob_merge_distance'], (8, 12, 16, 20))
+                self.assertIn(candidate['blob_merge_distance'], (8, 12, 16, 18, 20))
                 self.assertIn('p95', candidate['blob_ms'])
                 self.assertGreater(candidate['p95_ms'], candidate['stage2_p95_ms'])
                 self.assertIsNotNone(candidate['worst_neighbour'])

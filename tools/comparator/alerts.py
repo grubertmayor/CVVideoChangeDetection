@@ -52,11 +52,19 @@ class Stored:
 
     def __init__(self, run):
         from tools.track_real import _unpack
-        self.masks, self.scenes, self._unpack = run['masks'], collect.stored_scenes(run), _unpack
-        self.index, self.scene, self.picture = 0, None, None
+        self.masks, self._scenes, self._unpack = run['masks'], collect.stored_scenes(run) if 'scenes' in run else None, _unpack
+        self.index, self.picture, self._at, self._scene = 0, None, 0, None
+
+    @property
+    def scene(self):
+        """The model's empty scene at this frame; unpacked only when it is asked for."""
+        while self._at < self.index:
+            self._scene = next(self._scenes)
+            self._at += 1
+        return self._scene
 
     def apply(self, picture, *args, **kwargs):
-        self.picture, self.scene = picture, next(self.scenes)
+        self.picture = picture
         mask = self._unpack(self.masks[self.index])
         self.index += 1
         return mask.copy()
@@ -112,7 +120,7 @@ class Gate:
         way = USUAL if number is None else self.decider.way(number, boxes[-1], self.picture)
         if way == NEVER:
             self.held.add(number)
-            return motion_confirmer.MotionConfirmer._reject('held')
+            return motion_confirmer.MotionConfirmer.refuse('held')
         with way_of_proof(self.confirmer, way):
             return self._judge(boxes, times, born, small)
 
@@ -152,7 +160,8 @@ def row_of(video):
                      {'gt': path.stem + '.gt.json', 'roi': path.stem + '.roi.png'}), videos.NEW_CLIPS
 
 
-def run_clip(video, model, tracker, rule, net, limits, upper):
+def run_clip(video, model, tracker, rule, net=None, limits=None, upper=None, watch=None, extra=None):
+    """``watch(processor, index, frame, result)`` sees every frame behind the warm-up; ``extra``: settings that differ."""
     from tools import eval_events, track_bench, track_real
     from tools.opt import evaluate, replay
     row, folder = row_of(video)
@@ -162,7 +171,8 @@ def run_clip(video, model, tracker, rule, net, limits, upper):
     stand_in, steps, size = Stored(stored), [], None
     owner, name = replay._FACTORIES[model]
     with mock.patch.object(owner, name, lambda *a, **k: stand_in):
-        processor = eval_events.create_processor(model, tracker, collect.settings_for(model, 'preset', row['night'], row['fps'], tracker))
+        processor = eval_events.create_processor(model, tracker, dict(
+            collect.settings_for(model, 'preset', row['night'], row['fps'], tracker), **(extra or {})))
         gate = None
         if RULES[rule] is not None:
             low, high = RULES[rule]
@@ -174,6 +184,8 @@ def run_clip(video, model, tracker, rule, net, limits, upper):
             size = frame.shape[1], frame.shape[0]
             if not result.get('calibrating'):
                 steps.append((index, result['confirmed_boxes'], result['confirmed_ids'], result['new_tracks']))
+                if watch is not None:
+                    watch(processor, index, frame, result)
     with mock.patch.object(track_real, 'CLIPS', folder):
         out = track_real.score(row, steps, size)
     del evaluate

@@ -442,6 +442,8 @@ def last_choice_text(source, profile, names):
 
 BOX_GAP_LINE_S = 5.0
 SHADOW_LINE_S = 60.0
+HELD_LINE_S = 5.0
+HELD_REASONS = {'still': 'нічого нового в кадрі', 'restless': 'там постійно щось ворушиться'}
 BOX_GAP_REASONS = {
     'frames': 'не було кадрів (зв’язок)',
     'reset': 'зміна яскравості',
@@ -471,6 +473,15 @@ def box_gap_totals(gaps):
 def shadow_line_text(count):
     """The journal line of the shadow filter (S14 S)."""
     return 'Тінь або сонце, не об’єкт: відкинуто плям — {}'.format(count)
+
+
+def held_line_text(number, why, more=0):
+    """The journal line of an object the second look keeps back (S21)."""
+    return 'Притримано об’єкт #{}: {}'.format(number, HELD_REASONS[why]) + (' (і ще {})'.format(more) if more else '')
+
+
+def held_total_text(count):
+    return 'Притримано перед тривогою (програма перепитала картинку, чи там справді щось нове): {}.'.format(count or 0)
 
 
 def shadow_totals_text(shadows):
@@ -1247,6 +1258,7 @@ class CaptureWorker(QThread):
     cameraTurned = Signal(str)          # S15 D4: the line for the journal
     sampleDone = Signal(str, int, str)  # S15 R: folder, frames, what went wrong
     shadowsDropped = Signal(str)        # S14 S: blobs that were only sun or shadow, for the journal
+    objectHeld = Signal(str)            # S21: an object the second look keeps back, for the journal
 
     def __init__(
         self,
@@ -1271,6 +1283,7 @@ class CaptureWorker(QThread):
         self._requested_transport = None
         self._box_gap_line_at, self._box_gaps_unsaid = -math.inf, 0       # S13 T7
         self._shadow_line_at, self._shadows_unsaid = -math.inf, 0         # S14 S
+        self._held_line_at, self._held_unsaid = -math.inf, 0              # S21
         self._active_rtsp_transport = None
         self.camera_name = None          # S7 V3: a robot profile's camera name; errors show it instead of the URL
         self.native_processing = False   # S7 V6 / S10 U3: an SD stream: processed at no more than 640 px
@@ -1545,6 +1558,19 @@ class CaptureWorker(QThread):
         if now - self._shadow_line_at >= SHADOW_LINE_S:
             self.shadowsDropped.emit(shadow_line_text(self._shadows_unsaid))
             self._shadow_line_at, self._shadows_unsaid = now, 0
+
+    def _note_held(self, result):
+        """S21: the objects the second look keeps back; one journal line per HELD_LINE_S."""
+        held = result.get('held') or ()
+        if not held:
+            return
+        with self._metrics_lock:
+            self._metrics['held'] = self._metrics.get('held', 0) + len(held)
+        now = time.monotonic()
+        self._held_unsaid += len(held)
+        if now - self._held_line_at >= HELD_LINE_S:
+            self.objectHeld.emit(held_line_text(*held[-1], more=self._held_unsaid - 1))
+            self._held_line_at, self._held_unsaid = now, 0
 
     def _note_camera_turned(self, result):
         if result.get('camera_turned'):
@@ -2424,6 +2450,7 @@ class CaptureWorker(QThread):
                 self._add_stage_times(result, processor)
                 self._note_box_gaps(result)
                 self._note_shadows(result)
+                self._note_held(result)
                 self._note_camera_turned(result)
                 model_notice = result.get('model_error')     # once per burst of model errors
                 if model_notice:
@@ -2882,6 +2909,7 @@ class CaptureWorker(QThread):
             self._add_stage_times(result, processor)
             self._note_box_gaps(result)
             self._note_shadows(result)
+            self._note_held(result)
             self._note_camera_turned(result)
             model_notice = result.get('model_error')     # once per burst of model errors
             if model_notice:
@@ -7152,6 +7180,8 @@ class MainWindow(QMainWindow):
             worker.cameraTurned.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
         if hasattr(worker, 'shadowsDropped'):
             worker.shadowsDropped.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
+        if hasattr(worker, 'objectHeld'):
+            worker.objectHeld.connect(lambda text: self.journal.add(JOURNAL_INFO, 'детектор', text))
         worker.alertRaised.connect(
             lambda message, source_worker=worker: (
                 self._show_alert(message)
@@ -7609,7 +7639,8 @@ class MainWindow(QMainWindow):
         self._set_metric_text(self.box_gaps_label, S.BOX_GAPS.format(
             sum(count for count, _s in gaps.values()), sum(s for _c, s in gaps.values())) if gaps else '0')
         shadows = metrics.get('shadows') or (0, 0)
-        self.shadows_label.setToolTip(shadow_totals_text(shadows) + '\n' + cleaned_text(metrics.get('cleaned')))
+        self.shadows_label.setToolTip('\n'.join((shadow_totals_text(shadows), cleaned_text(metrics.get('cleaned')),
+                                                 held_total_text(metrics.get('held')))))
         self._set_metric_text(self.shadows_label, _compact_count(shadows[0]))
         timings = metrics.get('stage_timings') or {}
         shown = [

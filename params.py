@@ -1336,6 +1336,41 @@ _SPECS = (
         tracker_reason='Shared proof: the edge of an object that appears in parts.',
     ),
     _spec(
+        'second_look_enabled', 'Перепитувати перед тривогою', 'bool', True, 0, 1, 1, '',
+        'Коли рух об’єкта вже доведено, програма ще раз дивиться на саму картинку. Якщо за 0,4 с там нічого не змінилося (старе '
+        'місце людини, пляма сонця) або місце лише потемнішало, а всі деталі лишилися (тінь), то великий розмір чи зміна розміру '
+        'рамки вже не доказ: об’єкт має пройти вдвічі довший шлях. Якщо від порожньої сцени там майже нічого не лишилося, хтось '
+        'прийшов і стоїть, і програма не перепитує. Не рахується і старий доказ, якщо рамка перескочила на інше місце. Сумнів '
+        'перевіряється знову на кожному третьому кадрі: хто справді йде, дає тривогу',
+        'увімкнено: менше хибних тривог від старих місць, сонця й тіней',
+        'вимкнено: тривога одразу після доказу руху, як раніше. Вимкніть, якщо програма пізно помічає когось у темряві',
+        PIPELINE_ORDER[11], group='Basic', impact='accuracy', new=True, guessed=True,
+        note='Скільки об’єктів притримано, видно в журналі та в метриках. У нічних пресетах вимкнено.',
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Shared proof: the picture is asked after it.',
+    ),
+    _spec(
+        'second_look_still', 'Перепитування: нерухома картинка', 'float', 2.5, 0.0, 10.0, 0.1, 'рівнів яскравості',
+        'Якщо дрібні деталі під рамкою за 0,4 с змінилися в середньому менше ніж на стільки рівнів яскравості (з 255), '
+        'картинка там стоїть, і зміна розміру рамки не вважається рухом',
+        'менше хибних від старих місць і сонця, але повільний об’єкт у темряві чи тумані дасть тривогу пізніше',
+        'перепитує рідше, більше хибних від старих місць і сонця; 0 лишає тільки перевірку тіні',
+        PIPELINE_ORDER[11], group='Advanced', impact='accuracy', new=True, guessed=True,
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Shared proof: the picture is asked after it.',
+    ),
+    _spec(
+        'second_look_restless', 'Перепитування: неспокійне місце', 'float', 0.0, 0.0, 10.0, 0.1, 'рухів',
+        'Для камери з водою, фонтаном чи гілками в кадрі. Програма пам’ятає, де дрібні рухи починалися й зникали, так і не '
+        'ставши об’єктом; за хвилину ця пам’ять слабшає втричі. Якщо на всьому шляху невеликого об’єкта (до 2 % кадру) таких рухів '
+        'у середньому більше за це число, він має пройти втричі довший шлях. 0 — не перепитувати, для води спробуйте 0,6',
+        'неспокійними вважаються лише дуже бурхливі місця, більше хибних від води та листя',
+        'менше хибних від води та листя, але людина, що з’явилася й ходить лише там, дасть тривогу пізніше (до 1,3 с на тестах)',
+        PIPELINE_ORDER[11], group='Advanced', impact='accuracy', new=True, guessed=True,
+        tracker_class=TRACKER_COMMON,
+        tracker_reason='Shared proof: the place is asked after it.',
+    ),
+    _spec(
         'tracker_shift_w040', 'Доказ руху за 0,4 с: зсув', 'float', 0.5, 0.05, 3.0, 0.02, 'довжин тіла',
         'На скільки довжин тіла має зсунутися центр бокса за вікно 0,4 с (його доводять швидкі об’єкти). Досить одного з чотирьох вікон',
         'менше хибних тривог від гілок, пізніша тривога',
@@ -1941,8 +1976,8 @@ def migrate_morphology_settings(settings):
     return result
 
 
-# S16: rules that are off at night, and the values only that preset has (not the day presets, the defaults or the older defaults)
-NIGHT_RULES = {'light_switch_guard_enabled': False, 'small_object_px': 0}
+# Rules that are off at night (S16, S21), and the values only that preset has (not the day presets, the defaults or the older defaults)
+NIGHT_RULES = {'light_switch_guard_enabled': False, 'small_object_px': 0, 'second_look_enabled': False}
 NIGHT_MARKS = ({'subsense_min_color_dist_threshold': 30, 'subsense_required_bg_samples': 2, 'tracker_max_step_bodies': 0.45},
                {'gsoc_hits_threshold': 56, 'gsoc_learning_rate': 0.005})
 
@@ -2034,7 +2069,8 @@ BASIC_PARAMS = frozenset({
     'preprocessing_blur_size', 'warmup_frames', 'gsoc_replace_rate', 'gsoc_hits_threshold',
     'subsense_min_color_dist_threshold', 'subsense_color_input', 'mog2_var_threshold', 'mog2_history',
     'morph_open_size', 'morph_close_size', 'min_area_px', 'small_object_px', 'blob_merge_distance', 'fill_ratio',
-    'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'edge_entry_enabled', 'tracker_edge_proof_enabled', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
+    'shadow_filter_enabled', 'clean_mask_enabled', 'large_object_min_pct', 'edge_entry_enabled', 'tracker_edge_proof_enabled',
+    'second_look_enabled', 'tracker_type', 'tracker_max_age', 'tracker_box_memory_s', 'alarm_volume_pct', 'alarm_muted', 'analysis_max_stride',
 })
 for _key, _spec_of in list(PARAM_SPECS.items()):
     if _spec_of.ui:
