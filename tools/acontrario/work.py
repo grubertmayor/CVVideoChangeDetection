@@ -4,6 +4,7 @@ import pickle
 from dataclasses import dataclass
 
 from tools.acontrario import bare, clips, evaluate, pipeline, rows, store, truth
+from tools.acontrario.scene import SceneOptions
 
 CDNET = tuple(clips.CAUSES)
 STREET = 'S'                                           # live, minutes 0-18
@@ -13,6 +14,13 @@ DRAWN = ('hand', 'light')
 COUNTED = (*CDNET, STREET, 'M_clean')                  # false alerts; S_clean is a part of S
 LEARNED_S = 900
 SHARE, SHARE_OF_ONE, FEW = .05, .20, 2                 # target 2
+
+USUAL = evaluate.Setting()                             # the bare rows A, A15 and C of the table: SuBSENSE as in our presets
+START = evaluate.Setting()                             # E as the task starts: 5 x median, C above 2 h
+# what the rounds of section 6 came to: E+
+_LIMITS = SceneOptions(side='smaller', limit_range=(.3, 6.0), limit_first=1.0, limit_least=5)
+BEST = evaluate.Setting(smallest=60, looks='lit', scene=SceneOptions(side='smaller'),
+                        rule=rows.Rule(factor=1.0, level=.95, soft=99.0, k=.5, arl=50, scene=_LIMITS))
 
 
 # -- scores

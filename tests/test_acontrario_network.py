@@ -48,6 +48,10 @@ class Network(WatchdogTestCase):
         net = features.Network()
         self.assertEqual(net(np.zeros((214, 320, 3), np.uint8)).shape, (27, 40, 12))
 
+    def test_an_earlier_stage_in_cells_of_four(self):
+        net = features.Network(axes=lambda numbers: numbers, cell=4)
+        self.assertEqual(net(np.zeros((214, 320, 3), np.uint8)).shape, (54, 80, 16))
+
     def test_light_axes_answer_less_to_another_light(self):
         """A picture with edges and colours, in its own light and in another one; a changed patch must still be seen."""
         rng = np.random.default_rng(0)

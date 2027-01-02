@@ -26,6 +26,7 @@ class View:
 VIEWS = {'hand': View(lambda: features.hand_made), 'net': View(features.Network, features.NETWORK_CELL),
          'res1': View(lambda: features.ResNet(1), grid=(64, 64)), 'res2': View(lambda: features.ResNet(2), grid=(32, 32))}
 VIEWS['raw'] = View(lambda: features.Network(axes=lambda numbers: numbers), features.NETWORK_CELL)               # all 24, for other axes
+VIEWS['raw4'] = View(lambda: features.Network(axes=lambda numbers: numbers, cell=4), 4)                              # an earlier stage, 16
 VIEWS['lit'] = replace(VIEWS['raw'], base='raw', weights=lambda: features.Axes.load(features.LIGHT_AXES).turn)
 VIEWS['dim'] = replace(VIEWS['hand'], base='hand', weights=(.25, 1, 1, 1, 1, 1))
 LOOKS = {'hand': ('hand',), 'dim': ('dim',), 'lit': ('lit',), 'net': ('net',), 'both': ('hand', 'net'), 'resnet': ('res1', 'res2')}

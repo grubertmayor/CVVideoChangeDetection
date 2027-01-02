@@ -32,6 +32,7 @@ def hand_made(picture, cell=CELL):
 
 NETWORK = Path(__file__).resolve().parents[2] / '.bench' / 's22' / 'net' / 'first.onnx'      # features[:4], 24 numbers, stride 8
 AXES = NETWORK.with_name('axes.npz')
+FINE = NETWORK.with_name('fine.onnx')                       # features[:2], 16 numbers, stride 4
 LIGHT_AXES = NETWORK.with_name('axes_light.npz')         # of the same network, hardly moved by another light
 NETWORK_CELL = 8
 MEAN, SPREAD = (123.7, 116.3, 103.5), 58.0
@@ -78,14 +79,14 @@ def other_light(picture, rng, strongest=.5):
 
 
 class Network:
-    """rows x cols x 12, cells of 8 x 8 pixels."""
+    """rows x cols x 12, cells of 8 x 8 pixels; ``cell`` = 4: an earlier stage, 16 numbers."""
 
-    def __init__(self, axes=None):
-        self.net = cv2.dnn.readNetFromONNX(str(NETWORK))
+    def __init__(self, axes=None, cell=NETWORK_CELL):
+        self.net, self.cell = cv2.dnn.readNetFromONNX(str(NETWORK if cell == NETWORK_CELL else FINE)), cell
         self.axes = axes or Axes.load(AXES)
 
     def raw(self, picture):
-        whole = _whole_cells(picture, NETWORK_CELL)
+        whole = _whole_cells(picture, self.cell)
         self.net.setInput(cv2.dnn.blobFromImage(whole, 1 / SPREAD, whole.shape[1::-1], MEAN, swapRB=True))
         return self.net.forward()[0].transpose(1, 2, 0)
 
@@ -94,12 +95,16 @@ class Network:
         return self.axes(cells.reshape(-1, cells.shape[2])).reshape(*cells.shape[:2], -1).astype(np.float32)
 
 
-def light_axes(pictures, variance, count=12, least=.02, seed=0):
-    """Axes of the network's 24 numbers that answer to the scene and hardly to its light, out of pictures in their own and in drawn light."""
-    net, rng, points, moved = Network(axes=lambda numbers: numbers), np.random.default_rng(seed), [], []
+def _listed(cells):
+    return cells.reshape(-1, cells.shape[2])
+
+
+def light_axes(pictures, variance, count=12, least=.1, seed=0, cell=NETWORK_CELL):
+    """Axes of the network's numbers that answer to the scene and hardly to its light, out of pictures in their own and in drawn light."""
+    net, rng, points, moved = Network(axes=lambda numbers: numbers, cell=cell), np.random.default_rng(seed), [], []
     for picture in pictures:
-        points.append(net.raw(picture).reshape(-1, 24).astype(float))
-        moved += [net.raw(other_light(picture, rng)).reshape(-1, 24) - points[-1] for _ in range(2)]
+        points.append(_listed(net.raw(picture)).astype(float))
+        moved += [_listed(net.raw(other_light(picture, rng))) - points[-1] for _ in range(2)]
     return Axes.of(np.concatenate(points), count, variance, np.concatenate(moved), least)
 
 
