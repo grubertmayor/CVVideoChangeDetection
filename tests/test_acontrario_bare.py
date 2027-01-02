@@ -1,6 +1,7 @@
 """S22: the bare part: masks of SuBSENSE alone, connected parts, the simple tracker without a proof of motion."""
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -141,6 +142,20 @@ class WholeFile(WatchdogTestCase):
                     sink.write(b'hal')
                     raise KeyboardInterrupt
             self.assertEqual((path.read_bytes(), len(list(path.parent.iterdir()))), (b'one', 1))
+
+
+    def test_it_waits_for_somebody_who_reads_the_old_one(self):
+        """Windows does not let a file be replaced while it is open."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'record.bin'
+            path.write_bytes(b'old')
+            reader = open(path, 'rb')
+            timer = threading.Timer(.4, reader.close)
+            timer.start()
+            with bare.whole_file(path) as sink:
+                sink.write(b'new')
+            timer.join()
+            self.assertEqual(path.read_bytes(), b'new')
 
 
 class MotionProof(WatchdogTestCase):

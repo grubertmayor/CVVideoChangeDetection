@@ -8,6 +8,7 @@ import json
 import os
 import pickle
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +28,9 @@ AUTHOR = {'subsense_rel_lbsp_threshold': 0.333, 'subsense_desc_dist_threshold_of
           'subsense_bg_samples': 50, 'subsense_required_bg_samples': 2, 'subsense_samples_for_moving_avgs': 100}
 
 
+REPLACE_TRIES = 200                          # of .05 s
+
+
 @contextlib.contextmanager
 def whole_file(path):
     """A file to write into that takes its name only when it is complete: several processes may make the same record, and each may be
@@ -37,7 +41,14 @@ def whole_file(path):
     try:
         with os.fdopen(handle, 'wb') as sink:
             yield sink
-        os.replace(part, path)
+        for tries_left in range(REPLACE_TRIES, -1, -1):
+            try:
+                os.replace(part, path)
+                break
+            except PermissionError:                  # Windows: somebody is reading the old one
+                if not tries_left:
+                    raise
+                time.sleep(.05)
     finally:
         Path(part).unlink(missing_ok=True)
 
