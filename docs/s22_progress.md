@@ -10,7 +10,9 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
   light, c_f = 0.9 x the 95 % quantile of the noise (0.35 ... 2.5, 0.8 until there are 5 noise sights), CUSUM k 0.5, 1 in 50, from 30
   noise sights on, both as a veto.
 - Work data: E+ 4 missed / 2 false, A 5 / 67, our program 11 / 8. All four targets met: GOAL, kept in round 19 with a stricter count.
-- Frozen with commit 5c9c77a; after it only the sealed run.
+- Frozen with commit 5c9c77a; after it only the sealed run: E+ 22 missed / 1 false of 450 objects, A 13 / 44, our program 22 / 3. Worse than on
+  the work data in missed objects: target 1 is not met there, 2 and 3 are.
+- Not built into the program; what is worth taking over is for the user to decide.
 
 ## Gates
 
@@ -217,3 +219,60 @@ Frozen after so many seconds, exam of minutes 15-18, versions 1-3, 108 objects e
   Missed are in the fountain (s1_10, s2_35; up to 15 s also s3_03) and once in the snow (s1_18 at 15 s).
 - What made it shorter: a start limit of c_f until 5 noise sights are known instead of 100, the quantile instead of the median, the
   network axes that ignore light; round 19 took M from 4 min to 30 s.
+
+## Sealed run
+
+Once, with commit 5c9c77a, nothing changed afterwards (`python -m tools.acontrario sealed`). Versions 1-3 and the clean pieces count
+minutes 18-20, versions 4 and 5 minutes 15-20. Nobody passes on the street in minutes 18-20 (looked at by eye before the run, after the
+setting was frozen). False / missed:
+
+| false / missed                 | objects |       A |       E |      E+ |       G |
+|---|---|---|---|---|---|
+| dynamicBackground/fall         |      27 |  31 / 0 |   1 / 0 |   1 / 0 |   0 / 0 |
+| dynamicBackground/fountain02   |       8 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 1 |
+| badWeather/wetSnow             |      10 |   6 / 0 |   0 / 0 |   0 / 0 |   2 / 0 |
+| nightVideos/winterStreet       |      21 |   3 / 0 |   0 / 0 |   0 / 0 |   1 / 0 |
+| S_clean_sealed                 |       0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |
+| M_clean_sealed                 |       0 |   4 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |
+| S_v1_sealed                    |      24 |   0 / 1 |   0 / 2 |   0 / 1 |   0 / 1 |
+| M_v1_sealed                    |      24 |   4 / 1 |   0 / 2 |   0 / 2 |   1 / 2 |
+| S_v2_sealed                    |      24 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |
+| M_v2_sealed                    |      24 |   2 / 0 |   0 / 2 |   0 / 1 |   0 / 1 |
+| S_v3_sealed                    |      24 |   0 / 1 |   0 / 1 |   0 / 1 |   0 / 2 |
+| M_v3_sealed                    |      24 |   3 / 2 |   0 / 3 |   0 / 2 |   0 / 2 |
+| S_v4_sealed                    |      60 |   0 / 2 |   0 / 3 |   0 / 1 |   0 / 2 |
+| M_v4_sealed                    |      60 |   6 / 2 |   0 / 6 |   0 / 5 |   1 / 4 |
+| S_v5_sealed                    |      60 |   0 / 2 |   0 / 2 |   0 / 2 |   0 / 3 |
+| M_v5_sealed                    |      60 |   5 / 2 |   0 / 6 |   0 / 7 |   0 / 4 |
+| sum                            |     450 | 44 / 13 |  1 / 27 |  1 / 22 |  3 / 22 |
+
+| | A | E | E+ | G |
+|---|---|---|---|---|
+| missed, CDnet of 66 | 0 | 0 | 0 | 1 |
+| missed, pasted on S of 192 | 6 | 8 | 5 | 8 |
+| missed, pasted on M of 192 | 7 | 19 | 17 | 13 |
+| without an alert of their own, of 450 | 47 | 75 | 64 | 65 |
+| delay median / p90, s | 0.53 / 2.52 | 0.53 / 3.44 | 0.53 / 3.10 | 1.00 / 3.64 |
+| night, `winterStreet`, false / missed of 21 | 3 / 0 | 0 / 0 | 0 / 0 | 1 / 0 |
+
+**Worse than on the work data.** E+ misses 22 of 450 (4.9 %), on the work data 4 of 315 (1.3 %); bare SuBSENSE 2.9 % and 1.6 %. Target 1
+(no more missed than A) is not met: 10 objects more on the mosaic, one fewer on the street. Target 2 is met (1 false of 44), target 3 too (22 missed
+against 22, 1 false against 3). On the street, on the four check videos and at night it holds.
+
+Why the 22 are missed, first step that lost them:
+
+- a contrario, 15: M_v1 s1_44, M_v2 s2_37, M_v3 s3_50 s3_51, M_v4 s4_30 s4_39 s4_41 s4_58, M_v5 s5_00 s5_19 s5_20 s5_35 s5_46 s5_56, S_v5 s5_20
+- blob too small, 5: S_v1 and M_v1 s1_59, S_v3 s3_51, S_v5 and M_v5 s5_23
+- the track broke, 2: S_v4 s4_30, M_v4 s4_31
+
+21 are people 5 to 17 px wide, 15 of them at contrast 0.3; the other is a truck at contrast 0.3 (M_v5 s5_19). 10 are missed by every
+one of the four rows; 11 are shown by bare SuBSENSE and held back by a contrario, one (S_v4 s4_30) by our program only. Of the 13 that A
+misses E+ shows two.
+
+The only false alert: leaves before the sky (`fall`, frame 1542). On the work data the two are an office door that opens to a lit room
+(`cubicle`, frame 1730) and a jet of the fountain that falls apart (`fountain01`, frame 406).
+
+Live, the whole 20 minutes without freezing, 384 pasted objects: 42 missed (S 26 of 192, M 16 of 192), frozen 22 (S 5, M 17); no false alert
+in either. First half of the piece 11 of 126, second 31 of 258. The score of the objects does not fall (median 1.86 and 1.98, frozen
+1.90 and 2.05): nobody is learned by the model. The limit rises: on the calm street the history of noise consists of pieces of the people
+who passed. This is the weakest point of the method as it stands.
