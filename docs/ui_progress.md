@@ -306,3 +306,10 @@ Numbers and open limits: `docs/s21_progress.md`.
   red tests 1c10116, 7015f3c.
 - False events on 32 work videos 40 -> 25, on 8 check videos 37 -> 37, no object lost. Full suite: 3065 tests, 4 red, repaired one by one.
 
+
+## S22: a contrario and CUSUM behind bare SuBSENSE, a trial (branch feature/s22-acontrario-trial)
+
+Nothing of it is built into the program. Gates, every round, tables: `docs/s22_progress.md`; code `tools/acontrario/`.
+
+- Gates 8dd7ac5 to 35f67e4, rounds 21e0890 to 6adadf5 and ac0dcb1, review a7d029e, setting frozen 5c9c77a, work data be9c985, sealed run 2bfd5fd.
+- False / missed on the work data: bare SuBSENSE 67 / 5, our program 8 / 11, the trial 2 / 4. Sealed data, once: 44 / 13, 3 / 22, 1 / 22.
