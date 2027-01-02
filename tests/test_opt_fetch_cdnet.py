@@ -110,6 +110,23 @@ class FetchRepairTests(WatchdogTestCase):
             self.assertEqual(fetched.call_count, 1)
             self.assertEqual(verify(root, categories)['ok'], ['baseline/highway'])
 
+    def test_a_complete_video_is_never_touched_and_a_broken_one_is_kept_aside(self):
+        """The folder holds the only copy of the videos."""
+        with tempfile.TemporaryDirectory() as folder:
+            root, archive = Path(folder) / 'dataset', Path(folder) / 'baseline.zip'
+            for video in ('highway', 'office'):
+                _write_video(Path(folder) / 'src', 'baseline', video)
+                (_write_video(root, 'baseline', video) / 'mine.txt').write_text('mine')
+            with zipfile.ZipFile(archive, 'w') as handle:
+                for path in (Path(folder) / 'src').rglob('*'):
+                    handle.write(path, path.relative_to(Path(folder) / 'src'))
+            (root / 'baseline' / 'office' / 'groundtruth' / 'gt000001.png').unlink()
+            extract_archive(archive, root, 'baseline')
+            self.assertTrue((root / 'baseline' / 'highway' / 'mine.txt').is_file())
+            self.assertFalse((root / 'baseline' / 'office' / 'mine.txt').exists())
+            self.assertTrue((root / 'baseline' / 'office.incomplete' / 'mine.txt').is_file())
+            self.assertEqual(verify(root, {'baseline': ['highway', 'office']})['ok'], ['baseline/highway', 'baseline/office'])
+
     def test_zip_check_uses_magic_bytes_and_unsafe_members_are_refused(self):
         from tools.opt.fetch_cdnet import is_zip
 

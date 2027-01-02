@@ -1,5 +1,5 @@
 """Download (or verify a manual download of) the CDnet 2014 categories used
-by the optimization harness into datasets/cdnet2014/<category>/<video>/.
+by the optimization harness into datasets/dataset/<category>/<video>/.
 
 Source: https://changedetection.net (no licence text; the site asks to
 acknowledge www.changedetection.net and cite Wang et al., "CDnet 2014: An
@@ -22,7 +22,7 @@ from collections import namedtuple
 from pathlib import Path
 
 BASE_URL = 'https://changedetection.net/static/dataset/'
-DEFAULT_ROOT = Path('datasets') / 'cdnet2014'
+DEFAULT_ROOT = Path('datasets') / 'dataset'
 
 CATEGORIES = {
     'dynamicBackground': ['boats', 'canoe', 'fall', 'fountain01', 'fountain02', 'overpass'],
@@ -55,7 +55,10 @@ def _video_folders(directory):
 
 
 def extract_archive(archive_path, root, category):
-    """Extract a category or a single-video archive to root/category/<video>."""
+    """Extract a category or a single-video archive to root/category/<video>.
+
+    The folder may hold the only copy: a complete video stays as it is, a broken one is kept beside the new one.
+    """
     target = Path(root) / category
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(root)) as scratch:
@@ -71,7 +74,12 @@ def extract_archive(archive_path, root, category):
         for folder in folders:
             destination = target / folder.name
             if destination.exists():
-                shutil.rmtree(destination)
+                if _complete(destination):
+                    continue
+                aside = destination.with_name(destination.name + '.incomplete')
+                if aside.exists():
+                    raise FileExistsError('{} is there already, look at it first'.format(aside))
+                destination.rename(aside)
             shutil.move(str(folder), str(destination))
 
 

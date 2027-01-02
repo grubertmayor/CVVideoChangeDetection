@@ -1,6 +1,6 @@
 """The four CDnet categories this project had never used, from the Kaggle copy (maamri95/cdnet2014, saved by hand).
 
-    python -m tools.comparator.fetch check extract     # datasets/downloads/archive.zip -> datasets/cdnet2014/<category>/<video>
+    python -m tools.comparator.fetch check extract     # datasets/downloads/archive.zip -> datasets/dataset/<category>/<video>
     python -m tools.comparator.fetch clips places      # clips at 320 px like the other ones; empty scenes next to each other
 
 Nothing from the archive is run. ``check``: every file of the four categories is read (CRC), and two videos we have from the

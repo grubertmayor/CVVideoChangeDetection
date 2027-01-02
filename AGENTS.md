@@ -63,6 +63,7 @@ Ukrainian.
   `tools/acontrario/` (S22) is a trial, NOT built into the program: bare SuBSENSE whose alerts are held back by the usual look of each
   place (a mixture of Gaussians learned live, a contrario) and by CUSUM over the rank of the score; `python -m tools.acontrario` lists its
   commands, gates, every round and the numbers are in `docs/s22_progress.md`; records and long videos stay on this PC (`.bench/s22`, `datasets/long`).
+  Its `real.py` (S23) compares it with our program on real videos only, from the first picture of an empty scene on: `docs/s23_progress.md`.
 - `tests/`: unittest suite; tests subclass `tests.WatchdogTestCase` (90 s watchdog).
 - `docs/`: user guides (`ui_guide.md`, `robot_*.md`, `weak_link_setup.md`), plans, task prompts, progress
   (`ui_progress.md`), deferred tasks (`backlog.md`).
