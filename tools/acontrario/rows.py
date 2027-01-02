@@ -107,6 +107,14 @@ def live_factor(sights, seen, rule, every_s=5.0, order=None, share=None):
     return noise_factor(sights, seen, rule, at, order, share)[(sights.frame / sights.fps // every_s).astype(int)]
 
 
+def phases(sights, seen, rule):
+    """{phase: seconds it lasted} of a live run: each begins with the first sight that is judged by it."""
+    when, whole = sights.frame / sights.fps, sights.count / sights.fps
+    model = float(when[~np.isnan(seen.x)].min(initial=whole))
+    full = max(model, float(when[np.asarray(seen.known) >= rule.least].min(initial=whole)))
+    return {'no model': model, 'little noise': full - model, 'full': whole - full}
+
+
 def decide(sights, seen, rule=Rule(), factor=None, chosen=ROWS, proof=None):
     """{row: {track: frame of its alert}}. ``factor``: how much the limits are raised, one number or one per sight; None: live.
     ``proof``: {track: frame} of the program's proof of motion, for row F."""

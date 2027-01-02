@@ -29,6 +29,16 @@ def seen(given, **by_track):
 class Why(WatchdogTestCase):
     """Objects at the left, one cause each."""
 
+    def test_an_alert_that_comes_after_the_track_has_left(self):
+        """Two sights on the object, then the track jumps to an empty place and only there becomes an alert; at last it touches the object
+        again, with a box that hardly covers it."""
+        x1, y1, _x2, _y2 = self.boxes['s1']
+        given = sights((1, 110, 2, self.boxes['s1']), (1, 112, 5, (200, 150, 240, 190)), (1, 117, 1, (x1 - 8, y1 - 8, x1 + 5, y1 + 5)))
+        masks = np.full((COUNT, 240, 320), 255, np.uint8)
+        judged = truth.judge(given, self.truth)
+        self.assertEqual((judged.hit[-1], judged.covers[-1]), ('s1', ()))
+        self.assertEqual(evaluate.why_missed('s1', given, seen(given, t1=(9, 1)), judged, lambda i: masks[i], rows.Rule(), 1.0, 'D'), 'track broke')
+
     def setUp(self):
         boxes = {n: (10, 10 + 45 * i, 50, 50 + 45 * i) for i, n in enumerate(('s1', 's2', 's3', 's4', 's5'))}
         self.truth = clips.truth_of_boxes('made', 15.0, COUNT, SIZE, {n: ('person', {f: b for f in range(101, 131)}) for n, b in boxes.items()})
@@ -101,6 +111,8 @@ class Key(WatchdogTestCase):
         self.assertEqual(usual.key(), rule.key())                                        # the rule acts behind the scores
         self.assertEqual(usual.spoken(), "colour=25 smallest=80 looks='hand'")
         other = usual.but(scene=SceneOptions(gmm=Options(components=96), wait_s=4.0))
+        with self.assertRaises(ValueError):                     # the scene and the factor of CUSUM would not mean the same noise
+            usual.but(scene=SceneOptions(side='smaller'))
         self.assertEqual(other.spoken(), "colour=25 smallest=80 looks='hand' wait_s=4.0 gmm.components=96")
         self.assertNotEqual(other.key(), usual.key())
         self.assertEqual(usual.but(tracker=(('tracker_max_age', 15),)).spoken(), "colour=25 smallest=80 looks='hand' tracker_max_age=15")

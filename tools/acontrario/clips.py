@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from tools import eval_events, track_real
+from tools.acontrario import bare
 from tools.acontrario.truth import Truth
 
 WORK = track_real.ROOT / '.bench' / 's22'
@@ -92,10 +93,8 @@ def read_json(path):
 
 
 def write_json(path, payload):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_suffix('.part')
-    part.write_text(json.dumps(payload, default=lambda v: v.item() if isinstance(v, np.generic) else str(v)), encoding='utf-8')
-    part.replace(path)
+    with bare.whole_file(path) as sink:
+        sink.write(json.dumps(payload, default=lambda v: v.item() if isinstance(v, np.generic) else str(v)).encode('utf-8'))
 
 
 # -- the long videos

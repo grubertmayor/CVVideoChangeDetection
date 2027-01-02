@@ -20,7 +20,7 @@ START = evaluate.Setting()                             # E as the task starts: 5
 _LIMITS = SceneOptions(side='smaller', limit_range=(.35, 1.25), limit_first=.8, limit_least=5)
 BEST = evaluate.Setting(smallest=60, looks='lit', tracker=(('tracker_max_age', 30),), scene=SceneOptions(side='smaller'),
                         rule=rows.Rule(factor=.9, level=.95, soft=99.0, k=.5, arl=1000, least=30, scene=_LIMITS))
-CALM = BEST.but(smallest=80)                           # the same behind the masks of our preset: B, D, E and F of the table
+CALM = BEST.but(smallest=80, soft=2.0)                 # behind the masks of our preset: B, C, D, the soft form E and F of the table
 
 
 # -- scores
@@ -36,14 +36,16 @@ def learned(video, setting, lengths=(LEARNED_S,), begin=0):
         if not begin:                                  # the same run is the live one
             evaluate.keep(clip.folder / 'seen_{}.npz'.format(setting.key()), seen)
         for length, each in found.items():
-            paths[length].write_bytes(pickle.dumps(each, protocol=5))
+            with bare.whole_file(paths[length]) as sink:
+                pickle.dump(each, sink, protocol=5)
     return {length: pickle.loads(path.read_bytes()) for length, path in paths.items()}
 
 
-def asked(name, setting, length=LEARNED_S, begin=0):
-    """(judged sights, scores, Learned) of an exam piece after so many seconds of learning."""
+def asked(name, setting, length=LEARNED_S, begin=0, lengths=None):
+    """(judged sights, scores, Learned) of an exam piece after so many seconds of learning. ``lengths``: others that are wanted of the
+    same run."""
     clip = clips.any_clip(name)
-    known = learned(name[0], setting, (length,), begin)[length]
+    known = learned(name[0], setting, lengths or (length,), begin)[length]
     path = clip.folder / 'asked_{}_{}_{}.npz'.format(setting.key(), begin, length)
     if not path.exists():
         store.extract(clip, setting.looks, [(setting.colour, setting.smallest)])
@@ -76,10 +78,30 @@ def scored(name, setting, chosen=rows.ROWS, ready=None):
     out = {row: {'false': [], 'shadow': [], 'objects': []} for row in chosen}
     for number, (found, seen, known) in enumerate(ready or prepared(name, setting)):
         factor = None if known is None else known.factor(setting.rule)
-        proof = bare.proofs(found.sights) if 'F' in chosen else None
+        about = found.truth
+        proof = bare.proofs(found.sights, bool(about.row['night']), about.size, **dict(setting.tracker)) if 'F' in chosen else None
         for row, alerts in rows.decide(found.sights, seen, setting.rule, factor, chosen, proof).items():
             _add(out[row], found.score(alerts), number if name in DRAWN else None)
     return out
+
+
+def reasons(name, setting, row='E'):
+    """A line for every false alert and every missed object of a clip: what was known, and the first step that decided wrongly."""
+    lines, clip = [], None if name in DRAWN else clips.any_clip(name)
+    for number, (found, seen, known) in enumerate(prepared(name, setting)):
+        drawn = clip or list(clips.drawn_clips(name))[number]
+        sights, rule, masks = found.sights, setting.rule, store.masks(drawn, setting.colour)
+        factor = rows.live_factor(sights, seen, rule) if known is None else known.factor(rule)
+        alerts = rows.decide(sights, seen, rule, factor, (row,))[row]
+        score = found.score(alerts)
+        for frame, track in score['false']:
+            lines.append('false {}'.format(evaluate.evidence(sights, seen, rule, factor, track, frame - 1)))
+        for each in (o for o in score['objects'] if not o['shown']):
+            step = evaluate.why_missed(each['id'], sights, seen, found, masks.__getitem__, rule, factor, row)
+            last = {int(sights.track[i]): int(sights.frame[i]) for i in range(len(sights)) if found.hit[i] == each['id'] or each['id'] in found.covers[i]}
+            lines.append('missed {} {} frames {}-{}: {} {}'.format(each['id'], each['kind'], each['first'], each['last'], step,
+                                                                   [evaluate.evidence(sights, seen, rule, factor, *item) for item in last.items()]))
+    return lines
 
 
 def _add(into, more, number):
@@ -102,18 +124,6 @@ def ours(name):
         from tools import track_real
         masks = track_real.masks(clip.about['row'], 'subsense', track_real.CACHE)
     return truth.judge(sights, clip.truth, None if masks is None else lambda index: masks[index]).score(alerts)
-
-
-def scan(names, setting, rules, chosen=('A', 'E')):
-    """{name: [{row: (false, [names of missed], objects)} per rule]}: other values behind the same scores."""
-    out = {}
-    for name in names:
-        ready = prepared(name, setting)
-        out[name] = []
-        for rule in rules:
-            got = scored(name, setting.but(**rule), chosen, ready)
-            out[name].append({row: (len(each['false']), [o['id'] for o in each['objects'] if not o['shown']], len(each['objects'])) for row, each in got.items()})
-    return out
 
 
 # -- sums and targets

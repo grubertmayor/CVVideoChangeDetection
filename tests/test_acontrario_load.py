@@ -1,5 +1,6 @@
 """The learner as a process of its own beside the detector."""
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -18,6 +19,10 @@ def street(count=150, size=(120, 160)):
         yield frame
 
 
+def _dies(*_all):
+    raise SystemExit(3)
+
+
 class Beside(WatchdogTestCase):
     def test_the_detector_gets_what_the_other_process_learned(self):
         got = load.run(street(), 15.0, evaluate.Setting(looks='hand'), beside=True, real_time=False, patient=True)
@@ -32,6 +37,11 @@ class Beside(WatchdogTestCase):
         got = load.run(street(150, (240, 320)), 15.0, evaluate.Setting(looks='hand'), beside=True, real_time=False)
         self.assertEqual(len(got.ms), 150 - load.NOT_COUNTED)
         self.assertGreater(got.renewed, 5)
+
+    def test_a_learner_that_died_stops_nothing(self):
+        with mock.patch.object(load, '_learn', _dies):
+            got = load.run(street(60), 15.0, evaluate.Setting(looks='hand'), beside=True, real_time=False)
+        self.assertEqual((len(got.ms), got.renewed), (60 - load.NOT_COUNTED, 0))
 
     def test_alone(self):
         got = load.run(street(60), 15.0, evaluate.Setting(looks='hand'), beside=False, real_time=False)

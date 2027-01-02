@@ -4,7 +4,6 @@ M, the mosaic: four tiles of 160 x 120 px cut out at their own size where no obj
 fountain in one standing picture. S, the street of the user as it is. Minutes 0-15 only teach; minutes 15-20 are the exam, clean
 and in versions with 60 objects each. What is behind minute 18, and the versions 4 and 5, stay sealed until the end.
 """
-import json
 import zlib
 from dataclasses import dataclass, field
 
@@ -307,7 +306,3 @@ def _encode(frames, path):
     part = path.with_name(path.stem + '.part.mp4')
     encode.write_h264(frames, part, FPS)
     part.replace(path)
-
-
-def read_objects(name):
-    return json.loads((LONG / (name + '.json')).read_text(encoding='utf-8'))

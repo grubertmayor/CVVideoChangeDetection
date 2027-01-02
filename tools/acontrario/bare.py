@@ -3,8 +3,11 @@
 None of the program's additions act here: the model gets the gray picture as it is, its mask is neither smoothed nor cleaned,
 and a track only collects sights. What alerts is decided afterwards, on the recorded sights.
 """
+import contextlib
 import json
+import os
 import pickle
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +25,21 @@ COVERED = 0.5                                # share of a cell that makes it a c
 # the authors' own values (St-Charles et al. 2015); the program uses fewer samples and a lower colour threshold
 AUTHOR = {'subsense_rel_lbsp_threshold': 0.333, 'subsense_desc_dist_threshold_offset': 3, 'subsense_min_color_dist_threshold': 30,
           'subsense_bg_samples': 50, 'subsense_required_bg_samples': 2, 'subsense_samples_for_moving_avgs': 100}
+
+
+@contextlib.contextmanager
+def whole_file(path):
+    """A file to write into that takes its name only when it is complete: several processes may make the same record, and each may be
+    stopped at any time."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, part = tempfile.mkstemp(suffix='.part', prefix=path.stem[:40], dir=path.parent)
+    try:
+        with os.fdopen(handle, 'wb') as sink:
+            yield sink
+        os.replace(part, path)
+    finally:
+        Path(part).unlink(missing_ok=True)
 
 
 # -- the model
@@ -48,10 +66,8 @@ def record(path, frames, settings):
     for frame in frames():
         mask = model.apply(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
         kept.append(track_real._pack(np.where(mask == 255, 255, 0).astype(np.uint8)))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_suffix('.part')
-    part.write_bytes(pickle.dumps(kept, protocol=5))
-    part.replace(path)
+    with whole_file(path) as sink:
+        pickle.dump(kept, sink, protocol=5)
     return [track_real._unpack(item) for item in kept]
 
 
@@ -141,11 +157,9 @@ class Sights:
         return dict(zip(numbers.tolist(), np.split(order, first[1:])))
 
     def save(self, path):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        with open(Path(path).with_suffix('.part'), 'wb') as sink:
+        with whole_file(path) as sink:
             np.savez_compressed(sink, frame=self.frame, track=self.track, box=self.box, area=self.area, begin=self.begin,
                                 cells=self.cells, about=np.array([self.fps, *self.grid, self.count], float))
-        Path(path).with_suffix('.part').replace(path)
 
     @classmethod
     def load(cls, path):
@@ -183,15 +197,14 @@ def follow(masks, fps, night=False, smallest=SMALLEST, cell=CELL, **values):
 
 # -- what alerts
 
-def proofs(sights, night=False, **values):
-    """{track: frame} at which the program's proof of motion speaks for the track. The tracks are the same: who belongs to whom does
-    not depend on what is proven."""
-    rows, cols = sights.grid
-    tracker, out = tracker_for(sights.fps, night, size=(cols * CELL, rows * CELL), proof=True, **values), {}
+def proofs(sights, night=False, size=(320, 240), **values):
+    """{track: frame} at which the program's proof of motion speaks for the track. The tracks are the same if the tracker gets the same
+    ``values`` as in ``follow``: who belongs to whom does not depend on what is proven."""
+    tracker, out = tracker_for(sights.fps, night, size=size, proof=True, **values), {}
     at = np.searchsorted(sights.frame, np.arange(sights.count + 1))
     for index in range(WARMUP, sights.count):
         tracker.update([tuple(box) for box in sights.box[at[index]:at[index + 1]].tolist()], index, index / sights.fps)
-        out.update({number: index for number in tracker._newly_confirmed_ids})
+        out.update({number: index for number in tracker.get_newly_confirmed_ids()})
     return out
 
 

@@ -135,10 +135,8 @@ def _extract(clip, looks, chosen):
 
 
 def _save(path, values):
-    part = path.with_suffix('.part')
-    with open(part, 'wb') as sink:
+    with bare.whole_file(path) as sink:
         np.save(sink, values)
-    part.replace(path)
 
 
 def weighed(looks, weights):

@@ -30,14 +30,6 @@ def tail(evidence, n):
     return n * (per_cell - 1 - np.log(per_cell))
 
 
-def scores(logp_cells, sizes, x_cells, y_cells):
-    """The score of many regions: their cells one after another, ``sizes`` cells each."""
-    sizes = np.asarray(sizes, int)
-    if not len(sizes):
-        return np.zeros(0)
-    return -np.add.reduceat(logp_cells, np.r_[0, np.cumsum(sizes)[:-1]]) / log_tests(sizes, x_cells, y_cells)
-
-
 def passes(track_scores, c_f):
     """A contrario lets the track through: enough of its last sights are above ``c_f``."""
     return sum(x > c_f for x in track_scores[-SIGHTS:]) >= NEEDED

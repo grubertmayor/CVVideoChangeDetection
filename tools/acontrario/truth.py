@@ -70,8 +70,10 @@ class Judged:
         return self._covered[key]
 
     def score(self, alerts):
-        """{'false': [(frame from 1, track)], 'shadow': [...], 'objects': [{id, shown, own, tta_s, ...}]} of {track: frame}."""
-        out, first, called, shown = {FALSE: [], SHADOW: [], IGNORED: [], HIT: []}, {}, set(), set()
+        """{'false': [(frame from 1, track)], 'shadow': [...], 'objects': [{id, shown, own, inherited, tta_s, ...}]} of {track: frame}.
+        ``shown``: a box that has alerted covers it, the count of the program's bench. ``own``: an alert came on it. ``inherited``: shown,
+        but only by alerts from before it came, a track that hopped over from somebody else."""
+        out, first, called, latest = {FALSE: [], SHADOW: [], IGNORED: [], HIT: []}, {}, set(), {}
         for number, index in sorted(alerts.items(), key=lambda item: (item[1], item[0])):
             mine = self._mine[number]
             i = mine[np.searchsorted(self.sights.frame[mine], index)]
@@ -80,9 +82,10 @@ class Judged:
                 first.setdefault(self.hit[i], index + 1)
                 if not self._large[i]:
                     called.add(self.hit[i])
-            shown |= self._shown_by(number, index)
+            latest.update({name: max(index + 1, latest.get(name, 0)) for name in self._shown_by(number, index)})
         fps = float(self.truth.row['fps'])
-        objects = [{'id': name, 'shown': name in called or name in shown, 'own': name in first, 'first': e['first_object_frame'],
+        objects = [{'id': name, 'shown': name in called or name in latest, 'own': name in first,
+                    'inherited': name not in called and 0 < latest.get(name, 0) < e['first_object_frame'], 'first': e['first_object_frame'],
                     'last': e['last_frame'], 'kind': e['kind'],
                     'tta_s': round((first[name] - e['first_object_frame'] + 1) / fps, 3) if name in first else None} for name, e in self.events]
         return {'false': out[FALSE], 'shadow': out[SHADOW], 'objects': objects}

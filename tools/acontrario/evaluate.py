@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from tools.acontrario import rows, store, truth
+from tools.acontrario import bare, rows, store, truth
 from tools.acontrario.scene import SceneOptions, Seen, limit
 
 NEAR = 2                                  # px around an object in which a part of the mask still belongs to it
@@ -19,6 +19,10 @@ class Setting:
     tracker: tuple = ()                   # ((name, value), ...) where it is not the preset's
     scene: SceneOptions = SceneOptions()
     rule: rows.Rule = rows.Rule()
+
+    def __post_init__(self):
+        if self.scene.side != self.rule.scene.side:
+            raise ValueError('scene and rule measure the way of a track by different sides')
 
     def key(self):
         """What the scores depend on; the rule acts behind them."""
@@ -55,7 +59,8 @@ def judged(clip, setting):
         return truth.Judged(sights, clip.truth, kind, hit, covers)
     masks = store.masks(clip, setting.colour)
     got = truth.judge(sights, clip.truth, lambda index: masks[index])
-    path.write_bytes(pickle.dumps((got.kind, got.hit, got.covers), protocol=5))
+    with bare.whole_file(path) as sink:
+        pickle.dump((got.kind, got.hit, got.covers), sink, protocol=5)
     return got
 
 
@@ -98,9 +103,8 @@ def ask(recorded, learned):
 
 
 def keep(path, seen):
-    with open(path.with_suffix('.part'), 'wb') as sink:
+    with bare.whole_file(path) as sink:
         np.savez(sink, x=seen.x, rank=seen.rank, noise=seen.noise, known=seen.known)
-    path.with_suffix('.part').replace(path)
 
 
 def kept(path):
@@ -123,10 +127,8 @@ def why_missed(name, sights, seen, found, mask_of, rule, factor, row='E'):
     mine = [i for i, covers in enumerate(found.covers) if name in covers or found.hit[i] == name]
     if not mine:
         return 'blob too small' if largest else 'not in the mask'
-    tracks = set(sights.track[mine].tolist())
     alerts = rows.decide(sights, seen, rule, factor, chosen=('A', 'B', 'C', row))
-    last = {t: sights.frame[mine][sights.track[mine] == t].max() for t in tracks}
-    passed = {key: any(t in alerts[key] and alerts[key][t] <= last[t] for t in tracks) for key in alerts}
+    passed = {key: any(o['id'] == name and o['shown'] for o in found.score(each)['objects']) for key, each in alerts.items()}
     if not passed['A']:
         return 'track broke'
     if passed[row]:
@@ -170,9 +172,3 @@ def proposed(points, objects, hours, most_missed=None, price=20.0):
             break
         here = point
     return here
-
-
-def summed(results):
-    """Of {clip: score}: (missed, objects, false)."""
-    objects = [o for each in results.values() for o in each['objects']]
-    return sum(not o['shown'] for o in objects), len(objects), sum(len(each['false']) for each in results.values())

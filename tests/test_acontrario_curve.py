@@ -26,6 +26,12 @@ class Peak(WatchdogTestCase):
         self.assertIsNone(curve.time_to_peak({5: (0, set()), 15: (5, {'a'})}))                          # it got worse with time
 
 
+class Tile(WatchdogTestCase):
+    def test_where_the_middle_of_the_box_lies(self):
+        self.assertEqual([curve.tile([x, y, x + 20, y + 40]) for x, y in ((10, 10), (200, 10), (10, 150), (200, 150), (155, 10))],
+                         ['branches', 'snow', 'water', 'fountain', 'snow'])
+
+
 class Strength(WatchdogTestCase):
     def test_three_of_five(self):
         found = sights({1: 6, 2: 5, 3: 2})
@@ -33,11 +39,8 @@ class Strength(WatchdogTestCase):
         self.assertEqual(curve.strength(found, x), {1: 3., 2: 4., 3: -np.inf})     # two sights alone prove nothing
 
     def test_headroom(self):
-        """The weakest object against the strongest noise."""
-        found = sights({1: 3, 2: 3, 3: 3, 4: 3})
-        x = np.repeat([2., 3., 1.5, .5], 3)
-        objects, noise = {'a': [1, 3], 'b': [2]}, [4]
-        self.assertAlmostEqual(curve.headroom(found, x, objects, noise), 2. / .5)
+        self.assertEqual(curve.headroom(2., .5), 4.)
+        self.assertEqual(curve.headroom(2., -np.inf), np.inf)               # a calm scene: no noise at all
 
 
 if __name__ == '__main__':

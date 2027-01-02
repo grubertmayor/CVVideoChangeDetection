@@ -7,7 +7,7 @@ import numpy as np
 from tests import WatchdogTestCase
 from tools.acontrario import rank_cusum, rows
 from tools.acontrario.bare import Sights
-from tools.acontrario.scene import SceneOptions, Seen
+from tools.acontrario.scene import LEVELS, SceneOptions, Seen
 
 H = rank_cusum.limits()
 
@@ -79,6 +79,17 @@ class Rows(WatchdogTestCase):
         got = alerts([10] * 60, [1] * 60, factor=2.0)
         needed = next(t for t in range(1, 99) if t * (1 - rank_cusum.K) > 2 * H[min(t, 24) - 1])
         self.assertEqual((got['C'], got['D']), (needed, needed))
+
+
+class Seconds(WatchdogTestCase):
+    def test_of_every_phase(self):
+        """300 frames at 15 a second: a blob per frame, a model from frame 75 on, 20 noise sights from frame 150 on."""
+        frames = np.arange(300)
+        given = Sights(frames, frames, np.tile([10, 10, 30, 50], (300, 1)), np.ones(300, int), np.arange(301), np.zeros((300, 2), int),
+                            15.0, (60, 80), 300)
+        seen = Seen(np.where(frames < 75, np.nan, 1.), np.full(300, .5), np.ones((300, len(LEVELS))), np.where(frames < 150, 3, 20))
+        self.assertEqual(rows.phases(given, seen, rows.Rule()), {'no model': 5.0, 'little noise': 5.0, 'full': 10.0})
+        self.assertEqual(rows.phases(given, seen, rows.Rule(least=50)), {'no model': 5.0, 'little noise': 15.0, 'full': 0.0})
 
 
 class NoiseFactor(WatchdogTestCase):

@@ -19,6 +19,7 @@ from tools.acontrario import bare, rank_cusum, store
 from tools.acontrario.scene import Batch, Part, Scene, Schedule
 
 NOT_COUNTED = 30                              # frames at the start: the models are being built
+LAST_WORD_S = 10                              # how long a learner may take to end
 WAITING = 4                                   # pictures on their way to a learner that is late; further ones are left out
 
 
@@ -57,6 +58,31 @@ def _learn(come, go, view, grid, size, fps, options, cell):
         if scene.learners is not None:
             go.put(pickle.dumps(_light(scene), protocol=5))
     go.put((time.process_time() - busy) / max(time.perf_counter() - (began or 0), 1e-9))
+
+
+def _ended(go, come, worker):
+    """(its share of a core, models that were still on their way). A learner that is gone or hangs is not waited for."""
+    more, until = 0, time.monotonic() + LAST_WORD_S
+    try:
+        go.put(None, timeout=LAST_WORD_S)
+        while time.monotonic() < until:
+            try:
+                item = come.get(timeout=.5)
+            except queue.Empty:
+                if not worker.is_alive():
+                    break
+                continue
+            if isinstance(item, float):
+                return item, more
+            more += 1
+        return 0., more
+    except queue.Full:
+        return 0., more
+    finally:
+        worker.join(2)
+        if worker.is_alive():
+            worker.terminate()
+        go.cancel_join_thread()
 
 
 def _weights(view):
@@ -147,10 +173,8 @@ def run(frames, fps, setting, beside=True, real_time=True, patient=False):
                 parts[name].append(took * 1000)
     share = 0.
     if beside:
-        go.put(None)
-        while not isinstance(share := come.get(), float):
-            renewed += 1
-        worker.join(10)
+        share, more = _ended(go, come, worker)
+        renewed += more
     return Load(np.array(whole[NOT_COUNTED:]), {name: np.array(each[NOT_COUNTED:]) for name, each in parts.items()}, renewed, largest, scored,
                 highest, share, late, lost)
 

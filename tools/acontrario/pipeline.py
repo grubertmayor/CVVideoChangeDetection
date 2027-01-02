@@ -1,11 +1,10 @@
 """Row G: our whole program, SuBSENSE and the simple tracker, as it stands in ``master``."""
-import json
 import time
 
 import numpy as np
 
 from tools import eval_events, track_bench, track_real
-from tools.acontrario import bare
+from tools.acontrario import bare, clips
 from tools.acontrario.store import own_folder
 
 
@@ -50,8 +49,7 @@ def stored(clip):
     path = clip.folder / 'whole.npz'
     if not path.exists():
         sights, alerts, costs = whole(clip)
-        sights.save(path)
-        path.with_suffix('.json').write_text(json.dumps({'alerts': alerts, 'ms_p95': float(np.percentile(costs, 95)),
-                                                         'ms_median': float(np.median(costs))}), encoding='utf-8')
-    about = json.loads(path.with_suffix('.json').read_text(encoding='utf-8'))
+        clips.write_json(path.with_suffix('.json'), {'alerts': alerts, 'ms_p95': float(np.percentile(costs, 95)), 'ms_median': float(np.median(costs))})
+        sights.save(path)                              # last: where it is, the other one is too
+    about = clips.read_json(path.with_suffix('.json'))
     return bare.Sights.load(path), {int(k): v for k, v in about['alerts'].items()}, about

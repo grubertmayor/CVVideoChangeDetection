@@ -125,6 +125,24 @@ class Recording(WatchdogTestCase):
         self.assertEqual((author['subsense_bg_samples'], author['subsense_required_bg_samples']), (50, 2))
 
 
+class WholeFile(WatchdogTestCase):
+    def test_it_appears_only_when_it_is_complete(self):
+        """Three processes may work side by side, and any of them may be stopped."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'new' / 'record.bin'
+            with bare.whole_file(path) as first:
+                first.write(b'one')
+                with bare.whole_file(path) as second:                       # another one writes the same record
+                    second.write(b'two')
+                self.assertEqual(path.read_bytes(), b'two')
+            self.assertEqual(path.read_bytes(), b'one')
+            with self.assertRaises(KeyboardInterrupt):
+                with bare.whole_file(path) as sink:
+                    sink.write(b'hal')
+                    raise KeyboardInterrupt
+            self.assertEqual((path.read_bytes(), len(list(path.parent.iterdir()))), (b'one', 1))
+
+
 class MotionProof(WatchdogTestCase):
     def test_who_goes_is_proven_and_who_shakes_is_not(self):
         """Row F: when would the program's own proof of motion have spoken, track by track."""

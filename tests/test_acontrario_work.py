@@ -39,6 +39,43 @@ class Plain(WatchdogTestCase):
         self.assertEqual(len(one['false']), 1)
 
 
+class OurProof(WatchdogTestCase):
+    def test_it_follows_the_same_tracks(self):
+        """Row F. Somebody is seen for 2 frames, hidden for 12, and then walks on: one track if it lives for 30 frames, two with the preset."""
+        def pictures():
+            rng = np.random.default_rng(0)
+            for index in range(120):
+                picture = np.clip(rng.normal(150, 2, (120, 160, 3)), 0, 255).astype(np.uint8)
+                if 60 <= index < 62 or index >= 74:
+                    left = 2 * (index - 60)
+                    picture[40:80, left:left + 20] = 40
+                yield picture
+        truth = clips.truth_of_boxes('goes', 15.0, 120, (160, 120), {'s1': ('person', {f: [2 * (f - 61), 40, 2 * (f - 61) + 20, 80] for f in range(61, 121)})}, 31)
+        setting = work.USUAL.but(tracker=(('tracker_max_age', 30),))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, mock.patch.object(clips, 'WORK', Path(folder)), \
+                mock.patch.object(clips, 'any_clip', lambda name: clips.Clip('goes', 15.0, False, (160, 120), 120, pictures, truth)):
+            got = work.scored('goes', setting, ('A', 'F'))
+        self.assertEqual([o['shown'] for o in got['A']['objects'] + got['F']['objects']], [True, True])
+
+
+class Reasons(WatchdogTestCase):
+    def test_a_line_for_every_false_alert_and_every_missed_object(self):
+        """A dark box where nobody is marked, and somebody who is marked and cannot be seen."""
+        def pictures():
+            rng = np.random.default_rng(0)
+            for index in range(90):
+                picture = np.clip(rng.normal(150, 2, (120, 160, 3)), 0, 255).astype(np.uint8)
+                if index >= 60:
+                    picture[40:80, 60:90] = 40
+                yield picture
+        truth = clips.truth_of_boxes('two', 15.0, 90, (160, 120), {'s1': ('person', {f: [10, 90, 20, 110] for f in range(61, 91)})}, 31)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, mock.patch.object(clips, 'WORK', Path(folder)), \
+                mock.patch.object(clips, 'any_clip', lambda name: clips.Clip('two', 15.0, False, (160, 120), 90, pictures, truth)):
+            false, missed = work.reasons('two', work.USUAL)
+        self.assertTrue(false.startswith('false') and "'frame': 63" in false and "'phase': 'no model'" in false, false)
+        self.assertTrue(missed.startswith('missed s1') and 'not in the mask' in missed, missed)
+
+
 class Targets(WatchdogTestCase):
     def results(self, **changed):
         out = {'shadow/cubicle': scores(A=(40, [1, 1]), E=(1, [1, 1]), G=(3, [1, 1])), 'S': scores(A=(100, []), E=(2, []), G=(2, [])),

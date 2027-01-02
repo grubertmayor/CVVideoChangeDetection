@@ -81,6 +81,19 @@ class Judged(WatchdogTestCase):
             got = truth.judge(sights, about, lambda index: mask).score({1: 102})
             self.assertEqual((len(got['false']), len(got['shadow'])), (count, 1 - count))
 
+    def test_who_is_shown_by_an_older_alert_only(self):
+        """One track that sits on somebody, alerts, and hops to the next one when that one comes: nobody is told about the second."""
+        boxes = {'s1': [10, 10, 40, 60], 's2': [200, 10, 230, 60]}
+        known = truth.Truth({'clip': 'made', 'fps': 15.0, 'night': False, 'eval_first': 31, 'eval_last': 200, 'events': [event('s1', 41, 80), event('s2', 81, 120)]},
+                            {'objects': {str(f): [[*boxes['s1' if f < 81 else 's2'], 's1' if f < 81 else 's2']] for f in range(41, 121)}, 'dontcare': {}}, (320, 240))
+        frames = np.arange(40, 120)
+        given = bare.Sights(frames, np.ones(80, int), np.array([boxes['s1' if f < 80 else 's2'] for f in frames]), np.ones(80, int), np.arange(81),
+                            np.zeros((80, 2), int), 15.0, (60, 80), 200)
+        judged = truth.judge(given, known)
+        self.assertEqual([(o['shown'], o['own']) for o in judged.score({1: 42})['objects']], [(True, True), (True, False)])
+        self.assertEqual([o['inherited'] for o in judged.score({1: 42})['objects']], [False, True])
+        self.assertEqual([o['inherited'] for o in judged.score({1: 85})['objects']], [False, False])          # its own alert, nobody saw s1
+
     def test_objects_of_another_time(self):
         """The same alerts against the objects moved by 30 s, around the end: who would be «found» by chance."""
         row, gt = made(np.random.default_rng(1))
