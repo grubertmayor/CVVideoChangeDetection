@@ -5,7 +5,7 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
 
 ## State
 
-- Gate: 1-5, 7, 8 passed, 6 in the simpler form, 9 in work.
+- Gate: 1-5, 7-9 passed, 6 in the simpler form.
 - Best setting: the starting point of the task, E+ with 5 x median and C > 2 h.
 - Rounds: 0. Without a gain: 0/6. Families tried: none.
 - Next: masks of the long videos, all rows on all clips, then the rounds.
@@ -22,6 +22,7 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
 | 6 score and rank | **simpler form**, see below |
 | 7 learning not spoiled | passed: the same person every 15 s for 4 min on the street, 15 passes: the next one keeps 98 % of the score at full contrast, 99 % at half |
 | 8 frame | passed: «our pipeline» equals the program's bench on fountain01 (5 false, 1 of 4 missed) and overpass (2 false, 0 of 2), same frames, same times; masks recorded anew equal the stored ones, 513 of 513. Bare row by hand on fountain01, frames 301-500: 12 alerts, the same 12 |
+| 9 long videos, one clip | passed: 30 pictures of S and 30 of M looked at by eye, no object in the tiles of M. Alerts of row A within 0.5 s after a turn against the share of that time, 25 / 40: snow 3 % : 2.9 %, water 0 : 1.4 %, fountain 4.6 % : 9.6 % (25 / 80: snow 2 of 4, fountain 1 of 79). overpass, every alert of every row looked at: 7 false ones of A are leaves and water, B, D, E none; the man is found by all |
 
 **Gate 6.** Hand-made features, sharing 9x9, K 48:
 
