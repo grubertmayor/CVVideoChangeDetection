@@ -35,14 +35,24 @@ class SceneOptions:
 
 
 @dataclass
+class Part:
+    """The sights in one view: a grid of cells with its own kind of features."""
+    begin: np.ndarray                           # the cells of sight i: begin[i]:begin[i + 1]
+    cells: np.ndarray
+    looks: np.ndarray                           # features of these cells
+
+    def of(self, i):
+        part = slice(self.begin[i], self.begin[i + 1])
+        return self.cells[part], self.looks[part]
+
+
+@dataclass
 class Batch:
     """Sights of one or more frames between two learned pictures."""
     frame: np.ndarray
     track: np.ndarray
     box: np.ndarray
-    begin: np.ndarray                           # the cells of sight i: begin[i]:begin[i + 1]
-    cells: np.ndarray
-    looks: np.ndarray                           # features of these cells
+    parts: tuple                                # one Part per view
 
 
 @dataclass
@@ -69,7 +79,7 @@ class Noise:
 
     def __init__(self, options):
         self.options = options
-        self.entries = deque()                  # (time, place, (cells, looks) or None)
+        self.entries = deque()                  # (time, place, one (cells, looks) per view, or None)
         self.values = deque()
         self._sorted, self._all = None, None
 
@@ -87,15 +97,11 @@ class Noise:
             self.values.popleft()
             self._sorted = None
 
-    def measured_again(self, learner, grid):
-        """The dictionary has moved: old scores are measured with the new ruler."""
-        if not self.entries:
-            return
-        sizes = [len(look[0]) for _when, _place, look in self.entries]
-        logp = learner.log_pvalue(np.concatenate([look[1] for _w, _p, look in self.entries]),
-                                  np.concatenate([look[0] for _w, _p, look in self.entries]))
-        self.values = deque(nfa.scores(logp, sizes, *grid).tolist())
-        self._sorted = None
+    def measured_again(self, score):
+        """The dictionary has moved: old scores are measured with the new ruler, ``score`` of a list of looks."""
+        if self.entries:
+            self.values = deque(score([look for _when, _place, look in self.entries]).tolist())
+            self._sorted = None
 
     def _sort(self):
         if self._sorted is None:
@@ -165,12 +171,15 @@ class _Track:
 
 
 class Scene:
-    def __init__(self, grid, size, fps, options=SceneOptions()):
-        self.grid, self.size, self.fps, self.options = grid, size, fps, options
-        self.learner, self.noise = None, Noise(options)
+    """``grids``: rows and columns of every view; ``cells``: width and height of their cells in pixels, whole ones if not given."""
+
+    def __init__(self, grids, size, fps, options=SceneOptions(), cells=None):
+        self.grids, self.size, self.fps, self.options = grids, size, fps, options
+        self.cells = cells or [(np.ceil(size[0] / cols), np.ceil(size[1] / rows)) for rows, cols in grids]
+        self.learners, self.noise = None, Noise(options)
         self.tracks = {}
         self._pictures = deque()                # (time, features) not learned yet
-        self._blobs = deque()                   # (time, track, place, cells, looks) not known yet
+        self._blobs = deque()                   # (time, track, place, looks) not known yet
         self._plan = Schedule(options)
         self._learned_at = None
 
@@ -181,10 +190,10 @@ class Scene:
         return self._plan.wants(now)
 
     def picture(self, now, features):
-        """A picture to learn from, later; what has waited long enough is learned now."""
+        """A picture to learn from, its features in every view, later; what has waited long enough is learned now."""
         self._plan.took(now)
-        self._pictures.append((now, np.asarray(features)))
-        if self.learner is None:
+        self._pictures.append((now, [np.asarray(view) for view in features]))
+        if self.learners is None:
             if now - self._plan.begin >= self.options.start_s - 1e-6:
                 self._start(now)
         else:
@@ -193,8 +202,9 @@ class Scene:
 
     def _start(self, now):
         kept = [item for item in self._pictures if item[0] < self._plan.begin + self.options.start_s - 1e-6]
-        self.learner = Learner(*self.grid, self.options.gmm)
-        self.learner.start([features for _when, features in kept], [self._left_out(when) for when, _features in kept])
+        self.learners = [Learner(*grid, self.options.gmm) for grid in self.grids]
+        for view, each in enumerate(self.learners):
+            each.start([features[view] for _when, features in kept], [self._left_out(when, view) for when, _features in kept])
         self._learned_at = kept[-1][0]
         while self._pictures and self._pictures[0][0] <= self._learned_at:
             self._pictures.popleft()
@@ -203,20 +213,31 @@ class Scene:
         moved = False
         while self._pictures and self._pictures[0][0] <= now - self.options.wait_s + 1e-6:
             when, features = self._pictures.popleft()
-            moved |= self.learner.learn(features, when - self._learned_at, self._left_out(when))
+            for view, each in enumerate(self.learners):
+                moved |= each.learn(features[view], when - self._learned_at, self._left_out(when, view))
             self._learned_at = when
         if moved:
-            self.noise.measured_again(self.learner, self.grid)
+            self.noise.measured_again(self._scores)
 
-    def _left_out(self, when):
+    def _scores(self, looks):
+        """One score per blob out of all views: NFA is the geometric mean of theirs, each counted in its own cells."""
+        evidence = tests = 0
+        for view, (each, grid) in enumerate(zip(self.learners, self.grids)):
+            sizes = np.array([len(look[view][0]) for look in looks])
+            logp = each.log_pvalue(np.concatenate([look[view][1] for look in looks]), np.concatenate([look[view][0] for look in looks]))
+            evidence = evidence - np.add.reduceat(logp, np.r_[0, np.cumsum(sizes)[:-1]])
+            tests = tests + nfa.log_tests(sizes, *grid)
+        return evidence / tests
+
+    def _left_out(self, when, view):
         """The cells under everything that is known by now to have gone through the picture, at the time ``when``."""
-        mask, frame = np.zeros(self.grid, bool), when * self.fps
-        cell = self.size[1] / self.grid[0]
+        mask, frame = np.zeros(self.grids[view], bool), when * self.fps
+        wide, high = self.cells[view]
         for track in self.tracks.values():
             if track.through and track.frames[0] - .5 <= frame <= track.frames[-1] + .5:
                 at = np.searchsorted(track.frames, frame)
                 near = np.array(track.boxes[max(0, at - 1):at + 1], float)
-                x1, y1, x2, y2 = np.r_[near[:, :2].min(0), near[:, 2:].max(0)] / np.ceil(cell)
+                x1, y1, x2, y2 = np.r_[near[:, :2].min(0), near[:, 2:].max(0)] / (wide, high, wide, high)
                 mask[max(0, int(y1) - MARGIN):int(np.ceil(y2)) + MARGIN, max(0, int(x1) - MARGIN):int(np.ceil(x2)) + MARGIN] = True
         return mask
 
@@ -227,6 +248,7 @@ class Scene:
         count = len(batch.track)
         out = Seen(*(np.full(count, np.nan) for _ in range(3)), np.full(count, len(self.noise)))
         places = [self._place(box) for box in batch.box]
+        looks = [[part.of(i) for part in batch.parts] for i in range(count)]
         for i in range(count):
             track = self.tracks.setdefault(int(batch.track[i]), _Track())
             track.frames.append(int(batch.frame[i]))
@@ -234,11 +256,10 @@ class Scene:
             track.through = track.through or _through(track)
             when = batch.frame[i] / self.fps
             if when - track.noted >= self.options.every_s - 1e-6:
-                part = slice(batch.begin[i], batch.begin[i + 1])
-                self._blobs.append((when, int(batch.track[i]), places[i], batch.cells[part], batch.looks[part]))
+                self._blobs.append((when, int(batch.track[i]), places[i], looks[i]))
                 track.noted = when
-        if self.learner is not None and count:
-            out.x = nfa.scores(self.learner.log_pvalue(batch.looks, batch.cells), np.diff(batch.begin), self.grid[1], self.grid[0])
+        if self.learners is not None and count:
+            out.x = self._scores(looks)
             if len(self.noise):
                 out.rank = np.array([self.noise.rank(place, x) for place, x in zip(places, out.x)])
                 out.middle[:] = self.noise.middle
@@ -250,13 +271,12 @@ class Scene:
     def _note_noise(self, now):
         ready = []
         while self._blobs and self._blobs[0][0] <= now - self.options.wait_s + 1e-6:
-            when, number, place, cells, looks = self._blobs.popleft()
+            when, number, place, looks = self._blobs.popleft()
             if not self.tracks[number].through:
-                ready.append((when, place, cells, looks))
-        if ready and self.learner is not None:
-            logp = self.learner.log_pvalue(np.concatenate([r[3] for r in ready]), np.concatenate([r[2] for r in ready]))
-            for (when, place, cells, looks), x in zip(ready, nfa.scores(logp, [len(r[2]) for r in ready], *self.grid)):
-                self.noise.add(when, place, x, (cells, looks))
+                ready.append((when, place, looks))
+        if ready and self.learners is not None:
+            for (when, place, looks), x in zip(ready, self._scores([looks for _when, _place, looks in ready])):
+                self.noise.add(when, place, x, looks)
         self.noise.forget(now)
         old = (now - self.options.wait_s - 2 * self.options.start_s) * self.fps
         for number in [number for number, track in self.tracks.items() if track.frames[-1] < old]:
@@ -265,7 +285,7 @@ class Scene:
     def frozen(self):
         """What is known now, for an exam: it scores, and learns nothing any more."""
         out = copy.copy(self)
-        out.learner = None if self.learner is None else self.learner.frozen()
+        out.learners = self.learners and [each.frozen() for each in self.learners]
         out.noise = copy.copy(self.noise)
         out.noise.entries, out.noise.values = deque(self.noise.entries), deque(self.noise.values)
         out.tracks, out._pictures, out._blobs = {}, deque(), deque()

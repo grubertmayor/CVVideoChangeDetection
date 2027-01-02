@@ -76,3 +76,26 @@ class Network:
     def __call__(self, picture):
         cells = self.raw(picture)
         return self.axes(cells.reshape(-1, cells.shape[2])).reshape(*cells.shape[:2], -1).astype(np.float32)
+
+
+# -- the reference of the paper, offline only: ResNet-50 taught without labels (VICReg, MIT licence), stages 1 and 2
+
+RESNET = NETWORK.with_name('resnet.onnx')                                                    # outputs a: 256 numbers, b: 512
+RESNET_SIDE = 256
+
+
+class ResNet:
+    """64 x 64 x 24 or 32 x 32 x 24 of the picture stretched to a square, as the paper does it."""
+
+    def __init__(self, stage, axes=None):
+        self.net, self.output = cv2.dnn.readNetFromONNX(str(RESNET)), ' ab'[stage]
+        self.axes = axes or Axes.load(RESNET.with_name('axes_res{}.npz'.format(stage)))
+
+    def raw(self, picture):
+        whole = cv2.resize(picture, (RESNET_SIDE, RESNET_SIDE), interpolation=cv2.INTER_AREA)
+        self.net.setInput(cv2.dnn.blobFromImage(whole, 1 / SPREAD, whole.shape[1::-1], MEAN, swapRB=True))
+        return self.net.forward(self.output)[0].transpose(1, 2, 0)
+
+    def __call__(self, picture):
+        cells = self.raw(picture)
+        return self.axes(cells.reshape(-1, cells.shape[2])).reshape(*cells.shape[:2], -1).astype(np.float32)

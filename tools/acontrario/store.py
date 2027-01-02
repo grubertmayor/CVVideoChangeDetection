@@ -2,15 +2,28 @@
 import contextlib
 import os
 import tempfile
+from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 from tools.acontrario import bare, features
-from tools.acontrario.scene import Batch, Scene, SceneOptions, Schedule, Seen
+from tools.acontrario.scene import Batch, Part, Scene, SceneOptions, Schedule, Seen
 
 COLOURS, SMALLEST = (25, 20, 15), (80, 40)
 SHORT_S = 250                         # what starts later than the clip is only learned from for so long
-LOOKS = {'hand': (lambda: features.hand_made, features.CELL), 'net': (features.Network, features.NETWORK_CELL)}     # maker, cell in px
+
+
+@dataclass(frozen=True)
+class View:
+    make: object                      # gives the function picture -> rows x cols x numbers
+    cell: int = features.CELL         # px
+    grid: tuple = None                # of a picture that is stretched to a fixed size; then ``cell`` is not used
+
+
+VIEWS = {'hand': View(lambda: features.hand_made), 'net': View(features.Network, features.NETWORK_CELL),
+         'res1': View(lambda: features.ResNet(1), grid=(64, 64)), 'res2': View(lambda: features.ResNet(2), grid=(32, 32))}
+LOOKS = {'hand': ('hand',), 'net': ('net',), 'both': ('hand', 'net'), 'resnet': ('res1', 'res2')}
 
 
 @contextlib.contextmanager
@@ -43,6 +56,30 @@ def sights(clip, colour=25, smallest=80, cell=bare.CELL, **tracker):
     return bare.Sights.load(path)
 
 
+def stretched(sights_, size, grid):
+    """The same sights in the cells of a picture of ``size`` stretched to ``grid``: cells covered by half, at least the fullest one."""
+    cells, begin = [], [0]
+    for i in range(len(sights_)):
+        mask = np.zeros((size[1], size[0]), np.float32)
+        for row, col in sights_.cells[sights_.begin[i]:sights_.begin[i + 1]].tolist():
+            mask[row * bare.CELL:(row + 1) * bare.CELL, col * bare.CELL:(col + 1) * bare.CELL] = 1
+        share = cv2.resize(mask, grid[::-1], interpolation=cv2.INTER_AREA)
+        cells.append(np.argwhere(share >= min(.5, share.max())).astype(np.int16))
+        begin.append(begin[-1] + len(cells[-1]))
+    return bare.Sights(sights_.frame, sights_.track, sights_.box, sights_.area, np.array(begin, np.int64),
+                       np.concatenate(cells) if cells else np.zeros((0, 2), np.int16), sights_.fps, tuple(grid), sights_.count)
+
+
+def sights_in(clip, view, colour, smallest):
+    about = VIEWS[view]
+    if not about.grid:
+        return sights(clip, colour, smallest, about.cell)
+    path = clip.folder / 'sights_{}_{}_{}.npz'.format(colour, smallest, view)
+    if not path.exists():
+        stretched(sights(clip, colour, smallest), clip.size, about.grid).save(path)
+    return bare.Sights.load(path)
+
+
 def learned_frames(clip, options=SceneOptions(), begin=0):
     return Schedule.frames(options, clip.fps, begin, clip.count)
 
@@ -52,18 +89,22 @@ def _looks_path(clip, looks, colour, smallest, about=''):
 
 
 def extract(clip, looks='hand', chosen=None):
+    for view in LOOKS[looks]:
+        _extract(clip, view, chosen)
+
+
+def _extract(clip, looks, chosen):
     """One pass over the pictures: the features of every sight's cells and of the pictures to learn from (in the first 5 s after
     each of ``clip.begins`` they are taken more often)."""
     chosen = chosen or [(colour, smallest) for colour in COLOURS for smallest in SMALLEST]
-    make, cell = LOOKS[looks]
-    wanted = {key: sights(clip, *key, cell) for key in chosen if not _looks_path(clip, looks, *key).exists()}
+    wanted = {key: sights_in(clip, looks, *key) for key in chosen if not _looks_path(clip, looks, *key).exists()}
     pictures = clip.folder / 'pictures_{}.npy'.format(looks)
     numbers = sorted({index for begin in clip.begins for index in learned_frames(clip, begin=int(round(begin * clip.fps)))
                       if not begin or index < (begin + SHORT_S) * clip.fps})
     learn = not pictures.exists() and bool(clip.begins)
     if not wanted and not learn:
         return
-    describe, unfinished = make(), pictures.with_suffix('.part')
+    describe, unfinished = VIEWS[looks].make(), pictures.with_suffix('.part')
     at = {key: np.searchsorted(each.frame, np.arange(clip.count + 1)) for key, each in wanted.items()}
     out, kept, place = {key: [] for key in wanted}, None, {index: i for i, index in enumerate(numbers)}
     for index, frame in enumerate(clip.frames()):
@@ -95,39 +136,48 @@ def _save(path, values):
 
 
 class Recorded:
-    """A clip at one sensitivity with the looks of its sights and its pictures to learn from."""
+    """A clip at one sensitivity: in every view the looks of its sights and its pictures to learn from."""
 
     def __init__(self, clip, colour=25, smallest=80, looks='hand'):
-        self.clip, self.sights = clip, sights(clip, colour, smallest, LOOKS[looks][1])
-        self.looks = np.load(_looks_path(clip, looks, colour, smallest))
-        path = clip.folder / 'pictures_{}.npy'.format(looks)
-        if path.exists():
-            self.pictures = np.load(path, mmap_mode='r')
-            self.at = {int(f): i for i, f in enumerate(np.load(clip.folder / 'pictures_{}_frames.npy'.format(looks)))}
+        self.clip, self.views, self.pictures = clip, [], []
+        for view in LOOKS[looks]:
+            self.views.append((sights_in(clip, view, colour, smallest), np.load(_looks_path(clip, view, colour, smallest))))
+            path = clip.folder / 'pictures_{}.npy'.format(view)
+            if path.exists():
+                numbers = np.load(clip.folder / 'pictures_{}_frames.npy'.format(view))
+                self.pictures.append((np.load(path, mmap_mode='r'), {int(f): i for i, f in enumerate(numbers)}))
+        self.cells = [(clip.size[0] / VIEWS[v].grid[1], clip.size[1] / VIEWS[v].grid[0]) if VIEWS[v].grid else (VIEWS[v].cell,) * 2
+                      for v in LOOKS[looks]]
 
     @classmethod
     def of(cls, clip, sights_, looks, picture):
-        """Out of what is given instead of files; ``picture(index)``: the features of a picture to learn from."""
+        """One view out of what is given instead of files; ``picture(index)``: the features of a picture to learn from."""
         out = cls.__new__(cls)
-        out.clip, out.sights, out.looks, out.picture = clip, sights_, looks, picture
+        out.clip, out.views, out.cells, out.picture = clip, [(sights_, looks)], None, lambda index: (picture(index),)
         return out
 
+    @property
+    def sights(self):
+        return self.views[0][0]
+
     def picture(self, index):
-        return self.pictures[self.at[index]]
+        return tuple(pictures[at[index]] for pictures, at in self.pictures)
 
     def batch(self, first, last):
         """The sights of the frames first ... last - 1."""
         a, b = np.searchsorted(self.sights.frame, (first, last))
-        part = slice(self.sights.begin[a], self.sights.begin[b])
-        return Batch(self.sights.frame[a:b], self.sights.track[a:b], self.sights.box[a:b], self.sights.begin[a:b + 1] - self.sights.begin[a],
-                     self.sights.cells[part], self.looks[part])
+        parts = []
+        for each, looks in self.views:
+            part = slice(each.begin[a], each.begin[b])
+            parts.append(Part(each.begin[a:b + 1] - each.begin[a], each.cells[part], looks[part]))
+        return Batch(self.sights.frame[a:b], self.sights.track[a:b], self.sights.box[a:b], tuple(parts))
 
 
 def watch(recorded, options=SceneOptions(), begin=0, end=None, freeze_at=()):
     """(Seen of every sight, {seconds: the scene as it was known after learning that long}) of a live run over the frames
     begin ... end - 1."""
-    clip, s = recorded.clip, recorded.sights
-    end, scene = end or clip.count, Scene(s.grid, clip.size, clip.fps, options)
+    clip = recorded.clip
+    end, scene = end or clip.count, Scene([each.grid for each, _looks in recorded.views], clip.size, clip.fps, options, recorded.cells)
     parts, frozen, done, left = [], {}, begin, sorted(freeze_at)
     for index in learned_frames(clip, options, begin):
         if index >= end:
@@ -150,4 +200,4 @@ def cut(sights_, first, last):
                        sights_.cells[part], sights_.fps, sights_.grid, last)
 
 
-__all__ = ['Recorded', 'cut', 'extract', 'masks', 'own_folder', 'sights', 'watch']
+__all__ = ['Recorded', 'cut', 'extract', 'masks', 'own_folder', 'sights', 'sights_in', 'stretched', 'watch']

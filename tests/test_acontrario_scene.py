@@ -6,7 +6,7 @@ import numpy as np
 
 from tests import WatchdogTestCase
 from tools.acontrario.learner import Options
-from tools.acontrario.scene import Batch, Noise, Scene, SceneOptions, went_through
+from tools.acontrario.scene import Batch, Noise, Part, Scene, SceneOptions, went_through
 
 GRID = (30, 40)                                                     # 160 x 120 px
 SMALL = SceneOptions(gmm=Options(components=4))
@@ -17,7 +17,7 @@ def batch(frame, track, box, value, grid=GRID):
     x1, y1, x2, y2 = (v // 4 for v in box)
     cells = np.array([(r, c) for r in range(y1, max(y2, y1 + 1)) for c in range(x1, max(x2, x1 + 1))
                       if 0 <= r < grid[0] and 0 <= c < grid[1]], np.int16)
-    return Batch(np.array([frame]), np.array([track]), np.array([box]), np.array([0, len(cells)]), cells, np.full((len(cells), 3), float(value)))
+    return Batch(np.array([frame]), np.array([track]), np.array([box]), (Part(np.array([0, len(cells)]), cells, np.full((len(cells), 3), float(value))),))
 
 
 class WentThrough(WatchdogTestCase):
@@ -79,7 +79,7 @@ class NoiseHistory(WatchdogTestCase):
 class Live(WatchdogTestCase):
     def run_scene(self, seconds, sights=None, strange=None, options=SMALL):
         """A plain scene of value 0 with noise 2; ``strange(t)`` may put a value into part of the picture."""
-        rng, scene, seen = np.random.default_rng(1), Scene(GRID, (160, 120), 15.0, options), []
+        rng, scene, seen = np.random.default_rng(1), Scene((GRID,), (160, 120), 15.0, options), []
         for index in range(int(seconds * 15)):
             now = index / 15
             for each in (sights(index) if sights else []):
@@ -88,7 +88,7 @@ class Live(WatchdogTestCase):
                 picture = rng.normal(0, 2, GRID + (3,))
                 if strange:
                     strange(now, picture)
-                scene.picture(now, picture)
+                scene.picture(now, (picture,))
         return scene, seen
 
     def test_no_score_before_the_model_is_there(self):
@@ -156,10 +156,31 @@ class Live(WatchdogTestCase):
         probe = batch(0, 99, (80, 40, 100, 60), 12)
         before = frozen.see(12.0, probe)
         for k in range(40):
-            scene.picture(12 + k / 2, np.full(GRID + (3,), 12.0))
+            scene.picture(12 + k / 2, (np.full(GRID + (3,), 12.0),))
         after = frozen.see(40.0, probe)
         self.assertEqual((before.x[0], before.rank[0]), (after.x[0], after.rank[0]))
         self.assertLess(scene.see(40.0, probe).x[0], 0.7 * before.x[0])
+
+
+class TwoViews(WatchdogTestCase):
+    """The same blob in fine cells and in coarse ones of another kind: one NFA out of both, as the paper joins two stages."""
+
+    def test_geometric_mean_of_both(self):
+        fine, coarse = (30, 40), (15, 20)
+        rng = np.random.default_rng(0)
+        pictures = [(rng.normal(0, 2, fine + (3,)), rng.normal(5, 1, coarse + (2,))) for _ in range(12)]
+        scenes = [Scene(grids, (160, 120), 15.0, SMALL) for grids in ((fine,), (coarse,), (fine, coarse))]
+        cells = [np.array([(r, c) for r in range(5, 9) for c in range(5, 9)], np.int16), np.array([(2, 2), (2, 3), (3, 2), (3, 3)], np.int16)]
+        looks = [rng.normal(6, 2, (16, 3)), rng.normal(5, 1, (4, 2))]
+        parts = [Part(np.array([0, len(c)]), c, look) for c, look in zip(cells, looks)]
+        found = []
+        for scene, mine in zip(scenes, ((0,), (1,), (0, 1))):
+            for k, each in enumerate(pictures):
+                scene.picture(k * 5 / 11, tuple(each[v] for v in mine))
+            found.append(scene.see(5.0, Batch(np.array([75]), np.array([1]), np.array([[20, 20, 36, 36]]), tuple(parts[v] for v in mine))).x[0])
+        chance = [2 * np.log(x * y) + np.log(.317) + n * np.log(4.06) - np.log(n) for x, y, n in ((40, 30, 16), (20, 15, 4))]
+        self.assertGreater(found[0], 2 * found[1])
+        self.assertAlmostEqual(found[2], (found[0] * chance[0] + found[1] * chance[1]) / sum(chance), places=9)
 
 
 if __name__ == '__main__':

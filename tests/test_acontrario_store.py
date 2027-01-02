@@ -28,15 +28,26 @@ class Extract(WatchdogTestCase):
             got = store.Recorded(clip, 25, 80)
             every = [features.hand_made(p) for p in pictures()]
             self.assertGreater(len(got.sights), 20)
-            for i in range(len(got.sights)):
-                part = slice(got.sights.begin[i], got.sights.begin[i + 1])
-                cells = got.sights.cells[part]
-                np.testing.assert_array_equal(got.looks[part], every[got.sights.frame[i]][cells[:, 0], cells[:, 1]])
+            whole = got.batch(0, 150)
+            for i, frame in enumerate(whole.frame):
+                cells, looks = whole.parts[0].of(i)
+                np.testing.assert_array_equal(looks, every[frame][cells[:, 0], cells[:, 1]])
             for begin in (0, 30):
                 for index in store.learned_frames(clip, begin=begin):
-                    np.testing.assert_array_equal(got.picture(index), every[index])
+                    np.testing.assert_array_equal(got.picture(index)[0], every[index])
             self.assertEqual(len(store.learned_frames(clip)), 12 + 10)                 # 12 in the first 5 s, then 2 a second
             self.assertEqual(bare.SMALLEST, 80)
+
+    def test_cells_of_a_stretched_picture(self):
+        """320 x 240 seen as 256 x 256 in cells of 4: a blob of 40 x 30 px at (80, 60) is 8 x 8 cells from (16, 16) on."""
+        rows_, cols = np.mgrid[15:23, 20:30]                       # 10 x 8 cells of 4 px: 40 x 32 px
+        cells = np.stack([rows_.ravel(), cols.ravel()], 1).astype(np.int16)
+        one = bare.Sights(np.array([7]), np.array([1]), np.array([[80, 60, 120, 92]]), np.array([1280]), np.array([0, 80]), cells, 15.0, (60, 80), 9)
+        got = store.stretched(one, (320, 240), (64, 64))
+        self.assertEqual((got.grid, got.begin.tolist(), len(got.cells)), ((64, 64), [0, 72], 72))       # 32 px are 8.5 rows: 9 with half or more
+        self.assertEqual((got.cells.min(0).tolist(), got.cells.max(0).tolist()), ([16, 16], [24, 23]))
+        thin = bare.Sights(np.array([7]), np.array([1]), np.array([[80, 60, 84, 64]]), np.array([16]), np.array([0, 1]), cells[:1], 15.0, (60, 80), 9)
+        self.assertEqual(store.stretched(thin, (320, 240), (32, 32)).cells.tolist(), [[8, 8]])           # never nothing
 
 
 if __name__ == '__main__':

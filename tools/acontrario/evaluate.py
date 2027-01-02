@@ -33,9 +33,8 @@ class Setting:
 # -- one clip
 
 def judged(clip, setting):
-    cell = store.LOOKS[setting.looks][1]
     path = clip.folder / 'judged_{}_{}.pkl'.format(setting.colour, setting.smallest)
-    sights = store.sights(clip, setting.colour, setting.smallest, cell)
+    sights = store.sights_in(clip, store.LOOKS[setting.looks][0], setting.colour, setting.smallest)
     if path.exists():
         kind, hit, covers = pickle.loads(path.read_bytes())
         return truth.Judged(sights, clip.truth, kind, hit, covers)

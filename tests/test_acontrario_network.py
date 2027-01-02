@@ -38,5 +38,13 @@ class Network(WatchdogTestCase):
         self.assertLess(far.max(), 1e-3)
 
 
+@unittest.skipUnless(features.RESNET.exists(), 'the weights are kept out of git')
+class ResNet(WatchdogTestCase):
+    def test_two_stages_of_a_stretched_picture(self):
+        """The reference of the paper: 256 x 256, stage 1 in cells of 4 and stage 2 in cells of 8, 24 numbers each."""
+        picture = np.zeros((240, 320, 3), np.uint8)
+        self.assertEqual([features.ResNet(stage)(picture).shape for stage in (1, 2)], [(64, 64, 24), (32, 32, 24)])
+
+
 if __name__ == '__main__':
     unittest.main()
