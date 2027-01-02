@@ -1,4 +1,6 @@
-"""What a cell of the picture looks like: a few numbers per cell of 4 x 4 pixels."""
+"""What a cell of the picture looks like: a few numbers per cell of 4 x 4 pixels, or of 8 x 8 from a small network."""
+from pathlib import Path
+
 import cv2
 import numpy as np
 
@@ -24,3 +26,53 @@ def hand_made(picture, cell=CELL):
     slopes = _means(np.dstack([np.abs(gx), np.abs(gy)]), cell)
     spread = np.sqrt(np.maximum(means[..., 3] - means[..., 0] ** 2, 0))
     return np.dstack([means[..., 0], 2 * means[..., 1], 2 * means[..., 2], 6 * np.sqrt(slopes), 6 * np.sqrt(spread)])
+
+
+# -- the first blocks of MobileNetV3-small, ImageNet weights
+
+NETWORK = Path(__file__).resolve().parents[2] / '.bench' / 's22' / 'net' / 'first.onnx'      # features[:4], 24 numbers, stride 8
+AXES = NETWORK.with_name('axes.npz')
+NETWORK_CELL = 8
+MEAN, SPREAD = (123.7, 116.3, 103.5), 58.0
+
+
+class Axes:
+    """The main directions of the points, scaled so that the mean variance is the same as that of the hand-made features."""
+
+    def __init__(self, middle, turn):
+        self.middle, self.turn = middle, turn
+
+    @classmethod
+    def of(cls, points, count, variance):
+        middle = points.mean(0)
+        values, vectors = np.linalg.eigh(np.cov((points - middle).T))
+        values, vectors = values[::-1][:count], vectors[:, ::-1][:, :count]
+        return cls(middle, vectors * np.sqrt(variance / values.mean()))
+
+    def __call__(self, points):
+        return (points - self.middle) @ self.turn
+
+    def save(self, path):
+        np.savez(path, middle=self.middle, turn=self.turn)
+
+    @classmethod
+    def load(cls, path):
+        with np.load(path) as kept:
+            return cls(kept['middle'].astype(np.float32), kept['turn'].astype(np.float32))
+
+
+class Network:
+    """rows x cols x 12, cells of 8 x 8 pixels."""
+
+    def __init__(self, axes=None):
+        self.net = cv2.dnn.readNetFromONNX(str(NETWORK))
+        self.axes = axes or Axes.load(AXES)
+
+    def raw(self, picture):
+        whole = _whole_cells(picture, NETWORK_CELL)
+        self.net.setInput(cv2.dnn.blobFromImage(whole, 1 / SPREAD, whole.shape[1::-1], MEAN, swapRB=True))
+        return self.net.forward()[0].transpose(1, 2, 0)
+
+    def __call__(self, picture):
+        cells = self.raw(picture)
+        return self.axes(cells.reshape(-1, cells.shape[2])).reshape(*cells.shape[:2], -1).astype(np.float32)

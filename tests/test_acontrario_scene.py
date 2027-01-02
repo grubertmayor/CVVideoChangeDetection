@@ -129,6 +129,27 @@ class Live(WatchdogTestCase):
         self.assertEqual(scores['walks'][1], 0)
         self.assertGreater(scores['stands'][1], 4)
 
+    def test_gate_7_the_same_person_every_fifteen_seconds(self):
+        """Somebody of value 60 takes the same way every 15 s for 3 min. The next one scores at least 70 % of what they would if
+        nobody had come before; learning everything would take much more away."""
+        def where(i):
+            step = (i - 120) % 225                                       # 4 s of every 15 s
+            return (10 + 2 * step, 40, 30 + 2 * step, 80) if i >= 120 and step < 60 else None
+
+        def strange(now, picture):
+            box = where(int(round(now * 15)))
+            if box:
+                picture[box[1] // 4:box[3] // 4, box[0] // 4:box[2] // 4] = 60
+
+        def sights(i):
+            return [batch(i, 1 + (i - 120) // 225, where(i), 60)] if where(i) else []
+        scores = {}
+        for name, seen, shown in (('nobody', None, None), ('left out', sights, strange), ('learned', None, strange)):
+            scene, _seen = self.run_scene(180, seen, shown)
+            scores[name] = scene.see(180.0, batch(2700, 99, where(150), 60)).x[0]
+        self.assertGreaterEqual(scores['left out'], 0.7 * scores['nobody'])
+        self.assertLess(scores['learned'], 0.5 * scores['nobody'])
+
     def test_a_frozen_scene_stays_as_it_is(self):
         scene, _seen = self.run_scene(12, lambda i: [batch(i, 1, (40, 40, 60, 60), 1)] if i >= 30 else [])
         frozen = scene.frozen()

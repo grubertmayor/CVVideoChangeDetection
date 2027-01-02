@@ -128,6 +128,32 @@ def limit(middle, known, factor, options=SceneOptions()):
     return np.where(np.asarray(known) >= options.limit_least, np.clip(factor * np.nan_to_num(middle), *options.limit_range), options.limit_first)
 
 
+class Schedule:
+    """When a picture is taken to learn from: ``start_pictures`` in the first seconds, then one every ``every_s``."""
+
+    def __init__(self, options):
+        self.options, self.begin, self.last = options, None, None
+
+    def wants(self, now):
+        if self.begin is None:
+            return True
+        early = self.last - self.begin < self.options.start_s - 1e-6
+        return now - self.last >= (self.options.start_s / self.options.start_pictures if early else self.options.every_s) - 1e-6
+
+    def took(self, now):
+        self.begin, self.last = now if self.begin is None else self.begin, now
+
+    @classmethod
+    def frames(cls, options, fps, begin, end):
+        """The frames begin ... end - 1 that are taken."""
+        plan, out = cls(options), []
+        for index in range(begin, end):
+            if plan.wants(index / fps):
+                plan.took(index / fps)
+                out.append(index)
+        return out
+
+
 class _Track:
     __slots__ = ('frames', 'boxes', 'through', 'noted')
 
@@ -142,33 +168,28 @@ class Scene:
         self.tracks = {}
         self._pictures = deque()                # (time, features) not learned yet
         self._blobs = deque()                   # (time, track, place, cells, looks) not known yet
-        self._begin = None
+        self._plan = Schedule(options)
         self._learned_at = None
 
     # -- pictures
 
     def wants(self, now):
         """Is this the time of the next picture to learn from?"""
-        if self._begin is None:
-            return True
-        last = self._pictures[-1][0] if self._pictures else -np.inf
-        early = now - self._begin < self.options.start_s and self.learner is None
-        return now - last >= (self.options.start_s / self.options.start_pictures if early else self.options.every_s) - 1e-6
+        return self._plan.wants(now)
 
     def picture(self, now, features):
         """A picture to learn from, later; what has waited long enough is learned now."""
-        if self._begin is None:
-            self._begin = now
+        self._plan.took(now)
         self._pictures.append((now, np.asarray(features)))
         if self.learner is None:
-            if now - self._begin >= self.options.start_s - 1e-6:
+            if now - self._plan.begin >= self.options.start_s - 1e-6:
                 self._start(now)
         else:
             self._learn(now)
         self._note_noise(now)
 
     def _start(self, now):
-        kept = [item for item in self._pictures if item[0] < self._begin + self.options.start_s - 1e-6]
+        kept = [item for item in self._pictures if item[0] < self._plan.begin + self.options.start_s - 1e-6]
         self.learner = Learner(*self.grid, self.options.gmm)
         self.learner.start([features for _when, features in kept], [self._left_out(when) for when, _features in kept])
         self._learned_at = kept[-1][0]

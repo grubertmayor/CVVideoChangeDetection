@@ -1,0 +1,137 @@
+"""What is recorded once per clip and used by every row: masks, sights, the looks of their cells, the pictures to learn from."""
+import contextlib
+import os
+import tempfile
+
+import numpy as np
+
+from tools.acontrario import bare, features
+from tools.acontrario.scene import Batch, Scene, SceneOptions, Schedule, Seen
+
+COLOURS, SMALLEST = (25, 20, 15), (80, 40)
+LOOKS = {'hand': (lambda: features.hand_made, features.CELL), 'net': (features.Network, features.NETWORK_CELL)}     # maker, cell in px
+
+
+@contextlib.contextmanager
+def own_folder():
+    """pybgs writes its parameters into the app data folder: never the user's, and one per process."""
+    before = os.environ.get('FRAMEGUARD_APP_DATA_DIR')
+    with tempfile.TemporaryDirectory(prefix='acontrario_', ignore_cleanup_errors=True) as folder:
+        os.environ['FRAMEGUARD_APP_DATA_DIR'] = folder
+        try:
+            yield
+        finally:
+            os.environ.pop('FRAMEGUARD_APP_DATA_DIR')
+            if before is not None:
+                os.environ['FRAMEGUARD_APP_DATA_DIR'] = before
+
+
+def masks(clip, colour=None):
+    """``colour``: the colour threshold, None for the one of our preset, 'author' for the authors' own values."""
+    settings = bare.model_settings(clip.night, **({'author': True} if colour == 'author' else {'colour': colour}))
+    name = 'author' if colour == 'author' else settings['subsense_min_color_dist_threshold']
+    with own_folder():
+        return bare.record(clip.folder / 'masks_{}.pkl'.format(name), clip.frames, settings)
+
+
+def sights(clip, colour=25, smallest=80, cell=bare.CELL, **tracker):
+    about = ''.join('_{}{}'.format(key, value) for key, value in sorted(tracker.items()))
+    path = clip.folder / 'sights_{}_{}_{}{}.npz'.format(colour, smallest, cell, about)
+    if not path.exists():
+        bare.follow(masks(clip, colour), clip.fps, clip.night, smallest, cell, **tracker).save(path)
+    return bare.Sights.load(path)
+
+
+def learned_frames(clip, options=SceneOptions(), begin=0):
+    return Schedule.frames(options, clip.fps, begin, clip.count)
+
+
+def _looks_path(clip, looks, colour, smallest, about=''):
+    return clip.folder / 'looks_{}_{}_{}{}.npy'.format(looks, colour, smallest, about)
+
+
+def extract(clip, looks='hand', chosen=None, begins=(0,)):
+    """One pass over the pictures: the features of every sight's cells and of the pictures to learn from. ``begins``: the seconds
+    at which learning may start (the first 5 s are taken more often)."""
+    chosen = chosen or [(colour, smallest) for colour in COLOURS for smallest in SMALLEST]
+    make, cell = LOOKS[looks]
+    wanted = {key: sights(clip, *key, cell) for key in chosen if not _looks_path(clip, looks, *key).exists()}
+    pictures = clip.folder / 'pictures_{}.npy'.format(looks)
+    numbers = sorted({index for begin in begins for index in learned_frames(clip, begin=int(round(begin * clip.fps)))})
+    learn = not pictures.exists() and bool(begins)
+    if not wanted and not learn:
+        return
+    describe = make()
+    at = {key: np.searchsorted(each.frame, np.arange(clip.count + 1)) for key, each in wanted.items()}
+    out, kept, mine = {key: [] for key in wanted}, [], set(numbers)
+    for index, frame in enumerate(clip.frames()):
+        busy = [key for key in wanted if at[key][index] < at[key][index + 1]]
+        if not busy and not (learn and index in mine):
+            continue
+        cells = describe(frame)
+        if learn and index in mine:
+            kept.append(cells)
+        for key in busy:
+            part = wanted[key].cells[wanted[key].begin[at[key][index]]:wanted[key].begin[at[key][index + 1]]]
+            out[key].append(cells[part[:, 0], part[:, 1]])
+    for key, each in out.items():
+        _save(_looks_path(clip, looks, *key), np.concatenate(each) if each else np.zeros((0, 6), np.float32))
+    if learn:
+        _save(clip.folder / 'pictures_{}_frames.npy'.format(looks), np.array(numbers))
+        _save(pictures, np.array(kept))
+
+
+def _save(path, values):
+    part = path.with_suffix('.part')
+    with open(part, 'wb') as sink:
+        np.save(sink, values)
+    part.replace(path)
+
+
+class Recorded:
+    """A clip at one sensitivity with the looks of its sights and its pictures to learn from."""
+
+    def __init__(self, clip, colour=25, smallest=80, looks='hand'):
+        self.clip, self.sights = clip, sights(clip, colour, smallest, LOOKS[looks][1])
+        self.looks = np.load(_looks_path(clip, looks, colour, smallest))
+        path = clip.folder / 'pictures_{}.npy'.format(looks)
+        if path.exists():
+            self.pictures = np.load(path, mmap_mode='r')
+            self.at = {int(f): i for i, f in enumerate(np.load(clip.folder / 'pictures_{}_frames.npy'.format(looks)))}
+
+    def batch(self, first, last):
+        """The sights of the frames first ... last - 1."""
+        a, b = np.searchsorted(self.sights.frame, (first, last))
+        part = slice(self.sights.begin[a], self.sights.begin[b])
+        return Batch(self.sights.frame[a:b], self.sights.track[a:b], self.sights.box[a:b], self.sights.begin[a:b + 1] - self.sights.begin[a],
+                     self.sights.cells[part], self.looks[part])
+
+
+def watch(recorded, options=SceneOptions(), begin=0, end=None, freeze_at=()):
+    """(Seen of every sight, {seconds: the scene as it was known after learning that long}) of a live run over the frames
+    begin ... end - 1."""
+    clip, s = recorded.clip, recorded.sights
+    end, scene = end or clip.count, Scene(s.grid, clip.size, clip.fps, options)
+    parts, frozen, done, left = [], {}, begin, sorted(freeze_at)
+    for index in learned_frames(clip, options, begin):
+        if index >= end:
+            break
+        parts.append(scene.see(index / clip.fps, recorded.batch(done, index + 1)))
+        scene.picture(index / clip.fps, recorded.pictures[recorded.at[index]])
+        done = index + 1
+        while left and index - begin >= left[0] * clip.fps - 1e-6:
+            frozen[left.pop(0)] = scene.frozen()
+    parts.append(scene.see(end / clip.fps, recorded.batch(done, end)))
+    seen = Seen(*(np.concatenate([getattr(part, name) for part in parts]) for name in ('x', 'rank', 'middle', 'known')))
+    return seen, frozen
+
+
+def cut(sights_, first, last):
+    """Only the sights of the frames first ... last - 1, as a clip of their own."""
+    a, b = np.searchsorted(sights_.frame, (first, last))
+    part = slice(sights_.begin[a], sights_.begin[b])
+    return bare.Sights(sights_.frame[a:b], sights_.track[a:b], sights_.box[a:b], sights_.area[a:b], sights_.begin[a:b + 1] - sights_.begin[a],
+                       sights_.cells[part], sights_.fps, sights_.grid, last)
+
+
+__all__ = ['Recorded', 'cut', 'extract', 'masks', 'own_folder', 'sights', 'watch']
