@@ -75,13 +75,13 @@ def stretched(sights_, size, grid):
                        np.concatenate(cells) if cells else np.zeros((0, 2), np.int16), sights_.fps, tuple(grid), sights_.count)
 
 
-def sights_in(clip, view, colour, smallest):
-    about = VIEWS[view]
+def sights_in(clip, view, colour, smallest, tracker=()):
+    about, tracker = VIEWS[view], dict(tracker)
     if not about.grid:
-        return sights(clip, colour, smallest, about.cell)
-    path = clip.folder / 'sights_{}_{}_{}.npz'.format(colour, smallest, view)
+        return sights(clip, colour, smallest, about.cell, **tracker)
+    path = clip.folder / 'sights_{}_{}_{}{}.npz'.format(colour, smallest, view, ''.join('_{}{}'.format(*each) for each in sorted(tracker.items())))
     if not path.exists():
-        stretched(sights(clip, colour, smallest), clip.size, about.grid).save(path)
+        stretched(sights(clip, colour, smallest, **tracker), clip.size, about.grid).save(path)
     return bare.Sights.load(path)
 
 
@@ -141,20 +141,22 @@ def _save(path, values):
 
 
 def _weighed(looks, weights):
-    return looks if weights is None else looks @ weights if weights.ndim == 2 else looks * weights
+    if weights is None or not len(looks):
+        return looks
+    return looks @ weights if weights.ndim == 2 else looks * weights
 
 
 class Recorded:
     """A clip at one sensitivity: in every view the looks of its sights and its pictures to learn from."""
 
-    def __init__(self, clip, colour=25, smallest=80, looks='hand'):
+    def __init__(self, clip, colour=25, smallest=80, looks='hand', tracker=()):
         self.clip, self.views, self.pictures, self.weights = clip, [], [], []
         for view in LOOKS[looks]:
             kept = VIEWS[view].base or view
             looks_ = np.load(_looks_path(clip, kept, colour, smallest))
             weights = VIEWS[view].weights() if callable(VIEWS[view].weights) else VIEWS[view].weights
             self.weights.append(None if weights is None else np.array(weights, np.float32))
-            self.views.append((sights_in(clip, view, colour, smallest), _weighed(looks_, self.weights[-1])))
+            self.views.append((sights_in(clip, view, colour, smallest, tracker), _weighed(looks_, self.weights[-1])))
             path = clip.folder / 'pictures_{}.npy'.format(kept)
             if path.exists():
                 numbers = np.load(clip.folder / 'pictures_{}_frames.npy'.format(kept))

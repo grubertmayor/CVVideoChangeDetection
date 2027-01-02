@@ -21,7 +21,27 @@ def pictures(count=150):
         yield picture
 
 
+def blinking(count=150):
+    """A box that shows for 4 frames and hides for 9."""
+    rng = np.random.default_rng(0)
+    for index in range(count):
+        picture = np.clip(rng.normal(150, 2, (120, 160, 3)), 0, 255).astype(np.uint8)
+        if index >= 60 and index % 13 < 4:
+            picture[40:80, 60:90] = 40
+        yield picture
+
+
 class Extract(WatchdogTestCase):
+    def test_other_values_of_the_tracker_need_no_second_look(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, mock.patch.object(clips, 'WORK', Path(folder)):
+            clip = clips.Clip('blinks', 15.0, False, (160, 120), 150, blinking, None)
+            store.extract(clip, 'hand', [(25, 80)])
+            usual, patient = store.Recorded(clip, 25, 80), store.Recorded(clip, 25, 80, tracker=(('tracker_max_age', 15),))
+            np.testing.assert_array_equal(usual.sights.box, patient.sights.box)                 # the same blobs in the same order
+            np.testing.assert_array_equal(usual.batch(0, 150).parts[0].looks, patient.batch(0, 150).parts[0].looks)
+            self.assertGreater(len(usual.sights.tracks()), 3)
+            self.assertLess(len(patient.sights.tracks()), len(usual.sights.tracks()))
+
     def test_looks_of_the_sights_and_pictures_to_learn_from(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, mock.patch.object(clips, 'WORK', Path(folder)):
             clip = clips.Clip('made', 15.0, False, (160, 120), 150, pictures, None, begins=(0, 2))
@@ -44,6 +64,16 @@ class Extract(WatchdogTestCase):
                 np.testing.assert_allclose(store.Recorded(clip, 25, 80, 'two').picture(30)[0], every[30] @ turn, rtol=1e-5)
             self.assertEqual(len(store.learned_frames(clip)), 12 + 10)                 # 12 in the first 5 s, then 2 a second
             self.assertEqual(bare.SMALLEST, 80)
+
+    def test_a_clip_where_nothing_moves(self):
+        def still():
+            return (np.full((120, 160, 3), 150, np.uint8) for _ in range(120))
+        turn = np.zeros((24, 2), np.float32)                                          # of a view with more numbers than the record guessed
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, mock.patch.object(clips, 'WORK', Path(folder)), \
+                mock.patch.dict(store.VIEWS, two=replace(store.VIEWS['hand'], base='hand', weights=turn)), mock.patch.dict(store.LOOKS, two=('two',)):
+            clip = clips.Clip('still', 15.0, False, (160, 120), 120, still, None, begins=())
+            store.extract(clip, 'two', [(25, 80)])
+            self.assertEqual(len(store.Recorded(clip, 25, 80, 'two').sights), 0)
 
     def test_cells_of_a_stretched_picture(self):
         """320 x 240 seen as 256 x 256 in cells of 4: a blob of 40 x 30 px at (80, 60) is 8 x 8 cells from (16, 16) on."""

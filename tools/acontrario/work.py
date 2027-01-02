@@ -24,7 +24,7 @@ def learned(video, setting, lengths=(LEARNED_S,), begin=0):
     if not all(path.exists() for path in paths.values()):
         clip, about = clips.long_clip(video), (setting.colour, setting.smallest)
         store.extract(clip, setting.looks, [about])
-        found, seen = evaluate.learn(store.Recorded(clip, *about, setting.looks), setting, begin, lengths, None if begin else clip.count)
+        found, seen = evaluate.learn(setting.recorded(clip), setting, begin, lengths, None if begin else clip.count)
         if not begin:                                  # the same run is the live one
             evaluate.keep(clip.folder / 'seen_{}.npz'.format(setting.key()), seen)
         for length, each in found.items():
@@ -39,7 +39,7 @@ def asked(name, setting, length=LEARNED_S, begin=0):
     path = clip.folder / 'asked_{}_{}_{}.npz'.format(setting.key(), begin, length)
     if not path.exists():
         store.extract(clip, setting.looks, [(setting.colour, setting.smallest)])
-        evaluate.keep(path, evaluate.ask(store.Recorded(clip, setting.colour, setting.smallest, setting.looks), known))
+        evaluate.keep(path, evaluate.ask(setting.recorded(clip), known))
     return evaluate.judged(clip, setting), evaluate.kept(path), known
 
 

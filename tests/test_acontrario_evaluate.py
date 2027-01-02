@@ -103,6 +103,7 @@ class Key(WatchdogTestCase):
         other = usual.but(scene=SceneOptions(gmm=Options(components=96), wait_s=4.0))
         self.assertEqual(other.spoken(), "colour=25 smallest=80 looks='hand' wait_s=4.0 gmm.components=96")
         self.assertNotEqual(other.key(), usual.key())
+        self.assertEqual(usual.but(tracker=(('tracker_max_age', 15),)).spoken(), "colour=25 smallest=80 looks='hand' tracker_max_age=15")
 
 
 if __name__ == '__main__':

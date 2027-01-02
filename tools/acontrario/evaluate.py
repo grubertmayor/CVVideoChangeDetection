@@ -16,12 +16,16 @@ class Setting:
     colour: object = 25                   # the colour threshold of SuBSENSE; 'author' for the authors' own values
     smallest: int = 80
     looks: str = 'hand'
+    tracker: tuple = ()                   # ((name, value), ...) where it is not the preset's
     scene: SceneOptions = SceneOptions()
     rule: rows.Rule = rows.Rule()
 
     def key(self):
         """What the scores depend on; the rule acts behind them."""
         return hashlib.sha1(self.spoken().encode()).hexdigest()[:12]
+
+    def recorded(self, clip):
+        return store.Recorded(clip, self.colour, self.smallest, self.looks, self.tracker)
 
     def spoken(self):
         """Its values, those of the scene only where they are not the usual ones."""
@@ -31,6 +35,7 @@ class Setting:
                 if name != 'gmm' and value != field.default:
                     yield '{}{}={!r}'.format(about, name, value)
         named = ['{}={!r}'.format(name, getattr(self, name)) for name in ('colour', 'smallest', 'looks')]
+        named += ['{}={!r}'.format(*each) for each in self.tracker]
         return ' '.join([*named, *other(self.scene), *other(self.scene.gmm, 'gmm.')])
 
     def but(self, **changes):
@@ -43,8 +48,8 @@ class Setting:
 # -- one clip
 
 def judged(clip, setting):
-    path = clip.folder / 'judged_{}_{}.pkl'.format(setting.colour, setting.smallest)
-    sights = store.sights_in(clip, store.LOOKS[setting.looks][0], setting.colour, setting.smallest)
+    path = clip.folder / 'judged_{}_{}{}.pkl'.format(setting.colour, setting.smallest, ''.join('_{}{}'.format(*each) for each in setting.tracker))
+    sights = store.sights_in(clip, store.LOOKS[setting.looks][0], setting.colour, setting.smallest, setting.tracker)
     if path.exists():
         kind, hit, covers = pickle.loads(path.read_bytes())
         return truth.Judged(sights, clip.truth, kind, hit, covers)
@@ -59,7 +64,7 @@ def live(clip, setting):
     path = clip.folder / 'seen_{}.npz'.format(setting.key())
     if not path.exists():
         store.extract(clip, setting.looks, [(setting.colour, setting.smallest)])
-        keep(path, store.watch(store.Recorded(clip, setting.colour, setting.smallest, setting.looks), setting.scene)[0])
+        keep(path, store.watch(setting.recorded(clip), setting.scene)[0])
     return kept(path)
 
 

@@ -85,7 +85,7 @@ def noise_factor(sights, seen, rule, at, order=None, share=None):
     for first, last in zip(order.first, np.r_[order.first[1:], len(order.track)]):
         if last - first < SEEN:
             continue
-        through = went_through(sights.box[order.by_track[first:last]])
+        through = went_through(sights.box[order.by_track[first:last]], rule.scene.side)
         ends = order.frame[first + through] if through is not None else np.inf
         tracks.append((order.frame[first:last] / sights.fps, np.maximum.accumulate(share[first:last]), ends / sights.fps))
     out = []

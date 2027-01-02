@@ -1,5 +1,6 @@
 """S22: what the scene teaches live: the GMM 5 s behind, the history of the noise, the rank by place and c_f."""
 import unittest
+from dataclasses import replace
 
 import mkl_compat  # noqa: F401
 import numpy as np
@@ -160,6 +161,31 @@ class Live(WatchdogTestCase):
         after = frozen.see(40.0, probe)
         self.assertEqual((before.x[0], before.rank[0]), (after.x[0], after.rank[0]))
         self.assertLess(scene.see(40.0, probe).x[0], 0.7 * before.x[0])
+
+
+class ComesNearer(WatchdogTestCase):
+    """A car drives away 90 px and its box shrinks from 80 to 20 px; the same film backwards is a car that comes."""
+
+    def setUp(self):
+        self.leaves = [(40 + 9 * k, 40, 40 + 9 * k + 80 - 6 * k, 60) for k in range(11)]
+
+    def test_coming_counts_as_much_as_leaving(self):
+        self.assertIsNotNone(went_through(self.leaves))
+        self.assertIsNone(went_through(self.leaves[::-1]))                                # its large last box hides the way
+        self.assertIsNotNone(went_through(self.leaves[::-1], 'smaller'))
+
+    def test_somebody_who_only_grows_in_place_has_not_gone_through(self):
+        self.assertIsNone(went_through([(100 - 2 * k, 100 - 4 * k, 110 + 2 * k, 120) for k in range(12)], 'smaller'))
+
+    def test_the_scene_goes_by_it(self):
+        for side, noise in (('now', 2), ('smaller', 0)):
+            rng, scene = np.random.default_rng(0), Scene((GRID,), (160, 120), 15.0, replace(SMALL, side=side))
+            for frame in range(16 * 15):
+                if 90 <= frame < 101:
+                    scene.see(frame / 15, batch(frame, 1, self.leaves[::-1][frame - 90], 90))
+                if scene.wants(frame / 15):
+                    scene.picture(frame / 15, (rng.normal(10, 1, GRID + (3,)),))
+            self.assertEqual(len(scene.noise), noise, side)
 
 
 class TwoViews(WatchdogTestCase):

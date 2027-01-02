@@ -33,6 +33,7 @@ class SceneOptions:
     limit_least: int = 100                      # fewer noise sights in all: c_f is ``limit_first``
     limit_first: float = 3.0
     limit_range: tuple = (1.5, 6.0)
+    side: str = 'now'                           # of a track, by which its way is measured, see ``went_through``
     chance: str = 'product'                     # of the cells' p-values, as in the paper, or its 'tail': how rare such a product is
 
 
@@ -67,12 +68,14 @@ class Seen:
     known: np.ndarray
 
 
-def went_through(boxes):
-    """Number of the sight at which a track counts as having gone through the picture, or None."""
+def went_through(boxes, side='now'):
+    """Number of the sight at which a track counts as having gone through the picture, or None. ``side``: the way is measured by the
+    longer side it has now, or by the ``smaller`` of that and its first one: then who comes nearer counts as much as who leaves."""
     boxes = np.asarray(boxes, float)
     centres = (boxes[:, :2] + boxes[:, 2:]) / 2
     way = np.hypot(*(centres - centres[0]).T)
-    far = np.flatnonzero(way > WAY_THROUGH * (boxes[:, 2:] - boxes[:, :2]).max(1))
+    longer = (boxes[:, 2:] - boxes[:, :2]).max(1)
+    far = np.flatnonzero(way > WAY_THROUGH * (longer if side == 'now' else np.minimum(longer, longer[0])))
     far = far[far >= SIGHTS_THROUGH - 1]
     return int(far[0]) if len(far) else None
 
@@ -259,7 +262,7 @@ class Scene:
             track = self.tracks.setdefault(int(batch.track[i]), _Track())
             track.frames.append(int(batch.frame[i]))
             track.boxes.append(tuple(batch.box[i]))
-            track.through = track.through or _through(track)
+            track.through = track.through or _through(track, self.options.side)
             when = batch.frame[i] / self.fps
             if when - track.noted >= self.options.every_s - 1e-6:
                 self._blobs.append((when, int(batch.track[i]), places[i], looks[i]))
@@ -298,10 +301,11 @@ class Scene:
         return out
 
 
-def _through(track):
+def _through(track, side):
     """``went_through`` for the newest sight only."""
     if len(track.boxes) < SIGHTS_THROUGH:
         return False
     first, last = track.boxes[0], track.boxes[-1]
     way = np.hypot((last[0] + last[2] - first[0] - first[2]) / 2, (last[1] + last[3] - first[1] - first[3]) / 2)
-    return bool(way > WAY_THROUGH * max(last[2] - last[0], last[3] - last[1]))
+    longer = [max(box[2] - box[0], box[3] - box[1]) for box in (last, first)]
+    return bool(way > WAY_THROUGH * (longer[0] if side == 'now' else min(longer)))
