@@ -17,9 +17,9 @@ SHARE, SHARE_OF_ONE, FEW = .05, .20, 2                 # target 2
 USUAL = evaluate.Setting()                             # the bare rows A, A15 and C of the table: SuBSENSE as in our presets
 START = evaluate.Setting()                             # E as the task starts: 5 x median, C above 2 h
 # what the rounds of section 6 came to: E+
-_LIMITS = SceneOptions(side='smaller', limit_range=(.35, 1.25), limit_first=.8, limit_least=5)
-BEST = evaluate.Setting(smallest=60, looks='lit', tracker=(('tracker_max_age', 30),), scene=SceneOptions(side='smaller'),
-                        rule=rows.Rule(factor=.9, level=.95, soft=99.0, k=.5, arl=1000, least=30, scene=_LIMITS))
+_LIMITS = SceneOptions(side='smaller', limit_range=(.35, 2.5), limit_first=.8, limit_least=5)
+BEST = evaluate.Setting(smallest=60, looks='lit', tracker=(('tracker_max_age', 10),), scene=SceneOptions(side='smaller'),
+                        rule=rows.Rule(factor=.9, level=.95, soft=99.0, k=.5, arl=50, least=30, scene=_LIMITS))
 CALM = BEST.but(smallest=80, soft=2.0)                 # behind the masks of our preset: B, C, D, the soft form E and F of the table
 
 
@@ -173,15 +173,15 @@ class Target:
     text: str
 
 
-def targets(results, row='E', bare='A'):
+def targets(results, row='E', against='A'):
     """The first three of the four targets, for ``row`` against the bare one and against our pipeline G."""
     total = sums(results)
-    mine, plain, whole = total[row], total[bare], total['G']
+    mine, plain, whole = total[row], total[against], total['G']
     worse = [g for g in mine['missed'] if mine['missed'][g] > plain['missed'][g]]
     far = [name for name in results if counted(name)
-           and len(results[name][row]['false']) > max(FEW, SHARE_OF_ONE * len(results[name][bare]['false']))]
+           and len(results[name][row]['false']) > max(FEW, SHARE_OF_ONE * len(results[name][against]['false']))]
     missed = {key: sum(each['missed'].values()) for key, each in (('mine', mine), ('whole', whole))}
-    return [Target(not worse, 'missed {} against {} of {}'.format(mine['missed'], bare, plain['missed'])),
+    return [Target(not worse, 'missed {} against {} of {}'.format(mine['missed'], against, plain['missed'])),
             Target(mine['false'] <= SHARE * plain['false'] and not far, 'false {} of {}, too many on {}'.format(mine['false'], plain['false'], far or 'none')),
             Target(missed['mine'] <= missed['whole'] and mine['false'] <= whole['false'],
                    'against G: missed {} / {}, false {} / {}'.format(missed['mine'], missed['whole'], mine['false'], whole['false']))]

@@ -60,6 +60,9 @@ Ukrainian.
   folds by video, learning in an own environment, numbers in alerts, the exam. It is NOT built into the program: on the exam videos it
   changed no alert; numbers and every trial in `docs/s20_trials.md`. `false_alerts.py` (S21) is the catalogue of the false alerts on the
   real videos: events, causes by eye (`false_alert_marks.json`, text only), before and after by object name, strips of pictures.
+  `tools/acontrario/` (S22) is a trial, NOT built into the program: bare SuBSENSE whose alerts are held back by the usual look of each
+  place (a mixture of Gaussians learned live, a contrario) and by CUSUM over the rank of the score; `python -m tools.acontrario` lists its
+  commands, gates, every round and the numbers are in `docs/s22_progress.md`; records and long videos stay on this PC (`.bench/s22`, `datasets/long`).
 - `tests/`: unittest suite; tests subclass `tests.WatchdogTestCase` (90 s watchdog).
 - `docs/`: user guides (`ui_guide.md`, `robot_*.md`, `weak_link_setup.md`), plans, task prompts, progress
   (`ui_progress.md`), deferred tasks (`backlog.md`).
