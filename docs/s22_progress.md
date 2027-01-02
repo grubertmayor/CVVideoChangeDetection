@@ -6,9 +6,9 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
 ## State
 
 - Gate: 1-5, 7-9 passed, 6 in the simpler form.
-- Best setting: the starting point of the task, E+ with 5 x median and C > 2 h.
-- Rounds: 0. Without a gain: 0/6. Families tried: none.
-- Next: masks of the long videos, all rows on all clips, then the rounds.
+- Best setting: SuBSENSE 25 / 80, network axes that ignore light, c_f = 90 % quantile of the noise (0.6 ... 6, first 1, from 5 noise sights).
+- Rounds: see the table below.
+- Next: GMM and sharing, CUSUM, tracker values; then versions 2 and 3, hands, light, 20 / 40 and 20 / 80.
 
 ## Gates
 
@@ -66,3 +66,20 @@ and 1.5 (hand-made). 25 / 80. x of the noise and of the objects, share of the ob
 | both light ones | 0.25 / 0.51 | 0.47 | 0.43 | 0.18 / 0.54 | 3.78 | 0.98 | 0.31 / 1.10 |
 
 Row B: no false alert with any of them; fountain01 loses all 4 cars with any of them, because c_f stays 3 until 100 noise sights are known.
+
+## Rounds
+
+Missed / false in the sum over the seven causes, M and S clean and version 1 of the pasted objects (A there: 25 / 80 3 / 67, 25 / 40 1 / 130,
+15 / 40 1 / 441). «Cheap» is fountain01, overpass, snowFall, cubicle, highway, M, S. Points are of the border of ~700 rules each.
+
+| round | family | idea | before | after | decision |
+|---|---|---|---|---|---|
+| 0 | - | starting point, hand-made, 5 x median, C > 2 h, 15 / 40 | - | 16 / 51 | |
+| 1 | c_f, rank history | fountain01 never gets 100 noise sights, so c_f stays 3; cubicle has the same median as the fountain and a tail 5-20 times larger: c_f = factor x 80 or 90 % quantile, from 20 sights on, first 1, down to 0.3 | 16 / 51 | 6 / 48, 10 / 11 | gain, kept |
+| 2 | features | the small network instead of the hand-made numbers, 15 / 40 | 6 / 48 | 3 / 68, 4 / 53, 6 / 49; without cubicle 4 / 2 | gain (fountain, highway), kept |
+| 3 | features | both, one NFA out of two grids | 4 / 53 | 5 / 51, 7 / 43 | no gain, back |
+| 4 | features | hand-made, brightness counts a quarter: false sights in cubicle differ by 16 levels of brightness and 2-3 in all else, people by 8-11 in all else | 10 / 11 | 11 / 5, 6 / 42 | gain among the hand-made ones only, back |
+| 5 | c_f | the product of p-values is small for every large blob (null value of x up to 0.7); Chernoff's bound of its tail instead, 15 / 40 | hand 10 / 11; net 4 / 53 | hand 10 / 8; net 5 / 49 | no gain beyond chance, back; stays as an option |
+| 6 | features | axes of the network that ignore light (pictures in drawn soft light) | 3 / 68, 4 / 53 | 3 / 43, 4 / 39 | gain, kept |
+| 7 | features | 4 and 6 together | 4 / 39 | 5 / 41 | no gain, back |
+| 8 | sensitivity, smallest blob | 15 / 80, 25 / 40, 25 / 80; c_f from 5 noise sights on | 4 / 39 | 15 / 80 4 / 24; 25 / 40 4 / 9; 25 / 80 6 / 1 | gain, 25 kept |

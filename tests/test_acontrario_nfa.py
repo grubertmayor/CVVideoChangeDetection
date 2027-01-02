@@ -4,8 +4,10 @@ import unittest
 
 import mkl_compat  # noqa: F401
 import numpy as np
+from scipy.special import gammaln, logsumexp
 
 from tests import WatchdogTestCase
+from tools.acontrario import nfa
 from tools.acontrario.nfa import log_nfa, passes, score
 
 
@@ -38,6 +40,24 @@ class Nfa(WatchdogTestCase):
         self.assertTrue(passes([9, 0, 9, 0, 9], 3))
         self.assertFalse(passes([9, 9, 9, 0, 0, 0], 3))                  # the first ones are forgotten
         self.assertFalse(passes([3, 3, 3], 3))                           # above the limit, not on it
+
+
+class Tail(WatchdogTestCase):
+    """The product of n chances is small for every large blob, strange or not; how rare such a product is has to be asked."""
+
+    def test_never_rarer_than_it_is(self):
+        """Exact: minus the sum of ln p of n cells follows a gamma law."""
+        for n in (1, 5, 30, 300):
+            for per_cell in (1.2, 2, 5, 20):
+                j = np.arange(n)                                              # fewer than n arrivals in the time n * per_cell
+                exact = n * per_cell - logsumexp(j * np.log(n * per_cell) - gammaln(j + 1))
+                got = nfa.tail(n * per_cell, n)
+                self.assertLessEqual(got, exact + 1e-9)
+                self.assertGreater(got, exact - np.log(n + 1) - 3.5)
+
+    def test_usual_cells_are_no_evidence_at_any_size(self):
+        np.testing.assert_allclose(nfa.tail(np.array([5., 200., .4]), np.array([5, 200, 1])), 0)
+        self.assertGreater(nfa.score(np.full(200, -1.), 80, 60), .6)             # the product alone calls that strange
 
 
 if __name__ == '__main__':

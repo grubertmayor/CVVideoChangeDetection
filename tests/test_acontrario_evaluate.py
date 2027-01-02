@@ -6,7 +6,8 @@ import numpy as np
 
 from tests import WatchdogTestCase
 from tools.acontrario import bare, clips, evaluate, rows, store, truth
-from tools.acontrario.scene import Seen
+from tools.acontrario.learner import Options
+from tools.acontrario.scene import SceneOptions, Seen
 
 SIZE, COUNT = (320, 240), 200
 
@@ -91,6 +92,17 @@ class LongClips(WatchdogTestCase):
         marks = {'real1': {'kind': 'car', 'boxes': {'12590': [0, 0, 9, 9], '12601': [1, 1, 9, 9], '12700': [2, 2, 9, 9]}},
                  'real2': {'kind': 'bird', 'boxes': {'100': [0, 0, 9, 9]}}}
         self.assertEqual(clips._between(marks, 12601, 16200), {'real1': ('car', {1: [1, 1, 9, 9], 100: [2, 2, 9, 9]})})
+
+
+class Key(WatchdogTestCase):
+    def test_names_only_what_differs_from_the_usual(self):
+        """Records of a long search stay valid when an option is added."""
+        usual, rule = evaluate.Setting(), evaluate.Setting().but(soft=1.5)
+        self.assertEqual(usual.key(), rule.key())                                        # the rule acts behind the scores
+        self.assertEqual(usual.spoken(), "colour=25 smallest=80 looks='hand'")
+        other = usual.but(scene=SceneOptions(gmm=Options(components=96), wait_s=4.0))
+        self.assertEqual(other.spoken(), "colour=25 smallest=80 looks='hand' wait_s=4.0 gmm.components=96")
+        self.assertNotEqual(other.key(), usual.key())
 
 
 if __name__ == '__main__':

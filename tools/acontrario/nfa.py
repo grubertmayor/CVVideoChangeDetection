@@ -23,6 +23,13 @@ def score(logp_cells, x_cells, y_cells):
     return -np.sum(logp_cells) / log_tests(len(logp_cells), x_cells, y_cells)
 
 
+def tail(evidence, n):
+    """-ln of the chance that n usual cells give a product as small as ``evidence`` = -sum of ln p (Chernoff's bound, so never rarer
+    than it is). The product itself is no chance: it is small for every large blob."""
+    per_cell = np.maximum(np.asarray(evidence) / n, 1.0)
+    return n * (per_cell - 1 - np.log(per_cell))
+
+
 def scores(logp_cells, sizes, x_cells, y_cells):
     """The score of many regions: their cells one after another, ``sizes`` cells each."""
     sizes = np.asarray(sizes, int)

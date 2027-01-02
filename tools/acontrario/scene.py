@@ -33,6 +33,7 @@ class SceneOptions:
     limit_least: int = 100                      # fewer noise sights in all: c_f is ``limit_first``
     limit_first: float = 3.0
     limit_range: tuple = (1.5, 6.0)
+    chance: str = 'product'                     # of the cells' p-values, as in the paper, or its 'tail': how rare such a product is
 
 
 @dataclass
@@ -229,7 +230,8 @@ class Scene:
         for view, (each, grid) in enumerate(zip(self.learners, self.grids)):
             sizes = np.array([len(look[view][0]) for look in looks])
             logp = each.log_pvalue(np.concatenate([look[view][1] for look in looks]), np.concatenate([look[view][0] for look in looks]))
-            evidence = evidence - np.add.reduceat(logp, np.r_[0, np.cumsum(sizes)[:-1]])
+            mine = -np.add.reduceat(logp, np.r_[0, np.cumsum(sizes)[:-1]])
+            evidence = evidence + (nfa.tail(mine, sizes) if self.options.chance == 'tail' else mine)
             tests = tests + nfa.log_tests(sizes, *grid)
         return evidence / tests
 

@@ -1,6 +1,7 @@
 """S22: what is recorded once per clip is what a direct look at the pictures gives."""
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -35,6 +36,12 @@ class Extract(WatchdogTestCase):
             for begin in (0, 30):
                 for index in store.learned_frames(clip, begin=begin):
                     np.testing.assert_array_equal(got.picture(index)[0], every[index])
+            dim = store.Recorded(clip, 25, 80, 'dim')                                  # the same record, brightness counts a quarter
+            np.testing.assert_allclose(dim.batch(0, 150).parts[0].looks, whole.parts[0].looks * (.25, 1, 1, 1, 1, 1), rtol=1e-6)
+            np.testing.assert_allclose(dim.picture(30)[0], every[30] * (.25, 1, 1, 1, 1, 1), rtol=1e-6)
+            turn = np.arange(12).reshape(6, 2).astype(np.float32)
+            with mock.patch.dict(store.VIEWS, two=replace(store.VIEWS['hand'], base='hand', weights=turn)), mock.patch.dict(store.LOOKS, two=('two',)):
+                np.testing.assert_allclose(store.Recorded(clip, 25, 80, 'two').picture(30)[0], every[30] @ turn, rtol=1e-5)
             self.assertEqual(len(store.learned_frames(clip)), 12 + 10)                 # 12 in the first 5 s, then 2 a second
             self.assertEqual(bare.SMALLEST, 80)
 

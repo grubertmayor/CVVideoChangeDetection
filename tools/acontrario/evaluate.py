@@ -21,7 +21,17 @@ class Setting:
 
     def key(self):
         """What the scores depend on; the rule acts behind them."""
-        return hashlib.sha1(repr((self.colour, self.smallest, self.looks, self.scene)).encode()).hexdigest()[:12]
+        return hashlib.sha1(self.spoken().encode()).hexdigest()[:12]
+
+    def spoken(self):
+        """Its values, those of the scene only where they are not the usual ones."""
+        def other(values, about=''):
+            for name, field in values.__dataclass_fields__.items():
+                value = getattr(values, name)
+                if name != 'gmm' and value != field.default:
+                    yield '{}{}={!r}'.format(about, name, value)
+        named = ['{}={!r}'.format(name, getattr(self, name)) for name in ('colour', 'smallest', 'looks')]
+        return ' '.join([*named, *other(self.scene), *other(self.scene.gmm, 'gmm.')])
 
     def but(self, **changes):
         """The same with other values; those of the rule are found by their name."""

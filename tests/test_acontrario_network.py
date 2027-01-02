@@ -2,6 +2,7 @@
 import unittest
 
 import mkl_compat  # noqa: F401
+import cv2
 import numpy as np
 
 from tests import WatchdogTestCase
@@ -20,12 +21,46 @@ class Axes(WatchdogTestCase):
         np.testing.assert_allclose(got.mean(0), 0, atol=1e-3)
         np.testing.assert_allclose(got.var(0), (180, 20), rtol=0.05)            # 900 : 100, together 200
 
+    def test_directions_of_the_light_are_made_small(self):
+        """Direction 0 moves most when only the light changes; the scene differs in 0 and 1 alike. What is kept answers to 1."""
+        rng = np.random.default_rng(0)
+        points = rng.normal(size=(20000, 3)) * (20, 20, 1)
+        light = rng.normal(size=(5000, 3)) * (30, .5, .5)
+        axes = features.Axes.of(points, 2, variance=100.0, light=light)
+        by_light, by_scene = np.abs(axes(np.array([[10., 0, 0]])) - axes(np.zeros((1, 3)))), np.abs(axes(np.array([[0, 10., 0]])) - axes(np.zeros((1, 3))))
+        self.assertGreater(by_scene.max(), 8 * by_light.max())
+        self.assertAlmostEqual(axes(points).var(0).mean(), 100, delta=3)
+
+
+class Light(WatchdogTestCase):
+    def test_another_light_on_the_same_picture(self):
+        """Smooth, somewhere darker and somewhere brighter, never more than asked."""
+        picture = np.full((240, 320, 3), 100, np.uint8)
+        got = features.other_light(picture, np.random.default_rng(3), .5).astype(float)
+        self.assertTrue(got.min() >= 49 and got.max() <= 201)
+        self.assertGreater(got.max() - got.min(), 20)
+        self.assertLess(np.abs(np.diff(got[..., 0], axis=1)).max(), 25)
+
 
 @unittest.skipUnless(features.NETWORK.exists(), 'the weights are kept out of git')
 class Network(WatchdogTestCase):
     def test_cells_of_eight_pixels(self):
         net = features.Network()
         self.assertEqual(net(np.zeros((214, 320, 3), np.uint8)).shape, (27, 40, 12))
+
+    def test_light_axes_answer_less_to_another_light(self):
+        """A picture with edges and colours, in its own light and in another one; a changed patch must still be seen."""
+        rng = np.random.default_rng(0)
+        picture = cv2.resize(rng.integers(40, 200, (12, 16, 3), np.uint8), (320, 240), interpolation=cv2.INTER_NEAREST)
+        usual = features.Network()
+        light = features.Network(features.light_axes([picture, picture[::-1].copy()], 500.0))
+        other = features.other_light(picture, np.random.default_rng(9))
+        patch = picture.copy()
+        patch[96:144, 160:200] = picture[40:88, 20:60]
+
+        def moved(net, changed):
+            return np.abs(net(changed) - net(picture)).sum(2).mean()
+        self.assertLess(moved(light, other) / moved(light, patch), .8 * moved(usual, other) / moved(usual, patch))
 
     def test_a_change_stays_near_its_place(self):
         picture = np.full((240, 320, 3), 90, np.uint8)

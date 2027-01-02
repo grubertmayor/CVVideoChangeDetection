@@ -32,6 +32,7 @@ def hand_made(picture, cell=CELL):
 
 NETWORK = Path(__file__).resolve().parents[2] / '.bench' / 's22' / 'net' / 'first.onnx'      # features[:4], 24 numbers, stride 8
 AXES = NETWORK.with_name('axes.npz')
+LIGHT_AXES = NETWORK.with_name('axes_light.npz')         # of the same network, hardly moved by another light
 NETWORK_CELL = 8
 MEAN, SPREAD = (123.7, 116.3, 103.5), 58.0
 
@@ -43,11 +44,18 @@ class Axes:
         self.middle, self.turn = middle, turn
 
     @classmethod
-    def of(cls, points, count, variance):
+    def of(cls, points, count, variance, light=None, least=.02):
+        """``light``: how the points move when only the light changes. Measured in units of that, its directions are small; ``least``:
+        this share of its mean variance is added to every direction."""
         middle = points.mean(0)
-        values, vectors = np.linalg.eigh(np.cov((points - middle).T))
+        white = np.eye(points.shape[1])
+        if light is not None:
+            moved = light.T @ light / len(light)
+            values, vectors = np.linalg.eigh(moved + least * np.trace(moved) / len(moved) * np.eye(len(moved)))
+            white = vectors / np.sqrt(values) @ vectors.T
+        values, vectors = np.linalg.eigh(np.cov(((points - middle) @ white).T))
         values, vectors = values[::-1][:count], vectors[:, ::-1][:, :count]
-        return cls(middle, vectors * np.sqrt(variance / values.mean()))
+        return cls(middle, white @ vectors * np.sqrt(variance / values.mean()))
 
     def __call__(self, points):
         return (points - self.middle) @ self.turn
@@ -59,6 +67,14 @@ class Axes:
     def load(cls, path):
         with np.load(path) as kept:
             return cls(kept['middle'].astype(np.float32), kept['turn'].astype(np.float32))
+
+
+def other_light(picture, rng, strongest=.5):
+    """The same picture in another light: soft shade and brighter patches, at most ``1 / strongest`` times brighter and ``strongest`` times
+    as dark."""
+    coarse = rng.uniform(-1, 1, (int(rng.integers(2, 7)), int(rng.integers(2, 9)))).astype(np.float32)
+    field = np.clip(cv2.resize(coarse, picture.shape[1::-1], interpolation=cv2.INTER_CUBIC), -1, 1)
+    return np.clip(picture * np.exp(-np.log(strongest) * field)[..., None], 0, 255).astype(np.uint8)
 
 
 class Network:
@@ -76,6 +92,15 @@ class Network:
     def __call__(self, picture):
         cells = self.raw(picture)
         return self.axes(cells.reshape(-1, cells.shape[2])).reshape(*cells.shape[:2], -1).astype(np.float32)
+
+
+def light_axes(pictures, variance, count=12, least=.02, seed=0):
+    """Axes of the network's 24 numbers that answer to the scene and hardly to its light, out of pictures in their own and in drawn light."""
+    net, rng, points, moved = Network(axes=lambda numbers: numbers), np.random.default_rng(seed), [], []
+    for picture in pictures:
+        points.append(net.raw(picture).reshape(-1, 24).astype(float))
+        moved += [net.raw(other_light(picture, rng)).reshape(-1, 24) - points[-1] for _ in range(2)]
+    return Axes.of(np.concatenate(points), count, variance, np.concatenate(moved), least)
 
 
 # -- the reference of the paper, offline only: ResNet-50 taught without labels (VICReg, MIT licence), stages 1 and 2

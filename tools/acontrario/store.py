@@ -2,7 +2,7 @@
 import contextlib
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -19,11 +19,16 @@ class View:
     make: object                      # gives the function picture -> rows x cols x numbers
     cell: int = features.CELL         # px
     grid: tuple = None                # of a picture that is stretched to a fixed size; then ``cell`` is not used
+    base: str = None                  # the numbers of this view ...
+    weights: object = None            # ... each times its weight, or all through a matrix; a function that gives them: read when needed
 
 
 VIEWS = {'hand': View(lambda: features.hand_made), 'net': View(features.Network, features.NETWORK_CELL),
          'res1': View(lambda: features.ResNet(1), grid=(64, 64)), 'res2': View(lambda: features.ResNet(2), grid=(32, 32))}
-LOOKS = {'hand': ('hand',), 'net': ('net',), 'both': ('hand', 'net'), 'resnet': ('res1', 'res2')}
+VIEWS['raw'] = View(lambda: features.Network(axes=lambda numbers: numbers), features.NETWORK_CELL)               # all 24, for other axes
+VIEWS['lit'] = replace(VIEWS['raw'], base='raw', weights=lambda: features.Axes.load(features.LIGHT_AXES).turn)
+VIEWS['dim'] = replace(VIEWS['hand'], base='hand', weights=(.25, 1, 1, 1, 1, 1))
+LOOKS = {'hand': ('hand',), 'dim': ('dim',), 'lit': ('lit',), 'net': ('net',), 'both': ('hand', 'net'), 'resnet': ('res1', 'res2')}
 
 
 @contextlib.contextmanager
@@ -90,7 +95,7 @@ def _looks_path(clip, looks, colour, smallest, about=''):
 
 def extract(clip, looks='hand', chosen=None):
     for view in LOOKS[looks]:
-        _extract(clip, view, chosen)
+        _extract(clip, VIEWS[view].base or view, chosen)
 
 
 def _extract(clip, looks, chosen):
@@ -135,16 +140,24 @@ def _save(path, values):
     part.replace(path)
 
 
+def _weighed(looks, weights):
+    return looks if weights is None else looks @ weights if weights.ndim == 2 else looks * weights
+
+
 class Recorded:
     """A clip at one sensitivity: in every view the looks of its sights and its pictures to learn from."""
 
     def __init__(self, clip, colour=25, smallest=80, looks='hand'):
-        self.clip, self.views, self.pictures = clip, [], []
+        self.clip, self.views, self.pictures, self.weights = clip, [], [], []
         for view in LOOKS[looks]:
-            self.views.append((sights_in(clip, view, colour, smallest), np.load(_looks_path(clip, view, colour, smallest))))
-            path = clip.folder / 'pictures_{}.npy'.format(view)
+            kept = VIEWS[view].base or view
+            looks_ = np.load(_looks_path(clip, kept, colour, smallest))
+            weights = VIEWS[view].weights() if callable(VIEWS[view].weights) else VIEWS[view].weights
+            self.weights.append(None if weights is None else np.array(weights, np.float32))
+            self.views.append((sights_in(clip, view, colour, smallest), _weighed(looks_, self.weights[-1])))
+            path = clip.folder / 'pictures_{}.npy'.format(kept)
             if path.exists():
-                numbers = np.load(clip.folder / 'pictures_{}_frames.npy'.format(view))
+                numbers = np.load(clip.folder / 'pictures_{}_frames.npy'.format(kept))
                 self.pictures.append((np.load(path, mmap_mode='r'), {int(f): i for i, f in enumerate(numbers)}))
         self.cells = [(clip.size[0] / VIEWS[v].grid[1], clip.size[1] / VIEWS[v].grid[0]) if VIEWS[v].grid else (VIEWS[v].cell,) * 2
                       for v in LOOKS[looks]]
@@ -161,7 +174,7 @@ class Recorded:
         return self.views[0][0]
 
     def picture(self, index):
-        return tuple(pictures[at[index]] for pictures, at in self.pictures)
+        return tuple(_weighed(pictures[at[index]], weights) for (pictures, at), weights in zip(self.pictures, self.weights))
 
     def batch(self, first, last):
         """The sights of the frames first ... last - 1."""

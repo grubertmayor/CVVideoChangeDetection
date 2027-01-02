@@ -18,7 +18,7 @@ def whole(clip, masks_path=None):
     from tools.opt import replay
     with own_folder():
         if 'row' in clip.about and masks_path is None:     # a clip of the program's bench: its records, the same to the last bit
-            masks = track_real.masks(clip.about['row'], 'subsense', track_real.CACHE)
+            masks = track_real.masks(clip.about['row'], 'subsense', track_real.CACHE)[:clip.count]        # the sealed end stays out
         else:
             masks = track_real.recorded_masks(masks_path or clip.folder / 'masks_whole.pkl', 'subsense', settings(clip), clip.fps, clip.frames)
         eval_events.configure_determinism(True)
