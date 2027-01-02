@@ -112,7 +112,7 @@ before a place with detail stays in doubt (share about 0.7): by this number it c
 | `track_bench --full`, 200 runs | | every number the same |
 | `obvious_bench --what light,light_room`, alerts | 820 | 813: fewer, but hardly; all of it shade of leaves |
 | his street, SuBSENSE / GSOC | 4 / 13 | 4 / 13, the same alerts on the same frames |
-| added per frame, p50 / p95 / largest p95 by night with it switched on | | 0.08 / 0.18 / 0.90 ms |
+| added per frame, p50 / p95 | | 0.07 / 0.13 ms, see section 10 |
 
 The 8 objects without an own alert: 5 cars on `baseline/highway` with OC-SORT, 2 on `cameraJitter/boulevard`, 1 in `badWeather/blizzard`. Each was
 inside the box of an object that had alerted, so the alarm was already sounding.
@@ -138,3 +138,70 @@ cases and 2.5 once; the events on the videos left out add up to 21. So the value
 
 **F, the shaking videos** with the real model, `wind_stabilization` off -> on: `badminton` and `sidewalk` no false alert and nothing missed either way;
 `boulevard` with GSOC 0 -> 3 false alerts and 0 -> 3 cars missed (c30, c31, c33), with SuBSENSE the same. It stays off.
+
+## 7. The check, once (8 videos never looked at before, settings fixed at f134809)
+
+| | before | after |
+|---|---|---|
+| false alerts, 4 pairs | 54 | 53 |
+| false events | 37 | 37 |
+| missed of 648 | 31 | 31; lost by name 0, won 0 |
+| objects without an alert of their own, shown in the box of another one | | 3 more |
+| time to alert, median / p90 | 0.60 / 1.64 s | 0.56 / 1.64 s |
+
+**Not worse, and hardly better.** 29 of the 37 events are one video, `dynamicBackground/fall`: branches in the wind before the lens, where the picture
+really changes, so the question «does anything change there?» has nothing to hold back. The other 8 are `baseline/pedestrians` 2,
+`intermittentObjectMotion/winterDriveway` 2, `nightVideos` 4. The check videos hold next to no old places, sun or shade on walls, which is what
+the second look is good at. So: the gain of section 6 is real where such places are, and nothing is to be expected of it against leaves.
+
+By the table of the task (no object lost, a third fewer in the work set, the check not worse) it is built in and **on**. Nothing was changed
+after this run.
+
+## 8. The eight rows of `track_bench --real`, once
+
+Fresh masks of the real model; the same masks with the rule off and on. 26 clips, 178 events by day, 203 by night; missed / no own alert / false:
+
+| | off | on |
+|---|---|---|
+| SuBSENSE · Simple, day | 7 / 44 / 16 | 7 / 44 / **12** |
+| SuBSENSE · Simple, night | 1 / 90 / 6 | the same, off by night |
+| SuBSENSE · OC-SORT, day | 6 / 38 / 18 | 6 / 41 / **14** |
+| SuBSENSE · OC-SORT, night | 1 / 103 / 4 | the same |
+| GSOC · Simple, day | 8 / 48 / 38 | 8 / 49 / **30** |
+| GSOC · Simple, night | 58 / 139 / 2 | the same |
+| GSOC · OC-SORT, day | 8 / 54 / 40 | 8 / 56 / **32** |
+| GSOC · OC-SORT, night | 57 / 133 / 0 | the same |
+| sum | 146 / 649 / 124 | 146 / 654 / **100** |
+
+No object is lost by name and none won; `baseline/highway` c19 (GSOC · OC-SORT) alerts 3.7 s later, the same one as in section 6.
+
+## 9. The full suite
+
+3065 tests in 34 parts: two halves, one process each, had grown beyond 4 GB each after 20 minutes. Four were red, none about the second look:
+
+- `test_ui_inventory`: the console tools of S20 had no decision (red on `master` too), and `false_alerts` of S21; they have one now.
+- `test_opt_stage3_blobs`: chance in GSOC; the stage may choose the distance 18, the list in the test did not hold it.
+- `test_aux_send`, the swept slider: chance, on `master` too (3 of 60). The last value is now always sent; 30 of 30 green.
+- `test_teleop_e2e`, 25 Hz under load: other measurements ran at the same time. Alone 4 of 4 green, here and on `master`.
+
+## 10. Time per frame, alone on the computer, one thread, the model included
+
+| clip, p95 in ms | SuBSENSE off | on | GSOC off | on | the second look itself, p50 / p95 |
+|---|---|---|---|---|---|
+| `shadow/cubicle` | 50.8 | 47.4 | 30.9 | 31.2 | 0.07 / 0.12 |
+| `dynamicBackground/fountain01` | 53.9 | 49.4 | 33.2 | 36.0 | 0.07 / 0.13 |
+| `nightVideos/busyBoulvard`, switched on by hand | **58.4** | **57.6** | 37.6 | 37.8 | 0.07 / 0.62 |
+
+What it adds is far below the 3 ms; the rest of the difference between off and on is chance. SuBSENSE is above its limit of 50 ms on the busiest
+night clip, and was before this task: the rule is off there by the presets and adds nothing to it. Left as it is, outside this task.
+
+## 11. Open
+
+- Leaves and water that really move: 9 events of the work set, 29 of the check set. The restless place (`second_look_restless` 0.6) takes part of the
+  water, for a price in time. What is missing is a question about the kind of motion (idea D, to and fro), or a picture of the object.
+- Headlights by night: 4 events. The rule gained nothing there.
+- Old places that were proven by being large (`copyMachine` 748, 1419): given back on purpose, see section 4.
+- Found by the second review after the check, so not changed: the comparison with the empty scene does not ask whether that place was ever seen empty
+  (`ShadowFilter.unseen`). If the filter for shadows or the cleaning of the mask is switched on while somebody stands in the picture, their old place may
+  alert once when they leave, as it did before S21. No object can be lost by it.
+
