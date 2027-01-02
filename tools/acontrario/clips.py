@@ -126,7 +126,7 @@ def long_clip(name, sealed=False):
     real = _between(street_marks(), first, first + count - 1) if video == 'S' else {}
     pasted = {} if piece in ('', 'clean') else {o['id']: (o['kind'], {int(f): b for f, b in o['boxes'].items()}) for o in read_json(path.with_suffix('.json'))}
     begin = lv.LEAD + 1 if piece else 31
-    if sealed and piece:
+    if sealed and piece and piece not in lv.NEVER_OPEN:
         begin += lv.SEALED_FROM
     truth = truth_of_boxes(name, float(lv.FPS), count, (lv.WIDTH, lv.HEIGHT), {**real, **pasted}, begin, count)
     for event in truth.row['events']:
@@ -161,4 +161,7 @@ def drawn_clips(what):
 
 
 def any_clip(name):
-    return long_clip(name) if name.partition('_')[0] in ('S', 'M') else cdnet(name)
+    """«S_v4_sealed»: a piece of the sealed data."""
+    if name.partition('_')[0] in ('S', 'M'):
+        return long_clip(name.removesuffix('_sealed'), sealed=name.endswith('_sealed'))
+    return cdnet(name)

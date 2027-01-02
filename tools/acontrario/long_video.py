@@ -19,6 +19,7 @@ LONG = track_real.ROOT / 'datasets' / 'long'
 WIDTH, HEIGHT, FPS = 320, 240, 15
 TILE = (160, 120)
 COUNT, LEARN, WORK_UNTIL = 18000, 13500, 16200             # frames: 20 min, 15 min, 18 min
+NEVER_OPEN = ('v4', 'v5')                                  # versions that are sealed from their beginning on
 LEAD = 900                                                 # the model starts one minute before the exam piece
 EXAM, SEALED_FROM = COUNT - LEARN, WORK_UNTIL - LEARN      # counted from minute 15
 STREET_START_S = 600

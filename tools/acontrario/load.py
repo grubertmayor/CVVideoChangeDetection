@@ -4,6 +4,8 @@ The detector: SuBSENSE, blobs, tracker, and for every frame with blobs their fea
 picture and the blobs since then to the learner and takes the newest model it finds; it never waits for one.
 """
 import multiprocessing
+import pickle
+import queue
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -17,6 +19,7 @@ from tools.acontrario import bare, rank_cusum, store
 from tools.acontrario.scene import Batch, Part, Scene, Schedule
 
 NOT_COUNTED = 30                              # frames at the start: the models are being built
+WAITING = 4                                   # pictures on their way to a learner that is late; further ones are left out
 
 
 @dataclass
@@ -29,6 +32,7 @@ class Load:
     x: float                                  # the largest score
     learner_share: float                      # of one core
     late: int                                 # frames that began later than one frame behind their time
+    lost: int                                 # pictures the learner was too late for
 
 
 def _light(scene):
@@ -38,12 +42,12 @@ def _light(scene):
     return out
 
 
-def _learn(pipe, view, grid, size, fps, options, cell):
+def _learn(come, go, view, grid, size, fps, options, cell):
     cv2.setNumThreads(1)
     describe, weights = store.VIEWS[view].make(), _weights(view)
     scene, began, busy = Scene((grid,), size, fps, options, [cell]), None, time.process_time()
     while True:
-        item = pipe.recv()
+        item = come.get()
         if item is None:
             break
         began = began or time.perf_counter()
@@ -51,8 +55,8 @@ def _learn(pipe, view, grid, size, fps, options, cell):
         scene.see(now, batch)
         scene.picture(now, (store.weighed(describe(frame), weights),))
         if scene.learners is not None:
-            pipe.send(_light(scene))
-    pipe.send((time.process_time() - busy) / max(time.perf_counter() - (began or 0), 1e-9))
+            go.put(pickle.dumps(_light(scene), protocol=5))
+    go.put((time.process_time() - busy) / max(time.perf_counter() - (began or 0), 1e-9))
 
 
 def _weights(view):
@@ -74,10 +78,10 @@ def run(frames, fps, setting, beside=True, real_time=True, patient=False):
     cell, describe, weights = store.VIEWS[view].cell, store.VIEWS[view].make(), _weights(view)
     plan, limits = Schedule(setting.scene), rank_cusum.limits(setting.rule.k, setting.rule.arl, setting.rule.lengths)
     parts = {name: [] for name in ('model', 'blobs and tracks', 'features', 'score', 'hand over')}
-    model = tracker = scene = worker = pipe = None
+    model = tracker = scene = worker = go = come = None
     whole, waiting, looks, sums = [], [], [], {}
-    renewed = largest = scored = late = 0
-    highest, start = -np.inf, None
+    renewed = largest = scored = late = lost = 0
+    highest, start, newest = -np.inf, None, None
     with store.own_folder():
         eval_events.configure_determinism(False)                                    # as in the program: no fixed chance
         for index, frame in enumerate(frames):
@@ -87,8 +91,8 @@ def run(frames, fps, setting, beside=True, real_time=True, patient=False):
                 model = frame_processor.create_subsense_model(bare.model_settings(False, setting.colour))
                 tracker = bare.tracker_for(fps, size=size, **dict(setting.tracker))
                 if beside:
-                    pipe, other = multiprocessing.Pipe()
-                    worker = multiprocessing.Process(target=_learn, args=(other, view, grid, size, fps, setting.scene, (cell, cell)), daemon=True)
+                    go, come = multiprocessing.Queue(WAITING), multiprocessing.Queue()          # each has a thread of its own that sends
+                    worker = multiprocessing.Process(target=_learn, args=(go, come, view, grid, size, fps, setting.scene, (cell, cell)), daemon=True)
                     worker.start()
                 start = time.perf_counter()
             if real_time:
@@ -122,29 +126,38 @@ def run(frames, fps, setting, beside=True, real_time=True, patient=False):
                 looks += [look for _each, look in mine]
                 if plan.wants(index / fps):
                     plan.took(index / fps)
-                    pipe.send((index / fps, frame, _together(waiting, looks)))
-                    waiting, looks = [], []
+                    try:
+                        go.put((index / fps, frame, _together(waiting, looks)), block=patient)
+                        waiting, looks = [], []
+                    except queue.Full:                                                          # the blobs go with the next picture
+                        lost += 1
                     if patient and plan.number > setting.scene.start_pictures:
-                        pipe.poll(20)
-                while pipe.poll():
-                    data = pipe.recv_bytes()
-                    scene, renewed, largest = multiprocessing.reduction.ForkingPickler.loads(data), renewed + 1, max(largest, len(data))
+                        newest, renewed = come.get(timeout=20), renewed + 1
+                while True:
+                    try:
+                        newest = come.get_nowait()
+                    except queue.Empty:
+                        break
+                    renewed += 1
+                if newest is not None:
+                    scene, largest, newest = pickle.loads(newest), max(largest, len(newest)), None
             marks.append(time.perf_counter())
             whole.append((marks[-1] - marks[0]) * 1000)
             for name, took in zip(parts, np.diff(marks)):
                 parts[name].append(took * 1000)
     share = 0.
     if beside:
-        pipe.send(None)
-        while not isinstance(share := pipe.recv(), float):
-            pass
+        go.put(None)
+        while not isinstance(share := come.get(), float):
+            renewed += 1
         worker.join(10)
     return Load(np.array(whole[NOT_COUNTED:]), {name: np.array(each[NOT_COUNTED:]) for name, each in parts.items()}, renewed, largest, scored,
-                highest, share, late)
+                highest, share, late, lost)
 
 
 def text(got):
     lines = ['detector ms: median {:.1f}, p95 {:.1f}, max {:.0f}; frames late {} of {}'.format(*np.percentile(got.ms, (50, 95, 100)), got.late, len(got.ms))]
     lines += ['  {:17s} median {:5.1f}  p95 {:5.1f}'.format(name, *np.percentile(each, (50, 95))) for name, each in got.parts.items()]
-    lines.append('learner: {:.0%} of one core; {} models, up to {:.0f} KB; {} sights scored'.format(got.learner_share, got.renewed, got.bytes / 1024, got.scored))
+    lines.append('learner: {:.0%} of one core; {} models, up to {:.0f} KB; {} pictures too many for it; {} sights scored'.format(
+        got.learner_share, got.renewed, got.bytes / 1024, got.lost, got.scored))
     return '\n'.join(lines)

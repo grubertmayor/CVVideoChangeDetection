@@ -6,9 +6,11 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
 ## State
 
 - Gate: 1-5, 7-9 passed, 6 in the simpler form.
-- Best setting: SuBSENSE 25 / 80, network axes that ignore light, c_f = 90 % quantile of the noise (0.6 ... 6, first 1, from 5 noise sights).
-- Rounds: see the table below.
-- Next: GMM and sharing, CUSUM, tracker values; then versions 2 and 3, hands, light, 20 / 40 and 20 / 80.
+- Best setting (`work.BEST`): SuBSENSE 25, blobs from 60 px, tracks live for 30 unseen frames, network axes that ignore light,
+  c_f = 0.9 x the 95 % quantile of the noise (0.35 ... 1.25, 0.8 until there are 5 noise sights), CUSUM k 0.5, 1 in 1000, from 30 noise
+  sights on, both as a veto.
+- Work data: E+ 5 missed / 1 false, A 5 / 67, our program 11 / 8. All four targets met: GOAL after round 18.
+- Next: the tables of section 5, review, then the sealed run.
 
 ## Gates
 
@@ -83,3 +85,48 @@ Missed / false in the sum over the seven causes, M and S clean and version 1 of 
 | 6 | features | axes of the network that ignore light (pictures in drawn soft light) | 3 / 68, 4 / 53 | 3 / 43, 4 / 39 | gain, kept |
 | 7 | features | 4 and 6 together | 4 / 39 | 5 / 41 | no gain, back |
 | 8 | sensitivity, smallest blob | 15 / 80, 25 / 40, 25 / 80; c_f from 5 noise sights on | 4 / 39 | 15 / 80 4 / 24; 25 / 40 4 / 9; 25 / 80 6 / 1 | gain, 25 kept |
+| 9 | GMM, sharing | K 96, K 32, pull 2, sharing 5x5, variance + .1 and + 5, cheap set at 25 / 40 | 4 / 9, 7 / 8, 8 / 7 | K 96 4 / 10, 7 / 6; K 32 4 / 8, 5 / 7; pull 4 / 9, 7 / 7; 5x5 4 / 10, 5 / 8; + .1 4 / 10, 9 / 7; + 5 4 / 9, 8 / 7 | no gain beyond one alert, back |
+
+From here on all three versions and the hands are in the sum (A there: 25 / 80 5 / 67, 25 / 60 4 / 90, 20 / 80 5 / 123).
+
+| round | family | idea | before | after | decision |
+|---|---|---|---|---|---|
+| 10 | rank history | cars that come nearer grow faster than they move, so they never «went through» and filled the noise (highway 28 of 51 noise sights, cubicle 72): the way is measured by the smaller of the first and the present side | small set 6 / 1 | 4 / 2; all 7 / 3, 8 / 2 | gain (cubicle c19, highway c27), kept |
+| 11 | sensitivity, smallest blob | 20 / 80 and 25 / 60 | 25 / 80: 7 / 3 | 20 / 80 7 / 16, 11 / 5; 25 / 60 6 / 6, 7 / 4, 9 / 2 | 20 worse; 60 px kept for round 12 |
+| 12 | CUSUM | k .5 to .8, a false alarm in 50 to 20 000 sights, every 2nd and 4th sight, limits raised 1.5 times, soft factor 1 to 3 | 25 / 80 5 / 10 to 6 / 3; 25 / 60 6 / 6 | 25 / 80 5 / 8, 6 / 3; 25 / 60 4 / 5, 5 / 4, 6 / 3 (k .5, 1 in 50, veto) | gain with 60 px, kept. The soft form only costs false alerts |
+| 13 | tracker | max_age 15 and 30 instead of 5, 25 / 80 | 5 / 8, 6 / 3, 7 / 2 | 15: 5 / 9, 6 / 5; 30: 5 / 10, 6 / 4, 7 / 2 | no gain, back |
+| 14 | features | an earlier stage of the network, cells of 4, alone and with the other, small set | 4 / 2 | alone 6 / 5, 8 / 3; both 4 / 7, 5 / 3 | no gain, back |
+| 15 | features | 8 or 16 axes; light may explain 10 % or 0.5 % of an axis instead of 2 %; K 96, cheap set at 25 / 60 | 12 axes 2 %: all 4 / 5, 5 / 4, 6 / 3 | 10 %: cheap 3 / 5, 4 / 3, 5 / 2, all 4 / 6, 5 / 3, 6 / 2; 0.5 % and 16 axes the same within one alert | one alert less: 10 % taken, no gain in the sense of section 6 |
+| 16 | c_f | S: two objects stand exactly at the start limit of 1.0 whatever the learning time (x 0.93-1.0): start limit 0.8 | 5 / 3, time to peak on S 240 s | 5 / 3, 5 s; 0.9 the same, 0.7 one false alert more | gain in the learning time, kept |
+| 17 | c_f, rank history | the live run (learning goes on while the objects pass) lost 20 of 108 objects on S, frozen 0, with the same x: in a calm street the 2 to 47 noise sights are pieces of the objects themselves, their 95 % quantile is 5.9. Upper bound of c_f 1.0 instead of 6, CUSUM from 50 noise sights on | 5 / 3, live S 20 + M 3 missed | 5 / 6, live S 1 + M 3 (from 100 noise sights on instead: 8 / 5, S 1) | gain in the live run, paid with 3 false alerts; kept for round 18 |
+| 18 | tracker | max_age 30 (2 s) instead of 5: fewer pieces per object, so fewer of them in the noise; 15 the same way | 5 / 6, live S 1 + M 3 | 30: 5 / 1, live S 1 + M 3; 15: 5 / 8 | gain, kept: c_f = 0.9 x 95 % quantile, 0.35 to 1.25, CUSUM from 30 sights on |
+
+**End of the search: GOAL** after round 18. Rounds 9, 14 and 15 brought nothing by themselves; never more than two in a row. Every family was
+tried. Around the final setting (one value changed at a time) the sum stays within 5-7 missed / 1-3 false, except for c_f from the 80 or
+90 % quantile (5 / 11, 5 / 5) and from 10 noise sights on (9 / 1: fountain01 has hardly any).
+Each video left out in turn when the thresholds are chosen: 5 missed, 13 false, 11 of them on `shadow/cubicle`: without it nothing in the
+work data tells how strict the limit has to be.
+
+## Load
+
+5 min at real speed, SuBSENSE 25, blobs from 60 px, learner as a process of its own (2 cores, 4 threads):
+
+| | detector p95 alone | with the learner | learner, share of one core |
+|---|---|---|---|
+| S | 31.0 ms | 34.1 ms | 1 % |
+| M | 33.2 ms | 39.3 ms | 3 % |
+
+SuBSENSE itself is 24.6-26.9 ms of it (median), features 3.5 ms and score 0.6 ms in frames with blobs.
+
+## Learning time
+
+Frozen after so many seconds, exam of minutes 15-18, versions 1-3, 108 objects each; the worst of three begins up to 4 min. Missed / false:
+
+| learned | 5 s | 15 s | 30 s | 1 min | 2 min | 4 min | 8 min | 15 min | time to peak |
+|---|---|---|---|---|---|---|---|---|---|
+| S, E+ | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 5 s |
+| M, E+ | 4 / 0 | 5 / 0 | 2 / 1 | 2 / 1 | 4 / 0 | 2 / 0 | 2 / 0 | 2 / 0 | 4 min |
+| S, E as the task starts | 40 / 0 | 37 / 0 | 33 / 0 | 27 / 0 | 25 / 0 | 24 / 0 | 21 / 0 | 19 / 0 | 15 min |
+| M, E as the task starts | 39 / 0 | 40 / 0 | 37 / 0 | 29 / 0 | 13 / 0 | 12 / 0 | 9 / 0 | 9 / 0 | 8 min |
+
+S is calm: bare SuBSENSE has no false alert in these three minutes, so S shows only how soon objects are found.

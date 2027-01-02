@@ -7,11 +7,11 @@ from tests import WatchdogTestCase
 from tools.acontrario import evaluate, load
 
 
-def street(count=150):
+def street(count=150, size=(120, 160)):
     """A noisy picture; from frame 90 on a dark box goes through it."""
     rng = np.random.default_rng(0)
     for index in range(count):
-        frame = np.clip(rng.normal(150, 2, (120, 160, 3)), 0, 255).astype(np.uint8)
+        frame = np.clip(rng.normal(150, 2, (*size, 3)), 0, 255).astype(np.uint8)
         if index >= 90:
             left = 2 * (index - 90)
             frame[40:80, left:left + 20] = 40
@@ -26,6 +26,12 @@ class Beside(WatchdogTestCase):
         self.assertGreater(got.scored, 20)                          # sights of the box that got a score
         self.assertGreater(got.x, 1.0)                              # the largest of them: nothing like it was learned
         self.assertGreater(got.learner_share, 0.0)
+
+    def test_it_never_waits_for_the_other_process(self):
+        """Large pictures one way, large models the other way: both once stood still on a full pipe."""
+        got = load.run(street(150, (240, 320)), 15.0, evaluate.Setting(looks='hand'), beside=True, real_time=False)
+        self.assertEqual(len(got.ms), 150 - load.NOT_COUNTED)
+        self.assertGreater(got.renewed, 5)
 
     def test_alone(self):
         got = load.run(street(60), 15.0, evaluate.Setting(looks='hand'), beside=False, real_time=False)

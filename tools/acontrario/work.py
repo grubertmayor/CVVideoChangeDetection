@@ -11,16 +11,16 @@ STREET = 'S'                                           # live, minutes 0-18
 CLEAN = ('S_clean', 'M_clean')
 WITH_OBJECTS = tuple('{}_v{}'.format(video, version) for version in (1, 2, 3) for video in 'SM')
 DRAWN = ('hand', 'light')
-COUNTED = (*CDNET, STREET, 'M_clean')                  # false alerts; S_clean is a part of S
 LEARNED_S = 900
 SHARE, SHARE_OF_ONE, FEW = .05, .20, 2                 # target 2
 
 USUAL = evaluate.Setting()                             # the bare rows A, A15 and C of the table: SuBSENSE as in our presets
 START = evaluate.Setting()                             # E as the task starts: 5 x median, C above 2 h
 # what the rounds of section 6 came to: E+
-_LIMITS = SceneOptions(side='smaller', limit_range=(.3, 6.0), limit_first=1.0, limit_least=5)
-BEST = evaluate.Setting(smallest=60, looks='lit', scene=SceneOptions(side='smaller'),
-                        rule=rows.Rule(factor=1.0, level=.95, soft=99.0, k=.5, arl=50, scene=_LIMITS))
+_LIMITS = SceneOptions(side='smaller', limit_range=(.35, 1.25), limit_first=.8, limit_least=5)
+BEST = evaluate.Setting(smallest=60, looks='lit', tracker=(('tracker_max_age', 30),), scene=SceneOptions(side='smaller'),
+                        rule=rows.Rule(factor=.9, level=.95, soft=99.0, k=.5, arl=1000, least=30, scene=_LIMITS))
+CALM = BEST.but(smallest=80)                           # the same behind the masks of our preset: B, D, E and F of the table
 
 
 # -- scores
@@ -42,7 +42,7 @@ def learned(video, setting, lengths=(LEARNED_S,), begin=0):
 
 def asked(name, setting, length=LEARNED_S, begin=0):
     """(judged sights, scores, Learned) of an exam piece after so many seconds of learning."""
-    clip = clips.long_clip(name)
+    clip = clips.any_clip(name)
     known = learned(name[0], setting, (length,), begin)[length]
     path = clip.folder / 'asked_{}_{}_{}.npz'.format(setting.key(), begin, length)
     if not path.exists():
@@ -55,11 +55,20 @@ def prepared(name, setting):
     """[(judged sights, scores, factor or None for live)]: everything but the decision."""
     if name in DRAWN:
         return [(evaluate.judged(clip, setting), evaluate.live(clip, setting), None) for clip in clips.drawn_clips(name)]
-    if name in CLEAN + WITH_OBJECTS:
+    if name[:2] in ('S_', 'M_'):
         found, seen, known = asked(name, setting)
         return [(found, seen, known)]
     clip = clips.any_clip(name)
     return [(evaluate.judged(clip, setting), evaluate.live(clip, setting), None)]
+
+
+def plain(name, setting, needed=rows.SEEN):
+    """The score of the bare rule alone: ``needed`` sights. Nothing has to be learned for it."""
+    out = {'false': [], 'shadow': [], 'objects': []}
+    for number, clip in enumerate(clips.drawn_clips(name) if name in DRAWN else [clips.any_clip(name)]):
+        found = evaluate.judged(clip, setting)
+        _add(out, found.score(bare.counted(found.sights, needed)), number if name in DRAWN else None)
+    return out
 
 
 def scored(name, setting, chosen=rows.ROWS, ready=None):
@@ -110,7 +119,12 @@ def scan(names, setting, rules, chosen=('A', 'E')):
 # -- sums and targets
 
 def group(name):
-    return 'CDnet' if name in CDNET else 'pasted' if name in WITH_OBJECTS else 'hands' if name == 'hand' else None
+    return 'CDnet' if '/' in name else 'pasted' if '_v' in name else 'hands' if name == 'hand' else None
+
+
+def counted(name):
+    """Do its false alerts count? Pieces with objects only repeat those of the clean one, and S_clean is a part of S."""
+    return '/' in name or name in (STREET, 'M_clean') or name.endswith('_clean_sealed')
 
 
 def sums(results):
@@ -121,7 +135,7 @@ def sums(results):
             mine = out.setdefault(row, {'false': 0, 'missed': {}, 'objects': {}, 'light': 0})
             if name == 'light':
                 mine['light'] += len(got['false'])
-            elif name in COUNTED:
+            elif counted(name):
                 mine['false'] += len(got['false'])
             if group(name):
                 mine['missed'][group(name)] = mine['missed'].get(group(name), 0) + sum(not o['shown'] for o in got['objects'])
@@ -154,7 +168,7 @@ def targets(results, row='E', bare='A'):
     total = sums(results)
     mine, plain, whole = total[row], total[bare], total['G']
     worse = [g for g in mine['missed'] if mine['missed'][g] > plain['missed'][g]]
-    far = [name for name in COUNTED if name in results
+    far = [name for name in results if counted(name)
            and len(results[name][row]['false']) > max(FEW, SHARE_OF_ONE * len(results[name][bare]['false']))]
     missed = {key: sum(each['missed'].values()) for key, each in (('mine', mine), ('whole', whole))}
     return [Target(not worse, 'missed {} against {} of {}'.format(mine['missed'], bare, plain['missed'])),
