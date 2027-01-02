@@ -11,6 +11,9 @@
     python -m tools.acontrario live S_v1         # the exam piece while the scene goes on learning
     python -m tools.acontrario load M --alone    # ms per frame at real speed for 5 min; without --alone beside the learner
     python -m tools.acontrario sealed            # the sealed data, once; «sealed S_v4_sealed»: only makes the records of one name
+    python -m tools.acontrario real run --part 1/3             # S23: E+ and G on the real videos with an empty scene, or only on those named
+    python -m tools.acontrario real looks        # a picture per false alert that the eye has not judged, without a word about whose it is
+    python -m tools.acontrario real table        # the tables of S23; «real why»: causes of false alerts and of missed objects
 
 Every command is one process and keeps what it has done; run up to three side by side on different names.
 """
@@ -23,7 +26,7 @@ import cv2
 import numpy as np
 
 from tools import eval_events
-from tools.acontrario import clips, curve, features, final, live, load, long_video, pipeline, rows, store, work
+from tools.acontrario import clips, curve, features, final, live, load, long_video, pipeline, real, rows, store, work
 
 LOAD_FROM_S, LOAD_FOR_S = 300, 300
 
@@ -42,6 +45,10 @@ def main(argv=None):
         each = commands.add_parser(name)
         each.add_argument('names', nargs='*', default=list(work.WITH_OBJECTS if name == 'live' else work.CDNET))
         each.add_argument('--start', action='store_true')
+    each = commands.add_parser('real')
+    each.add_argument('what', choices=('run', 'looks', 'table', 'why'))
+    each.add_argument('names', nargs='*')
+    each.add_argument('--part', default='1/1')
     args = parser.parse_args(argv)
     cv2.setNumThreads(1)
     ACTIONS[args.command](args)
@@ -116,8 +123,17 @@ def _sealed(args):
             print('met' if target.met else 'NOT met', target.text)
 
 
+def _real(args):
+    if args.what == 'run':
+        number, parts = map(int, args.part.split('/'))
+        for video in (args.names or list(real.chosen()))[number - 1::parts]:
+            print(real.line(real.run(video)), flush=True)
+    else:
+        print({'looks': real.looks, 'table': real.report, 'why': real.why}[args.what]())
+
+
 ACTIONS = {'long': _long, 'masks': _masks, 'ours': _ours, 'axes': _axes, 'table': _table, 'why': _why, 'curve': _curve, 'live': _live, 'load': _load,
-           'sealed': _sealed}
+           'sealed': _sealed, 'real': _real}
 
 if __name__ != '__mp_main__':                            # the learner of «load» is a process that imports this file again
     main()
