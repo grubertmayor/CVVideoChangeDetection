@@ -315,3 +315,10 @@ Nothing of it is built into the program. Gates, every round, tables: `docs/s22_p
 - False / missed on the work data: bare SuBSENSE 67 / 5, our program 8 / 11, the trial 2 / 4. Sealed data, once: 44 / 13, 3 / 22, 1 / 22.
 - Full suite in parts of 15 files, each in its own process (one long process was stopped by the system for low memory): 3189 tests, 1
   skipped, 3 red only because of how it was started (`FRAMEGUARD_RUNS_DIR` set, output in cp1251); started the usual way all three pass.
+
+## S23: one table, a contrario + CUSUM against our program (branch feature/s23-real-table)
+
+Nothing of the program is changed. Videos, tables, causes: `docs/s23_progress.md`; code `tools/acontrario/real.py`.
+
+- Paths to the only copy of CDnet e49c2d5, the downloader never deletes it 37b0a3f; the comparison 79d6e78, causes and warnings ecae6a8.
+- 22 real videos from an empty scene on, 171 objects, false / missed: the trial of S22 that learns 30 s at most 44 / 3, our program 12 / 7.
