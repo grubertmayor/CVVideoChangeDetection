@@ -99,6 +99,16 @@ class Recorded:
             self.pictures = np.load(path, mmap_mode='r')
             self.at = {int(f): i for i, f in enumerate(np.load(clip.folder / 'pictures_{}_frames.npy'.format(looks)))}
 
+    @classmethod
+    def of(cls, clip, sights_, looks, picture):
+        """Out of what is given instead of files; ``picture(index)``: the features of a picture to learn from."""
+        out = cls.__new__(cls)
+        out.clip, out.sights, out.looks, out.picture = clip, sights_, looks, picture
+        return out
+
+    def picture(self, index):
+        return self.pictures[self.at[index]]
+
     def batch(self, first, last):
         """The sights of the frames first ... last - 1."""
         a, b = np.searchsorted(self.sights.frame, (first, last))
@@ -117,7 +127,7 @@ def watch(recorded, options=SceneOptions(), begin=0, end=None, freeze_at=()):
         if index >= end:
             break
         parts.append(scene.see(index / clip.fps, recorded.batch(done, index + 1)))
-        scene.picture(index / clip.fps, recorded.pictures[recorded.at[index]])
+        scene.picture(index / clip.fps, recorded.picture(index))
         done = index + 1
         while left and index - begin >= left[0] * clip.fps - 1e-6:
             frozen[left.pop(0)] = scene.frozen()

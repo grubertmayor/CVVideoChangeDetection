@@ -95,3 +95,69 @@ def write_json(path, payload):
     part = path.with_suffix('.part')
     part.write_text(json.dumps(payload, default=lambda v: v.item() if isinstance(v, np.generic) else str(v)), encoding='utf-8')
     part.replace(path)
+
+
+# -- the long videos
+
+def _between(marks, first, last):
+    """Objects seen by eye in the street, {id: {kind, boxes}}; frames first ... last (from 1), counted anew from 1."""
+    out = {}
+    for number, about in marks.items():
+        boxes = {int(f) - first + 1: box for f, box in about['boxes'].items() if first <= int(f) <= last}
+        if boxes:
+            out[number] = (about['kind'], boxes)
+    return out
+
+
+def street_marks():
+    """Real people, vehicles and birds of the street, marked by eye once; kept on this PC only."""
+    path = WORK / 'street_marks.json'
+    return read_json(path) if path.exists() else {}
+
+
+def long_clip(name, sealed=False):
+    """«S», «M»: the whole video up to minute 18 (``sealed``: 20). «S_clean», «M_v1» ...: the exam piece behind one minute of run-up."""
+    from tools.acontrario import long_video as lv
+    video, _, piece = name.partition('_')
+    path = lv.LONG / '{}{}.mp4'.format(name, '_sealed' if sealed and piece else '')
+    whole = lv.COUNT if sealed else lv.WORK_UNTIL
+    first, count = (lv.LEARN - lv.LEAD + 1, whole - lv.LEARN + lv.LEAD) if piece else (1, whole)
+    real = _between(street_marks(), first, first + count - 1) if video == 'S' else {}
+    pasted = {} if piece in ('', 'clean') else {o['id']: (o['kind'], {int(f): b for f, b in o['boxes'].items()}) for o in read_json(path.with_suffix('.json'))}
+    begin = lv.LEAD + 1 if piece else 31
+    if sealed and piece:
+        begin += lv.SEALED_FROM
+    truth = truth_of_boxes(name, float(lv.FPS), count, (lv.WIDTH, lv.HEIGHT), {**real, **pasted}, begin, count)
+    for event in truth.row['events']:
+        if event['object_id'] in real or event['first_object_frame'] < begin:
+            event['tier'] = 'other'
+
+    def frames():
+        for index, frame in enumerate(eval_events.iter_frames(path)):
+            if index >= count:
+                return
+            yield frame
+    return Clip(name + ('_sealed' if sealed else ''), float(lv.FPS), False, (lv.WIDTH, lv.HEIGHT), count, frames, truth,
+                {'S': 'branches', 'M': 'everything'}[video], {'begin': first - 1})
+
+
+# -- drawn hands and drawn light of the program's own bench
+
+def drawn(what, how):
+    """One clip of tools.obvious_scenes: ``what`` «hand» or «light»."""
+    from tools import obvious_bench
+    pictures, boxes, info = obvious_bench.clip(what, how)
+    name, fps, size = '{}_{}'.format(info['name'], info['seed']), float(info['fps']), pictures[0].shape[1::-1]
+    hand = {index + 1: box for index, box in enumerate(boxes) if box is not None}
+    truth = truth_of_boxes(name, fps, len(pictures), size, {'s1': ('person', hand)} if hand else {}, 31)
+    return Clip(name, fps, False, size, len(pictures), lambda: iter(pictures), truth, {'hand': 'hands', 'light': 'light'}[what])
+
+
+def drawn_clips(what):
+    from tools import obvious_scenes
+    for how in (obvious_scenes.hand_clips() if what == 'hand' else obvious_scenes.light_clips()):
+        yield drawn(what, how)
+
+
+def any_clip(name):
+    return long_clip(name) if name.partition('_')[0] in ('S', 'M') else cdnet(name)
