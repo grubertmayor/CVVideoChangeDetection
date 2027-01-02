@@ -6,11 +6,11 @@ records `.bench/s22/` and the long videos `datasets/long/` (both git-ignored). S
 ## State
 
 - Gate: 1-5, 7-9 passed, 6 in the simpler form.
-- Best setting (`work.BEST`): SuBSENSE 25, blobs from 60 px, tracks live for 30 unseen frames, network axes that ignore light,
-  c_f = 0.9 x the 95 % quantile of the noise (0.35 ... 1.25, 0.8 until there are 5 noise sights), CUSUM k 0.5, 1 in 1000, from 30 noise
-  sights on, both as a veto.
-- Work data: E+ 5 missed / 1 false, A 5 / 67, our program 11 / 8. All four targets met: GOAL after round 18.
-- Next: the tables of section 5, review, then the sealed run.
+- Best setting (`work.BEST`): SuBSENSE as in our presets, blobs from 60 px, tracks live for 10 unseen frames, network axes that ignore
+  light, c_f = 0.9 x the 95 % quantile of the noise (0.35 ... 2.5, 0.8 until there are 5 noise sights), CUSUM k 0.5, 1 in 50, from 30
+  noise sights on, both as a veto.
+- Work data: E+ 4 missed / 2 false, A 5 / 67, our program 11 / 8. All four targets met: GOAL, kept in round 19 with a stricter count.
+- Frozen with commit 5c9c77a; after it only the sealed run.
 
 ## Gates
 
@@ -102,22 +102,100 @@ From here on all three versions and the hands are in the sum (A there: 25 / 80 5
 | 18 | tracker | max_age 30 (2 s) instead of 5: fewer pieces per object, so fewer of them in the noise; 15 the same way | 5 / 6, live S 1 + M 3 | 30: 5 / 1, live S 1 + M 3; 15: 5 / 8 | gain, kept: c_f = 0.9 x 95 % quantile, 0.35 to 1.25, CUSUM from 30 sights on |
 | 19 | tracker, c_f | the review: with max_age 30 an old track hops over to the next person, who then counts as shown without an alert. Objects without an alert of their own: A 16, G 24, E+ 34. max_age 5, 8, 10, 15, 30 and the upper bound of c_f 1 to 6 again, only rules with no more such objects than A | 5 / 1, without own alert 34, live 4 | 5: 5 / 3, 14, live 12; 8: 4 / 7, 16, 3; 10: 4 / 2, 15, 9; 15 and 30: never 16 or fewer | max_age 10, c_f up to 2.5, CUSUM 1 in 50: stricter count, one object fewer, time to peak on M 30 s instead of 4 min; the live run on S loses 6 of 108 instead of 1 |
 
-**End of the search: GOAL** after round 18, held in round 19 with the stricter count. Never more than three rounds in a row without a gain (3 to 5). Every family was
-tried. Around the final setting (one value changed at a time) the sum stays within 5-7 missed / 1-3 false, except for c_f from the 80 or
-90 % quantile (5 / 11, 5 / 5) and from 10 noise sights on (9 / 1: fountain01 has hardly any).
-Each video left out in turn when the thresholds are chosen: 5 missed, 13 false, 11 of them on `shadow/cubicle`: without it nothing in the
-work data tells how strict the limit has to be.
+**End of the search: GOAL** after round 18, held in round 19 with the stricter count. Rounds 9, 14 and 15 brought nothing by themselves.
+Never more than three rounds in a row without a gain (3 to 5). Every family was tried.
+
+## Work data
+
+False / missed with the setting of round 19 (`.bench/s22/full.py`; one name: `python -m tools.acontrario table ...`). A to F: blobs from
+80 px, E+ from 60 px; E is the soft form (C > 2 h), E+ the veto the search ended on. Clips of the program's bench and S run live, M and
+the pasted objects after 15 min of learning, frozen.
+
+| false / missed                 | objects |       A |     A15 | A track 2 s |       B |       C |       D |       E |       F |       G |      A+ |      E+ | A 15/40 |      A0 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| dynamicBackground/fountain01   |       4 |   9 / 0 |   1 / 1 |   6 / 0 |   0 / 0 |   6 / 0 |   0 / 0 |   0 / 0 |   0 / 2 |   5 / 1 |  10 / 0 |   1 / 0 |  31 / 0 |  13 / 0 |
+| dynamicBackground/overpass     |       2 |   7 / 0 |   4 / 1 |   7 / 0 |   0 / 0 |   6 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   2 / 0 |  10 / 0 |   0 / 0 |  40 / 0 |  12 / 0 |
+| baseline/highway               |      18 |   2 / 2 |   0 / 3 |   2 / 2 |   0 / 2 |   2 / 2 |   0 / 2 |   0 / 2 |   0 / 3 |   0 / 3 |   1 / 2 |   0 / 2 |  24 / 1 |   3 / 2 |
+| shadow/cubicle                 |      15 |  44 / 0 |  31 / 0 |  38 / 0 |   3 / 0 |  15 / 0 |   3 / 0 |   7 / 0 |   7 / 1 |   0 / 1 |  45 / 0 |   1 / 0 | 221 / 0 |  66 / 0 |
+| dynamicBackground/boats        |       1 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   1 / 0 |   0 / 0 |  29 / 0 |   3 / 0 |
+| dynamicBackground/canoe        |       1 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   3 / 0 |   0 / 0 |
+| badWeather/snowFall            |       2 |   3 / 0 |   1 / 0 |   3 / 0 |   0 / 0 |   1 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   5 / 0 |   0 / 0 |  17 / 0 |   3 / 0 |
+| S                              |       0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |
+| M_clean                        |       0 |   2 / 0 |   0 / 0 |   3 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   1 / 0 |   7 / 0 |   0 / 0 |  76 / 0 |  14 / 0 |
+| S_v1                           |      36 |   0 / 0 |   0 / 4 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 1 |   0 / 1 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |
+| M_v1                           |      36 |   3 / 1 |   0 / 5 |   2 / 1 |   0 / 2 |   1 / 2 |   0 / 2 |   0 / 2 |   0 / 2 |   0 / 3 |   5 / 1 |   0 / 1 |  64 / 0 |  10 / 1 |
+| S_v2                           |      36 |   0 / 1 |   0 / 1 |   0 / 1 |   0 / 1 |   0 / 1 |   0 / 1 |   0 / 1 |   0 / 1 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 1 |
+| M_v2                           |      36 |   4 / 1 |   0 / 3 |   3 / 1 |   0 / 1 |   0 / 1 |   0 / 1 |   0 / 1 |   0 / 2 |   0 / 1 |   9 / 1 |   0 / 1 |  61 / 1 |   9 / 1 |
+| S_v3                           |      36 |   0 / 0 |   0 / 1 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |
+| M_v3                           |      36 |   1 / 0 |   0 / 5 |   3 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 1 |   1 / 1 |   3 / 0 |   0 / 0 |  64 / 0 |   4 / 0 |
+| hand                           |      56 |   0 / 0 |   0 / 8 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 1 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |   0 / 0 |
+| light                          |       0 | 663 / 0 | 317 / 0 | 523 / 0 | 318 / 0 | 459 / 0 | 316 / 0 | 316 / 0 | 187 / 0 |  55 / 0 | 568 / 0 | 322 / 0 | 544 / 0 | 423 / 0 |
+| sum                            |     315 |  67 / 5 | 37 / 32 |  59 / 5 |   3 / 6 |  30 / 6 |   3 / 6 |   7 / 6 |  7 / 14 |  8 / 11 |  79 / 4 |   2 / 4 | 441 / 2 | 114 / 5 |
+
+| | A | A15 | B | C | D | E | F | G | A+ | E+ | A 15/40 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| without an alert of their own, of 315 | 16 | 41 | 25 | 23 | 26 | 26 | 34 | 24 | 14 | 15 | 8 |
+| delay median / p90, s | 0.40 / 2.47 | 1.27 / 3.92 | 0.47 / 2.95 | 0.47 / 2.71 | 0.47 / 2.97 | 0.47 / 2.96 | 0.93 / 3.47 | 0.80 / 2.67 | 0.40 / 2.20 | 0.47 / 2.67 | - |
+
+- No night clip is in the work data; the night is `winterStreet` in the sealed part. «light» (drawn light) is counted apart.
+- Targets: 1 met (CDnet 2 of at most 2, pasted 2 of 3, hands 0 of 0); 2 met (2 false of 67, on no video more than 2); 3 met (4 missed
+  against 11, 2 false against 8); 4 met (time to peak on S 5 s; p95 below).
+- Row E at 80 px does not meet target 1 (pasted 4 of 3): the 60 px are needed.
+- B and D are equal, and so are B and E+ behind the sensitive masks: on top of a contrario CUSUM holds nothing back any more. Alone
+  (C) it takes 67 down to 30.
+- Missed by E+: highway c32 (car of 8 x 8 px, blob too small) and c34 (car of 15 x 5 px, not in the mask; nothing shows it, not even
+  15 / 40), M_v1 s1_10 (person 10 x 28, contrast 0.3, the track broke), M_v2 s2_35 (person 6 x 17, contrast 0.3, blob too small; nothing
+  shows it). Shown by A and lost by E+: nobody.
+- Found by chance, boxes moved by 30 s, false alerts only: A 9 of 43 CDnet and 1 of 216 pasted objects, E+ 1 and 0.
+- Versions 1 / 2 / 3: 1 / 1 / 0 missed.
+- Neighbours, one value at a time: 4 to 6 missed, 1 to 8 false; worse with the 80 % quantile (4 / 16), a contrario from 20 or 50 noise
+  sights on (8 / 1, 8 / 3), factor 1.25 (8 / 2), soft factor 1 (4 / 13).
+- 13 824 rules: border 4 / 2, 6 / 1; the rule of section 5 proposes the setting that was chosen.
+- Each video left out in turn: 5 missed, 15 false, 12 of them on `shadow/cubicle`; without it nothing tells how strict the limit must be.
+- Live, minutes 0-15 of M while it learns: A 83 false alerts, E+ none, from the first minute on. Seconds without a model / little noise /
+  everything: M 10 / 56 / 1014, cubicle 10 / 68 / 169, boats 5 / 56 / 165, fountain01 5 / 29 / 0, S 95 / 985 / 0 (its first blob comes after 95 s).
+- Live against frozen, 216 pasted objects: live 9 missed (S 6, M 3), frozen 2. Live in the first half 2 of 112, in the second 7 of 104;
+  their x is the same (1.81 / 1.61 against 1.83 / 1.65). Not x falls, c_f rises: in the calm street the few noise sights are pieces of
+  the objects that passed.
+
+**The 72 combinations** (sensitivity, smallest blob, factor of c_f, soft factor). Hand-made features, 3 / 4 / 5 x median, missed / false:
+
+| SuBSENSE / blob | bare | 1 x h | 1.2 x h | 1.5 x h | 2 x h |
+|---|---|---|---|---|---|
+| 25 / 80 | 5 / 67 | 33 / 7, 33 / 7, 33 / 7 | 34 / 7, 35 / 7, 35 / 7 | 34 / 6, 35 / 6, 36 / 6 | 34 / 5, 35 / 5, 37 / 5 |
+| 25 / 40 | 2 / 135 | 31 / 20, 31 / 20, 31 / 20 | 33 / 17, 33 / 17, 33 / 17 | 33 / 14, 33 / 14, 33 / 14 | 33 / 12, 33 / 12, 33 / 12 |
+| 20 / 80 | 5 / 123 | 31 / 23, 31 / 23, 31 / 23 | 32 / 21, 32 / 21, 32 / 21 | 32 / 17, 32 / 17, 33 / 17 | 32 / 13, 32 / 13, 34 / 13 |
+| 20 / 40 | 2 / 222 | 31 / 39, 31 / 39, 31 / 39 | 32 / 27, 32 / 27, 32 / 27 | 32 / 26, 32 / 26, 32 / 26 | 32 / 23, 32 / 23, 32 / 23 |
+| 15 / 80 | 5 / 225 | 28 / 54, 28 / 54, 28 / 54 | 29 / 41, 29 / 41, 29 / 41 | 29 / 35, 29 / 35, 29 / 35 | 30 / 32, 30 / 32, 30 / 32 |
+| 15 / 40 | 2 / 441 | 22 / 94, 22 / 94, 22 / 94 | 23 / 71, 23 / 71, 23 / 71 | 26 / 61, 26 / 61, 26 / 61 | 29 / 51, 29 / 51, 29 / 51 |
+
+Border: 22 / 94 (15/40 x3 1h), 23 / 71 (15/40 x3 1.2h), 26 / 61 (15/40 x3 1.5h), 28 / 54 (15/80 x3 1h), 29 / 35 (15/80 x3 1.5h), 30 / 32 (15/80 x3 2h), 31 / 20 (25/40 x3 1h), 32 / 13 (20/80 x3 2h), 33 / 7 (25/80 x3 1h), 34 / 5 (25/80 x3 2h).
+
+Network axes, 0.7 / 0.9 / 1.1 x the 95 % quantile:
+
+| SuBSENSE / blob | bare | 1 x h | 1.2 x h | 1.5 x h | 2 x h |
+|---|---|---|---|---|---|
+| 25 / 80 | 5 / 59 | 6 / 12, 6 / 11, 6 / 11 | 6 / 10, 6 / 9, 6 / 9 | 6 / 10, 6 / 8, 7 / 8 | 6 / 9, 6 / 7, 7 / 7 |
+| 25 / 40 | 2 / 123 | 4 / 23, 5 / 23, 5 / 23 | 4 / 20, 5 / 20, 5 / 19 | 4 / 19, 5 / 19, 5 / 18 | 4 / 14, 5 / 14, 6 / 14 |
+| 20 / 80 | 5 / 103 | 6 / 27, 6 / 25, 6 / 24 | 6 / 26, 6 / 24, 6 / 23 | 6 / 26, 6 / 24, 6 / 23 | 6 / 25, 6 / 21, 6 / 18 |
+| 20 / 40 | 2 / 189 | 3 / 50, 3 / 50, 3 / 49 | 3 / 43, 3 / 42, 3 / 40 | 3 / 38, 3 / 34, 3 / 29 | 3 / 35, 3 / 30, 3 / 25 |
+| 15 / 80 | 5 / 187 | 5 / 47, 5 / 47, 5 / 48 | 5 / 42, 5 / 40, 5 / 41 | 5 / 35, 5 / 32, 6 / 33 | 5 / 33, 5 / 30, 6 / 31 |
+| 15 / 40 | 2 / 396 | 2 / 130, 2 / 130, 2 / 130 | 2 / 112, 2 / 110, 2 / 108 | 2 / 102, 2 / 98, 2 / 93 | 3 / 100, 3 / 96, 3 / 87 |
+
+Border: 2 / 93 (15/40 x1.1 1.5h), 3 / 25 (20/40 x1.1 2h), 4 / 14 (25/40 x0.7 2h), 6 / 7 (25/80 x0.9 2h).
 
 ## Load
 
-5 min at real speed, SuBSENSE 25, blobs from 60 px, learner as a process of its own (2 cores, 4 threads):
+5 min at real speed with the final setting, learner as a process of its own (2 cores, 4 threads; `python -m tools.acontrario load S`):
 
 | | detector p95 alone | with the learner | learner, share of one core |
 |---|---|---|---|
-| S | 31.0 ms | 34.1 ms | 1 % |
-| M | 33.2 ms | 39.3 ms | 3 % |
+| S | 30.4 ms | 31.3 ms | 1 % |
+| M | 29.1 ms | 32.6 ms | 1 % |
 
-SuBSENSE itself is 24.6-26.9 ms of it (median), features 3.5 ms and score 0.6 ms in frames with blobs.
+SuBSENSE itself is 24.0-26.1 ms of it (median); in frames with blobs the features take up to 3.6 ms and the score 0.6 ms (p95 on M). A first
+run of S with the learner gave p95 48.1 ms: the last sealed clip was still being recorded beside it and SuBSENSE itself was slower
+(30.5 ms median). Both are below 50 ms.
 
 ## Learning time
 
@@ -125,9 +203,17 @@ Frozen after so many seconds, exam of minutes 15-18, versions 1-3, 108 objects e
 
 | learned | 5 s | 15 s | 30 s | 1 min | 2 min | 4 min | 8 min | 15 min | time to peak |
 |---|---|---|---|---|---|---|---|---|---|
-| S, E+ | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 5 s |
-| M, E+ | 4 / 0 | 5 / 0 | 2 / 1 | 2 / 1 | 4 / 0 | 2 / 0 | 2 / 0 | 2 / 0 | 4 min |
+| S, E+ | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 5 s |
+| M, E+ | 4 / 0 | 5 / 0 | 2 / 0 | 2 / 0 | 2 / 0 | 2 / 0 | 2 / 0 | 2 / 0 | 30 s |
+| M, headroom | 1.17 | 1.34 | 1.75 | 2.19 | 2.51 | 2.59 | 2.56 | 2.59 | |
+| M, noise median | 0.52 | 0.30 | 0.22 | 0.17 | 0.18 | 0.18 | 0.18 | 0.20 | |
 | S, E as the task starts | 40 / 0 | 37 / 0 | 33 / 0 | 27 / 0 | 25 / 0 | 24 / 0 | 21 / 0 | 19 / 0 | 15 min |
 | M, E as the task starts | 39 / 0 | 40 / 0 | 37 / 0 | 29 / 0 | 13 / 0 | 12 / 0 | 9 / 0 | 9 / 0 | 8 min |
 
-S is calm: bare SuBSENSE has no false alert in these three minutes, so S shows only how soon objects are found.
+- S says little: it is so calm that bare SuBSENSE has no false alert and no noise sight in the clean piece, so there is no headroom to
+  measure, and c_f stays at its first value of 0.8. Its 5 s only mean that nobody is lost, not that the scene is known.
+- M by tile, x of the noise in the clean piece, 95 % after 5 s / 30 s / 2 min / 15 min: snow 0.70 / 0.57 / 0.68 / 0.85, water
+  0.28 / 0.20 / 0.20 / 0.19, fountain 0.71 / 0.52 / 0.54 / 0.50; branches have no sight at all. No false alert in any tile at any time.
+  Missed are in the fountain (s1_10, s2_35; up to 15 s also s3_03) and once in the snow (s1_18 at 15 s).
+- What made it shorter: a start limit of c_f until 5 noise sights are known instead of 100, the quantile instead of the median, the
+  network axes that ignore light; round 19 took M from 4 min to 30 s.
