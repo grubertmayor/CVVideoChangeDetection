@@ -126,8 +126,11 @@ def street(video):
     """The 21 minutes by day that S16 to S22 used, with the objects marked by eye in S22."""
     from tools.acontrario import long_video
     about = own()[video]
+    marked = clips.street_marks()
+    if not marked:
+        raise FileNotFoundError('{}: without it nobody would have passed on the street'.format(clips.WORK / 'street_marks.json'))
     fps, count, size = float(about['fps']), about['count'], (long_video.WIDTH, long_video.HEIGHT)
-    objects = {number: (each['kind'], {int(f): box for f, box in each['boxes'].items()}) for number, each in clips.street_marks().items()}
+    objects = {number: (each['kind'], {int(f): box for f, box in each['boxes'].items()}) for number, each in marked.items()}
     return clips.Clip(video.replace('/', '_'), fps, False, size, count, lambda: long_video.street(0, count),
                       clips.truth_of_boxes(video, fps, count, size, objects), '', {'video': video})
 
@@ -160,7 +163,10 @@ def run(video):
     """Everything about one video, kept in results/; what is there already is not done again."""
     path = WORK / 'results' / (video.replace('/', '_') + '.json')
     if path.exists():
-        return clips.read_json(path)
+        found = clips.read_json(path)
+        if found['begin'] != chosen()[video]['begin']:
+            raise ValueError('{} is from another beginning of the video: delete it and its folder in clips/'.format(path))
+        return found
     clip, until = prepared(video)
     setting, out = work.BEST, {}
     store.masks(clip, setting.colour)
@@ -196,7 +202,8 @@ def events(alerts, marks=()):
 
 def marks():
     """What the eye said: that of S21, and that of this run; about the street only on this PC."""
-    return [mark for path in (MARKS, WORK / 'street_marks.json') if path.exists() for mark in clips.read_json(path)] + false_alerts.marks()
+    street = WORK / 'street_marks.json'
+    return clips.read_json(MARKS) + (clips.read_json(street) if street.exists() else []) + false_alerts.marks()
 
 
 def results(known=None):
@@ -229,10 +236,12 @@ def line(found):
 
 
 def report():
-    """The table per type, the sum of the run that goes on learning, and the table per video."""
-    found = results()
+    """The table per type, the sum of the run that goes on learning, and the table per video. What is not finished is named first."""
+    found, known = results(), marks()
+    missing, new = sorted(set(chosen()) - {r['video'] for r in found}), len(unjudged(found, known))
+    warnings = ['NOT FINISHED: ' + ', '.join(missing)] * bool(missing) + ['NOT JUDGED BY EYE: {}'.format(new)] * bool(new)
     on = [r['runs']['E+ on'] for r in found]
-    lines = [table(found), '', 'E+ goes on learning: false {}, missed {}'.format(sum(len(r['events']) for r in on), sum(len(r['missed']) for r in on)), '',
+    lines = [*warnings, table(found), '', 'E+ goes on learning: false {}, missed {}'.format(sum(len(r['events']) for r in on), sum(len(r['missed']) for r in on)), '',
              table(found, [(r['video'], (r['video'],)) for r in found])]
     return '\n'.join([*lines, '', *('{} learned {:.1f} s from {:.1f} s on'.format(r['video'], r['learned_s'], r['begin'] / r['fps']) for r in found)])
 
@@ -284,6 +293,17 @@ def looks():
     return '{} pictures in {}'.format(len(happened), SHEETS / 'judge')
 
 
+def keep_pictures():
+    """Of every false alert that stays one, sorted by who gave it."""
+    count = 0
+    for who in ('E+', 'G'):
+        happened = {'{}_{:.1f}s_x{:.0f}_{}.png'.format(r['video'].replace('/', '_'), (e['frame'] - 1) / r['fps'], e['box'][0], e['cause'].replace(' ', '_')): e
+                    for r in results() for e in r['runs'][who]['events']}
+        pictures(happened, SHEETS / who)
+        count += len(happened)
+    return '{} pictures in {}'.format(count, SHEETS)
+
+
 # -- why
 
 def there_too(event, alerts, own_tracks=False):
@@ -299,27 +319,41 @@ def _file(clip, kind, who):
     return clip.folder / '{}_{}.{}'.format(kind, who.replace(' ', '_'), 'npz' if kind == 'seen' else 'npy')
 
 
+def _object(video, about, fps):
+    return '{} {} {} {}x{} px {:.1f}-{:.1f} s'.format(video, about['id'], about['kind'], *about['size'], (about['first'] - 1) / fps, about['last'] / fps)
+
+
+def ours(found):
+    """Text: what our program did wrong on a video, and whether E+ did it too."""
+    runs, video, fps = found['runs'], found['video'], found['fps']
+    return ['G false {} {:.1f} s «{}» | E+: {}'.format(video, (event['frame'] - 1) / fps, event['cause'], 'alerts too' if there_too(
+                event, runs['E+']['false'], own_tracks=True) else 'no alert') for event in runs['G']['events']] + [
+            'G missed {} | E+: {}'.format(_object(video, about, fps), 'misses it too' if about['id'] in runs['E+']['missed'] else 'shows it')
+            for about in found['objects'] if about['id'] in runs['G']['missed']]
+
+
 def why():
     """Text: for every false alert of E+ what it knew, and whether the run that goes on learning alerts there too; for every object it
-    missed the first step that lost it, and who shows it."""
-    lines, setting = [], work.BEST
-    for r in results():
+    missed the first step that lost it, and who shows it. Then the same of our program, without the steps."""
+    lines, setting, everything = [], work.BEST, results()
+    for r in everything:
         mine, runs = r['runs']['E+'], r['runs']
         if not mine['events'] and not mine['missed']:
             continue
         clip, _until = prepared(r['video'])
+        if not _file(clip, 'seen', 'E+').exists():
+            raise FileNotFoundError('{}: the records are deleted, delete results/ of this video too and run it again'.format(clip.folder))
         found, rule, masks = evaluate.judged(clip, setting), setting.rule, store.masks(clip, setting.colour)
         seen, factor = ({who: read(_file(clip, kind, who)) for who in ('E+', 'E+ on')} for kind, read in (('seen', evaluate.kept), ('factor', np.load)))
         for event in mine['events']:
             alert = event['alerts'][0]
             knew = {who: evaluate.evidence(found.sights, seen[who], rule, factor[who], alert['track'], alert['frame'] - 1 - clip.begin) for who in seen}
-            lines.append('false {} {:.1f} s, learned {:.1f} s, «{}» | goes on learning: {} | G: {} | {}'.format(
+            lines.append('E+ false {} {:.1f} s, learned {:.1f} s, «{}» | goes on learning: {} | G: {} | {}'.format(
                 r['video'], (event['frame'] - 1) / clip.fps, r['learned_s'], event['cause'],
                 *('alerts too' if there_too(event, runs[who]['false'], who == 'G') else 'no alert' for who in ('E+ on', 'G')), knew))
         for about in (o for o in r['objects'] if o['id'] in mine['missed']):
-            name = about['id']
-            lines.append('missed {} {} {} {}x{} px {:.1f}-{:.1f} s: {} | {}'.format(
-                r['video'], name, about['kind'], *about['size'], (about['first'] - 1) / clip.fps, about['last'] / clip.fps,
-                evaluate.why_missed(name, found.sights, seen['E+'], found, masks.__getitem__, rule, factor['E+'], 'E'),
-                ', '.join('{} {}'.format(who, 'misses it too' if name in runs[who]['missed'] else 'shows it') for who in ('E+ on', 'G'))))
-    return '\n'.join(lines)
+            lines.append('E+ missed {}: {} | {}'.format(
+                _object(r['video'], about, clip.fps),
+                evaluate.why_missed(about['id'], found.sights, seen['E+'], found, masks.__getitem__, rule, factor['E+'], 'E'),
+                ', '.join('{} {}'.format(who, 'misses it too' if about['id'] in runs[who]['missed'] else 'shows it') for who in ('E+ on', 'G'))))
+    return '\n'.join([*lines, *(line for r in everything for line in ours(r))])

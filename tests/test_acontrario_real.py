@@ -1,5 +1,8 @@
 """S23: both algorithms on real videos only, from the first picture of an empty scene on; E+ learns until the first object comes."""
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import mkl_compat  # noqa: F401
 import numpy as np
@@ -113,6 +116,16 @@ class Judging(WatchdogTestCase):
         self.assertTrue(real.there_too(event, [self.alert(20, 5)], own_tracks=True))
 
 
+    def test_what_our_program_did_wrong_and_whether_the_other_one_did_it_too(self):
+        about = {'kind': 'vehicle', 'size': [15, 8], 'first': 16, 'last': 30}
+        found = {'video': 'v', 'fps': 15.0, 'objects': [dict(about, id='c1'), dict(about, id='c2'), dict(about, id='c3')],
+                 'runs': {'E+': {'false': [self.alert(12, 3)], 'missed': ['c1']}, 'G': {'missed': ['c1', 'c2'], 'events': real.events(
+                     [dict(self.alert(10, 3), who='G', cause='leaves'), dict(self.alert(400, 3), who='G', cause='snow')])}}}
+        self.assertEqual(real.ours(found), [
+            'G false v 0.6 s «leaves» | E+: alerts too', 'G false v 26.6 s «snow» | E+: no alert',
+            'G missed v c1 vehicle 15x8 px 1.0-2.0 s | E+: misses it too', 'G missed v c2 vehicle 15x8 px 1.0-2.0 s | E+: shows it'])
+
+
 class Shown(WatchdogTestCase):
     def test_what_a_set_of_alerts_did_in_the_numbers_of_the_video(self):
         """Frames and boxes of false alerts are those of the whole video, so that marks fit whatever second a run began with."""
@@ -137,6 +150,40 @@ class Table(WatchdogTestCase):
             '| сніг | 0 | немає відео з 10 с порожньої сцени | | | | |',
             '| ніч | 1 | 0 | 0 | 0 | 1 | 0 |',
             '| **разом** | 3 | 3 | 3 | 1 | 4 | 1 |'])
+
+
+class NothingIsMissedSilently(WatchdogTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.work = Path(folder.name)
+        for name, value in (('WORK', self.work), ('chosen', lambda: {'a/one': {'begin': 5}, 'a/two': {'begin': 0}})):
+            patch = mock.patch.object(real, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        run = {'false': [], 'missed': []}
+        clips.write_json(self.work / 'results' / 'a_one.json', {
+            'video': 'a/one', 'begin': 5, 'fps': 15.0, 'learned_s': 10.0, 'objects': [], 'runs': {'E+': run, 'E+ on': run, 'G': dict(run, false=[
+                {'video': 'a/one', 'frame': 9, 'track': 1, 'box': [0, 0, 9, 9], 'kind': 'false', 'fps': 15.0}])}})
+
+    def test_the_report_names_videos_without_a_result_and_alerts_nobody_judged(self):
+        text = real.report()
+        self.assertIn('NOT FINISHED: a/two', text)
+        self.assertIn('NOT JUDGED BY EYE: 1', text)
+
+    def test_a_result_from_another_beginning_is_refused(self):
+        self.assertEqual(real.run('a/one')['begin'], 5)
+        with mock.patch.object(real, 'chosen', lambda: {'a/one': {'begin': 7}}), self.assertRaisesRegex(ValueError, 'a_one'):
+            real.run('a/one')
+
+    def test_no_table_without_what_the_eye_said(self):
+        with mock.patch.object(real, 'MARKS', self.work / 'none.json'), self.assertRaises(FileNotFoundError):
+            real.report()
+
+    def test_the_street_is_never_counted_without_its_objects(self):
+        with mock.patch.object(real, 'own', lambda: {'own/street': {'fps': 15, 'count': 9}}), \
+                mock.patch.object(clips, 'street_marks', dict), self.assertRaisesRegex(FileNotFoundError, 'street_marks'):
+            real.street('own/street')
 
 
 class Starts(WatchdogTestCase):
